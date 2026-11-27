@@ -581,7 +581,7 @@ func TestLexerLosslessByteConservationRapid(t *testing.T) {
 					}
 				} else {
 					tok = l.Next()
-					if mode == ModeTextFormat && tok.IsSymbol(src, '[') {
+					if tok.IsSymbol(src, '[') {
 						inBracket = true
 					}
 				}
@@ -593,4 +593,38 @@ func TestLexerLosslessByteConservationRapid(t *testing.T) {
 			verifyLosslessPartition(t, src, tokens)
 		})
 	})
+}
+
+func TestNextURLTokenStopsAtProtoCommentsInModeProto(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("[acme.v1.ext/* block */ // line }\n]")
+	l := NewLexer(src, Options{Mode: ModeProto})
+
+	tokOpen := l.Next()
+	if !tokOpen.IsSymbol(src, '[') {
+		t.Fatalf("tokOpen = %+v", tokOpen)
+	}
+	tokURL := l.NextURLToken()
+	if tokURL.Kind != KindURLChars || tokURL.Text(src) != "acme.v1.ext" {
+		t.Fatalf("tokURL = %v %q, want KindURLChars %q", tokURL.Kind, tokURL.Text(src), "acme.v1.ext")
+	}
+	if len(tokURL.Trailing) < 2 {
+		t.Fatalf("expected inline block + line comments in trailing trivia, got %+v", tokURL.Trailing)
+	}
+	tokClose := l.NextURLToken()
+	if !tokClose.IsSymbol(src, ']') {
+		t.Fatalf("tokClose = %v %q, want ']'", tokClose.Kind, tokClose.Text(src))
+	}
+	tokEOF := l.Next()
+	verifyLosslessPartition(t, src, []Token{tokOpen, tokURL, tokClose, tokEOF})
+
+	// In ModeTextFormat, `//` and `/*` are NOT comments, so `[acme.com//path/*v1*/Msg]` stays one KindURLChars token.
+	tfSrc := []byte("[acme.com//path/*v1*/Msg]")
+	tfLex := NewLexer(tfSrc, Options{Mode: ModeTextFormat})
+	_ = tfLex.Next() // '['
+	tfURL := tfLex.NextURLToken()
+	if tfURL.Kind != KindURLChars || tfURL.Text(tfSrc) != "acme.com//path/*v1*/Msg" {
+		t.Fatalf("ModeTextFormat tfURL = %v %q", tfURL.Kind, tfURL.Text(tfSrc))
+	}
 }

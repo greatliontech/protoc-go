@@ -60,12 +60,14 @@ func TestPackageDependencyGraph(t *testing.T) {
 	t.Parallel()
 
 	structural.NoImport(t, modulePrefix+"/...", "C")
-	for _, tier0Pkg := range []string{
+	for _, noProtoPkg := range []string{
 		modulePrefix + "/span",
 		modulePrefix + "/diag",
 		modulePrefix + "/token",
+		modulePrefix + "/cst",
+		modulePrefix + "/syntax",
 	} {
-		structural.NoImport(t, tier0Pkg, "google.golang.org/protobuf/...")
+		structural.NoImport(t, noProtoPkg, "google.golang.org/protobuf/...")
 	}
 	structural.ImportAllowlist(t, modulePrefix+"/...", map[string]structural.ImportRule{
 		modulePrefix + "/span": {},
@@ -78,6 +80,20 @@ func TestPackageDependencyGraph(t *testing.T) {
 			Internal: []string{
 				modulePrefix + "/diag",
 				modulePrefix + "/span",
+			},
+		},
+		modulePrefix + "/cst": {
+			Internal: []string{
+				modulePrefix + "/span",
+				modulePrefix + "/token",
+			},
+		},
+		modulePrefix + "/syntax": {
+			Internal: []string{
+				modulePrefix + "/cst",
+				modulePrefix + "/diag",
+				modulePrefix + "/span",
+				modulePrefix + "/token",
 			},
 		},
 		modulePrefix + "/internal/testoracle": {

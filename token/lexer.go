@@ -185,9 +185,9 @@ func (l *Lexer) nextToken(urlMode bool) Token {
 	var kind Kind
 
 	if urlMode {
-		if isURLChar(l.src[l.pos]) {
+		if l.canScanURLChar(l.pos) {
 			l.pos++
-			for l.pos < len(l.src) && isURLChar(l.src[l.pos]) {
+			for l.pos < len(l.src) && l.canScanURLChar(l.pos) {
 				l.pos++
 			}
 			kind = KindURLChars
@@ -650,6 +650,17 @@ func isSimpleEscape(b byte) bool {
 	default:
 		return false
 	}
+}
+
+func (l *Lexer) canScanURLChar(pos int) bool {
+	b := l.src[pos]
+	if !isURLChar(b) {
+		return false
+	}
+	if l.mode == ModeProto && b == '/' && pos+1 < len(l.src) && (l.src[pos+1] == '/' || l.src[pos+1] == '*') {
+		return false
+	}
+	return true
 }
 
 func isURLChar(b byte) bool {

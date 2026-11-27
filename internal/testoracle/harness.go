@@ -192,6 +192,66 @@ func closedOracleEnv(tempDir string) []string {
 	return env
 }
 
+// AdmitSource verifies that `<repoRoot>/.ref/protobuf` exists and is a clean
+// git checkout at pin.Commit without modifying disk or fetching over the
+// network.
+func AdmitSource(ctx context.Context, repoRoot string, pin PinSpec) (string, error) {
+	if repoRoot == "" {
+		return "", &RefusedError{
+			Pin:    pin.Summary(),
+			Reason: "repository root is required for source admission",
+		}
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	srcDir := ManagedSourceDir(absRoot)
+	st, err := os.Stat(srcDir)
+	if err != nil {
+		return "", &RefusedError{
+			Binary: srcDir,
+			Pin:    pin.Summary(),
+			Reason: fmt.Sprintf("reference source checkout unavailable (%v); run `task ref:protobuf`", err),
+		}
+	}
+	if !st.IsDir() {
+		return "", &RefusedError{
+			Binary: srcDir,
+			Pin:    pin.Summary(),
+			Reason: ".ref/protobuf exists and is not a directory",
+		}
+	}
+	gitPath, lookErr := exec.LookPath("git")
+	if lookErr != nil {
+		return "", &RefusedError{
+			Binary: srcDir,
+			Pin:    pin.Summary(),
+			Reason: fmt.Sprintf("git executable not found to verify .ref/protobuf: %v", lookErr),
+		}
+	}
+	if err := verifyCleanCheckout(ctx, gitPath, srcDir, ".ref/protobuf", pin.Commit, pin.Summary()); err != nil {
+		return "", err
+	}
+	return srcDir, nil
+}
+
+// RequireSource resolves and verifies `<repoRoot>/.ref/protobuf` at
+// DefaultPin().Commit, failing immediately with `REFUSED:` (never skipping)
+// when absent, dirty, or mismatched.
+func RequireSource(tb testing.TB) string {
+	tb.Helper()
+	repoRoot, err := RepoRoot()
+	if err != nil {
+		tb.Fatalf("REFUSED: %v", err)
+	}
+	srcDir, err := AdmitSource(tb.Context(), repoRoot, DefaultPin())
+	if err != nil {
+		tb.Fatalf("REFUSED: %v", err)
+	}
+	return srcDir
+}
+
 // Require resolves and admits the pinned reference `protoc` oracle for tb,
 // failing immediately with `REFUSED:` (never skipping) when unavailable or
 // mismatched.

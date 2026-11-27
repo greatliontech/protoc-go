@@ -363,3 +363,57 @@ cp "`+payloadFile+`" "$out"
 		t.Fatalf("CompileError mismatch: err=%v stderr=%q", err, stderr)
 	}
 }
+
+func TestAdmitSourceRefusesMissingAndNonDirectory(t *testing.T) {
+	t.Parallel()
+
+	pin := DefaultPin()
+	var refErr *RefusedError
+	if _, err := AdmitSource(t.Context(), "", pin); !errors.As(err, &refErr) {
+		t.Fatalf("expected *RefusedError on empty repoRoot, got %v", err)
+	}
+
+	tmp := t.TempDir()
+	refErr = nil
+	if _, err := AdmitSource(t.Context(), tmp, pin); !errors.As(err, &refErr) {
+		t.Fatalf("expected *RefusedError on missing .ref/protobuf, got %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(tmp, ".ref"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".ref", "protobuf"), []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refErr = nil
+	if _, err := AdmitSource(t.Context(), tmp, pin); !errors.As(err, &refErr) {
+		t.Fatalf("expected *RefusedError when .ref/protobuf is a regular file, got %v", err)
+	}
+
+	originDir, commit := initOriginRepoForTest(t, map[string]string{
+		"src/google/protobuf/descriptor.proto": "syntax = \"proto2\";\n",
+	})
+	repoRoot := t.TempDir()
+	testPin := PinSpec{
+		Version:         "1.0",
+		VersionLine:     "libprotoc 1.0",
+		Tag:             "v1.0",
+		Commit:          commit,
+		AcquisitionRepo: originDir,
+	}
+	provDir, err := ProvisionSource(t.Context(), repoRoot, ProvisionOptions{Pin: testPin})
+	if err != nil {
+		t.Fatalf("ProvisionSource: %v", err)
+	}
+	admittedDir, err := AdmitSource(t.Context(), repoRoot, testPin)
+	if err != nil || admittedDir != provDir {
+		t.Fatalf("AdmitSource = (%q, %v), want (%q, nil)", admittedDir, err, provDir)
+	}
+
+	mismatchedPin := testPin
+	mismatchedPin.Commit = strings.Repeat("0", 40)
+	refErr = nil
+	if _, err := AdmitSource(t.Context(), repoRoot, mismatchedPin); !errors.As(err, &refErr) {
+		t.Fatalf("expected *RefusedError on commit mismatch, got %v", err)
+	}
+}

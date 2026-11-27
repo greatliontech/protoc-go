@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-syntax-grammar-and-recovery"
-reason: "Design obligation scheduled for Chunk 2 (cst, syntax)"
-content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
-lands { covered: "REQ-syntax-grammar-and-recovery" }

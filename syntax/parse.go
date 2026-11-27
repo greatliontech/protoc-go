@@ -1,0 +1,2037 @@
+package syntax
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/token"
+)
+
+// Syntax diagnostic codes emitted by Parse and ParseAggregate.
+const (
+	CodeMissingSyntaxHeader      diag.Code = "syntax.missing_syntax_header"
+	CodeUnrecognizedSyntax       diag.Code = "syntax.unrecognized_syntax"
+	CodeUnknownEdition           diag.Code = "syntax.unknown_edition"
+	CodeDuplicatePackage         diag.Code = "syntax.duplicate_package"
+	CodeOptionImportEdition      diag.Code = "syntax.option_import_edition"
+	CodeImportOrder              diag.Code = "syntax.import_order"
+	CodeWeakImportEdition        diag.Code = "syntax.weak_import_edition"
+	CodeInvalidVisibilityTarget  diag.Code = "syntax.invalid_visibility_target"
+	CodeMaxMessageNesting        diag.Code = "syntax.max_message_nesting"
+	CodeExpectedTopLevel         diag.Code = "syntax.expected_top_level"
+	CodeUnmatchedBrace           diag.Code = "syntax.unmatched_brace"
+	CodeMissingBrace             diag.Code = "syntax.missing_brace"
+	CodeMissingLabel             diag.Code = "syntax.missing_label"
+	CodeUnsupportedLabel         diag.Code = "syntax.unsupported_label"
+	CodeOneofFieldLabel          diag.Code = "syntax.oneof_field_label"
+	CodeMapInOneof               diag.Code = "syntax.map_in_oneof"
+	CodeMapWithLabel             diag.Code = "syntax.map_with_label"
+	CodeMapExtension             diag.Code = "syntax.map_extension"
+	CodeGroupInEditions          diag.Code = "syntax.group_in_editions"
+	CodeGroupNameCapitalization  diag.Code = "syntax.group_name_capitalization"
+	CodeMissingGroupBody         diag.Code = "syntax.missing_group_body"
+	CodeObsoleteUnstableType     diag.Code = "syntax.obsolete_unstable_type"
+	CodeDuplicateDefault         diag.Code = "syntax.duplicate_default"
+	CodeDuplicateJSONName        diag.Code = "syntax.duplicate_json_name"
+	CodeInvalidDefault           diag.Code = "syntax.invalid_default"
+	CodeIntegerOutOfRange        diag.Code = "syntax.integer_out_of_range"
+	CodeFieldNumberOutOfBounds   diag.Code = "syntax.field_number_out_of_bounds"
+	CodeReservedStringInEditions diag.Code = "syntax.reserved_string_in_editions"
+	CodeReservedIdentPreEditions diag.Code = "syntax.reserved_ident_pre_editions"
+	CodeReservedInvalidIdentWarn diag.Code = "syntax.reserved_invalid_ident"
+	CodeExplicitMapEntry         diag.Code = "syntax.explicit_map_entry"
+	CodeAllowAliasFalse          diag.Code = "syntax.allow_alias_false"
+	CodeUnusedAllowAlias         diag.Code = "syntax.unused_allow_alias"
+	CodeUnterminatedAggregate    diag.Code = "syntax.unterminated_aggregate"
+	CodeUnexpectedToken          diag.Code = "syntax.unexpected_token"
+	CodeAggregateSyntax          diag.Code = "syntax.aggregate_syntax"
+	CodeAggregateInvalidTypeURL  diag.Code = "syntax.aggregate_invalid_type_url"
+	CodeAggregateRecursionLimit  diag.Code = "syntax.aggregate_recursion_limit"
+)
+
+// IsAggregateCode reports whether code originated inside a textformat
+// `{ ... }` / `< ... >` option aggregate rather than outer .proto syntax.
+func IsAggregateCode(code diag.Code) bool {
+	return code == CodeAggregateSyntax ||
+		code == CodeAggregateInvalidTypeURL ||
+		code == CodeAggregateRecursionLimit
+}
+
+const (
+	maxMessageDeclarationDepth = 32
+	maxGroupParseDepth         = 128
+	maxAggregateDepth          = 100
+)
+
+// Options configures Parse and ParseAggregate. Its zero value equals
+// DefaultOptions().
+type Options struct {
+	// File names the virtual source path attached to emitted diagnostics.
+	File string
+
+	// RequireSyntaxIdentifier requires an explicit file-initial `syntax = ...;`
+	// or `edition = ...;` declaration instead of defaulting to implicit Proto2.
+	RequireSyntaxIdentifier bool
+
+	// Bag optionally receives lexical and syntax diagnostics directly; when nil,
+	// Parse allocates a fresh Bag accessible via Tree.Diagnostics().
+	Bag *diag.Bag
+}
+
+// DefaultOptions returns the default parser configuration.
+func DefaultOptions() Options {
+	return Options{}
+}
+
+// Tree is an immutable parsed CST, line index, and diagnostic set for a .proto
+// file or standalone textformat aggregate.
+type Tree struct {
+	file      string
+	mode      SyntaxMode
+	green     *cst.GreenNode
+	root      cst.Node
+	lineIndex *span.LineIndex
+	diags     []diag.Diagnostic
+}
+
+// File returns the virtual file path associated with t.
+func (t *Tree) File() string { return t.file }
+
+// Mode returns the parsed (or implicit Proto2) SyntaxMode of t.
+func (t *Tree) Mode() SyntaxMode { return t.mode }
+
+// Green returns the position-independent root *cst.GreenNode of t.
+func (t *Tree) Green() *cst.GreenNode { return t.green }
+
+// Root returns a Red cst.Node cursor anchored at byte offset 0 over t.Green().
+func (t *Tree) Root() cst.Node { return t.root }
+
+// View returns the typed File view over t.Root().
+func (t *Tree) View() File { return File{raw: t.root} }
+
+// LineIndex returns the 0-based `\n` / Tab-8 coordinate index of t's source.
+func (t *Tree) LineIndex() *span.LineIndex { return t.lineIndex }
+
+// Diagnostics returns a defensive copy of all lexical and syntax diagnostics
+// sorted in deterministic source order.
+func (t *Tree) Diagnostics() []diag.Diagnostic {
+	out := make([]diag.Diagnostic, len(t.diags))
+	for i, d := range t.diags {
+		out[i] = d.Clone()
+	}
+	return out
+}
+
+// HasErrors reports whether t contains any error-severity diagnostic (including
+// interior aggregate syntax errors).
+func (t *Tree) HasErrors() bool {
+	for _, d := range t.diags {
+		if d.Severity == diag.SeverityError {
+			return true
+		}
+	}
+	return false
+}
+
+// HasProtoErrors reports whether t contains any lexical or outer .proto syntax
+// error (excluding interior `{ ... }` aggregate syntax errors, which are
+// evaluated during Stage-2 option resolution only after option name lookup).
+func (t *Tree) HasProtoErrors() bool {
+	for _, d := range t.diags {
+		if d.Severity == diag.SeverityError && !IsAggregateCode(d.Code) {
+			return true
+		}
+	}
+	return false
+}
+
+type fieldContext uint8
+
+const (
+	fieldCtxMessage fieldContext = iota
+	fieldCtxOneof
+	fieldCtxExtend
+)
+
+type parser struct {
+	file       string
+	lexMode    token.Mode
+	lex        *token.Lexer
+	bag        *diag.Bag
+	b          *cst.Builder
+	cur        token.Token
+	peekTok    token.Token
+	hasPeek    bool
+	tokenCount int
+
+	mode              SyntaxMode
+	requireHeader     bool
+	sawPackage        bool
+	sawOptionImport   bool
+	msgDepthRemaining int
+	groupDepth        int
+	aggDepth          int
+}
+
+func newParser(src []byte, opts Options, lexMode token.Mode) *parser {
+	bag := opts.Bag
+	if bag == nil {
+		bag = &diag.Bag{}
+	}
+	lex := token.NewLexer(src, token.Options{
+		File: opts.File,
+		Mode: lexMode,
+		Bag:  bag,
+	})
+	p := &parser{
+		file:              opts.File,
+		lexMode:           lexMode,
+		lex:               lex,
+		bag:               bag,
+		b:                 cst.NewBuilder(src),
+		cur:               lex.Next(),
+		mode:              ModeImplicitProto2,
+		requireHeader:     opts.RequireSyntaxIdentifier,
+		msgDepthRemaining: maxMessageDeclarationDepth,
+	}
+	return p
+}
+
+// Parse parses a .proto byte slice into a lossless CST and structured
+// diagnostics across Proto2, Proto3, and Editions 2023–2026. It never panics on
+// malformed or arbitrary binary inputs, and concatenating the returned CST
+// reproduces src 100% verbatim.
+func Parse(src []byte, opts Options) *Tree {
+	p := newParser(src, opts, token.ModeProto)
+	p.b.StartNode(cst.KindFile)
+
+	p.parseHeader()
+
+	for !p.atEOF() {
+		before := p.tokenCount
+		if !p.parseTopLevelStatement() {
+			p.skipStatement(before)
+			if p.atSymbol("}") {
+				p.errorCurrent(CodeUnmatchedBrace, "Unmatched \"}\".")
+				p.b.StartNode(cst.KindError)
+				p.bump()
+				p.b.FinishNode()
+			}
+		} else if p.tokenCount == before && !p.atEOF() {
+			p.skipStatement(before)
+		}
+	}
+
+	p.b.AddToken(p.cur) // terminal KindEOF
+	green := p.b.FinishRoot()
+	return &Tree{
+		file:      opts.File,
+		mode:      p.mode,
+		green:     green,
+		root:      cst.NewRoot(green),
+		lineIndex: span.NewLineIndex(src),
+		diags:     p.bag.Sorted(),
+	}
+}
+
+func (p *parser) atEOF() bool {
+	return p.cur.Kind == token.KindEOF
+}
+
+func (p *parser) curText() string {
+	return p.b.Slice(p.cur.Span)
+}
+
+func (p *parser) lexText(tok token.Token) string {
+	return p.b.Slice(tok.Span)
+}
+
+func (p *parser) atIdent(word string) bool {
+	return p.cur.Kind == token.KindIdent && p.curText() == word
+}
+
+func (p *parser) atSymbol(sym string) bool {
+	return p.cur.Kind == token.KindSymbol && p.curText() == sym
+}
+
+func (p *parser) peek() token.Token {
+	if !p.hasPeek {
+		p.peekTok = p.lex.Next()
+		p.hasPeek = true
+	}
+	return p.peekTok
+}
+
+func (p *parser) bump() *cst.GreenToken {
+	gt := p.b.AddToken(p.cur)
+	p.tokenCount++
+	if p.hasPeek {
+		p.cur = p.peekTok
+		p.hasPeek = false
+	} else {
+		p.cur = p.lex.Next()
+	}
+	return gt
+}
+
+func (p *parser) errorAt(sp span.Span, code diag.Code, msg string) {
+	p.bag.Add(diag.Diagnostic{
+		Severity: diag.SeverityError,
+		Code:     code,
+		File:     p.file,
+		Span:     sp,
+		Message:  msg,
+	})
+}
+
+func (p *parser) warnAt(sp span.Span, code diag.Code, msg string) {
+	p.bag.Add(diag.Diagnostic{
+		Severity: diag.SeverityWarning,
+		Code:     code,
+		File:     p.file,
+		Span:     sp,
+		Message:  msg,
+	})
+}
+
+func (p *parser) errorCurrent(code diag.Code, msg string) {
+	p.errorAt(p.cur.Span, code, msg)
+}
+
+func (p *parser) expectSymbol(sym string, code diag.Code, errMsg string) bool {
+	if p.atSymbol(sym) {
+		p.bump()
+		return true
+	}
+	if errMsg == "" {
+		errMsg = fmt.Sprintf("Expected %q.", sym)
+	}
+	p.errorCurrent(code, errMsg)
+	return false
+}
+
+func (p *parser) expectIdent(code diag.Code, errMsg string) (string, token.Token, bool) {
+	if p.cur.Kind == token.KindIdent {
+		tok := p.cur
+		gt := p.bump()
+		return gt.Text(), tok, true
+	}
+	p.errorCurrent(code, errMsg)
+	return "", p.cur, false
+}
+
+// skipStatement synchronizes after a failed statement onto `;`, a balanced
+// `{ ... }` block, or just before an enclosing `}` (wrapping any skipped tokens
+// in a KindError node so the CST remains 100% lossless).
+func (p *parser) skipStatement(stmtStartCount int) {
+	if p.atEOF() {
+		return
+	}
+	cp := p.b.Mark()
+	skipped := 0
+	for !p.atEOF() {
+		if p.cur.Kind == token.KindSymbol {
+			switch p.curText() {
+			case ";":
+				p.bump()
+				skipped++
+				p.b.StartNodeAt(cp, cst.KindError)
+				p.b.FinishNode()
+				return
+			case "{":
+				p.bump()
+				skipped++
+				p.skipRestOfBlock()
+				p.b.StartNodeAt(cp, cst.KindError)
+				p.b.FinishNode()
+				return
+			case "}":
+				if skipped > 0 {
+					p.b.StartNodeAt(cp, cst.KindError)
+					p.b.FinishNode()
+				} else if p.tokenCount == stmtStartCount {
+					// Caller did not advance before hitting '}'; caller handles '}'.
+				}
+				return
+			}
+		}
+		p.bump()
+		skipped++
+	}
+	if skipped > 0 {
+		p.b.StartNodeAt(cp, cst.KindError)
+		p.b.FinishNode()
+	}
+}
+
+func (p *parser) skipRestOfBlock() {
+	depth := 1
+	for !p.atEOF() && depth > 0 {
+		if p.cur.Kind == token.KindSymbol {
+			switch p.curText() {
+			case "{":
+				depth++
+			case "}":
+				depth--
+			}
+		}
+		p.bump()
+	}
+}
+
+func (p *parser) parseHeader() {
+	if p.atIdent("syntax") {
+		p.parseSyntaxDecl()
+		return
+	}
+	if p.atIdent("edition") {
+		p.parseEditionDecl()
+		return
+	}
+	if p.requireHeader {
+		p.errorCurrent(
+			CodeMissingSyntaxHeader,
+			"File must begin with an edition or syntax statement, e.g. 'edition = \"2023\";'.",
+		)
+	}
+}
+
+func (p *parser) parseSyntaxDecl() {
+	cp := p.b.Mark()
+	p.bump() // "syntax"
+	if !p.expectSymbol("=", CodeUnexpectedToken, "") {
+		p.finishRecoveredDecl(cp, cst.KindSyntaxDecl)
+		return
+	}
+	valSpan := p.cur.Span
+	strVal, ok := p.parseStringLiteral("Expected syntax identifier.")
+	if !ok {
+		p.finishRecoveredDecl(cp, cst.KindSyntaxDecl)
+		return
+	}
+	_ = p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindSyntaxDecl)
+	p.b.FinishNode()
+	switch strVal {
+	case "proto2":
+		p.mode = ModeProto2
+	case "proto3":
+		p.mode = ModeProto3
+	default:
+		p.errorAt(
+			valSpan,
+			CodeUnrecognizedSyntax,
+			fmt.Sprintf("Unrecognized syntax identifier %q.  This parser only recognizes \"proto2\" and \"proto3\".", strVal),
+		)
+	}
+}
+
+func (p *parser) parseEditionDecl() {
+	cp := p.b.Mark()
+	p.bump() // "edition"
+	if !p.expectSymbol("=", CodeUnexpectedToken, "") {
+		p.finishRecoveredDecl(cp, cst.KindEditionDecl)
+		return
+	}
+	valSpan := p.cur.Span
+	edStr, ok := p.parseStringLiteral("Expected syntax identifier.")
+	if !ok {
+		p.finishRecoveredDecl(cp, cst.KindEditionDecl)
+		return
+	}
+	_ = p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindEditionDecl)
+	p.b.FinishNode()
+	edMode, valid := ParseEditionName(edStr)
+	if !valid {
+		p.errorAt(valSpan, CodeUnknownEdition, fmt.Sprintf("Unknown edition %q.", edStr))
+		// Recover using Edition 2023 grammar so the rest of an in-editor file
+		// still parses cleanly as an editions buffer.
+		p.mode = ModeEdition2023
+		return
+	}
+	p.mode = edMode
+}
+
+func (p *parser) finishNonEmpty(cp cst.Checkpoint, kind cst.NodeKind) {
+	if p.b.Mark() > cp {
+		p.b.StartNodeAt(cp, kind)
+		p.b.FinishNode()
+	}
+}
+
+func (p *parser) finishRecoveredDecl(cp cst.Checkpoint, kind cst.NodeKind) {
+	for !p.atEOF() && !p.atSymbol(";") && !p.atSymbol("{") && !p.atSymbol("}") {
+		p.bump()
+	}
+	if p.atSymbol(";") {
+		p.bump()
+	}
+	p.b.StartNodeAt(cp, kind)
+	p.b.FinishNode()
+}
+
+func (p *parser) parseTopLevelStatement() bool {
+	if p.atSymbol(";") {
+		p.b.StartNode(cst.KindEmptyDecl)
+		p.bump()
+		p.b.FinishNode()
+		return true
+	}
+
+	cp := p.b.Mark()
+	vis := VisibilityUnset
+	if p.atIdent("export") || p.atIdent("local") {
+		var ok bool
+		vis, ok = p.parseVisibility()
+		if !ok {
+			p.b.StartNodeAt(cp, cst.KindError)
+			p.b.FinishNode()
+			return false
+		}
+	}
+
+	switch {
+	case p.atIdent("message"):
+		p.msgDepthRemaining = maxMessageDeclarationDepth
+		return p.parseMessageDecl(cp, vis)
+	case p.atIdent("enum"):
+		return p.parseEnumDecl(cp, vis)
+	case p.atIdent("service"):
+		return p.parseServiceDecl(cp)
+	case p.atIdent("extend"):
+		p.msgDepthRemaining = maxMessageDeclarationDepth
+		return p.parseExtendDecl(cp)
+	case p.atIdent("import"):
+		return p.parseImportDecl(cp)
+	case p.atIdent("package"):
+		return p.parsePackageDecl(cp)
+	case p.atIdent("option"):
+		_, _, ok := p.parseOptionDecl(cp)
+		return ok
+	default:
+		p.errorCurrent(CodeExpectedTopLevel, "Expected top-level statement (e.g. \"message\").")
+		return false
+	}
+}
+
+func (p *parser) parseVisibility() (VisibilityKind, bool) {
+	if !p.mode.AtLeastEdition2024() {
+		// In Proto2, Proto3, and Edition 2023, do NOT consume "export" or "local":
+		// at top level it fails ExpectedTopLevel, while inside a message body it
+		// falls through as a field type identifier!
+		return VisibilityUnset, true
+	}
+	var vis VisibilityKind
+	if p.atIdent("export") {
+		vis = VisibilityExport
+		p.bump()
+	} else if p.atIdent("local") {
+		vis = VisibilityLocal
+		p.bump()
+	}
+	if vis != VisibilityUnset && !p.atIdent("message") && !p.atIdent("enum") {
+		p.errorCurrent(
+			CodeInvalidVisibilityTarget,
+			"'local' and 'export' visibility modifiers are valid only on 'message' and 'enum'",
+		)
+		return vis, false
+	}
+	return vis, true
+}
+
+func (p *parser) parsePackageDecl(cp cst.Checkpoint) bool {
+	if p.sawPackage {
+		p.errorCurrent(CodeDuplicatePackage, "Multiple package definitions.")
+	}
+	p.sawPackage = true
+	p.bump() // "package"
+
+	qMark := p.b.Mark()
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+		p.b.StartNodeAt(cp, cst.KindPackageDecl)
+		p.b.FinishNode()
+		return false
+	}
+	for p.atSymbol(".") {
+		p.bump()
+		if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+			p.b.FinishNode()
+			p.b.StartNodeAt(cp, cst.KindPackageDecl)
+			p.b.FinishNode()
+			return false
+		}
+	}
+	p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+	p.b.FinishNode()
+
+	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindPackageDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseImportDecl(cp cst.Checkpoint) bool {
+	importTok := p.cur
+	p.bump() // "import"
+
+	if p.atIdent("option") {
+		if !p.mode.AtLeastEdition2024() {
+			p.errorCurrent(CodeOptionImportEdition, "option import is not supported before edition 2024.")
+		}
+		p.bump() // "option"
+		if _, ok := p.parseStringLiteral("Expected a string naming the file to import."); !ok {
+			p.b.StartNodeAt(cp, cst.KindImportDecl)
+			p.b.FinishNode()
+			return false
+		}
+		p.sawOptionImport = true
+		ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+		p.b.StartNodeAt(cp, cst.KindImportDecl)
+		p.b.FinishNode()
+		return ok
+	}
+
+	if p.sawOptionImport {
+		p.errorAt(
+			importTok.Span,
+			CodeImportOrder,
+			"imports should precede any option imports to ensure proto files can roundtrip.",
+		)
+	}
+	if p.atIdent("public") {
+		p.bump()
+	} else if p.atIdent("weak") {
+		if p.mode.AtLeastEdition2024() {
+			p.errorCurrent(
+				CodeWeakImportEdition,
+				"weak import is not supported in edition 2024 and above. Consider using option import instead.",
+			)
+		}
+		p.bump()
+	}
+
+	if _, ok := p.parseStringLiteral("Expected a string naming the file to import."); !ok {
+		p.b.StartNodeAt(cp, cst.KindImportDecl)
+		p.b.FinishNode()
+		return false
+	}
+	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindImportDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseMessageDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
+	p.msgDepthRemaining--
+	defer func() { p.msgDepthRemaining++ }()
+	if p.msgDepthRemaining <= 0 {
+		p.errorCurrent(CodeMaxMessageNesting, "Reached maximum recursion limit for nested messages.")
+		p.finishNonEmpty(cp, cst.KindError)
+		return false
+	}
+
+	p.bump() // "message"
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected message name."); !ok {
+		p.b.StartNodeAt(cp, cst.KindMessageDecl)
+		p.b.FinishNode()
+		return false
+	}
+	ok := p.parseMessageBody("message")
+	p.b.StartNodeAt(cp, cst.KindMessageDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseMessageBody(blockLabel string) bool {
+	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
+		return false
+	}
+	var mapEntryOptSpan span.Span
+	hasMapEntryOpt := false
+
+	for !p.atSymbol("}") {
+		if p.atEOF() {
+			p.errorCurrent(CodeMissingBrace, fmt.Sprintf("Reached end of input in %s definition (missing '}').", blockLabel))
+			return false
+		}
+		before := p.tokenCount
+		if !p.parseMessageStatement(&hasMapEntryOpt, &mapEntryOptSpan) {
+			p.skipStatement(before)
+		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
+			p.skipStatement(before)
+		}
+	}
+	p.bump() // "}"
+
+	if hasMapEntryOpt {
+		p.errorAt(
+			mapEntryOptSpan,
+			CodeExplicitMapEntry,
+			"map_entry should not be set explicitly. Use map<KeyType, ValueType> instead.",
+		)
+	}
+	return true
+}
+
+func (p *parser) parseMessageStatement(hasMapEntryOpt *bool, mapEntryOptSpan *span.Span) bool {
+	if p.atSymbol(";") {
+		p.b.StartNode(cst.KindEmptyDecl)
+		p.bump()
+		p.b.FinishNode()
+		return true
+	}
+
+	cp := p.b.Mark()
+	vis := VisibilityUnset
+	if p.atIdent("export") || p.atIdent("local") {
+		var ok bool
+		vis, ok = p.parseVisibility()
+		if !ok {
+			p.b.StartNodeAt(cp, cst.KindError)
+			p.b.FinishNode()
+			return false
+		}
+	}
+
+	switch {
+	case p.atIdent("message"):
+		return p.parseMessageDecl(cp, vis)
+	case p.atIdent("enum"):
+		return p.parseEnumDecl(cp, vis)
+	case p.atIdent("extensions"):
+		return p.parseExtensionsDecl(cp)
+	case p.atIdent("reserved"):
+		return p.parseReservedDecl(cp, false)
+	case p.atIdent("extend"):
+		return p.parseExtendDecl(cp)
+	case p.atIdent("option"):
+		meta, sp, ok := p.parseOptionDecl(cp)
+		if ok && meta.firstName == "map_entry" && !meta.firstIsExt && !*hasMapEntryOpt {
+			*hasMapEntryOpt = true
+			*mapEntryOptSpan = sp
+		}
+		return ok
+	case p.atIdent("oneof"):
+		return p.parseOneofDecl(cp)
+	default:
+		return p.parseFieldOrGroup(cp, fieldCtxMessage)
+	}
+}
+
+func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
+	hasLabel := false
+	if ctx != fieldCtxOneof {
+		if p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required") {
+			if p.mode.IsEdition() {
+				if p.atIdent("optional") {
+					p.errorCurrent(
+						CodeUnsupportedLabel,
+						"Label \"optional\" is not supported in editions. By default, all singular fields have presence unless features.field_presence is set.",
+					)
+				} else if p.atIdent("required") {
+					p.errorCurrent(
+						CodeUnsupportedLabel,
+						"Label \"required\" is not supported in editions, use features.field_presence = LEGACY_REQUIRED.",
+					)
+				}
+			}
+			hasLabel = true
+			p.bump()
+		}
+	} else if p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required") {
+		p.errorCurrent(
+			CodeOneofFieldLabel,
+			"Fields in oneofs must not have labels (required / optional / repeated).",
+		)
+		p.bump()
+	}
+
+	isMap := false
+	scalar := ScalarNone
+
+	// Exact 2-token "map" + "<" lookahead rule:
+	// If "map" is followed by "<", parse MapType; otherwise "map" is consumed
+	// alone as a user-defined TypeRef without consuming ".SubType"!
+	if p.atIdent("map") {
+		nextTok := p.peek()
+		if nextTok.Kind == token.KindSymbol && p.lexText(nextTok) == "<" {
+			isMap = true
+			if !p.parseMapType(ctx, hasLabel) {
+				p.finishNonEmpty(cp, cst.KindFieldDecl)
+				return false
+			}
+		} else {
+			if !hasLabel && ctx != fieldCtxOneof && p.mode.IsProto2() {
+				p.errorCurrent(CodeMissingLabel, "Expected \"required\", \"optional\", or \"repeated\".")
+			}
+			tMark := p.b.Mark()
+			p.bump() // "map" as standalone TypeRef
+			p.b.StartNodeAt(tMark, cst.KindTypeRef)
+			p.b.FinishNode()
+		}
+	} else {
+		if !hasLabel && ctx != fieldCtxOneof && p.mode.IsProto2() {
+			p.errorCurrent(CodeMissingLabel, "Expected \"required\", \"optional\", or \"repeated\".")
+		}
+		var ok bool
+		scalar, ok = p.parseTypeRef(false)
+		if !ok {
+			p.finishNonEmpty(cp, cst.KindFieldDecl)
+			return false
+		}
+	}
+
+	fieldKind := cst.KindFieldDecl
+	if scalar == ScalarGroup {
+		fieldKind = cst.KindGroupDecl
+	}
+
+	nameStr, nameTok, ok := p.expectIdent(CodeUnexpectedToken, "Expected field name.")
+	if !ok {
+		p.b.StartNodeAt(cp, fieldKind)
+		p.b.FinishNode()
+		return false
+	}
+
+	if !p.expectSymbol("=", CodeUnexpectedToken, "Missing field number.") {
+		p.b.StartNodeAt(cp, fieldKind)
+		p.b.FinishNode()
+		return false
+	}
+
+	if _, _, ok := p.consumeInt32("Expected field number."); !ok {
+		p.b.StartNodeAt(cp, fieldKind)
+		p.b.FinishNode()
+		return false
+	}
+
+	if p.atSymbol("[") {
+		if !p.parseCompactOptions(true, scalar, isMap) {
+			p.b.StartNodeAt(cp, fieldKind)
+			p.b.FinishNode()
+			return false
+		}
+	}
+
+	if scalar == ScalarGroup {
+		if len(nameStr) == 0 || nameStr[0] < 'A' || nameStr[0] > 'Z' {
+			p.errorAt(nameTok.Span, CodeGroupNameCapitalization, "Group names must start with a capital letter.")
+		}
+		if !p.atSymbol("{") {
+			p.errorCurrent(CodeMissingGroupBody, "Missing group body.")
+			p.b.StartNodeAt(cp, cst.KindGroupDecl)
+			p.b.FinishNode()
+			return false
+		}
+		p.groupDepth++
+		defer func() { p.groupDepth-- }()
+		if p.groupDepth > maxGroupParseDepth {
+			p.errorCurrent(CodeMaxMessageNesting, "Reached maximum recursion limit for nested messages.")
+			eMark := p.b.Mark()
+			p.bump() // "{"
+			p.skipRestOfBlock()
+			p.b.StartNodeAt(eMark, cst.KindError)
+			p.b.FinishNode()
+			p.b.StartNodeAt(cp, cst.KindGroupDecl)
+			p.b.FinishNode()
+			return true
+		}
+		bodyOK := p.parseMessageBody("message")
+		p.b.StartNodeAt(cp, cst.KindGroupDecl)
+		p.b.FinishNode()
+		return bodyOK
+	}
+
+	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindFieldDecl)
+	p.b.FinishNode()
+	return semiOK
+}
+
+func (p *parser) parseMapType(ctx fieldContext, hasLabel bool) bool {
+	if ctx == fieldCtxOneof {
+		p.errorCurrent(CodeMapInOneof, "Map fields are not allowed in oneofs.")
+		return false
+	}
+	if hasLabel {
+		p.errorCurrent(CodeMapWithLabel, "Field labels (required/optional/repeated) are not allowed on map fields.")
+		return false
+	}
+	if ctx == fieldCtxExtend {
+		p.errorCurrent(CodeMapExtension, "Map fields are not allowed to be extensions.")
+		return false
+	}
+
+	mMark := p.b.Mark()
+	p.bump() // "map"
+	if !p.expectSymbol("<", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(mMark, cst.KindMapType)
+		p.b.FinishNode()
+		return false
+	}
+	if _, ok := p.parseTypeRef(false); !ok {
+		p.b.StartNodeAt(mMark, cst.KindMapType)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.expectSymbol(",", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(mMark, cst.KindMapType)
+		p.b.FinishNode()
+		return false
+	}
+	if _, ok := p.parseTypeRef(false); !ok {
+		p.b.StartNodeAt(mMark, cst.KindMapType)
+		p.b.FinishNode()
+		return false
+	}
+	ok := p.expectSymbol(">", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(mMark, cst.KindMapType)
+	p.b.FinishNode()
+	return ok
+}
+
+// parseTypeRef parses a TypeRef node. When userDefinedOnly is true (used in
+// `extend` and `rpc`), built-in scalar/group keywords without a leading '.'
+// emit "Expected message type." and recover by consuming the keyword.
+func (p *parser) parseTypeRef(userDefinedOnly bool) (ScalarType, bool) {
+	tMark := p.b.Mark()
+	if p.cur.Kind == token.KindIdent {
+		txt := p.curText()
+		if userDefinedOnly {
+			if _, ok := LookupScalar(txt); ok {
+				p.errorCurrent(CodeUnexpectedToken, "Expected message type.")
+				p.bump()
+				p.b.StartNodeAt(tMark, cst.KindTypeRef)
+				p.b.FinishNode()
+				return ScalarNone, true
+			}
+		} else {
+			sc, replacement, ok := LookupScalarForMode(txt, p.mode)
+			if ok {
+				if sc == ScalarGroup && p.mode.IsEdition() {
+					p.errorCurrent(
+						CodeGroupInEditions,
+						"Group syntax is no longer supported in editions. To get group behavior you can specify features.message_encoding = DELIMITED on a message field.",
+					)
+				}
+				p.bump()
+				p.b.StartNodeAt(tMark, cst.KindTypeRef)
+				p.b.FinishNode()
+				return sc, true
+			}
+			if replacement != "" {
+				p.errorCurrent(
+					CodeObsoleteUnstableType,
+					fmt.Sprintf("Type '%s' is obsolete in unstable editions, use '%s' instead.", txt, replacement),
+				)
+				p.bump()
+				p.b.StartNodeAt(tMark, cst.KindTypeRef)
+				p.b.FinishNode()
+				return ScalarNone, true
+			}
+		}
+	}
+
+	qMark := p.b.Mark()
+	if p.atSymbol(".") {
+		p.bump()
+	}
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected type name."); !ok {
+		p.finishNonEmpty(qMark, cst.KindQualifiedIdent)
+		p.finishNonEmpty(tMark, cst.KindTypeRef)
+		return ScalarNone, false
+	}
+	for p.atSymbol(".") {
+		p.bump()
+		if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+			p.b.FinishNode()
+			p.b.StartNodeAt(tMark, cst.KindTypeRef)
+			p.b.FinishNode()
+			return ScalarNone, false
+		}
+	}
+	p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+	p.b.FinishNode()
+	p.b.StartNodeAt(tMark, cst.KindTypeRef)
+	p.b.FinishNode()
+	return ScalarNone, true
+}
+
+func (p *parser) parseOneofDecl(cp cst.Checkpoint) bool {
+	p.bump() // "oneof"
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected oneof name."); !ok {
+		p.b.StartNodeAt(cp, cst.KindOneofDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(cp, cst.KindOneofDecl)
+		p.b.FinishNode()
+		return false
+	}
+
+	// `oneof` uses a do-while loop requiring at least one item (`option` or field).
+	for {
+		if p.atEOF() {
+			p.errorCurrent(CodeMissingBrace, "Reached end of input in oneof definition (missing '}').")
+			p.b.StartNodeAt(cp, cst.KindOneofDecl)
+			p.b.FinishNode()
+			return false
+		}
+		before := p.tokenCount
+		itemMark := p.b.Mark()
+		if p.atIdent("option") {
+			if _, _, ok := p.parseOptionDecl(itemMark); !ok {
+				p.skipStatement(before)
+			}
+		} else {
+			if !p.parseFieldOrGroup(itemMark, fieldCtxOneof) {
+				p.skipStatement(before)
+			}
+		}
+		if p.atSymbol("}") {
+			p.bump()
+			break
+		}
+		if p.tokenCount == before && !p.atEOF() {
+			p.skipStatement(before)
+			if p.atSymbol("}") {
+				p.bump()
+				break
+			}
+		}
+	}
+
+	p.b.StartNodeAt(cp, cst.KindOneofDecl)
+	p.b.FinishNode()
+	return true
+}
+
+func (p *parser) parseExtensionsDecl(cp cst.Checkpoint) bool {
+	p.bump() // "extensions"
+	for {
+		rMark := p.b.Mark()
+		startVal, startSpan, ok := p.consumeInt32("Expected field number range.")
+		if !ok {
+			p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+			p.b.FinishNode()
+			return false
+		}
+		if startVal == math.MaxInt32 {
+			p.errorAt(startSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+			p.b.StartNodeAt(rMark, cst.KindExtensionRange)
+			p.b.FinishNode()
+			p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+			p.b.FinishNode()
+			return false
+		}
+		if p.atIdent("to") {
+			p.bump()
+			if p.atIdent("max") {
+				p.bump()
+			} else {
+				endVal, endSpan, ok := p.consumeInt32("Expected integer.")
+				if !ok {
+					p.b.StartNodeAt(rMark, cst.KindExtensionRange)
+					p.b.FinishNode()
+					p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+					p.b.FinishNode()
+					return false
+				}
+				if endVal == math.MaxInt32 {
+					p.errorAt(endSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+					p.b.StartNodeAt(rMark, cst.KindExtensionRange)
+					p.b.FinishNode()
+					p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+					p.b.FinishNode()
+					return false
+				}
+			}
+		}
+		p.b.StartNodeAt(rMark, cst.KindExtensionRange)
+		p.b.FinishNode()
+		if !p.atSymbol(",") {
+			break
+		}
+		p.bump()
+	}
+
+	if p.atSymbol("[") {
+		if !p.parseCompactOptions(false, ScalarNone, false) {
+			p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+			p.b.FinishNode()
+			return false
+		}
+	}
+
+	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
+	p.bump() // "reserved"
+
+	switch p.cur.Kind {
+	case token.KindString:
+		if p.mode.IsEdition() {
+			p.errorCurrent(
+				CodeReservedStringInEditions,
+				"Reserved names must be identifiers in editions, not string literals.",
+			)
+			p.b.StartNodeAt(cp, cst.KindReservedDecl)
+			p.b.FinishNode()
+			return false
+		}
+		errMsg := "Expected field name string literal."
+		if inEnum {
+			errMsg = "Expected enum value string literal."
+		}
+		for {
+			strSpan := p.cur.Span
+			name, ok := p.parseStringLiteral(errMsg)
+			if !ok {
+				p.b.StartNodeAt(cp, cst.KindReservedDecl)
+				p.b.FinishNode()
+				return false
+			}
+			if !token.IsIdent(name) {
+				p.warnAt(
+					strSpan,
+					CodeReservedInvalidIdentWarn,
+					fmt.Sprintf("Reserved name %q is not a valid identifier.", name),
+				)
+			}
+			if !p.atSymbol(",") {
+				break
+			}
+			p.bump()
+		}
+
+	case token.KindIdent:
+		if !p.mode.IsEdition() {
+			p.errorCurrent(
+				CodeReservedIdentPreEditions,
+				"Reserved names must be string literals. (Only editions supports identifiers.)",
+			)
+			p.b.StartNodeAt(cp, cst.KindReservedDecl)
+			p.b.FinishNode()
+			return false
+		}
+		errMsg := "Expected field name identifier."
+		if inEnum {
+			errMsg = "Expected enum value identifier."
+		}
+		for {
+			if _, _, ok := p.expectIdent(CodeUnexpectedToken, errMsg); !ok {
+				p.b.StartNodeAt(cp, cst.KindReservedDecl)
+				p.b.FinishNode()
+				return false
+			}
+			if !p.atSymbol(",") {
+				break
+			}
+			p.bump()
+		}
+
+	default:
+		first := true
+		for {
+			rMark := p.b.Mark()
+			if inEnum {
+				errMsg := "Expected enum number range."
+				if first {
+					errMsg = "Expected enum value or number range."
+				}
+				if _, ok := p.parseSignedInt32Element(errMsg); !ok {
+					p.b.StartNodeAt(cp, cst.KindReservedDecl)
+					p.b.FinishNode()
+					return false
+				}
+				if p.atIdent("to") {
+					p.bump()
+					if p.atIdent("max") {
+						p.bump()
+					} else if _, ok := p.parseSignedInt32Element("Expected integer."); !ok {
+						p.b.StartNodeAt(rMark, cst.KindReservedRange)
+						p.b.FinishNode()
+						p.b.StartNodeAt(cp, cst.KindReservedDecl)
+						p.b.FinishNode()
+						return false
+					}
+				}
+			} else {
+				errMsg := "Expected field number range."
+				if first {
+					errMsg = "Expected field name or number range."
+				}
+				startVal, startSpan, ok := p.consumeInt32(errMsg)
+				if !ok {
+					p.b.StartNodeAt(cp, cst.KindReservedDecl)
+					p.b.FinishNode()
+					return false
+				}
+				if startVal == math.MaxInt32 {
+					p.errorAt(startSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+					p.b.StartNodeAt(rMark, cst.KindReservedRange)
+					p.b.FinishNode()
+					p.b.StartNodeAt(cp, cst.KindReservedDecl)
+					p.b.FinishNode()
+					return false
+				}
+				if p.atIdent("to") {
+					p.bump()
+					if p.atIdent("max") {
+						p.bump()
+					} else {
+						endVal, endSpan, ok := p.consumeInt32("Expected integer.")
+						if !ok {
+							p.b.StartNodeAt(rMark, cst.KindReservedRange)
+							p.b.FinishNode()
+							p.b.StartNodeAt(cp, cst.KindReservedDecl)
+							p.b.FinishNode()
+							return false
+						}
+						if endVal == math.MaxInt32 {
+							p.errorAt(endSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+							p.b.StartNodeAt(rMark, cst.KindReservedRange)
+							p.b.FinishNode()
+							p.b.StartNodeAt(cp, cst.KindReservedDecl)
+							p.b.FinishNode()
+							return false
+						}
+					}
+				}
+			}
+			p.b.StartNodeAt(rMark, cst.KindReservedRange)
+			p.b.FinishNode()
+			first = false
+			if !p.atSymbol(",") {
+				break
+			}
+			p.bump()
+		}
+	}
+
+	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindReservedDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseExtendDecl(cp cst.Checkpoint) bool {
+	p.bump() // "extend"
+	if _, ok := p.parseTypeRef(true); !ok {
+		p.b.StartNodeAt(cp, cst.KindExtendDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(cp, cst.KindExtendDecl)
+		p.b.FinishNode()
+		return false
+	}
+
+	// `extend` uses a do-while loop requiring at least one field/group.
+	for {
+		if p.atEOF() {
+			p.errorCurrent(CodeMissingBrace, "Reached end of input in extend definition (missing '}').")
+			p.b.StartNodeAt(cp, cst.KindExtendDecl)
+			p.b.FinishNode()
+			return false
+		}
+		before := p.tokenCount
+		fMark := p.b.Mark()
+		if !p.parseFieldOrGroup(fMark, fieldCtxExtend) {
+			p.skipStatement(before)
+		}
+		if p.atSymbol("}") {
+			p.bump()
+			break
+		}
+		if p.tokenCount == before && !p.atEOF() {
+			p.skipStatement(before)
+			if p.atSymbol("}") {
+				p.bump()
+				break
+			}
+		}
+	}
+
+	p.b.StartNodeAt(cp, cst.KindExtendDecl)
+	p.b.FinishNode()
+	return true
+}
+
+func (p *parser) parseEnumDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
+	p.bump() // "enum"
+	enumName, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected enum name.")
+	if !ok {
+		p.b.StartNodeAt(cp, cst.KindEnumDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(cp, cst.KindEnumDecl)
+		p.b.FinishNode()
+		return false
+	}
+
+	seenAllowAlias := false
+	allowAliasTrue := false
+	var allowAliasSpan span.Span
+	seenNumbers := make(map[int32]struct{})
+	hasDuplicateNumber := false
+
+	for !p.atSymbol("}") {
+		if p.atEOF() {
+			p.errorCurrent(CodeMissingBrace, "Reached end of input in enum definition (missing '}').")
+			p.b.StartNodeAt(cp, cst.KindEnumDecl)
+			p.b.FinishNode()
+			return false
+		}
+		before := p.tokenCount
+		stmtOK := false
+		switch {
+		case p.atSymbol(";"):
+			p.b.StartNode(cst.KindEmptyDecl)
+			p.bump()
+			p.b.FinishNode()
+			stmtOK = true
+
+		case p.atIdent("option"):
+			oMark := p.b.Mark()
+			meta, optSpan, ok := p.parseOptionDecl(oMark)
+			stmtOK = ok
+			if ok && !seenAllowAlias && meta.partCount == 1 && !meta.firstIsExt && meta.firstName == "allow_alias" {
+				seenAllowAlias = true
+				allowAliasTrue = meta.identValue == "true"
+				allowAliasSpan = optSpan
+			}
+
+		case p.atIdent("reserved"):
+			rMark := p.b.Mark()
+			stmtOK = p.parseReservedDecl(rMark, true)
+
+		default:
+			vMark := p.b.Mark()
+			var num int32
+			num, stmtOK = p.parseEnumValueDecl(vMark)
+			if stmtOK {
+				if _, dup := seenNumbers[num]; dup {
+					hasDuplicateNumber = true
+				} else {
+					seenNumbers[num] = struct{}{}
+				}
+			}
+		}
+
+		if !stmtOK {
+			p.skipStatement(before)
+		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
+			p.skipStatement(before)
+		}
+	}
+	p.bump() // "}"
+	p.b.StartNodeAt(cp, cst.KindEnumDecl)
+	p.b.FinishNode()
+
+	if seenAllowAlias && !allowAliasTrue {
+		p.errorAt(
+			allowAliasSpan,
+			CodeAllowAliasFalse,
+			fmt.Sprintf("%q declares 'option allow_alias = false;' which has no effect. Please remove the declaration.", enumName),
+		)
+	} else if allowAliasTrue && !hasDuplicateNumber {
+		p.errorAt(
+			allowAliasSpan,
+			CodeUnusedAllowAlias,
+			fmt.Sprintf("%q declares support for enum aliases but no enum values share field numbers. Please remove the unnecessary 'option allow_alias = true;' declaration.", enumName),
+		)
+	}
+	return true
+}
+
+func (p *parser) parseEnumValueDecl(cp cst.Checkpoint) (int32, bool) {
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected enum constant name."); !ok {
+		return 0, false
+	}
+	if !p.expectSymbol("=", CodeUnexpectedToken, "Missing numeric value for enum constant.") {
+		p.b.StartNodeAt(cp, cst.KindEnumValueDecl)
+		p.b.FinishNode()
+		return 0, false
+	}
+	num, ok := p.parseSignedInt32Element("Expected integer.")
+	if !ok {
+		p.b.StartNodeAt(cp, cst.KindEnumValueDecl)
+		p.b.FinishNode()
+		return 0, false
+	}
+	if p.atSymbol("[") {
+		if !p.parseCompactOptions(false, ScalarNone, false) {
+			p.b.StartNodeAt(cp, cst.KindEnumValueDecl)
+			p.b.FinishNode()
+			return 0, false
+		}
+	}
+	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindEnumValueDecl)
+	p.b.FinishNode()
+	return num, semiOK
+}
+
+func (p *parser) parseServiceDecl(cp cst.Checkpoint) bool {
+	p.bump() // "service"
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected service name."); !ok {
+		p.b.StartNodeAt(cp, cst.KindServiceDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(cp, cst.KindServiceDecl)
+		p.b.FinishNode()
+		return false
+	}
+
+	for !p.atSymbol("}") {
+		if p.atEOF() {
+			p.errorCurrent(CodeMissingBrace, "Reached end of input in service definition (missing '}').")
+			p.b.StartNodeAt(cp, cst.KindServiceDecl)
+			p.b.FinishNode()
+			return false
+		}
+		before := p.tokenCount
+		stmtOK := false
+		switch {
+		case p.atSymbol(";"):
+			p.b.StartNode(cst.KindEmptyDecl)
+			p.bump()
+			p.b.FinishNode()
+			stmtOK = true
+		case p.atIdent("option"):
+			oMark := p.b.Mark()
+			_, _, stmtOK = p.parseOptionDecl(oMark)
+		default:
+			mMark := p.b.Mark()
+			stmtOK = p.parseMethodDecl(mMark)
+		}
+		if !stmtOK {
+			p.skipStatement(before)
+		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
+			p.skipStatement(before)
+		}
+	}
+	p.bump() // "}"
+	p.b.StartNodeAt(cp, cst.KindServiceDecl)
+	p.b.FinishNode()
+	return true
+}
+
+func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
+	if !p.atIdent("rpc") {
+		p.errorCurrent(CodeUnexpectedToken, "Expected \"rpc\".")
+		return false
+	}
+	p.bump() // "rpc"
+
+	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected method name."); !ok {
+		p.b.StartNodeAt(cp, cst.KindMethodDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.parseMethodType() {
+		p.b.StartNodeAt(cp, cst.KindMethodDecl)
+		p.b.FinishNode()
+		return false
+	}
+	if !p.atIdent("returns") {
+		p.errorCurrent(CodeUnexpectedToken, "Expected \"returns\".")
+		p.b.StartNodeAt(cp, cst.KindMethodDecl)
+		p.b.FinishNode()
+		return false
+	}
+	p.bump() // "returns"
+
+	if !p.parseMethodType() {
+		p.b.StartNodeAt(cp, cst.KindMethodDecl)
+		p.b.FinishNode()
+		return false
+	}
+
+	if p.atSymbol("{") {
+		p.bump() // "{"
+		for !p.atSymbol("}") {
+			if p.atEOF() {
+				p.errorCurrent(CodeMissingBrace, "Reached end of input in method options (missing '}').")
+				p.b.StartNodeAt(cp, cst.KindMethodDecl)
+				p.b.FinishNode()
+				return false
+			}
+			before := p.tokenCount
+			if p.atSymbol(";") {
+				p.b.StartNode(cst.KindEmptyDecl)
+				p.bump()
+				p.b.FinishNode()
+			} else {
+				oMark := p.b.Mark()
+				if _, _, ok := p.parseOptionDecl(oMark); !ok {
+					p.skipStatement(before)
+				}
+			}
+			if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
+				p.skipStatement(before)
+			}
+		}
+		p.bump() // "}"
+		p.b.StartNodeAt(cp, cst.KindMethodDecl)
+		p.b.FinishNode()
+		return true
+	}
+
+	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindMethodDecl)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseMethodType() bool {
+	mtMark := p.b.Mark()
+	if !p.expectSymbol("(", CodeUnexpectedToken, "") {
+		return false
+	}
+	if p.atIdent("stream") {
+		p.bump()
+	}
+	if _, ok := p.parseTypeRef(true); !ok {
+		p.b.StartNodeAt(mtMark, cst.KindMethodType)
+		p.b.FinishNode()
+		return false
+	}
+	ok := p.expectSymbol(")", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(mtMark, cst.KindMethodType)
+	p.b.FinishNode()
+	return ok
+}
+
+type parsedOptionMeta struct {
+	partCount  int
+	firstName  string
+	firstIsExt bool
+	identValue string
+}
+
+func (p *parser) parseOptionDecl(cp cst.Checkpoint) (parsedOptionMeta, span.Span, bool) {
+	optStart := p.cur.Span.Start
+	p.bump() // "option"
+	meta, ok := p.parseOptionNameAndValue()
+	if !ok {
+		p.b.StartNodeAt(cp, cst.KindOptionDecl)
+		p.b.FinishNode()
+		return meta, span.Span{}, false
+	}
+	endSpan := p.cur.Span
+	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(cp, cst.KindOptionDecl)
+	p.b.FinishNode()
+	return meta, span.Span{Start: optStart, End: endSpan.End}, semiOK
+}
+
+func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap bool) bool {
+	coMark := p.b.Mark()
+	p.bump() // "["
+
+	seenDefault := false
+	seenJSONName := false
+
+	for {
+		aMark := p.b.Mark()
+		switch {
+		case isField && p.atIdent("default"):
+			if seenDefault {
+				p.errorCurrent(CodeDuplicateDefault, "Already set option \"default\".")
+			}
+			seenDefault = true
+			if !p.parseDefaultOptionAssign(aMark, fieldScalar, isMap) {
+				p.recoverCompactOptions(coMark)
+				return false
+			}
+
+		case isField && p.atIdent("json_name"):
+			if seenJSONName {
+				p.errorCurrent(CodeDuplicateJSONName, "Already set option \"json_name\".")
+			}
+			seenJSONName = true
+			if !p.parseJSONNameOptionAssign(aMark) {
+				p.recoverCompactOptions(coMark)
+				return false
+			}
+
+		default:
+			if _, ok := p.parseOptionNameAndValue(); !ok {
+				p.finishNonEmpty(aMark, cst.KindOptionAssign)
+				p.recoverCompactOptions(coMark)
+				return false
+			}
+			p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+			p.b.FinishNode()
+		}
+
+		if !p.atSymbol(",") {
+			break
+		}
+		p.bump() // ","
+	}
+
+	ok := p.expectSymbol("]", CodeUnexpectedToken, "")
+	p.b.StartNodeAt(coMark, cst.KindCompactOptions)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) recoverCompactOptions(coMark cst.Checkpoint) {
+	errMark := p.b.Mark()
+	bracketDepth := 1
+	for !p.atEOF() && bracketDepth > 0 {
+		if p.atSymbol(";") || p.atSymbol("{") || p.atSymbol("}") {
+			break
+		}
+		if p.atSymbol("[") {
+			bracketDepth++
+		} else if p.atSymbol("]") {
+			bracketDepth--
+			if bracketDepth == 0 {
+				p.finishNonEmpty(errMark, cst.KindError)
+				p.bump() // outer "]"
+				p.b.StartNodeAt(coMark, cst.KindCompactOptions)
+				p.b.FinishNode()
+				return
+			}
+		}
+		p.bump()
+	}
+	p.finishNonEmpty(errMark, cst.KindError)
+	p.b.StartNodeAt(coMark, cst.KindCompactOptions)
+	p.b.FinishNode()
+}
+
+func (p *parser) parseDefaultOptionAssign(aMark cst.Checkpoint, fieldScalar ScalarType, isMap bool) bool {
+	p.wrapSingleIdentOptionName() // "default"
+	if !p.expectSymbol("=", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+		p.b.FinishNode()
+		return false
+	}
+
+	if fieldScalar == ScalarNone && !isMap {
+		// Unresolved user-defined type_name: consume single value token unless at
+		// EOF or an enclosing synchronization delimiter (semantic linking validates
+		// whether the type is an enum vs message or undefined).
+		if p.atEOF() {
+			p.errorCurrent(CodeInvalidDefault, "Unexpected end of stream while parsing default value.")
+			p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+			p.b.FinishNode()
+			return false
+		}
+		if p.atSymbol("]") || p.atSymbol(",") || p.atSymbol(";") || p.atSymbol("{") || p.atSymbol("}") {
+			p.errorCurrent(CodeInvalidDefault, "Expected identifier or literal for field default value.")
+			p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+			p.b.FinishNode()
+			return false
+		}
+		p.bump()
+		p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+		p.b.FinishNode()
+		return true
+	}
+
+	if isMap || fieldScalar == ScalarGroup {
+		p.errorCurrent(CodeInvalidDefault, "Messages can't have default values.")
+		p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+		p.b.FinishNode()
+		return false
+	}
+
+	ok := true
+	switch fieldScalar {
+	case ScalarInt32, ScalarSint32, ScalarSfixed32:
+		ok = p.parseSignedUintDefault(math.MaxInt32)
+	case ScalarInt64, ScalarSint64, ScalarSfixed64:
+		ok = p.parseSignedUintDefault(math.MaxInt64)
+	case ScalarUint32, ScalarFixed32:
+		ok = p.parseUnsignedDefault(math.MaxUint32)
+	case ScalarUint64, ScalarFixed64:
+		ok = p.parseUnsignedDefault(math.MaxUint64)
+	case ScalarFloat, ScalarDouble:
+		ok = p.parseFloatDefault()
+	case ScalarBool:
+		if p.atIdent("true") || p.atIdent("false") {
+			p.bump()
+		} else {
+			p.errorCurrent(CodeInvalidDefault, "Expected \"true\" or \"false\".")
+			ok = false
+		}
+	case ScalarString:
+		_, ok = p.parseStringLiteral("Expected string for field default value.")
+	case ScalarBytes:
+		_, ok = p.parseStringLiteral("Expected string.")
+	default:
+		ok = false
+	}
+
+	p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) parseSignedUintDefault(maxPositive uint64) bool {
+	maxVal := maxPositive
+	vMark := p.b.Mark()
+	neg := false
+	if p.atSymbol("-") {
+		neg = true
+		maxVal++
+		p.bump()
+	}
+	if p.cur.Kind != token.KindInt {
+		p.errorCurrent(CodeInvalidDefault, "Expected integer for field default value.")
+		if neg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		return false
+	}
+	intTok := p.cur
+	txt := p.curText()
+	p.bump()
+	if neg {
+		p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+		p.b.FinishNode()
+	}
+	if _, valid := token.ParseUintLiteral(txt, maxVal); !valid {
+		p.errorAt(intTok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+	}
+	return true
+}
+
+func (p *parser) parseUnsignedDefault(maxVal uint64) bool {
+	vMark := p.b.Mark()
+	neg := false
+	if p.atSymbol("-") {
+		neg = true
+		p.errorCurrent(CodeInvalidDefault, "Unsigned field can't have negative default value.")
+		p.bump()
+	}
+	if p.cur.Kind != token.KindInt {
+		p.errorCurrent(CodeInvalidDefault, "Expected integer for field default value.")
+		if neg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		return false
+	}
+	intTok := p.cur
+	txt := p.curText()
+	p.bump()
+	if neg {
+		p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+		p.b.FinishNode()
+	}
+	if _, valid := token.ParseUintLiteral(txt, maxVal); !valid {
+		p.errorAt(intTok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+	}
+	return true
+}
+
+func (p *parser) parseFloatDefault() bool {
+	vMark := p.b.Mark()
+	neg := false
+	if p.atSymbol("-") {
+		neg = true
+		p.bump()
+	}
+	ok := p.consumeProtoNumber("Expected number.")
+	if ok && neg {
+		p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+		p.b.FinishNode()
+	}
+	return ok
+}
+
+func (p *parser) parseJSONNameOptionAssign(aMark cst.Checkpoint) bool {
+	p.wrapSingleIdentOptionName() // "json_name"
+	if !p.expectSymbol("=", CodeUnexpectedToken, "") {
+		p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+		p.b.FinishNode()
+		return false
+	}
+	_, ok := p.parseStringLiteral("Expected string for JSON name.")
+	p.b.StartNodeAt(aMark, cst.KindOptionAssign)
+	p.b.FinishNode()
+	return ok
+}
+
+func (p *parser) wrapSingleIdentOptionName() {
+	nMark := p.b.Mark()
+	pMark := p.b.Mark()
+	p.bump()
+	p.b.StartNodeAt(pMark, cst.KindOptionNamePart)
+	p.b.FinishNode()
+	p.b.StartNodeAt(nMark, cst.KindOptionName)
+	p.b.FinishNode()
+}
+
+func (p *parser) parseOptionNameAndValue() (parsedOptionMeta, bool) {
+	var meta parsedOptionMeta
+	nMark := p.b.Mark()
+	firstName, firstExt, ok := p.parseOptionNamePart()
+	if !ok {
+		return meta, false
+	}
+	meta.partCount = 1
+	meta.firstName = firstName
+	meta.firstIsExt = firstExt
+
+	for p.atSymbol(".") {
+		p.bump()
+		if _, _, ok := p.parseOptionNamePart(); !ok {
+			p.b.StartNodeAt(nMark, cst.KindOptionName)
+			p.b.FinishNode()
+			return meta, false
+		}
+		meta.partCount++
+	}
+	p.b.StartNodeAt(nMark, cst.KindOptionName)
+	p.b.FinishNode()
+
+	if !p.expectSymbol("=", CodeUnexpectedToken, "") {
+		return meta, false
+	}
+
+	vMark := p.b.Mark()
+	isNeg := false
+	if p.atSymbol("-") {
+		isNeg = true
+		p.bump()
+	}
+
+	switch p.cur.Kind {
+	case token.KindEOF:
+		p.errorCurrent(CodeUnexpectedToken, "Unexpected end of stream while parsing option value.")
+		return meta, false
+
+	case token.KindIdent:
+		identTok := p.cur
+		txt := p.curText()
+		p.bump()
+		if isNeg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+			if txt != "inf" && txt != "nan" {
+				p.errorAt(identTok.Span, CodeUnexpectedToken, "Identifier after '-' symbol must be inf or nan.")
+				return meta, false
+			}
+			return meta, true
+		}
+		meta.identValue = txt
+		return meta, true
+
+	case token.KindInt:
+		txt := p.curText()
+		maxInt := uint64(math.MaxUint64)
+		if isNeg {
+			maxInt = uint64(math.MaxInt64) + 1
+		}
+		if _, fits := token.ParseUintLiteral(txt, maxInt); fits {
+			p.bump()
+			if isNeg {
+				p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+				p.b.FinishNode()
+			}
+			return meta, true
+		}
+		// Overflowed int64/uint64: fall through to ConsumeNumber rules (decimal
+		// overflows convert to double; octal/hex overflows emit Integer out of range).
+		ok := p.consumeProtoNumber("Expected number.")
+		if isNeg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		return meta, ok
+
+	case token.KindFloat:
+		p.bump()
+		if isNeg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		return meta, true
+
+	case token.KindString:
+		if isNeg {
+			p.errorCurrent(CodeUnexpectedToken, "Invalid '-' symbol before string.")
+			return meta, false
+		}
+		_, ok := p.parseStringLiteral("Expected string.")
+		return meta, ok
+
+	case token.KindSymbol:
+		if p.atSymbol("{") {
+			return meta, p.parseEmbeddedMessageLiteral()
+		}
+		p.errorCurrent(CodeUnexpectedToken, "Expected option value.")
+		return meta, false
+
+	default:
+		p.errorCurrent(CodeUnexpectedToken, "Expected option value.")
+		return meta, false
+	}
+}
+
+func (p *parser) parseOptionNamePart() (name string, isExt bool, ok bool) {
+	pMark := p.b.Mark()
+	if p.atSymbol("(") {
+		p.bump() // "("
+		qMark := p.b.Mark()
+		var sb strings.Builder
+		hasTokens := false
+		if p.cur.Kind == token.KindIdent {
+			sb.WriteString(p.curText())
+			p.bump()
+			hasTokens = true
+		}
+		for p.atSymbol(".") {
+			sb.WriteByte('.')
+			p.bump()
+			hasTokens = true
+			seg, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier.")
+			if !ok {
+				p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+				p.b.FinishNode()
+				p.b.StartNodeAt(pMark, cst.KindOptionNamePart)
+				p.b.FinishNode()
+				return "", true, false
+			}
+			sb.WriteString(seg)
+		}
+		if hasTokens {
+			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
+			p.b.FinishNode()
+		}
+		rpOK := p.expectSymbol(")", CodeUnexpectedToken, "")
+		p.b.StartNodeAt(pMark, cst.KindOptionNamePart)
+		p.b.FinishNode()
+		return sb.String(), true, rpOK
+	}
+
+	ident, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier.")
+	if !ok {
+		return "", false, false
+	}
+	p.b.StartNodeAt(pMark, cst.KindOptionNamePart)
+	p.b.FinishNode()
+	return ident, false, true
+}
+
+func (p *parser) parseStringLiteral(errMsg string) (string, bool) {
+	if p.cur.Kind != token.KindString {
+		p.errorCurrent(CodeUnexpectedToken, errMsg)
+		return "", false
+	}
+	sMark := p.b.Mark()
+	var buf []byte
+	for p.cur.Kind == token.KindString {
+		gt := p.bump()
+		buf = token.AppendUnescapedString(buf, []byte(gt.Text()))
+	}
+	p.b.StartNodeAt(sMark, cst.KindStringLiteral)
+	p.b.FinishNode()
+	return string(buf), true
+}
+
+func (p *parser) consumeInt32(errMsg string) (int32, span.Span, bool) {
+	if p.cur.Kind != token.KindInt {
+		p.errorCurrent(CodeUnexpectedToken, errMsg)
+		return 0, p.cur.Span, false
+	}
+	tok := p.cur
+	gt := p.bump()
+	val, ok := token.ParseUintLiteral(gt.Text(), math.MaxInt32)
+	if !ok {
+		p.errorAt(tok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+		return 0, tok.Span, true
+	}
+	return int32(val), tok.Span, true
+}
+
+func (p *parser) parseSignedInt32Element(errMsg string) (int32, bool) {
+	sMark := p.b.Mark()
+	neg := false
+	maxVal := uint64(math.MaxInt32)
+	if p.atSymbol("-") {
+		neg = true
+		maxVal++
+		p.bump()
+	}
+	if p.cur.Kind != token.KindInt {
+		p.errorCurrent(CodeUnexpectedToken, errMsg)
+		if neg {
+			p.b.StartNodeAt(sMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		return 0, false
+	}
+	intTok := p.cur
+	gt := p.bump()
+	if neg {
+		p.b.StartNodeAt(sMark, cst.KindSignedNumber)
+		p.b.FinishNode()
+	}
+	val, ok := token.ParseUintLiteral(gt.Text(), maxVal)
+	if !ok {
+		p.errorAt(intTok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+		return 0, true
+	}
+	if neg {
+		return int32(-int64(val)), true
+	}
+	return int32(val), true
+}
+
+func (p *parser) consumeProtoNumber(errMsg string) bool {
+	switch p.cur.Kind {
+	case token.KindFloat:
+		p.bump()
+		return true
+	case token.KindInt:
+		tok := p.cur
+		gt := p.bump()
+		txt := gt.Text()
+		if _, ok := token.ParseUintLiteral(txt, math.MaxUint64); ok {
+			return true
+		}
+		if len(txt) > 0 && txt[0] == '0' {
+			p.errorAt(tok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+			return true
+		}
+		if _, ok := token.ParseFloatLiteral(txt); !ok {
+			p.errorAt(tok.Span, CodeIntegerOutOfRange, "Integer out of range.")
+		}
+		return true
+	case token.KindIdent:
+		txt := p.curText()
+		if txt == "inf" || txt == "nan" {
+			p.bump()
+			return true
+		}
+	}
+	p.errorCurrent(CodeUnexpectedToken, errMsg)
+	return false
+}
