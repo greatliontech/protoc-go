@@ -1,0 +1,5 @@
+# Pinned upstream reference checkouts and oracle binaries provisioned by `task ref`
+/.ref/
+
+# Pew benchmark profile blobs
+/benchmarks/.profiles/
