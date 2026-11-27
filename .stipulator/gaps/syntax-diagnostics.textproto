@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-syntax-diagnostics"
-reason: "Design obligation scheduled for Chunk 1 (span, diag, token)"
-content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
-source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
-lands { covered: "REQ-syntax-diagnostics" }

@@ -8,6 +8,7 @@ invocations {
   }
   go {
     packages: "./internal/testoracle"
+    packages: "./token"
     race: true
     tags: "protocgo_oracle"
     args: "-test.timeout=5m"
@@ -43,7 +44,10 @@ invocations {
     bracket_paths: "README.md"
     bracket_paths: "Taskfile.yml"
     bracket_paths: "docs"
+    bracket_paths: "diag"
     bracket_paths: "internal"
+    bracket_paths: "span"
+    bracket_paths: "token"
     bracket_paths: "/bin/sh"
     bracket_paths: "/usr/bin/sh"
     bracket_paths: "/usr/bin/git"

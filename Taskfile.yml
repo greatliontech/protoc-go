@@ -69,7 +69,7 @@ tasks:
   spec:check:
     desc: Verify the stipulator specification gate and structural/test witnesses
     cmds:
-      - unset ANTIGRAVITY_SOURCE_METADATA && stipulator check
+      - stipulator check
 
   check:
     desc: Run formatting, module hygiene, cross-OS vet, pure Go race suite, pinned oracle suite, and stipulator check

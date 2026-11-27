@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-workspace-language-intelligence"
 reason: "Design obligation scheduled for Chunk 7 (workspace)"
-content_hash: "5148394282e8acb243182cf9ab3755b2fae09468953238c2de37ede1e7f163ce"
-source_hash: "a959d0ebd189e762e34109eee510a7a1e1692dda2f9fe3df709f2bfc9d4c1435"
+content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
 lands { covered: "REQ-workspace-language-intelligence" }

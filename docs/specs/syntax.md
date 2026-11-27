@@ -4,7 +4,7 @@
 
 ## Source Coordinates and Structured Diagnostics
 
-**REQ-syntax-coordinates** (invariant): Per-file coordinate indexing MUST treat `\n` (`0x0A`) as the sole line-break byte (leaving `\r`, `\v`, and `\f` on the current line) and map any byte offset in `[0, len(src)]` deterministically to and from `0`-based `(line, column)` coordinates across four column encodings — raw `UTF-8` bytes, `8`-column tab-expanded `UTF-8` bytes (`col += 8 - col%8`, matching `SourceCodeInfo.Location.span` and `1`-based CLI diagnostics, including `+3` column advancement on line `0` after an optional leading `0xEF 0xBB 0xBF` UTF-8 BOM), `UTF-16` code units, and `UTF-32` Unicode scalar values — with `O(1)` column arithmetic on tab-free pure-ASCII lines.
+**REQ-syntax-coordinates** (invariant): Per-file coordinate indexing MUST treat `\n` (`0x0A`) as the sole line-break byte (leaving `\r`, `\v`, and `\f` on the current line) and map any byte offset in `[0, len(src)]` deterministically to and from `0`-based Protocol Buffers `(line, column)` coordinates counting raw `UTF-8` bytes with `8`-column `\t` tab stops (`col += 8 - col%8`, matching `SourceCodeInfo.Location.span` and `1`-based CLI diagnostics, including `+3` column advancement on line `0` after an optional leading `0xEF 0xBB 0xBF` UTF-8 BOM), with `O(1)` column arithmetic and zero auxiliary byte copies on tab-free lines.
 
 **REQ-syntax-diagnostics** (behavior): Syntax and semantic analysis MUST report immutable structured diagnostics carrying severity (`error` or `warning`), machine-readable diagnostic category/code, message text, primary source span, and optional secondary labeled spans, ordered deterministically without aborting on the first error.
 

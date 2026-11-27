@@ -1,0 +1,232 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-syntax-coordinates"
+  content_hash: "75b5e859652f9fcb5f14eebe62b0ff6b6f969ffbd49748012d5e8f173d1d8d52"
+  source_hash: "994de944323e11aad2d9ada95012a53fdfe5cffed3d6658c417b662665adb77d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/span.NewLineIndex"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "00a20e947813db3f852d855e958675687c8e80101d5bb335b4c866a61aedbb27"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-coordinates"
+  content_hash: "75b5e859652f9fcb5f14eebe62b0ff6b6f969ffbd49748012d5e8f173d1d8d52"
+  source_hash: "994de944323e11aad2d9ada95012a53fdfe5cffed3d6658c417b662665adb77d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/span.LineIndex.OffsetToPos"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0b5700615f401a9f41fdb994e5fe75742a06a607951955b59d6361eb1bf9b319"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-coordinates"
+  content_hash: "75b5e859652f9fcb5f14eebe62b0ff6b6f969ffbd49748012d5e8f173d1d8d52"
+  source_hash: "994de944323e11aad2d9ada95012a53fdfe5cffed3d6658c417b662665adb77d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/span.LineIndex.PosToOffset"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "7825c054c2efb8e9cef68b16c2234f47436c867ae1e1cc8a2eeb52f1fa4765ff"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-coordinates"
+  content_hash: "75b5e859652f9fcb5f14eebe62b0ff6b6f969ffbd49748012d5e8f173d1d8d52"
+  source_hash: "994de944323e11aad2d9ada95012a53fdfe5cffed3d6658c417b662665adb77d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/span.TestLineIndexLineBreaksBOMAndTab8Columns"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e8fef4338a73acfd51a8ca66dec4818268afc5ef9ae58ce1fcfc6bb9390da04f"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-coordinates"
+  content_hash: "75b5e859652f9fcb5f14eebe62b0ff6b6f969ffbd49748012d5e8f173d1d8d52"
+  source_hash: "994de944323e11aad2d9ada95012a53fdfe5cffed3d6658c417b662665adb77d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/span.TestLineIndexDifferentialAndRoundTripRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "927f2e5215ce97b28ba3e752539d9aefc306d39d1caa1dc60c42d0fe099aacbb"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.Compare"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "af32f1dae01f57f48b44d682323938fa6dad2d01c447b4d4c22f868c95d88c57"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.Bag.Sorted"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "121e3b0e076be6b400f508949150ed8291194187c39b5bd1990c1f0d0c063398"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.Diagnostic.FormatWithIndex"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "24979cbf709f1a17a3b99b4d54fab86061f166fea7a4acc5d68ab124654940e6"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.TestDiagnosticFormattingSingleAndCrossFile"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0e4a4e0aa18c971aa90b5e10f23d1265ad658765d4e6e171244589f507a54633"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.TestCompareTotalOrderRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "33cb8a1660a2dc2872d8570c053d0b6b5d89220607714806c620a067213522ec"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-diagnostics"
+  content_hash: "a97578600cc5e9927d7c77192fa384b057178390086d8d7fab430ae664e08b27"
+  source_hash: "d58f0fd25b5023eb29ae6f038100e1ec826260a0a9b53b8a1b341fb7b36bf9cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/diag.TestBagSortedPermutationInvarianceRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6fb8482f638eb6e200276117fa4a0780566b10464da37d26889401f868dee2e3"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.Lex"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1df4d8434f08fab7be7e67169548808566b3fc57a8155e2cc03067c655fdeb9c"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.Lexer.Next"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "88ca0f580d1571e21626f1ae8e56a3b4ca40b0bc1aeb15367478271058cd5183"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.UnescapeString"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f6b51def5d80340a276f65edf6b5c87b7c964d1c2be03f7e845885ba888191ca"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.ParseUintLiteral"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "787afccaebb68895f1a4cbdfde9e8193771ca44ea57090cfb5f70abc10148608"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.ParseFloatLiteral"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "bd17df9bb777b8b88898ef284f4857b8c85d0af88fc5161792d2fdb4b47ad0e1"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestBOMAndMalformed0xEFHandling"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b40b507610f1ad25bec41ef082b348e9c636fed7b9c8b30d32da3f5135c6ebf5"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestNULControlDELAndNonASCIIByContext"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bf713e3723b34584e40ee9d802997c704b0e2a314a61989c6f45f1e412b9f3a1"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestContextualKeywordsNumbersAdjacencyAndStrings"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6e7244ad4a86f46789fc1304ba31cebae9c481bbc42d62e82ca5b610bbd24058"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestLexerLosslessByteConservationRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6bc85b11ac1b24892431776db1f23c5217ed011e4f0fa8d4bfe506d9d037e652"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestUnescapeStringConcatStringsAndSurrogates"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ef7a14b4431d93e1002f0e9b8a31360095659edd89cd88105bb0c90ec9f8faa7"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestCEscapeAndCUnescapeBytes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4b36c01b5956110381465a4eef15b72ebd7ab8afca4ea60eabad627529ae170e"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestUpstreamReferenceProtoCorpusLosslessLex"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f07ff47c2b4fd9a430da5e9a98f4157b500701791a6692d830a80b2b93cb423a"
+}

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-syntax-lexing-and-literals"
-reason: "Design obligation scheduled for Chunk 1 (span, diag, token)"
-content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
-source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
-lands { covered: "REQ-syntax-lexing-and-literals" }
