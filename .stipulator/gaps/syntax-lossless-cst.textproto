@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-syntax-lossless-cst"
+reason: "Design obligation scheduled for Chunk 2 (cst, syntax)"
+content_hash: "48ae1a7c7d756b0b41e82c18ddb785d8607932766340fe1674b674dd3ccf44ff"
+source_hash: "fab8c792899a5a6fdbc237276699573e2cf7db13e81702adbf1e62da8304c110"
+lands { covered: "REQ-syntax-lossless-cst" }

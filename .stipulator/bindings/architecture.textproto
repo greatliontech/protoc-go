@@ -1,0 +1,192 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-arch-dag"
+  content_hash: "3b694213b6a2a7e379557e9402594cc6a73125adbc71e6455ef747570e56d86d"
+  source_hash: "a92f988d944d794ebf35442e3d09a4191ef9b6d97d3f7f32e8f4b475f8f2c63a"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestPackageDependencyGraph"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "d0a94d655e5b993fab43fab64cee461cd5564cc0b995d35de927f1b4b04d7bae"
+}
+
+bindings {
+  requirement_id: "REQ-arch-internal-confinement"
+  content_hash: "7c68394a7fc3585ab16e32fac771f83635fb629a8868bbc9c35b32b7bd7bb317"
+  source_hash: "c91d6c4e3d1f4d5348dab3fb3765f23eb038fe260f4034a2150e47fab0693d1c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestInternalPackageConfinement"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "2e0d98a9e0249cb734ccb10ef839dba9dc9e3be102b1a08b0c39a8a875bdbec3"
+}
+
+bindings {
+  requirement_id: "REQ-arch-ambient-io-isolation"
+  content_hash: "da5bac02cb23087927309c54944fa566c517b913fcc4c108b595d816a6669e09"
+  source_hash: "93c5ba41fd86286cb10bdd35402aef13af11bbfb76623567f87ef16860078f5c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestAmbientOSIOConfinement"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "151706ef9eaa0fe25cb00c9962339a9c6ce1a29d2044e524eb0af588d375d554"
+}
+
+bindings {
+  requirement_id: "REQ-arch-registry-isolation"
+  content_hash: "4888ff492b27b30e0a5efd7724b902f7997e31a340d9b26b5cbb5caa7b8d3c23"
+  source_hash: "2074cfe2dc59cb53a95507d4c7db4e470a557aa1fe27702cd63391b707cbae20"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestZeroGlobalRegistryTouch"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "cb58684038b45edef851d48128c0a9002280f2179eecd34c994e869ab9112a7e"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-pin"
+  content_hash: "288d60d7724b241580f0beb443439a9bf300647ceb60182fa8934f70013e9957"
+  source_hash: "fb87ec206e65bd9090bdfc929f86bcdd5a76262c53bd50cd800e6db92212381d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.DefaultPin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "edef1321619a73dbc6b4f33d24ccb1a0260d0a5d55daeab35760c43def395458"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-pin"
+  content_hash: "288d60d7724b241580f0beb443439a9bf300647ceb60182fa8934f70013e9957"
+  source_hash: "fb87ec206e65bd9090bdfc929f86bcdd5a76262c53bd50cd800e6db92212381d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.ResolveBinaryPath"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "296ac235bea082029dfe3c11e0fd75e0f666bbf79d9b4cb803cac899c160fb33"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-pin"
+  content_hash: "288d60d7724b241580f0beb443439a9bf300647ceb60182fa8934f70013e9957"
+  source_hash: "fb87ec206e65bd9090bdfc929f86bcdd5a76262c53bd50cd800e6db92212381d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestOracleStructuralContracts"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "6e775e96164422e801ea74afa56ac095d0222997bc9684a465459701c452dcc7"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-pin"
+  content_hash: "288d60d7724b241580f0beb443439a9bf300647ceb60182fa8934f70013e9957"
+  source_hash: "fb87ec206e65bd9090bdfc929f86bcdd5a76262c53bd50cd800e6db92212381d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestResolveBinaryPathNeverSearchesPATH"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c2a4458b2de40240abbcbb12e7c259a64d1765696a8a58c1da5b9bb801195f56"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.ProvisionSource"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "db751f0dd05701685af2285a6a383f70f0c632fda22c7ae6513a51ebc740bc2e"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.ProvisionProtoc"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a917324e3e1dcf9bbd048d947d1d3c5447a640d7e8775b2447310e805b3077a1"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.AdmitBinary"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b062cd4682908edc4cd3daad833249e0bffae14a98d68372db334a1cdf594e76"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestPinGenerationIDSensitivity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c0ea6210d54be86b060ab6ecd2225e2e44f909bfbf18021605e57129c5aee9c2"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestSanitizedToolEnvStripsAmbientGitHooksVars"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c836b649079e4f86cfcccfca7c4cd93fc0bf6f63f46b96b32e42815e6564d3dd"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestProvisionSourceReusePinReportingAndRefusalCases"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bbd4a37e83e4632f92de1b2afd5d51736f182c62eb2bba76821e7329a229a659"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestProvisionProtocManifestIntegrityAcrossAllInstalledProtos"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b6a61183ec8ba4c630472bb039e68d4bccee48732f967930d832d2d7344cc66d"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestAdmitBinaryAndClosedEnvironment"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fa060b7c2067df23148b8c3f85e590c59198017b9de68c17ab8f058a5d51a132"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-provisioning-and-admission"
+  content_hash: "f2b17474a6fed666760df324b4c01517d36e9df8176447513bfca8403d734e35"
+  source_hash: "1c118dcf650b34286e317730c8cf96b8b99dad57844f746e93de8e760a7a36f4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestOracleCompileDescriptorSetFlagsMaterializationAndTraversalRejection"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3a2444e7399e109bcdae8effb3ccde7eedc39210def8efaa6f2767b1f0cb9372"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-editions-smoke"
+  content_hash: "69365d67cffe6a3f5a9fd508aeda4de165ddb4084157ae70a8f303f4bedc3bc5"
+  source_hash: "91d6201bf6c15467d6ae725db856ec95a33addcc76f5686b9b79440632ae271c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.Oracle.CompileDescriptorSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "069f509284c67ec393c63457918cc97788d1e3f226dbc27399e03090ce73a3db"
+}
+
+bindings {
+  requirement_id: "REQ-arch-oracle-editions-smoke"
+  content_hash: "69365d67cffe6a3f5a9fd508aeda4de165ddb4084157ae70a8f303f4bedc3bc5"
+  source_hash: "91d6201bf6c15467d6ae725db856ec95a33addcc76f5686b9b79440632ae271c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/testoracle.TestPinnedProtocOracleEditionsAndVisibility"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "153aeb3ccf94189e8534481f07c993a1c40c3b312e7f505d04f51292486fd66b"
+}

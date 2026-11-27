@@ -1,0 +1,81 @@
+version: "3"
+
+vars:
+  GOVER:
+    sh: sed -n 's/^go //p' go.mod
+
+env:
+  GOTOOLCHAIN: go{{.GOVER}}
+
+tasks:
+  default:
+    deps: [check]
+
+  fmt-check:
+    desc: Refuse unformatted Go files
+    cmds:
+      - |
+        unformatted=$("$(go env GOROOT)/bin/gofmt" -l .) || exit 1
+        if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+
+  tidy-check:
+    desc: Refuse a go.mod or go.sum that go mod tidy would change
+    cmds:
+      - go mod tidy -diff
+
+  ref:
+    desc: Provision all pinned upstream reference source checkouts under .ref/
+    deps: [ref:protobuf]
+
+  ref:protobuf:
+    desc: Provision unmodified pinned upstream Protocol Buffers and Abseil sources under .ref/ (single pin in internal/testoracle)
+    cmds:
+      - go run ./internal/testoracle/provision -source-only
+
+  ref:protobuf:build:
+    desc: Build and validate the reproducible pinned reference compiler under .ref/protoc-oracle/
+    cmds:
+      - go run ./internal/testoracle/provision
+
+  build:
+    desc: Build all packages for the host platform
+    cmds:
+      - go build ./...
+
+  vet:
+    desc: Run static analysis across linux, darwin, and windows targets (both default and oracle build tags)
+    cmds:
+      - go vet ./...
+      - GOOS=linux go vet -tags=protocgo_oracle ./...
+      - GOOS=darwin go vet -tags=protocgo_oracle ./...
+      - GOOS=windows go vet -tags=protocgo_oracle ./...
+
+  test:
+    desc: Run the pure Go race test suite (without invoking the native reference compiler)
+    cmds:
+      - go test -race -count=1 ./...
+
+  test:oracle:
+    desc: Run differential conformance tests against the pinned .ref/protoc-oracle build
+    cmds:
+      - task: ref:protobuf:build
+      - go test -race -count=1 -tags=protocgo_oracle ./...
+
+  spec:compile:
+    desc: Compile the stipulator specification corpus
+    cmds:
+      - stipulator compile
+
+  spec:check:
+    desc: Verify the stipulator specification gate and structural/test witnesses
+    cmds:
+      - unset ANTIGRAVITY_SOURCE_METADATA && stipulator check
+
+  check:
+    desc: Run formatting, module hygiene, cross-OS vet, pure Go race suite, pinned oracle suite, and stipulator check
+    deps: [fmt-check, tidy-check]
+    cmds:
+      - task: vet
+      - task: test
+      - task: test:oracle
+      - task: spec:check

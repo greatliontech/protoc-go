@@ -1,0 +1,365 @@
+package testoracle
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+func writeFakeOracleScript(t *testing.T, dir, body string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub helper is unix-only")
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(binDir, "protoc")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return binPath
+}
+
+func TestResolveBinaryPathNeverSearchesPATH(t *testing.T) {
+	pin := DefaultPin()
+	repoRoot := t.TempDir()
+
+	// Poison PATH with a fake `protoc` and unset PROTOCGO_ORACLE_PROTOC, then
+	// exercise nil lookupEnv (which uses real os.LookupEnv) to prove PATH is ignored.
+	poisonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(poisonDir, protocExecutableName()), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	t.Setenv("PATH", poisonDir)
+	t.Setenv(EnvOverrideVar, "")
+	_ = os.Unsetenv(EnvOverrideVar)
+
+	got, err := ResolveBinaryPath(repoRoot, pin, nil)
+	if err != nil {
+		t.Fatalf("ResolveBinaryPath(nil lookupEnv) error: %v", err)
+	}
+	if want := ManagedProtocBinaryPath(repoRoot, pin); got != want {
+		t.Fatalf("ResolveBinaryPath = %q, want %q", got, want)
+	}
+
+	// Empty override must be refused.
+	t.Setenv(EnvOverrideVar, "   ")
+	if _, err := ResolveBinaryPath(repoRoot, pin, nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("empty %s error = %v, want ErrRefused", EnvOverrideVar, err)
+	}
+
+	// Relative override must be refused.
+	t.Setenv(EnvOverrideVar, "relative/bin/protoc")
+	if _, err := ResolveBinaryPath(repoRoot, pin, nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("relative %s error = %v, want ErrRefused", EnvOverrideVar, err)
+	}
+
+	// Explicit absolute override is returned cleaned.
+	absOverride := filepath.Join(repoRoot, "custom", "..", "custom", protocExecutableName())
+	t.Setenv(EnvOverrideVar, absOverride)
+	gotOverride, err := ResolveBinaryPath("", pin, nil)
+	if err != nil {
+		t.Fatalf("absolute override error: %v", err)
+	}
+	if want := filepath.Clean(absOverride); gotOverride != want {
+		t.Fatalf("ResolveBinaryPath override = %q, want %q", gotOverride, want)
+	}
+
+	// Empty repoRoot without override must be refused.
+	_ = os.Unsetenv(EnvOverrideVar)
+	if _, err := ResolveBinaryPath("", pin, nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("empty repoRoot error = %v, want ErrRefused", err)
+	}
+}
+
+func TestAdmitBinaryAndClosedEnvironment(t *testing.T) {
+	t.Parallel()
+
+	pin := DefaultPin()
+	root := t.TempDir()
+
+	// Relative path refused.
+	if _, err := AdmitBinary(t.Context(), "protoc", pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("relative path error = %v, want ErrRefused", err)
+	}
+	// Missing file refused.
+	if _, err := AdmitBinary(t.Context(), filepath.Join(root, "missing"), pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("missing binary error = %v, want ErrRefused", err)
+	}
+	// Directory refused.
+	if _, err := AdmitBinary(t.Context(), root, pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("directory binary error = %v, want ErrRefused", err)
+	}
+	// Non-regular character device refused on Unix.
+	if runtime.GOOS != "windows" {
+		if _, err := AdmitBinary(t.Context(), "/dev/null", pin); !errors.Is(err, ErrRefused) {
+			t.Fatalf("/dev/null binary error = %v, want ErrRefused", err)
+		}
+	}
+
+	// Wrong version refused.
+	wrongDir := filepath.Join(root, "wrong")
+	wrongBin := writeFakeOracleScript(t, wrongDir, `echo "libprotoc 0.0-wrong"`)
+	if _, err := AdmitBinary(t.Context(), wrongBin, pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("wrong version error = %v, want ErrRefused", err)
+	}
+
+	// Non-zero exit on --version refused.
+	crashDir := filepath.Join(root, "crash")
+	crashBin := writeFakeOracleScript(t, crashDir, `echo "fatal boom" >&2; exit 3`)
+	if _, err := AdmitBinary(t.Context(), crashBin, pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("failing --version error = %v, want ErrRefused", err)
+	}
+
+	// Valid version + adjacent include directory admitted, and closed env sets LC_ALL/TZ/TMPDIR while omitting PATH.
+	goodDir := filepath.Join(root, "good")
+	wktPath := filepath.Join(goodDir, "include", "google", "protobuf", "descriptor.proto")
+	if err := os.MkdirAll(filepath.Dir(wktPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wktPath, []byte(`syntax = "proto2";`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goodBin := writeFakeOracleScript(t, goodDir, `
+if [ "${1:-}" = "--version" ]; then
+  if [ "${LC_ALL:-}" != "C" ] || [ "${TZ:-}" != "UTC" ] || [ -z "${TMPDIR:-}" ]; then
+    echo "unexpected locale/tz/tmpdir" >&2
+    exit 2
+  fi
+  echo "`+pin.VersionLine+`"
+  exit 0
+fi
+exit 1
+`)
+	admitted, err := AdmitBinary(t.Context(), goodBin, pin)
+	if err != nil {
+		t.Fatalf("AdmitBinary valid script failed: %v", err)
+	}
+	if admitted.IncludeDir != filepath.Join(goodDir, "include") {
+		t.Fatalf("IncludeDir = %q, want %q", admitted.IncludeDir, filepath.Join(goodDir, "include"))
+	}
+
+	oracle := NewOracle(admitted)
+	if oracle.Binary() != goodBin || oracle.IncludeDir() != admitted.IncludeDir {
+		t.Fatalf("Oracle accessors mismatch: bin=%q inc=%q", oracle.Binary(), oracle.IncludeDir())
+	}
+	pCopy := oracle.Pin()
+	pCopy.CMakeArgs[0] = "-DMUTATED=1"
+	if oracle.Pin().CMakeArgs[0] == "-DMUTATED=1" {
+		t.Fatalf("Oracle.Pin() did not return a defensive clone")
+	}
+}
+
+func TestRequireWithOverrideAndCompileErrorFormatting(t *testing.T) {
+	pin := DefaultPin()
+	goodDir := t.TempDir()
+	goodBin := writeFakeOracleScript(t, goodDir, `
+if [ "${1:-}" = "--version" ]; then
+  echo "`+pin.VersionLine+`"
+  exit 0
+fi
+exit 1
+`)
+	t.Setenv(EnvOverrideVar, goodBin)
+	oracle := Require(t)
+	if oracle.Binary() != goodBin {
+		t.Fatalf("Require() Binary() = %q, want %q", oracle.Binary(), goodBin)
+	}
+	if oracle.IncludeDir() != "" {
+		t.Fatalf("IncludeDir() = %q, want empty when no adjacent include exists", oracle.IncludeDir())
+	}
+
+	// StandardImportsBefore must refuse when IncludeDir is absent.
+	req := DefaultCompileRequest()
+	req.Targets = []string{"a.proto"}
+	if _, _, err := oracle.CompileDescriptorSet(t.Context(), req); !errors.Is(err, ErrRefused) {
+		t.Fatalf("missing IncludeDir error = %v, want ErrRefused", err)
+	}
+
+	// CompileError formatting with non-empty and empty Stderr.
+	ceWithStderr := &CompileError{ExitCode: 1, Stderr: "bad syntax\n", Err: errors.New("exit 1")}
+	if !strings.Contains(ceWithStderr.Error(), "bad syntax") || !errors.Is(ceWithStderr, ceWithStderr.Err) {
+		t.Fatalf("unexpected CompileError with stderr: %q", ceWithStderr.Error())
+	}
+	ceNoStderr := &CompileError{ExitCode: 2, Err: errors.New("signal killed")}
+	if !strings.Contains(ceNoStderr.Error(), "signal killed") {
+		t.Fatalf("unexpected CompileError without stderr: %q", ceNoStderr.Error())
+	}
+}
+
+func TestOracleCompileDescriptorSetFlagsMaterializationAndTraversalRejection(t *testing.T) {
+	t.Parallel()
+
+	pin := DefaultPin()
+	installDir := t.TempDir()
+	wktDir := filepath.Join(installDir, "include")
+	wktPath := filepath.Join(wktDir, "google", "protobuf", "descriptor.proto")
+	if err := os.MkdirAll(filepath.Dir(wktPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wktPath, []byte(`syntax = "proto2";`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	extraInc := filepath.Join(installDir, "extra-inc")
+	if err := os.MkdirAll(extraInc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wantFDS := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("acme/v1/item.proto"),
+				Package: proto.String("acme.v1"),
+				Syntax:  proto.String("editions"),
+				Edition: descriptorpb.Edition_EDITION_2026.Enum(),
+			},
+		},
+	}
+	encoded, err := proto.Marshal(wantFDS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadFile := filepath.Join(installDir, "fixture.binpb")
+	if err := os.WriteFile(payloadFile, encoded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	argsLog := filepath.Join(installDir, "last_args.txt")
+
+	// Stub verifies materialized source content AND records exact CLI flags!
+	binPath := writeFakeOracleScript(t, installDir, `
+if [ "${1:-}" = "--version" ]; then
+  echo "`+pin.VersionLine+`"
+  exit 0
+fi
+printf '%s\n' "$@" > "`+argsLog+`"
+out=""
+src_dir=""
+for arg in "$@"; do
+  case "$arg" in
+    --descriptor_set_out=*) out="${arg#--descriptor_set_out=}" ;;
+    -I*/src) src_dir="${arg#-I}" ;;
+    fail.proto) echo "fail.proto:1:1: synthetic syntax error" >&2; exit 1 ;;
+  esac
+done
+if [ -n "$src_dir" ]; then
+  grep -q 'package acme.v1;' "$src_dir/acme/v1/item.proto"
+fi
+cp "`+payloadFile+`" "$out"
+`)
+
+	admitted, err := AdmitBinary(t.Context(), binPath, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oracle := NewOracle(admitted)
+
+	// Empty Targets must fail.
+	if _, _, err := oracle.CompileDescriptorSet(t.Context(), CompileRequest{}); err == nil {
+		t.Fatalf("empty Targets should fail")
+	}
+
+	// Non-canonical / path-traversal Files keys must be rejected before writing disk!
+	for _, badKey := range []string{
+		"",
+		".",
+		"/abs.proto",
+		"../escape.proto",
+		"//../../escape.proto",
+		"a/../b.proto",
+		"a//b.proto",
+		`a\b.proto`,
+		"a\x00b.proto",
+	} {
+		badReq := DefaultCompileRequest()
+		badReq.Files = map[string][]byte{badKey: []byte("edition = \"2026\";")}
+		badReq.Targets = []string{"ok.proto"}
+		if _, _, err := oracle.CompileDescriptorSet(t.Context(), badReq); err == nil {
+			t.Fatalf("bad Files key %q was accepted, want error", badKey)
+		}
+	}
+
+	// 1. StandardImportsBefore + all boolean flags true.
+	req := DefaultCompileRequest()
+	req.Files = map[string][]byte{
+		"acme/v1/item.proto": []byte("edition = \"2026\";\npackage acme.v1;\n"),
+	}
+	req.IncludeDirs = []string{extraInc}
+	req.Targets = []string{"acme/v1/item.proto"}
+
+	gotFDS, _, err := oracle.CompileDescriptorSet(t.Context(), req)
+	if err != nil {
+		t.Fatalf("CompileDescriptorSet(StandardImportsBefore) failed: %v", err)
+	}
+	if !proto.Equal(gotFDS, wantFDS) {
+		t.Fatalf("CompileDescriptorSet mismatch: got %v, want %v", gotFDS, wantFDS)
+	}
+	loggedRaw, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := strings.Split(strings.TrimSpace(string(loggedRaw)), "\n")
+	if len(logged) < 8 || logged[0] != "-I"+wktDir || !strings.HasSuffix(logged[1], "/src") || logged[2] != "-I"+extraInc {
+		t.Fatalf("unexpected StandardImportsBefore -I order: %v", logged)
+	}
+	for _, flag := range []string{"--include_imports", "--include_source_info", "--retain_options", "acme/v1/item.proto"} {
+		if !strings.Contains(string(loggedRaw), flag) {
+			t.Fatalf("missing flag %q in %v", flag, logged)
+		}
+	}
+
+	// 2. StandardImportsAfter + all boolean flags false.
+	reqAfter := CompileRequest{
+		IncludeDirs:     []string{extraInc},
+		Targets:         []string{"acme/v1/item.proto"},
+		StandardImports: StandardImportsAfter,
+	}
+	if _, _, err := oracle.CompileDescriptorSet(t.Context(), reqAfter); err != nil {
+		t.Fatalf("CompileDescriptorSet(StandardImportsAfter) failed: %v", err)
+	}
+	loggedAfterRaw, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loggedAfter := strings.Split(strings.TrimSpace(string(loggedAfterRaw)), "\n")
+	if len(loggedAfter) != 4 || loggedAfter[0] != "-I"+extraInc || loggedAfter[1] != "-I"+wktDir {
+		t.Fatalf("unexpected StandardImportsAfter args: %v", loggedAfter)
+	}
+	for _, omitted := range []string{"--include_imports", "--include_source_info", "--retain_options"} {
+		if strings.Contains(string(loggedAfterRaw), omitted) {
+			t.Fatalf("unexpected flag %q when false: %v", omitted, loggedAfter)
+		}
+	}
+
+	// 3. StandardImportsOmit omits -I<wktDir>.
+	reqOmit := CompileRequest{
+		IncludeDirs:     []string{extraInc},
+		Targets:         []string{"acme/v1/item.proto"},
+		StandardImports: StandardImportsOmit,
+	}
+	if _, _, err := oracle.CompileDescriptorSet(t.Context(), reqOmit); err != nil {
+		t.Fatalf("CompileDescriptorSet(StandardImportsOmit) failed: %v", err)
+	}
+	loggedOmitRaw, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(loggedOmitRaw), "-I"+wktDir) {
+		t.Fatalf("StandardImportsOmit still passed -I<wktDir>: %s", loggedOmitRaw)
+	}
+
+	// 4. Failure stderr & exit code propagation.
+	failReq := DefaultCompileRequest()
+	failReq.Targets = []string{"fail.proto"}
+	_, stderr, err := oracle.CompileDescriptorSet(t.Context(), failReq)
+	var compErr *CompileError
+	if !errors.As(err, &compErr) || compErr.ExitCode != 1 || !strings.Contains(stderr, "synthetic syntax error") {
+		t.Fatalf("CompileError mismatch: err=%v stderr=%q", err, stderr)
+	}
+}

@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-fmt-header-normalization"
+reason: "Design obligation scheduled for Chunk 3 (format)"
+content_hash: "90b7992f5571f74a7bc86b3fcf4de164a38809048b990da456a91df21234a77d"
+source_hash: "a8d2064bf93cf617e572aa81b39952d2a3df1ef6ff262068968bf9936b2a6785"
+lands { covered: "REQ-fmt-header-normalization" }

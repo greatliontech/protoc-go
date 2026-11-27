@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-editions-visibility-limits-and-naming"
+reason: "Design obligation scheduled across Chunks 5-6 (compile Phase 1 & Phase 2 + differential oracle suite)"
+content_hash: "2b2e6691f56370666b46931067df1401701dbf3bd19a5884b942bbb4f2bb82b6"
+source_hash: "74217fee685a284acf5e5a1ad9d7fe17c531438e178dafe274cd6baf1e92a8e0"
+lands { covered: "REQ-editions-visibility-limits-and-naming" }

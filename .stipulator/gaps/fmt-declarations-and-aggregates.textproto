@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-fmt-declarations-and-aggregates"
+reason: "Design obligation scheduled for Chunk 3 (format)"
+content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+lands { covered: "REQ-fmt-declarations-and-aggregates" }

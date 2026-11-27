@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-compile-scoping-and-validation"
+reason: "Design obligation scheduled across Chunks 5-6 (compile Phase 1 & Phase 2 + differential oracle suite)"
+content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
+source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
+lands { covered: "REQ-compile-scoping-and-validation" }

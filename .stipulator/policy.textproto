@@ -1,0 +1,51 @@
+# proto-file: proto/stipulator/v1/policy.proto
+# proto-message: stipulator.v1.TestPolicy
+
+invocations {
+  name: "oracle"
+  timeout {
+    seconds: 600
+  }
+  go {
+    packages: "./internal/testoracle"
+    race: true
+    tags: "protocgo_oracle"
+    args: "-test.timeout=5m"
+    bracket_paths: ".ref/protoc-oracle"
+    bracket_paths: "go.mod"
+    bracket_paths: "/bin/sh"
+    bracket_paths: "/usr/bin/sh"
+    bracket_paths: "/usr/bin/git"
+    bracket_paths: "/lib64/ld-linux-x86-64.so.2"
+    bracket_paths: "/usr/lib64/ld-linux-x86-64.so.2"
+    bracket_paths: "/usr/lib/libc.so.6"
+    bracket_paths: "/usr/lib/libgcc_s.so.1"
+    bracket_paths: "/usr/lib/libm.so.6"
+    bracket_paths: "/usr/lib/libstdc++.so.6"
+  }
+}
+
+invocations {
+  name: "race"
+  timeout {
+    seconds: 600
+  }
+  go {
+    packages: "./..."
+    race: true
+    args: "-test.timeout=5m"
+    bracket_paths: ".gitignore"
+    bracket_paths: ".semrel.yaml"
+    bracket_paths: ".stipulator"
+    bracket_paths: "go.mod"
+    bracket_paths: "go.sum"
+    bracket_paths: "AGENTS.md"
+    bracket_paths: "README.md"
+    bracket_paths: "Taskfile.yml"
+    bracket_paths: "docs"
+    bracket_paths: "internal"
+    bracket_paths: "/bin/sh"
+    bracket_paths: "/usr/bin/sh"
+    bracket_paths: "/usr/bin/git"
+  }
+}

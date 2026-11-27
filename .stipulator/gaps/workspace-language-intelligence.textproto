@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-workspace-language-intelligence"
+reason: "Design obligation scheduled for Chunk 7 (workspace)"
+content_hash: "5148394282e8acb243182cf9ab3755b2fae09468953238c2de37ede1e7f163ce"
+source_hash: "a959d0ebd189e762e34109eee510a7a1e1692dda2f9fe3df709f2bfc9d4c1435"
+lands { covered: "REQ-workspace-language-intelligence" }

@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-compile-options-and-retention"
+reason: "Design obligation scheduled across Chunks 5-6 (compile Phase 1 & Phase 2 + differential oracle suite)"
+content_hash: "dcd1097b071e9ef4ac258096c6b11276ab9b05e95be6e5daa67beb787f361903"
+source_hash: "cae400d5f5681e51f485ddd36f939503e1b896143671bea55fe02848a864a053"
+lands { covered: "REQ-compile-options-and-retention" }

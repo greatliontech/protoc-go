@@ -1,0 +1,425 @@
+package testoracle
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+// EnvOverrideVar names the environment variable supplying an explicit absolute
+// reference `protoc` binary path (verified against DefaultPin with zero
+// fallback or PATH search).
+const EnvOverrideVar = "PROTOCGO_ORACLE_PROTOC"
+
+// AdmittedOracle represents a reference compiler executable verified against Pin.
+type AdmittedOracle struct {
+	Binary     string
+	IncludeDir string
+	Pin        PinSpec
+}
+
+// Oracle wraps an AdmittedOracle with closed-environment execution helpers for
+// differential conformance tests.
+type Oracle struct {
+	admitted AdmittedOracle
+}
+
+// NewOracle constructs an Oracle from an already admitted executable.
+func NewOracle(admitted AdmittedOracle) *Oracle {
+	return &Oracle{
+		admitted: AdmittedOracle{
+			Binary:     admitted.Binary,
+			IncludeDir: admitted.IncludeDir,
+			Pin:        admitted.Pin.Clone(),
+		},
+	}
+}
+
+// Binary returns the verified executable path.
+func (o *Oracle) Binary() string { return o.admitted.Binary }
+
+// IncludeDir returns the installed standard-include directory associated with
+// the admitted executable, or empty if none is present adjacent to it.
+func (o *Oracle) IncludeDir() string { return o.admitted.IncludeDir }
+
+// Pin returns a defensive copy of the verified PinSpec.
+func (o *Oracle) Pin() PinSpec { return o.admitted.Pin.Clone() }
+
+// ResolveBinaryPath resolves the candidate oracle executable path without ever
+// consulting PATH. When PROTOCGO_ORACLE_PROTOC is set in lookupEnv, its value
+// must be a non-empty absolute path; otherwise ManagedProtocBinaryPath is used.
+func ResolveBinaryPath(repoRoot string, pin PinSpec, lookupEnv func(string) (string, bool)) (string, error) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	if raw, ok := lookupEnv(EnvOverrideVar); ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return "", &RefusedError{
+				Pin:    pin.Summary(),
+				Reason: fmt.Sprintf("%s is set but empty", EnvOverrideVar),
+			}
+		}
+		if !filepath.IsAbs(trimmed) {
+			return "", &RefusedError{
+				Binary: trimmed,
+				Pin:    pin.Summary(),
+				Reason: fmt.Sprintf("%s must be an absolute path", EnvOverrideVar),
+			}
+		}
+		return filepath.Clean(trimmed), nil
+	}
+	if repoRoot == "" {
+		return "", &RefusedError{
+			Pin:    pin.Summary(),
+			Reason: "repository root is required when PROTOCGO_ORACLE_PROTOC is unset",
+		}
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	return ManagedProtocBinaryPath(absRoot, pin), nil
+}
+
+// AdmitBinary verifies that binaryPath exists, is a regular executable file,
+// runs in a closed environment without PATH lookup, and reports exact
+// pin.VersionLine on `--version`.
+func AdmitBinary(ctx context.Context, binaryPath string, pin PinSpec) (AdmittedOracle, error) {
+	if binaryPath == "" || !filepath.IsAbs(binaryPath) {
+		return AdmittedOracle{}, &RefusedError{
+			Binary: binaryPath,
+			Pin:    pin.Summary(),
+			Reason: "oracle executable path must be a non-empty absolute path",
+		}
+	}
+	info, err := os.Stat(binaryPath)
+	if err != nil {
+		return AdmittedOracle{}, &RefusedError{
+			Binary: binaryPath,
+			Pin:    pin.Summary(),
+			Reason: fmt.Sprintf("oracle executable unavailable (%v); run `task ref:protobuf:build`", err),
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return AdmittedOracle{}, &RefusedError{
+			Binary: binaryPath,
+			Pin:    pin.Summary(),
+			Reason: fmt.Sprintf("oracle executable path is not a regular file (mode %s)", info.Mode()),
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, binaryPath, "--version")
+	cmd.Path = binaryPath
+	cmd.Env = closedOracleEnv(os.TempDir())
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		found := strings.TrimSpace(stderr.String())
+		if found == "" {
+			found = err.Error()
+		}
+		return AdmittedOracle{}, &RefusedError{
+			Binary: binaryPath,
+			Pin:    pin.Summary(),
+			Found:  found,
+			Reason: "executing `--version` failed",
+		}
+	}
+
+	got := strings.TrimSpace(stdout.String())
+	if got != pin.VersionLine {
+		return AdmittedOracle{}, &RefusedError{
+			Binary: binaryPath,
+			Pin:    pin.Summary(),
+			Found:  got,
+			Reason: fmt.Sprintf("version mismatch: expected %q", pin.VersionLine),
+		}
+	}
+
+	return AdmittedOracle{
+		Binary:     binaryPath,
+		IncludeDir: discoverAdjacentIncludeDir(binaryPath),
+		Pin:        pin.Clone(),
+	}, nil
+}
+
+func discoverAdjacentIncludeDir(binaryPath string) string {
+	prefix := filepath.Dir(filepath.Dir(binaryPath))
+	for _, sub := range []string{"include", "src"} {
+		cand := filepath.Join(prefix, sub)
+		if st, err := os.Stat(filepath.Join(cand, "google", "protobuf", "descriptor.proto")); err == nil && st.Mode().IsRegular() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func closedOracleEnv(tempDir string) []string {
+	env := []string{
+		"LC_ALL=C",
+		"LANG=C",
+		"TZ=UTC",
+		"HOME=/nonexistent",
+		"TMPDIR=" + tempDir,
+	}
+	if runtime.GOOS == "windows" {
+		env = append(env,
+			"TEMP="+tempDir,
+			"TMP="+tempDir,
+			"USERPROFILE="+tempDir,
+		)
+		for _, key := range []string{"SystemRoot", "WINDIR"} {
+			if val, ok := os.LookupEnv(key); ok && val != "" {
+				env = append(env, key+"="+val)
+			}
+		}
+	}
+	return env
+}
+
+// Require resolves and admits the pinned reference `protoc` oracle for tb,
+// failing immediately with `REFUSED:` (never skipping) when unavailable or
+// mismatched.
+func Require(tb testing.TB) *Oracle {
+	tb.Helper()
+	repoRoot, err := RepoRoot()
+	if err != nil {
+		tb.Fatalf("REFUSED: %v", err)
+	}
+	pin := DefaultPin()
+	binPath, err := ResolveBinaryPath(repoRoot, pin, os.LookupEnv)
+	if err != nil {
+		tb.Fatalf("REFUSED: %v", err)
+	}
+	admitted, err := AdmitBinary(tb.Context(), binPath, pin)
+	if err != nil {
+		tb.Fatalf("REFUSED: %v", err)
+	}
+	return NewOracle(admitted)
+}
+
+// StandardImportsMode controls placement of the oracle's own installed
+// `include/` directory (the 20 reference `google/protobuf/*.proto` files) on
+// the `-I` search path. Note that even under StandardImportsOmit, native
+// `protoc` may still fall back to searching `../include` relative to its own
+// executable after explicit `-I` roots.
+type StandardImportsMode uint8
+
+const (
+	// StandardImportsBefore places `-I<oracle.IncludeDir>` before caller
+	// Files and IncludeDirs so installed `google/protobuf/*.proto` files
+	// resolve first and cannot be shadowed.
+	StandardImportsBefore StandardImportsMode = iota
+
+	// StandardImportsAfter appends `-I<oracle.IncludeDir>` after caller Files
+	// and IncludeDirs.
+	StandardImportsAfter
+
+	// StandardImportsOmit omits `-I<oracle.IncludeDir>` from explicit `-I`
+	// flags.
+	StandardImportsOmit
+)
+
+// CompileRequest configures a closed-environment `protoc --descriptor_set_out`
+// invocation against an admitted Oracle.
+type CompileRequest struct {
+	// Files optionally materializes an isolated in-memory tree of canonical
+	// slash-separated relative `.proto` paths before invoking `protoc`.
+	Files map[string][]byte
+
+	// IncludeDirs lists explicit `-I` roots in precedence order (after the
+	// materialized Files root when Files is non-empty).
+	IncludeDirs []string
+
+	// Targets lists the entry `.proto` logical paths passed to `protoc`.
+	Targets []string
+
+	// StandardImports controls `-I` placement of the oracle's installed
+	// standard include directory.
+	StandardImports StandardImportsMode
+
+	IncludeImports    bool
+	IncludeSourceInfo bool
+	RetainOptions     bool
+}
+
+// DefaultCompileRequest returns standard differential-comparison flags:
+// unshadowable reference standard includes (`StandardImportsBefore`),
+// transitive imports included, full SourceCodeInfo, and source-retention
+// options preserved.
+func DefaultCompileRequest() CompileRequest {
+	return CompileRequest{
+		StandardImports:   StandardImportsBefore,
+		IncludeImports:    true,
+		IncludeSourceInfo: true,
+		RetainOptions:     true,
+	}
+}
+
+// CompileError reports a non-zero exit from `protoc` during descriptor
+// compilation along with its captured stderr diagnostics.
+type CompileError struct {
+	ExitCode int
+	Stderr   string
+	Err      error
+}
+
+func (e *CompileError) Error() string {
+	if e.Stderr != "" {
+		return fmt.Sprintf("protoc exited %d: %s", e.ExitCode, strings.TrimSpace(e.Stderr))
+	}
+	return fmt.Sprintf("protoc exited %d: %v", e.ExitCode, e.Err)
+}
+
+func (e *CompileError) Unwrap() error { return e.Err }
+
+func validateCanonicalRelativePath(rel string) (string, error) {
+	if rel == "" || rel == "." || strings.ContainsRune(rel, '\\') || strings.ContainsRune(rel, 0) || !fs.ValidPath(rel) {
+		return "", fmt.Errorf("testoracle: non-canonical virtual file path %q", rel)
+	}
+	localRel, err := filepath.Localize(rel)
+	if err != nil {
+		return "", fmt.Errorf("testoracle: invalid virtual file path %q: %w", rel, err)
+	}
+	return localRel, nil
+}
+
+// CompileDescriptorSet invokes the admitted `protoc` binary in an isolated
+// temporary directory with closed environment variables and unmarshals the
+// resulting FileDescriptorSet.
+func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (*descriptorpb.FileDescriptorSet, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+	}
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	outPath := filepath.Join(workDir, "out.binpb")
+	var args []string
+
+	addStandardInclude := func() error {
+		if o.admitted.IncludeDir == "" {
+			return &RefusedError{
+				Binary: o.admitted.Binary,
+				Pin:    o.admitted.Pin.Summary(),
+				Reason: "StandardImports requested but oracle installation has no adjacent include directory",
+			}
+		}
+		args = append(args, "-I"+o.admitted.IncludeDir)
+		return nil
+	}
+
+	switch req.StandardImports {
+	case StandardImportsBefore:
+		if err := addStandardInclude(); err != nil {
+			return nil, "", err
+		}
+	case StandardImportsAfter, StandardImportsOmit:
+	default:
+		return nil, "", fmt.Errorf("testoracle: unknown StandardImportsMode %d", req.StandardImports)
+	}
+
+	if len(req.Files) > 0 {
+		srcRoot := filepath.Join(workDir, "src")
+		if err := os.MkdirAll(srcRoot, 0o755); err != nil {
+			return nil, "", err
+		}
+		for _, rel := range sortedKeys(req.Files) {
+			localRel, pathErr := validateCanonicalRelativePath(rel)
+			if pathErr != nil {
+				return nil, "", pathErr
+			}
+			full := filepath.Join(srcRoot, localRel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				return nil, "", err
+			}
+			if err := os.WriteFile(full, req.Files[rel], 0o644); err != nil {
+				return nil, "", err
+			}
+		}
+		args = append(args, "-I"+srcRoot)
+	}
+
+	for _, dir := range req.IncludeDirs {
+		args = append(args, "-I"+dir)
+	}
+
+	if req.StandardImports == StandardImportsAfter {
+		if err := addStandardInclude(); err != nil {
+			return nil, "", err
+		}
+	}
+
+	args = append(args, "--descriptor_set_out="+outPath)
+	if req.IncludeImports {
+		args = append(args, "--include_imports")
+	}
+	if req.IncludeSourceInfo {
+		args = append(args, "--include_source_info")
+	}
+	if req.RetainOptions {
+		args = append(args, "--retain_options")
+	}
+	args = append(args, req.Targets...)
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, o.admitted.Binary, args...)
+	cmd.Path = o.admitted.Binary
+	cmd.Dir = workDir
+	cmd.Env = closedOracleEnv(workDir)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if runErr := cmd.Run(); runErr != nil {
+		code := -1
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
+			code = exitErr.ExitCode()
+		}
+		return nil, stderr.String(), &CompileError{
+			ExitCode: code,
+			Stderr:   stderr.String(),
+			Err:      runErr,
+		}
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, stderr.String(), fmt.Errorf("reading protoc descriptor output: %w", err)
+	}
+	fds := &descriptorpb.FileDescriptorSet{}
+	// Pass an explicit empty *protoregistry.Types so unmarshaling the oracle's
+	// FileDescriptorSet never falls back to protoregistry.GlobalTypes.
+	unmarshalOpts := proto.UnmarshalOptions{
+		Resolver: new(protoregistry.Types),
+	}
+	if err := unmarshalOpts.Unmarshal(raw, fds); err != nil {
+		return nil, stderr.String(), fmt.Errorf("unmarshaling protoc descriptor output: %w", err)
+	}
+	return fds, stderr.String(), nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

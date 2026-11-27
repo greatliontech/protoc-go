@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-editions-admission-and-defaults"
+reason: "Design obligation scheduled for Chunk 4 (source, edition, descriptor, wkt)"
+content_hash: "f79e577e539844bd0459b417885b83db00f69ffd6dae8192835418068d51bdd6"
+source_hash: "6f9e3f995b2750edd59c478d314878b47de184a93e1819a16508fbc1e912f4a3"
+lands { covered: "REQ-editions-admission-and-defaults" }
