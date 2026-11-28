@@ -2,6 +2,7 @@ package compile
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/diag"
@@ -170,5 +171,26 @@ func TestSymbolTablePackageLimitsSiblingEnumCollisionsAndLookupModes(t *testing.
 	delete(cloned, "a.b")
 	if stOrderB.LookupByFullName("a.b") == nil {
 		t.Fatalf("mutating AllSymbols() map mutated internal SymbolTable")
+	}
+
+	// Verify Resolve is concurrency-safe and never mutates ReferencedSymbols / IsFileUsed.
+	stRO := NewSymbolTable()
+	stRO.RegisterPackage("def.proto", "p", span.Span{}, &diag.Bag{})
+	stRO.Register(&Symbol{FullName: "p.Target", Name: "Target", Parent: "p", Kind: SymbolMessage, File: "def.proto"}, &diag.Bag{})
+	roDeps := map[string]bool{"def.proto": true}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			res := stRO.Resolve("caller.proto", roDeps, nil, "p.Target", "", LookupTypes, false)
+			if res.Status != LookupOK || res.Symbol == nil || res.Symbol.FullName != "p.Target" {
+				t.Errorf("worker %d: Resolve = %+v", id, res)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if len(stRO.ReferencedSymbols("caller.proto")) != 0 || stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("Resolve mutated SymbolTable reference tracking")
 	}
 }

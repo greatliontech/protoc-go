@@ -1,0 +1,906 @@
+package workspace
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// DocumentSymbol represents a hierarchical declaration outline node inside a
+// single .proto file.
+type DocumentSymbol struct {
+	Name          string
+	Detail        string
+	Kind          compile.SymbolKind
+	Span          span.Span
+	SelectionSpan span.Span
+	Children      []DocumentSymbol
+}
+
+// WorkspaceSymbol represents a flat workspace-wide symbol search result.
+type WorkspaceSymbol struct {
+	Name          string
+	FullName      protoreflect.FullName
+	ContainerName protoreflect.FullName
+	File          string
+	Kind          compile.SymbolKind
+	Span          span.Span
+	SelectionSpan span.Span
+}
+
+// SemanticTokenKind classifies a lexical or syntactic token for semantic highlighting.
+type SemanticTokenKind uint8
+
+const (
+	SemKeyword SemanticTokenKind = iota + 1
+	SemModifier
+	SemNamespace
+	SemType
+	SemEnum
+	SemEnumMember
+	SemService
+	SemMethod
+	SemProperty
+	SemDecorator
+	SemString
+	SemNumber
+	SemComment
+)
+
+// String returns the canonical token-kind name for k.
+func (k SemanticTokenKind) String() string {
+	switch k {
+	case SemKeyword:
+		return "keyword"
+	case SemModifier:
+		return "modifier"
+	case SemNamespace:
+		return "namespace"
+	case SemType:
+		return "type"
+	case SemEnum:
+		return "enum"
+	case SemEnumMember:
+		return "enumMember"
+	case SemService:
+		return "service"
+	case SemMethod:
+		return "method"
+	case SemProperty:
+		return "property"
+	case SemDecorator:
+		return "decorator"
+	case SemString:
+		return "string"
+	case SemNumber:
+		return "number"
+	case SemComment:
+		return "comment"
+	default:
+		return "unknown"
+	}
+}
+
+// SemanticToken pairs a non-empty byte Span with its SemanticTokenKind.
+type SemanticToken struct {
+	Span span.Span
+	Kind SemanticTokenKind
+}
+
+// FoldingKind classifies a foldable source region.
+type FoldingKind uint8
+
+const (
+	FoldRegion FoldingKind = iota + 1
+	FoldImports
+	FoldComment
+)
+
+// String returns a short identifier for k.
+func (k FoldingKind) String() string {
+	switch k {
+	case FoldRegion:
+		return "region"
+	case FoldImports:
+		return "imports"
+	case FoldComment:
+		return "comment"
+	default:
+		return "unknown"
+	}
+}
+
+// FoldingRange represents a multi-line foldable byte Span in a .proto file.
+type FoldingRange struct {
+	Span span.Span
+	Kind FoldingKind
+}
+
+// DocumentSymbols extracts the hierarchical declaration outline for path from
+// its error-recovered CST.
+func (s *Snapshot) DocumentSymbols(path string) ([]DocumentSymbol, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	tree, err := s.Tree(path)
+	if err != nil {
+		return nil, err
+	}
+	return buildDocumentSymbols(tree), nil
+}
+
+func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
+	if tree == nil {
+		return nil
+	}
+
+	buildFieldSym := func(fd syntax.FieldDecl, isExt bool) (DocumentSymbol, bool) {
+		nm, ok := fd.NameToken()
+		if !ok || nm.Text() == "" {
+			return DocumentSymbol{}, false
+		}
+		kind := compile.SymbolField
+		if isExt {
+			kind = compile.SymbolExtension
+		}
+		var detail string
+		if mt, mOK := fd.MapType(); mOK {
+			var ks, vs string
+			if kt, kOK := mt.KeyType(); kOK {
+				ks = kt.Text()
+			}
+			if vt, vOK := mt.ValueType(); vOK {
+				vs = vt.Text()
+			}
+			detail = fmt.Sprintf("map<%s, %s>", ks, vs)
+		} else if tr, tOK := fd.TypeRef(); tOK {
+			detail = tr.Text()
+		}
+		sp := fd.Node().Span()
+		sel := clampSelectionSpan(sp, nm.Span())
+		return DocumentSymbol{
+			Name:          nm.Text(),
+			Detail:        detail,
+			Kind:          kind,
+			Span:          sp,
+			SelectionSpan: sel,
+		}, true
+	}
+
+	buildEnumSym := func(ed syntax.EnumDecl) (DocumentSymbol, bool) {
+		nm, ok := ed.NameToken()
+		if !ok || nm.Text() == "" {
+			return DocumentSymbol{}, false
+		}
+		sp := ed.Node().Span()
+		sym := DocumentSymbol{
+			Name:          nm.Text(),
+			Kind:          compile.SymbolEnum,
+			Span:          sp,
+			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
+		}
+		for ch := range ed.Node().ChildNodes() {
+			if ch.Kind() == cst.KindEnumValueDecl {
+				ev, _ := syntax.CastEnumValueDecl(ch)
+				if vnm, vOK := ev.NameToken(); vOK && vnm.Text() != "" {
+					vsp := ev.Node().Span()
+					var detail string
+					if numEl, nOK := ev.NumberElement(); nOK {
+						detail = strings.TrimSpace(elementText(numEl))
+					}
+					sym.Children = append(sym.Children, DocumentSymbol{
+						Name:          vnm.Text(),
+						Detail:        detail,
+						Kind:          compile.SymbolEnumValue,
+						Span:          vsp,
+						SelectionSpan: clampSelectionSpan(vsp, vnm.Span()),
+					})
+				}
+			}
+		}
+		return sym, true
+	}
+
+	var buildMsgChildren func(body cst.Node) []DocumentSymbol
+	buildGroupSym := func(gd syntax.GroupDecl, isExt bool) (DocumentSymbol, bool) {
+		nm, ok := gd.NameToken()
+		if !ok || nm.Text() == "" {
+			return DocumentSymbol{}, false
+		}
+		kind := compile.SymbolMessage
+		if isExt {
+			kind = compile.SymbolExtension
+		}
+		sp := gd.Node().Span()
+		return DocumentSymbol{
+			Name:          nm.Text(),
+			Detail:        "group",
+			Kind:          kind,
+			Span:          sp,
+			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
+			Children:      buildMsgChildren(gd.Node()),
+		}, true
+	}
+
+	buildExtendChildren := func(xd syntax.ExtendDecl) []DocumentSymbol {
+		var children []DocumentSymbol
+		for ch := range xd.Node().ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindFieldDecl:
+				fd, _ := syntax.CastFieldDecl(ch)
+				if fsym, ok := buildFieldSym(fd, true); ok {
+					children = append(children, fsym)
+				}
+			case cst.KindGroupDecl:
+				gd, _ := syntax.CastGroupDecl(ch)
+				if gsym, ok := buildGroupSym(gd, true); ok {
+					children = append(children, gsym)
+				}
+			}
+		}
+		return children
+	}
+
+	buildMsgChildren = func(body cst.Node) []DocumentSymbol {
+		var children []DocumentSymbol
+		for ch := range body.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindFieldDecl:
+				fd, _ := syntax.CastFieldDecl(ch)
+				if fsym, ok := buildFieldSym(fd, false); ok {
+					children = append(children, fsym)
+				}
+			case cst.KindGroupDecl:
+				gd, _ := syntax.CastGroupDecl(ch)
+				if gsym, ok := buildGroupSym(gd, false); ok {
+					children = append(children, gsym)
+				}
+			case cst.KindOneofDecl:
+				od, _ := syntax.CastOneofDecl(ch)
+				if nm, ok := od.NameToken(); ok && nm.Text() != "" {
+					osp := od.Node().Span()
+					osym := DocumentSymbol{
+						Name:          nm.Text(),
+						Kind:          compile.SymbolOneof,
+						Span:          osp,
+						SelectionSpan: clampSelectionSpan(osp, nm.Span()),
+					}
+					for och := range od.Node().ChildNodes() {
+						switch och.Kind() {
+						case cst.KindFieldDecl:
+							fd, _ := syntax.CastFieldDecl(och)
+							if fsym, fOK := buildFieldSym(fd, false); fOK {
+								osym.Children = append(osym.Children, fsym)
+							}
+						case cst.KindGroupDecl:
+							gd, _ := syntax.CastGroupDecl(och)
+							if gsym, gOK := buildGroupSym(gd, false); gOK {
+								osym.Children = append(osym.Children, gsym)
+							}
+						}
+					}
+					children = append(children, osym)
+				}
+			case cst.KindMessageDecl:
+				nmd, _ := syntax.CastMessageDecl(ch)
+				if nm, ok := nmd.NameToken(); ok && nm.Text() != "" {
+					msp := nmd.Node().Span()
+					children = append(children, DocumentSymbol{
+						Name:          nm.Text(),
+						Kind:          compile.SymbolMessage,
+						Span:          msp,
+						SelectionSpan: clampSelectionSpan(msp, nm.Span()),
+						Children:      buildMsgChildren(nmd.Node()),
+					})
+				}
+			case cst.KindEnumDecl:
+				ned, _ := syntax.CastEnumDecl(ch)
+				if esym, ok := buildEnumSym(ned); ok {
+					children = append(children, esym)
+				}
+			case cst.KindExtendDecl:
+				xd, _ := syntax.CastExtendDecl(ch)
+				children = append(children, buildExtendChildren(xd)...)
+			}
+		}
+		return children
+	}
+
+	var out []DocumentSymbol
+	for ch := range tree.Root().ChildNodes() {
+		switch ch.Kind() {
+		case cst.KindPackageDecl:
+			pd, _ := syntax.CastPackageDecl(ch)
+			if q, ok := pd.Name(); ok && q.Text() != "" {
+				psp := pd.Node().Span()
+				out = append(out, DocumentSymbol{
+					Name:          q.Text(),
+					Kind:          compile.SymbolPackage,
+					Span:          psp,
+					SelectionSpan: clampSelectionSpan(psp, q.Node().Span()),
+				})
+			}
+		case cst.KindMessageDecl:
+			md, _ := syntax.CastMessageDecl(ch)
+			if nm, ok := md.NameToken(); ok && nm.Text() != "" {
+				msp := md.Node().Span()
+				out = append(out, DocumentSymbol{
+					Name:          nm.Text(),
+					Kind:          compile.SymbolMessage,
+					Span:          msp,
+					SelectionSpan: clampSelectionSpan(msp, nm.Span()),
+					Children:      buildMsgChildren(md.Node()),
+				})
+			}
+		case cst.KindEnumDecl:
+			ed, _ := syntax.CastEnumDecl(ch)
+			if esym, ok := buildEnumSym(ed); ok {
+				out = append(out, esym)
+			}
+		case cst.KindExtendDecl:
+			xd, _ := syntax.CastExtendDecl(ch)
+			out = append(out, buildExtendChildren(xd)...)
+		case cst.KindServiceDecl:
+			sd, _ := syntax.CastServiceDecl(ch)
+			if nm, ok := sd.NameToken(); ok && nm.Text() != "" {
+				ssp := sd.Node().Span()
+				ssym := DocumentSymbol{
+					Name:          nm.Text(),
+					Kind:          compile.SymbolService,
+					Span:          ssp,
+					SelectionSpan: clampSelectionSpan(ssp, nm.Span()),
+				}
+				for sch := range sd.Node().ChildNodes() {
+					if sch.Kind() == cst.KindMethodDecl {
+						meth, _ := syntax.CastMethodDecl(sch)
+						if mnm, mOK := meth.NameToken(); mOK && mnm.Text() != "" {
+							mtsp := meth.Node().Span()
+							var inStr, outStr string
+							if it, iOK := meth.Input(); iOK {
+								if tr, tOK := it.TypeRef(); tOK {
+									inStr = tr.Text()
+								}
+							}
+							if ot, oOK := meth.Output(); oOK {
+								if tr, tOK := ot.TypeRef(); tOK {
+									outStr = tr.Text()
+								}
+							}
+							ssym.Children = append(ssym.Children, DocumentSymbol{
+								Name:          mnm.Text(),
+								Detail:        fmt.Sprintf("(%s) returns (%s)", inStr, outStr),
+								Kind:          compile.SymbolMethod,
+								Span:          mtsp,
+								SelectionSpan: clampSelectionSpan(mtsp, mnm.Span()),
+							})
+						}
+					}
+				}
+				out = append(out, ssym)
+			}
+		}
+	}
+	return out
+}
+
+func clampSelectionSpan(outer, sel span.Span) span.Span {
+	s := max(sel.Start, outer.Start)
+	e := min(max(sel.End, s), outer.End)
+	return span.Span{Start: s, End: e}
+}
+
+// WorkspaceSymbols searches all active workspace and configured read-only
+// dependency files for declarations matching query (case-insensitive substring
+// on Name or FullName; empty query returns all symbols).
+func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
+	if s == nil || s.ws == nil {
+		return nil, nil
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	var searchPaths []string
+	searchPaths = append(searchPaths, s.files...)
+	for _, ro := range s.ws.readOnlyFiles {
+		searchPaths = insertSortedUnique(searchPaths, ro)
+	}
+
+	var out []WorkspaceSymbol
+	for _, fp := range searchPaths {
+		tree, err := s.Tree(fp)
+		if err != nil {
+			continue
+		}
+		for _, d := range indexCSTDeclarations(tree) {
+			if needle != "" &&
+				!strings.Contains(strings.ToLower(d.name), needle) &&
+				!strings.Contains(strings.ToLower(string(d.fullName)), needle) {
+				continue
+			}
+			container := d.parent
+			if d.kind == compile.SymbolEnumValue && d.enumParent != "" {
+				container = d.enumParent
+			}
+			out = append(out, WorkspaceSymbol{
+				Name:          d.name,
+				FullName:      d.fullName,
+				ContainerName: container,
+				File:          fp,
+				Kind:          d.kind,
+				Span:          d.span,
+				SelectionSpan: clampSelectionSpan(d.span, d.nameSpan),
+			})
+		}
+	}
+
+	slices.SortFunc(out, func(a, b WorkspaceSymbol) int {
+		if c := cmp.Compare(a.File, b.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Span.Start, b.Span.Start); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.FullName, b.FullName)
+	})
+	return out, nil
+}
+
+// SemanticTokens classifies comments, contextual keywords, modifiers, types,
+// declarations, options, strings, and numbers in path into strictly ordered,
+// non-overlapping byte-offset SemanticTokens.
+func (s *Snapshot) SemanticTokens(path string) ([]SemanticToken, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	tree, err := s.Tree(path)
+	if err != nil {
+		return nil, err
+	}
+	compRes, _, _ := s.compileFilePartial(path)
+	return buildSemanticTokens(path, tree, s, compRes), nil
+}
+
+func buildSemanticTokens(
+	filePath string,
+	tree *syntax.Tree,
+	s *Snapshot,
+	compRes *compile.Result,
+) []SemanticToken {
+	if tree == nil {
+		return nil
+	}
+
+	// Pre-index declaration name spans and resolved reference spans for O(1) lookup!
+	bySpan := make(map[span.Span]SemanticTokenKind)
+	for _, d := range indexCSTDeclarations(tree) {
+		bySpan[d.nameSpan] = symbolKindToSemantic(d.kind)
+	}
+	if compRes != nil {
+		for _, r := range s.collectFileReferences(filePath, tree, compRes) {
+			if r.identSpan.Len() > 0 {
+				if r.targetKind == compile.SymbolField && isOptionReferenceSpan(tree, r.identSpan) {
+					bySpan[r.identSpan] = SemDecorator
+				} else if r.targetKind == compile.SymbolExtension {
+					bySpan[r.identSpan] = SemDecorator
+				} else {
+					bySpan[r.identSpan] = symbolKindToSemantic(r.targetKind)
+				}
+			}
+		}
+	}
+
+	var out []SemanticToken
+	appendTok := func(sp span.Span, kind SemanticTokenKind) {
+		if sp.End <= sp.Start || kind == 0 {
+			return
+		}
+		if len(out) > 0 && sp.Start < out[len(out)-1].Span.End {
+			return
+		}
+		out = append(out, SemanticToken{Span: sp, Kind: kind})
+	}
+
+	appendTrivia := func(tr cst.Trivia) {
+		switch tr.Kind() {
+		case token.TriviaLineComment, token.TriviaBlockComment:
+			appendTok(tr.Span(), SemComment)
+		}
+	}
+
+	for tok := range tree.Root().Tokens() {
+		for tr := range tok.Leading() {
+			appendTrivia(tr)
+		}
+		if tok.Kind() != token.KindEOF {
+			if kind, ok := bySpan[tok.Span()]; ok {
+				appendTok(tok.Span(), kind)
+			} else if kind := classifyContextualToken(tok, tree.Mode()); kind != 0 {
+				appendTok(tok.Span(), kind)
+			}
+		}
+		for tr := range tok.Trailing() {
+			appendTrivia(tr)
+		}
+	}
+	return out
+}
+
+func symbolKindToSemantic(k compile.SymbolKind) SemanticTokenKind {
+	switch k {
+	case compile.SymbolMessage:
+		return SemType
+	case compile.SymbolEnum:
+		return SemEnum
+	case compile.SymbolEnumValue:
+		return SemEnumMember
+	case compile.SymbolService:
+		return SemService
+	case compile.SymbolMethod:
+		return SemMethod
+	case compile.SymbolField, compile.SymbolOneof:
+		return SemProperty
+	case compile.SymbolExtension:
+		return SemDecorator
+	case compile.SymbolPackage, compile.SymbolSubpackage:
+		return SemNamespace
+	default:
+		return SemType
+	}
+}
+
+func isOptionReferenceSpan(tree *syntax.Tree, sp span.Span) bool {
+	tok, ok := tree.Root().TokenAtOffset(sp.Start)
+	if !ok {
+		return false
+	}
+	for anc := range tokAncestorChain(tok) {
+		if anc.Kind() == cst.KindOptionName {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyContextualToken(tok cst.Token, mode syntax.SyntaxMode) SemanticTokenKind {
+	switch tok.Kind() {
+	case token.KindString:
+		return SemString
+	case token.KindInt, token.KindFloat:
+		return SemNumber
+	case token.KindIdent:
+		parent, hasParent := tok.Parent()
+		if !hasParent {
+			return 0
+		}
+		txt := tok.Text()
+		switch parent.Kind() {
+		case cst.KindSyntaxDecl:
+			if txt == "syntax" {
+				return SemKeyword
+			}
+		case cst.KindEditionDecl:
+			if txt == "edition" {
+				return SemKeyword
+			}
+		case cst.KindPackageDecl:
+			if txt == "package" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+			return SemNamespace
+		case cst.KindQualifiedIdent:
+			if gp, ok := parent.Parent(); ok {
+				switch gp.Kind() {
+				case cst.KindPackageDecl:
+					return SemNamespace
+				case cst.KindOptionNamePart:
+					return SemDecorator
+				case cst.KindTypeRef:
+					return SemType
+				}
+			}
+			return SemNamespace
+		case cst.KindImportDecl:
+			switch txt {
+			case "import":
+				if isFirstIdentOfNode(parent, tok) {
+					return SemKeyword
+				}
+			case "public", "weak", "option":
+				return SemModifier
+			}
+		case cst.KindOptionDecl:
+			if txt == "option" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+			if txt == "true" || txt == "false" {
+				return SemKeyword
+			}
+		case cst.KindOptionAssign:
+			if txt == "true" || txt == "false" {
+				return SemKeyword
+			}
+		case cst.KindOptionNamePart:
+			return SemDecorator
+		case cst.KindMessageDecl:
+			switch txt {
+			case "export", "local":
+				if isVisibilityToken(parent, tok) {
+					return SemModifier
+				}
+			case "message":
+				if isDeclKeywordToken(parent, tok, "message") {
+					return SemKeyword
+				}
+			}
+		case cst.KindEnumDecl:
+			switch txt {
+			case "export", "local":
+				if isVisibilityToken(parent, tok) {
+					return SemModifier
+				}
+			case "enum":
+				if isDeclKeywordToken(parent, tok, "enum") {
+					return SemKeyword
+				}
+			}
+		case cst.KindServiceDecl:
+			if txt == "service" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+		case cst.KindExtendDecl:
+			if txt == "extend" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+		case cst.KindOneofDecl:
+			if txt == "oneof" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+		case cst.KindMethodDecl:
+			switch txt {
+			case "rpc":
+				if isFirstIdentOfNode(parent, tok) {
+					return SemKeyword
+				}
+			case "returns":
+				return SemKeyword
+			}
+		case cst.KindMethodType:
+			if txt == "stream" && isFirstIdentOfNode(parent, tok) {
+				return SemModifier
+			}
+		case cst.KindFieldDecl:
+			switch txt {
+			case "optional", "repeated", "required":
+				if isFirstIdentOfNode(parent, tok) && (txt != "required" || !mode.IsEdition()) {
+					return SemModifier
+				}
+			}
+		case cst.KindGroupDecl:
+			switch txt {
+			case "optional", "repeated", "required":
+				if isFirstIdentOfNode(parent, tok) {
+					return SemModifier
+				}
+			case "group":
+				return SemKeyword
+			}
+		case cst.KindMapType:
+			if txt == "map" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+		case cst.KindTypeRef:
+			return SemType
+		case cst.KindReservedDecl:
+			if txt == "reserved" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+			return SemProperty
+		case cst.KindExtensionsDecl:
+			if txt == "extensions" && isFirstIdentOfNode(parent, tok) {
+				return SemKeyword
+			}
+		case cst.KindReservedRange, cst.KindExtensionRange:
+			if txt == "to" || txt == "max" {
+				return SemKeyword
+			}
+		case cst.KindMessageFieldName:
+			return SemProperty
+		}
+	}
+	return 0
+}
+
+func isFirstIdentOfNode(parent cst.Node, target cst.Token) bool {
+	for tok := range parent.ChildTokens() {
+		if tok.Kind() == token.KindIdent {
+			return tok.Span() == target.Span()
+		}
+	}
+	return false
+}
+
+func isVisibilityToken(parent cst.Node, target cst.Token) bool {
+	var idents []cst.Token
+	for tok := range parent.ChildTokens() {
+		if tok.Kind() == token.KindIdent {
+			idents = append(idents, tok)
+			if len(idents) == 2 {
+				break
+			}
+		}
+	}
+	return len(idents) >= 2 && idents[0].Span() == target.Span() &&
+		(idents[1].Text() == "message" || idents[1].Text() == "enum")
+}
+
+func isDeclKeywordToken(parent cst.Node, target cst.Token, kw string) bool {
+	for tok := range parent.ChildTokens() {
+		if tok.Kind() == token.KindIdent {
+			if tok.Text() == "export" || tok.Text() == "local" {
+				continue
+			}
+			return tok.Text() == kw && tok.Span() == target.Span()
+		}
+	}
+	return false
+}
+
+// FoldingRanges computes multi-line foldable byte Spans in path covering import
+// blocks, multi-line comment groups, declaration bodies, and option blocks.
+func (s *Snapshot) FoldingRanges(path string) ([]FoldingRange, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	tree, err := s.Tree(path)
+	if err != nil {
+		return nil, err
+	}
+	return buildFoldingRanges(tree), nil
+}
+
+func buildFoldingRanges(tree *syntax.Tree) []FoldingRange {
+	if tree == nil {
+		return nil
+	}
+	li := tree.LineIndex()
+	isMultiLine := func(sp span.Span) bool {
+		if sp.End <= sp.Start {
+			return false
+		}
+		pStart, ok1 := li.OffsetToPos(sp.Start)
+		pEnd, ok2 := li.OffsetToPos(sp.End)
+		return ok1 && ok2 && pEnd.Line > pStart.Line
+	}
+
+	var out []FoldingRange
+
+	// 1. Contiguous import group folding (>= 2 adjacent imports at file root).
+	var impStart, impEnd int
+	impCount := 0
+	flushImports := func() {
+		if impCount >= 2 {
+			sp := span.Span{Start: impStart, End: impEnd}
+			if isMultiLine(sp) {
+				out = append(out, FoldingRange{Span: sp, Kind: FoldImports})
+			}
+		}
+		impCount = 0
+	}
+	for ch := range tree.Root().ChildNodes() {
+		if ch.Kind() == cst.KindImportDecl {
+			sp := ch.Span()
+			if impCount == 0 {
+				impStart = sp.Start
+			}
+			impEnd = sp.End
+			impCount++
+		} else if ch.Kind() != cst.KindEmptyDecl {
+			flushImports()
+		}
+	}
+	flushImports()
+
+	// 2. Multi-line `{...}` / `<...>` / `[...]` AST regions.
+	var walkRegions func(n cst.Node)
+	walkRegions = func(n cst.Node) {
+		switch n.Kind() {
+		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl,
+			cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl,
+			cst.KindMethodDecl, cst.KindMessageLiteral, cst.KindCompactOptions:
+			sp := n.Span()
+			if isMultiLine(sp) {
+				out = append(out, FoldingRange{Span: sp, Kind: FoldRegion})
+			}
+		}
+		for ch := range n.ChildNodes() {
+			walkRegions(ch)
+		}
+	}
+	walkRegions(tree.Root())
+
+	// 3. Multi-line block comments and contiguous >= 2-line `//` comment runs.
+	for tok := range tree.Root().Tokens() {
+		collectTriviaFolds(tok.LeadingSlice(), isMultiLine, &out)
+		collectTriviaFolds(tok.TrailingSlice(), isMultiLine, &out)
+	}
+
+	slices.SortFunc(out, func(a, b FoldingRange) int {
+		if c := cmp.Compare(a.Span.Start, b.Span.Start); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Span.End, b.Span.End); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Kind, b.Kind)
+	})
+	return slices.Compact(out)
+}
+
+func collectTriviaFolds(slice []cst.Trivia, isMultiLine func(span.Span) bool, out *[]FoldingRange) {
+	runStart := -1
+	runEnd := -1
+	runLines := 0
+	newlinesSinceLineComment := 0
+
+	flushLineRun := func() {
+		if runLines >= 2 && runStart >= 0 && runEnd > runStart {
+			sp := span.Span{Start: runStart, End: runEnd}
+			if isMultiLine(sp) {
+				*out = append(*out, FoldingRange{Span: sp, Kind: FoldComment})
+			}
+		}
+		runStart = -1
+		runEnd = -1
+		runLines = 0
+		newlinesSinceLineComment = 0
+	}
+
+	for _, tr := range slice {
+		switch tr.Kind() {
+		case token.TriviaWhitespace:
+			// Keep active line-comment run alive across indentation spaces/tabs.
+		case token.TriviaNewline:
+			if runLines > 0 {
+				newlinesSinceLineComment++
+				if newlinesSinceLineComment >= 2 {
+					flushLineRun()
+				}
+			}
+		case token.TriviaLineComment:
+			sp := tr.Span()
+			// Trim trailing `\n` inside TriviaLineComment so the fold ends on the comment's last line!
+			raw := tr.Text()
+			trimmedEnd := sp.End
+			if strings.HasSuffix(raw, "\n") {
+				trimmedEnd--
+				if strings.HasSuffix(raw, "\r\n") && trimmedEnd > sp.Start {
+					trimmedEnd--
+				}
+			}
+			if runLines == 0 {
+				runStart = sp.Start
+			}
+			runEnd = trimmedEnd
+			runLines++
+			if strings.HasSuffix(raw, "\n") {
+				newlinesSinceLineComment = 1
+			} else {
+				newlinesSinceLineComment = 0
+			}
+		case token.TriviaBlockComment:
+			flushLineRun()
+			sp := tr.Span()
+			if isMultiLine(sp) {
+				*out = append(*out, FoldingRange{Span: sp, Kind: FoldComment})
+			}
+		}
+	}
+	flushLineRun()
+}

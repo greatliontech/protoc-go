@@ -1,0 +1,332 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.New"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8f38d8326b8b81ff45db388a38b898f2a6bf4b701c20d7d9aa154b48f8555704"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Open"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "893290cb6640c4825f7402443f0e9b2dacecf88f6bec17b0fa11a79ae7d248ee"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Update"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4d1cac9fa5f1e533b5439322c855788092b10efb45d6cbbf112ef59e750ef07a"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Create"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "11321e4842253ab0ef1cfd75ad618b58fde4778913c0d9d4c6c4b2b15b8cd1bc"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Delete"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "098acb67e1f0bb5c626917faee0049873d48feb6906703c89c79f7c2a10cb51a"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Close"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e0b36bc4763214023a86da9100808edee66e31dfc1a16129e6502172c88b726b"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Compile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0bbf4c1f73016cfa94902af6388a7eb24a4956047c848d93b1f813a1e5ddf16d"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestSnapshotOverlaysFirewallHitsImmutabilityAndConcurrency"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "91c67a5d982bebf74d101a9a78d78cea3d36fd9457ba9fb82e27235216a0b667"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
+  source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestSnapshotIncrementalVsColdBatchStateMachineRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6d60b29dec8f2a8e5920d4c24d6698dbd0e4b7e40ebb019ce7c8f2f2425e5404"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Locate"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "cdd972cd1c041bf5cbff232fe504f58aa9ddc82b124f0ecaf4b435312ff2c8dd"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Definition"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e459073a8413c825cd8db750f956a8d505bc02e66c039366c3dbea2b830caa20"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.References"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "167e9718e9e8d7618b4bba1383d2289a5c3ab20ea5dac271c3aa174c5a7f4536"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Hover"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5dcbe77c8c15f295845d4b7ff25f9146cda9c7468c2c1b3938acc12bbc94ae58"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Completions"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5b6f5f5ffd25d67a181b3155a9b77e5d186ef0219e5a4cdd4cad51fd3814abd3"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.DocumentSymbols"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "43e1b76d406a67cf1004c572eca8eb7190cd1a395ce4355957b0a3515bd06440"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.WorkspaceSymbols"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "401038ee06617ed84a38fe3c8c3fb33d6e6dfc29f9aa206b570c9df26133674b"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.SemanticTokens"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "683c32d59fb68209092462dab557549f8a6bf86fc9cd8ba1a3a3f23d0c96851d"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.FoldingRanges"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "c2f1b7e2a2f498deaad7064f0e6c1729f6022356db07fd51ffb93fc14b892f17"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.Rename"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e03743fcf4bf72ff629271c9b4e03b072039b014e7acbdf085597c9b401206d6"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestLocateDefinitionAndReferencesAcrossWorkspaceOptionsAggregatesAndWKTs"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c5f42e47d96b1a3a62d70dea2a46a041d7201a4d80cfcda66eab14a38c19aab8"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5eb8f4bc8b85431ecc5d698259abb88790071501b90ef378984c7bbb921a6a17"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestHoverSignaturesWireInfoFeaturesDocsAndIncompleteBuffers"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "40b64fc084f8f4294f895b82699ea95c58c9f9faca1522e514ffb25a372da810"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestHoverTotalOverArbitraryOffsetsRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c8aa58e1d97e655c25528e15d264c031793d952f1332e6435d4208025a7a7a1e"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestCompletionsAcrossImportsTypesOptionsFeaturesNumbersAndBrokenBuffers"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c6906797283eae929ba6cebfc887e5dc977afc2198a1ad38cafde0ee577c2fe9"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "520796ae693aa409d1d21d4f67afe426d81f8d719fe71675710836ce1956e447"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestDocumentWorkspaceSymbolsSemanticTokensAndFoldingRanges"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "500192ff8694779a01007a5c493f313c0dc92475c4c8b8ee63f6e81ef5406d0e"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f50fa95959c8c04aeabd580a366f84b2c8f280817dbe230512ee791ed903feaa"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestRenameCrossFileSymbolsPackagesCollisionChecksAndReadOnlyRefusal"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "37c8ce758b8abea94fe1d44968ff1d47ed8dbe6c713666b32a89226e681ca783"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestRenameRoundTripPreservesCleanCompilationRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4d8dd441c160e5656fe5a518ed195d9560371ffa8d7aa92b2d4c125d5bb6f8ac"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestRenameErrorFormattingAndUnwrap"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7da005296f7e76beeb015da4f0851f18338360f42699a700ef8af9e4ce604f03"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestRenameErrorRapidRoundTrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e06027165796a8978fe9d062304b8bb582e66e9f80205c0729c2cdda587967e2"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestLocateReferencesBracketedURLsAggregateCommentsTriviaAndImports"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8fa96adb24d5b313697ca6a38f780e56d0133e61b584b21a944afb38e37e7436"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "d8168e40ceb59fa1ebba87ee2e35898d8ab93bd91c712c1f8b4637fec2d25677"
+  source_hash: "b04f00b3b24993cd6cf411672e2eafae7f0990e03812b21db3b1dae8044471dd"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestRenameEdgeCasesShadowHijackPackagesGroupsReservedAndCollisions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f92b56f757aca75df5846b2d04355f96ab46829470a67989c1208cb5bc86b043"
+}

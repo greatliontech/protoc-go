@@ -1,0 +1,179 @@
+package workspace
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/source"
+	"pgregory.net/rapid"
+)
+
+func TestDocumentWorkspaceSymbolsSemanticTokensAndFoldingRanges(t *testing.T) {
+	t.Parallel()
+
+	src := []byte(`// Line comment 1
+// Line comment 2
+edition = "2024";
+package acme.sym;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+
+/* Multi-line
+   block comment */
+export enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_PAID = 1;
+}
+
+export message Order {
+  // Contextual keyword ` + "`message`" + ` used as a field name!
+  string message = 1 [
+    deprecated = true,
+    json_name = "msg"
+  ];
+  OrderState state = 2;
+  oneof target {
+    string email = 3;
+  }
+}
+
+service OrderService {
+  rpc Place(Order) returns (stream Order);
+}
+`)
+
+	opts := DefaultOptions()
+	opts.Resolver = source.MustNewMap(map[string][]byte{"acme/order.proto": src})
+	opts.Files = []string{"acme/order.proto"}
+	ws, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	// 1. DocumentSymbols hierarchy (`package`, `OrderState` -> 2 values, `Order` -> fields + `oneof target`, `OrderService` -> `Place`).
+	docSyms, err := snap.DocumentSymbols("acme/order.proto")
+	if err != nil || len(docSyms) != 4 {
+		t.Fatalf("DocumentSymbols len = %d (err=%v), want 4: %v", len(docSyms), err, docSyms)
+	}
+	if docSyms[1].Kind != compile.SymbolEnum || len(docSyms[1].Children) != 2 {
+		t.Fatalf("unexpected OrderState DocumentSymbol: %+v", docSyms[1])
+	}
+	if docSyms[2].Kind != compile.SymbolMessage || len(docSyms[2].Children) != 3 {
+		t.Fatalf("unexpected Order DocumentSymbol: %+v", docSyms[2])
+	}
+
+	// 2. WorkspaceSymbols case-insensitive query!
+	wsSyms, err := snap.WorkspaceSymbols("order_state_paid")
+	if err != nil || len(wsSyms) != 1 || wsSyms[0].FullName != "acme.sym.ORDER_STATE_PAID" || wsSyms[0].ContainerName != "acme.sym.OrderState" {
+		t.Fatalf("WorkspaceSymbols(order_state_paid) = %+v (err=%v)", wsSyms, err)
+	}
+
+	// 3. SemanticTokens: contextual keyword `message` on `export message Order` -> SemKeyword,
+	// whereas field named `string message = 1` -> SemProperty!
+	semToks, err := snap.SemanticTokens("acme/order.proto")
+	if err != nil || len(semToks) == 0 {
+		t.Fatalf("SemanticTokens empty or err=%v", err)
+	}
+	sawMsgKeyword := false
+	sawMsgProperty := false
+	sawExportModifier := false
+	for _, st := range semToks {
+		txt := string(src[st.Span.Start:st.Span.End])
+		if txt == "export" && st.Kind == SemModifier {
+			sawExportModifier = true
+		}
+		if txt == "message" && st.Kind == SemKeyword {
+			sawMsgKeyword = true
+		}
+		if txt == "message" && st.Kind == SemProperty {
+			sawMsgProperty = true
+		}
+	}
+	if !sawExportModifier || !sawMsgKeyword || !sawMsgProperty {
+		t.Fatalf("contextual SemanticTokens classification failed: exportMod=%v msgKw=%v msgProp=%v",
+			sawExportModifier, sawMsgKeyword, sawMsgProperty)
+	}
+
+	// 4. FoldingRanges: imports group, multi-line `//` comment run, `/* ... */` block comment, and AST regions!
+	folds, err := snap.FoldingRanges("acme/order.proto")
+	if err != nil {
+		t.Fatalf("FoldingRanges error: %v", err)
+	}
+	hasFoldKind := func(k FoldingKind) bool {
+		return slices.ContainsFunc(folds, func(fr FoldingRange) bool { return fr.Kind == k })
+	}
+	if !hasFoldKind(FoldImports) || !hasFoldKind(FoldComment) || !hasFoldKind(FoldRegion) {
+		t.Fatalf("expected FoldImports, FoldComment, and FoldRegion in %v", folds)
+	}
+}
+
+func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		nMsgs := rapid.IntRange(0, 3).Draw(rt, "n_msgs")
+		incomplete := rapid.Bool().Draw(rt, "incomplete")
+
+		var buf []byte
+		buf = append(buf, "// top line 1\n// top line 2\nedition = \"2024\";\npackage acme.r;\n"...)
+		for i := range nMsgs {
+			buf = append(buf, fmt.Sprintf("export message M%d {\n  string message = 1;\n  int32 count = 2;\n}\n", i)...)
+		}
+		if incomplete {
+			buf = append(buf, "export message Broken {\n  string unfinished\n"...)
+		}
+
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(map[string][]byte{"r.proto": buf}),
+			Files:                  []string{"r.proto"},
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			rt.Fatalf("New: %v", err)
+		}
+		snap := ws.Snapshot()
+
+		sem, err := snap.SemanticTokens("r.proto")
+		if err != nil {
+			rt.Fatalf("SemanticTokens: %v", err)
+		}
+		prevEnd := 0
+		for i, st := range sem {
+			if st.Span.Start < prevEnd || st.Span.End <= st.Span.Start || st.Span.End > len(buf) {
+				rt.Fatalf("SemanticTokens[%d] invalid/overlapping span %v (prevEnd=%d, len=%d)", i, st.Span, prevEnd, len(buf))
+			}
+			prevEnd = st.Span.End
+		}
+
+		docSyms, err := snap.DocumentSymbols("r.proto")
+		if err != nil {
+			rt.Fatalf("DocumentSymbols: %v", err)
+		}
+		var checkDocSym func(ds DocumentSymbol)
+		checkDocSym = func(ds DocumentSymbol) {
+			if ds.SelectionSpan.Start < ds.Span.Start || ds.SelectionSpan.End > ds.Span.End || ds.Span.End > len(buf) {
+				rt.Fatalf("DocumentSymbol %q SelectionSpan %v outside Span %v", ds.Name, ds.SelectionSpan, ds.Span)
+			}
+			for _, ch := range ds.Children {
+				checkDocSym(ch)
+			}
+		}
+		for _, ds := range docSyms {
+			checkDocSym(ds)
+		}
+
+		folds, err := snap.FoldingRanges("r.proto")
+		if err != nil {
+			rt.Fatalf("FoldingRanges: %v", err)
+		}
+		for i, fr := range folds {
+			if fr.Span.Start < 0 || fr.Span.End <= fr.Span.Start || fr.Span.End > len(buf) {
+				rt.Fatalf("FoldingRange[%d] out of bounds: %v", i, fr)
+			}
+		}
+	})
+}

@@ -1,0 +1,695 @@
+package workspace
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// TextEdit describes a half-open byte-span replacement inside a single file.
+type TextEdit struct {
+	Span    span.Span
+	NewText string
+}
+
+// RenamePlan holds a validated, non-overlapping set of cross-file TextEdits
+// keyed by canonical forward-slash virtual file path.
+type RenamePlan struct {
+	Changes map[string][]TextEdit
+}
+
+// ApplyEdits applies a sorted non-overlapping slice of TextEdits to src and
+// returns a fresh byte slice without mutating src.
+func ApplyEdits(src []byte, edits []TextEdit) ([]byte, error) {
+	if len(edits) == 0 {
+		return slices.Clone(src), nil
+	}
+	sorted := slices.Clone(edits)
+	slices.SortFunc(sorted, func(a, b TextEdit) int {
+		if c := cmp.Compare(a.Span.Start, b.Span.Start); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Span.End, b.Span.End)
+	})
+	prevEnd := 0
+	for _, ed := range sorted {
+		if ed.Span.Start < 0 || ed.Span.End < ed.Span.Start || ed.Span.End > len(src) {
+			return nil, fmt.Errorf("workspace: edit span %v out of bounds [0, %d]", ed.Span, len(src))
+		}
+		if ed.Span.Start < prevEnd {
+			return nil, fmt.Errorf("workspace: overlapping edits at byte %d", ed.Span.Start)
+		}
+		prevEnd = ed.Span.End
+	}
+
+	var out []byte
+	cursor := 0
+	for _, ed := range sorted {
+		out = append(out, src[cursor:ed.Span.Start]...)
+		out = append(out, ed.NewText...)
+		cursor = ed.Span.End
+	}
+	out = append(out, src[cursor:]...)
+	return out, nil
+}
+
+// ApplyRename applies plan to s and returns the resulting immutable *Snapshot.
+func (s *Snapshot) ApplyRename(plan *RenamePlan) (*Snapshot, error) {
+	if s == nil || plan == nil || len(plan.Changes) == 0 {
+		return s, nil
+	}
+	paths := make([]string, 0, len(plan.Changes))
+	for p := range plan.Changes {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+
+	cur := s
+	for _, p := range paths {
+		orig, err := cur.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := ApplyEdits(orig, plan.Changes[p])
+		if err != nil {
+			return nil, err
+		}
+		cur, err = cur.Update(p, updated)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cur, nil
+}
+
+// Rename computes a collision-checked cross-file RenamePlan renaming the
+// symbol or package at byte offset in path to newName. It refuses edits to
+// read-only dependencies and well-known types, enforces C++ lexical and
+// sibling-injected enum-value collision rules, and verifies that no existing
+// reference becomes broken or shadowed across scopes.
+func (s *Snapshot) Rename(path string, offset int, newName string) (*RenamePlan, error) {
+	loc, err := s.Locate(path, offset)
+	if err != nil {
+		return nil, err
+	}
+
+	switch loc.Kind {
+	case TargetPackage:
+		return s.planPackageRename(path, loc.PackageName, newName)
+	case TargetSymbolDecl, TargetSymbolRef:
+		if loc.Symbol == nil {
+			return nil, &RenameError{
+				Path:   path,
+				Reason: "unresolved symbol at cursor",
+				Err:    ErrRenameTarget,
+			}
+		}
+		return s.planSymbolRename(path, loc.Symbol, newName)
+	default:
+		return nil, &RenameError{
+			Path:   path,
+			Reason: "cursor is not on a renameable symbol or package",
+			Err:    ErrRenameTarget,
+		}
+	}
+}
+
+func (s *Snapshot) planPackageRename(originPath string, oldPkg protoreflect.FullName, newPkg string) (*RenamePlan, error) {
+	if !isValidPackageName(newPkg) {
+		return nil, &RenameError{
+			Path:   originPath,
+			Target: string(oldPkg),
+			Reason: fmt.Sprintf("%q is not a valid package identifier", newPkg),
+			Err:    ErrInvalidName,
+		}
+	}
+
+	includeWKTs := isGoogleProtobufPkg(oldPkg) || isGoogleProtobufPkg(protoreflect.FullName(newPkg))
+	allRes := s.compileAllVisiblePartial(includeWKTs, originPath)
+	scanFiles := s.scanFilesForTarget(allRes, includeWKTs)
+
+	sawPkgDecl := false
+	for _, fp := range scanFiles {
+		t, err := s.Tree(fp)
+		if err != nil {
+			continue
+		}
+		for pkgDecl := range t.View().Packages() {
+			if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == oldPkg {
+				sawPkgDecl = true
+				if s.IsReadOnly(fp) {
+					return nil, &RenameError{
+						Path:   fp,
+						Target: string(oldPkg),
+						Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+						Err:    ErrReadOnly,
+					}
+				}
+			}
+		}
+	}
+	if !sawPkgDecl {
+		return nil, &RenameError{
+			Path:   originPath,
+			Target: string(oldPkg),
+			Reason: fmt.Sprintf("package %q has no editable package declaration in workspace", oldPkg),
+			Err:    ErrRenameTarget,
+		}
+	}
+
+	if string(oldPkg) == newPkg {
+		return &RenamePlan{Changes: map[string][]TextEdit{}}, nil
+	}
+
+	// Check upfront if newPkg collides with an existing non-package symbol!
+	if allRes != nil && allRes.Symbols() != nil {
+		var prefix string
+		for i, seg := range strings.Split(newPkg, ".") {
+			if i == 0 {
+				prefix = seg
+			} else {
+				prefix += "." + seg
+			}
+			if existing := allRes.Symbols().LookupByFullName(protoreflect.FullName(prefix)); existing != nil && !existing.Kind.IsPackage() {
+				return nil, &RenameError{
+					Path:   originPath,
+					Target: string(oldPkg),
+					Reason: fmt.Sprintf("package prefix %q collides with %s in %s", prefix, existing.FullName, existing.File),
+					Err:    ErrRenameConflict,
+				}
+			}
+		}
+	}
+
+	changes := make(map[string][]TextEdit)
+	addEdit := func(fp string, sp span.Span, text string) error {
+		if s.IsReadOnly(fp) {
+			return &RenameError{
+				Path:   fp,
+				Target: string(oldPkg),
+				Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+				Err:    ErrReadOnly,
+			}
+		}
+		changes[fp] = append(changes[fp], TextEdit{Span: sp, NewText: text})
+		return nil
+	}
+
+	for _, fp := range scanFiles {
+		t, err := s.Tree(fp)
+		if err != nil {
+			continue
+		}
+		for pkgDecl := range t.View().Packages() {
+			if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == oldPkg {
+				if err := addEdit(fp, q.Node().Span(), newPkg); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			scopeOrigPkg := ref.lexicalPkg
+			scopeMovesPkg := scopeOrigPkg == oldPkg
+			scopePostPkg := scopeOrigPkg
+			if scopeMovesPkg {
+				scopePostPkg = protoreflect.FullName(newPkg)
+			}
+
+			if ref.definingPkg == oldPkg {
+				if pkgSp, ok := matchPackagePrefixSpan(ref, oldPkg); ok {
+					if err := addEdit(fp, pkgSp, newPkg); err != nil {
+						return nil, err
+					}
+				} else if !scopeMovesPkg && ref.isLexicalRef && !ref.hasLeadingDot && len(ref.segs) > 0 &&
+					strings.HasPrefix(string(scopeOrigPkg), string(oldPkg)+".") &&
+					string(scopePostPkg) != newPkg &&
+					!strings.HasPrefix(string(scopePostPkg), newPkg+".") {
+					// Child-package scope (e.g. `package acme.v1.sub;` referencing `Account`
+					// or `[tag]` from `acme.v1`) needs explicit qualification when `acme.v1`
+					// moves outside `acme.v1.*`.
+					insSpan := span.Span{Start: ref.segs[0].span.Start, End: ref.segs[0].span.Start}
+					if err := addEdit(fp, insSpan, newPkg+"."); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+
+			// If the reference's lexical anchor package moved from `oldPkg` to `newPkg` while
+			// `ref.definingPkg` stayed put, qualify any partial or unqualified relative reference
+			// that previously relied on `oldPkg` sharing a prefix with `ref.definingPkg`.
+			if scopeMovesPkg && ref.isLexicalRef && !ref.hasLeadingDot && ref.definingPkg != "" && len(ref.segs) > 0 {
+				pkgSegs := ref.packageSegmentCount()
+				defPkgSegs := fullNameComponentCount(ref.definingPkg)
+				if pkgSegs > 0 && pkgSegs < defPkgSegs {
+					partSpan := span.Span{
+						Start: ref.segs[0].span.Start,
+						End:   ref.segs[pkgSegs-1].span.End,
+					}
+					if err := addEdit(fp, partSpan, string(ref.definingPkg)); err != nil {
+						return nil, err
+					}
+				} else if pkgSegs == 0 &&
+					strings.HasPrefix(string(oldPkg), string(ref.definingPkg)+".") &&
+					newPkg != string(ref.definingPkg) &&
+					!strings.HasPrefix(newPkg, string(ref.definingPkg)+".") {
+					insSpan := span.Span{Start: ref.segs[0].span.Start, End: ref.segs[0].span.Start}
+					if err := addEdit(fp, insSpan, string(ref.definingPkg)+"."); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	plan, err := normalizeRenamePlan(originPath, string(oldPkg), changes)
+	if err != nil {
+		return nil, err
+	}
+
+	oldPrefix := string(oldPkg) + "."
+	remap := func(ref fileRefOccurrence) protoreflect.FullName {
+		if ref.definingPkg == oldPkg && strings.HasPrefix(string(ref.targetFullName), oldPrefix) {
+			return protoreflect.FullName(newPkg + "." + strings.TrimPrefix(string(ref.targetFullName), oldPrefix))
+		}
+		return ref.targetFullName
+	}
+	if err := s.verifyPostRenameSoundness(originPath, string(oldPkg), includeWKTs, scanFiles, allRes, plan, remap); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName string) (*RenamePlan, error) {
+	if sym.IsReadOnly || s.IsReadOnly(sym.File) {
+		return nil, &RenameError{
+			Path:   sym.File,
+			Target: string(sym.FullName),
+			Reason: fmt.Sprintf("symbol %s is defined in read-only file %s", sym.FullName, sym.File),
+			Err:    ErrReadOnly,
+		}
+	}
+	if !token.IsIdent(newName) {
+		return nil, &RenameError{
+			Path:   originPath,
+			Target: string(sym.FullName),
+			Reason: fmt.Sprintf("%q is not a valid identifier", newName),
+			Err:    ErrInvalidName,
+		}
+	}
+
+	defTree, err := s.Tree(sym.File)
+	if err != nil {
+		return nil, err
+	}
+	msgFull, fldFull, isGroupDecl := s.resolveGroupDualNames(sym)
+	if isGroupDecl {
+		if newName[0] < 'A' || newName[0] > 'Z' {
+			return nil, &RenameError{
+				Path:   sym.File,
+				Target: string(sym.FullName),
+				Reason: fmt.Sprintf("group name %q must start with an ASCII capital letter", newName),
+				Err:    ErrInvalidName,
+			}
+		}
+		if string(msgFull.Name()) == newName {
+			return &RenamePlan{Changes: map[string][]TextEdit{}}, nil
+		}
+	} else if sym.Name == newName {
+		return &RenamePlan{Changes: map[string][]TextEdit{}}, nil
+	}
+
+	allRes := s.compileAllVisiblePartial(false, originPath, sym.File)
+	scanFiles := s.scanFilesForTarget(allRes, false)
+
+	newFullName := joinScope(sym.Parent, newName)
+	newGroupMsgFull := joinScope(sym.Parent, newName)
+	newGroupFldFull := joinScope(sym.Parent, strings.ToLower(newName))
+
+	// 1. Direct C++ same-scope & sibling-injected enum-value collision check!
+	if allRes != nil && allRes.Symbols() != nil {
+		if isGroupDecl {
+			for _, checkFull := range []protoreflect.FullName{newGroupMsgFull, newGroupFldFull} {
+				if existing := allRes.Symbols().LookupByFullName(checkFull); existing != nil && existing.NameSpan != sym.NameSpan {
+					return nil, &RenameError{
+						Path:   sym.File,
+						Target: string(sym.FullName),
+						Reason: fmt.Sprintf("group %q collides with %q in %s", newName, existing.FullName, existing.File),
+						Err:    ErrRenameConflict,
+					}
+				}
+			}
+		} else if existing := allRes.Symbols().LookupByFullName(newFullName); existing != nil && existing.FullName != sym.FullName {
+			return nil, &RenameError{
+				Path:   sym.File,
+				Target: string(sym.FullName),
+				Reason: fmt.Sprintf("%q already exists in scope (%s)", newFullName, existing.File),
+				Err:    ErrRenameConflict,
+			}
+		}
+	}
+
+	// 2. Check CST-level siblings & reserved names on the enclosing Message or Enum
+	// (covers both valid files and incomplete buffers!).
+	if conflictReason := checkCSTEnclosingReservedAndSiblings(defTree, sym, newName, isGroupDecl); conflictReason != "" {
+		return nil, &RenameError{
+			Path:   sym.File,
+			Target: string(sym.FullName),
+			Reason: conflictReason,
+			Err:    ErrRenameConflict,
+		}
+	}
+
+	// 3. Gather declaration and reference edits across all scanned files!
+	changes := make(map[string][]TextEdit)
+	addEdit := func(fp string, sp span.Span, text string) error {
+		if s.IsReadOnly(fp) {
+			return &RenameError{
+				Path:   fp,
+				Target: string(sym.FullName),
+				Reason: fmt.Sprintf("reference in read-only file %s cannot be modified", fp),
+				Err:    ErrReadOnly,
+			}
+		}
+		changes[fp] = append(changes[fp], TextEdit{Span: sp, NewText: text})
+		return nil
+	}
+
+	if err := addEdit(sym.File, sym.NameSpan, newName); err != nil {
+		return nil, err
+	}
+
+	for _, fp := range scanFiles {
+		t, tErr := s.Tree(fp)
+		if tErr != nil {
+			continue
+		}
+		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			if isGroupDecl {
+				if ref.targetFullName == msgFull {
+					if err := addEdit(fp, ref.identSpan, newName); err != nil {
+						return nil, err
+					}
+				} else if ref.targetFullName == fldFull {
+					repText := strings.ToLower(newName)
+					if !ref.isBracketed && len(ref.segs) == 1 && ref.segs[0].text == string(msgFull.Name()) {
+						repText = newName
+					}
+					if err := addEdit(fp, ref.identSpan, repText); err != nil {
+						return nil, err
+					}
+				} else if subSp, ok := matchParentMessagePrefixSpan(ref, msgFull); ok {
+					if err := addEdit(fp, subSp, newName); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+
+			if ref.targetFullName == sym.FullName {
+				if err := addEdit(fp, ref.identSpan, newName); err != nil {
+					return nil, err
+				}
+			} else if subSp, ok := matchParentMessagePrefixSpan(ref, sym.FullName); ok {
+				if err := addEdit(fp, subSp, newName); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	plan, err := normalizeRenamePlan(originPath, string(sym.FullName), changes)
+	if err != nil {
+		return nil, err
+	}
+
+	remap := func(ref fileRefOccurrence) protoreflect.FullName {
+		fn := ref.targetFullName
+		if isGroupDecl {
+			if fn == msgFull {
+				return newGroupMsgFull
+			}
+			if fn == fldFull {
+				return newGroupFldFull
+			}
+			msgPref := string(msgFull) + "."
+			if strings.HasPrefix(string(fn), msgPref) {
+				return protoreflect.FullName(string(newGroupMsgFull) + "." + strings.TrimPrefix(string(fn), msgPref))
+			}
+			return fn
+		}
+		if fn == sym.FullName {
+			return newFullName
+		}
+		symPref := string(sym.FullName) + "."
+		if strings.HasPrefix(string(fn), symPref) {
+			return protoreflect.FullName(string(newFullName) + "." + strings.TrimPrefix(string(fn), symPref))
+		}
+		return fn
+	}
+
+	if err := s.verifyPostRenameSoundness(sym.File, string(sym.FullName), false, scanFiles, allRes, plan, remap); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func (s *Snapshot) verifyPostRenameSoundness(
+	originPath string,
+	targetLabel string,
+	includeWKTs bool,
+	scanFiles []string,
+	preRes *compile.Result,
+	plan *RenamePlan,
+	remap func(fileRefOccurrence) protoreflect.FullName,
+) error {
+	candSnap, err := s.ApplyRename(plan)
+	if err != nil {
+		return err
+	}
+	postRes := candSnap.compileAllVisiblePartial(includeWKTs, originPath)
+	if postRes == nil {
+		return nil
+	}
+
+	// 1. Reject any newly introduced error diagnostic (duplicates, enum siblings,
+	// reserved names, map-entry/json_name/enum-prefix conflicts, shadowing, broken refs).
+	type fileDiagKey struct {
+		file string
+		code diag.Code
+	}
+	preErrCounts := make(map[fileDiagKey]int)
+	if preRes != nil {
+		for _, d := range preRes.Diagnostics() {
+			if d.Severity == diag.SeverityError {
+				preErrCounts[fileDiagKey{file: d.File, code: d.Code}]++
+			}
+		}
+	}
+	postErrCounts := make(map[fileDiagKey]int)
+	for _, d := range postRes.Diagnostics() {
+		if d.Severity != diag.SeverityError {
+			continue
+		}
+		k := fileDiagKey{file: d.File, code: d.Code}
+		postErrCounts[k]++
+		if postErrCounts[k] > preErrCounts[k] {
+			return &RenameError{
+				Path:   originPath,
+				Target: targetLabel,
+				Reason: d.Message,
+				Err:    ErrRenameConflict,
+			}
+		}
+	}
+
+	// 2. Verify every pre-existing resolved reference in every scanned file still
+	// resolves and preserves its exact intended target symbol (preventing both
+	// inner-scope shadowing of renamed symbols AND inner-to-outer hijacking of
+	// unrelated outer references!).
+	for _, fp := range scanFiles {
+		preTree, preErr := s.Tree(fp)
+		if preErr != nil {
+			continue
+		}
+		preRefs := s.collectFileReferences(fp, preTree, preRes)
+		if len(preRefs) == 0 {
+			continue
+		}
+		postTree, postErr := candSnap.Tree(fp)
+		if postErr != nil {
+			continue
+		}
+		postRefs := candSnap.collectFileReferences(fp, postTree, postRes)
+		postByIdentStart := make(map[int]fileRefOccurrence, len(postRefs))
+		for _, pr := range postRefs {
+			postByIdentStart[pr.identSpan.Start] = pr
+		}
+
+		fileEdits := plan.Changes[fp]
+		for _, preRef := range preRefs {
+			wantFull := remap(preRef)
+			postIdentStart := adjustOffsetAfterEdits(preRef.identSpan.Start, fileEdits)
+			postRef, ok := postByIdentStart[postIdentStart]
+			if !ok {
+				return &RenameError{
+					Path:   fp,
+					Target: targetLabel,
+					Reason: fmt.Sprintf("rename broke reference to %q in %s", preRef.targetFullName, fp),
+					Err:    ErrRenameConflict,
+				}
+			}
+			if postRef.targetFullName != wantFull {
+				return &RenameError{
+					Path:   fp,
+					Target: targetLabel,
+					Reason: fmt.Sprintf("rename rebinds reference in %s from %q to %q", fp, wantFull, postRef.targetFullName),
+					Err:    ErrRenameConflict,
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func checkCSTEnclosingReservedAndSiblings(tree *syntax.Tree, sym *SymbolInfo, newName string, isGroupDecl bool) string {
+	candidates := []string{newName}
+	if isGroupDecl && strings.ToLower(newName) != newName {
+		candidates = append(candidates, strings.ToLower(newName))
+	}
+	for _, d := range indexCSTDeclarations(tree) {
+		for _, cand := range candidates {
+			if d.fullName == joinScope(sym.Parent, cand) && d.nameSpan != sym.NameSpan {
+				return fmt.Sprintf("%q is already declared in %q", cand, sym.Parent)
+			}
+		}
+	}
+
+	// Check reserved field/enum-value names on the enclosing Message or Enum node!
+	tok, ok := tree.Root().TokenAtOffset(sym.NameSpan.Start)
+	if !ok {
+		return ""
+	}
+	checkName := newName
+	if isGroupDecl {
+		checkName = strings.ToLower(newName)
+	}
+	for anc := range tokAncestorChain(tok) {
+		switch anc.Kind() {
+		case cst.KindMessageDecl, cst.KindGroupDecl:
+			if sym.Kind == compile.SymbolField || sym.Kind == compile.SymbolOneof || isGroupDecl {
+				for ch := range anc.ChildNodes() {
+					if ch.Kind() == cst.KindReservedDecl {
+						rd, _ := syntax.CastReservedDecl(ch)
+						if hasReservedName(rd, checkName) {
+							return fmt.Sprintf("field name %q is reserved in %q", checkName, sym.Parent)
+						}
+					}
+				}
+				return ""
+			}
+		case cst.KindEnumDecl:
+			if sym.Kind == compile.SymbolEnumValue {
+				for ch := range anc.ChildNodes() {
+					if ch.Kind() == cst.KindReservedDecl {
+						rd, _ := syntax.CastReservedDecl(ch)
+						if hasReservedName(rd, checkName) {
+							return fmt.Sprintf("enum value name %q is reserved in %q", checkName, sym.EnumParent)
+						}
+					}
+				}
+				return ""
+			}
+		}
+	}
+	return ""
+}
+
+func hasReservedName(rd syntax.ReservedDecl, name string) bool {
+	for sl := range rd.StringNames() {
+		if unq, ok := sl.Unescaped(); ok && unq == name {
+			return true
+		}
+	}
+	for id := range rd.IdentNames() {
+		if id.Text() == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidPackageName(pkg string) bool {
+	if pkg == "" || len(pkg) > 511 || strings.Count(pkg, ".") > 100 {
+		return false
+	}
+	for _, seg := range strings.Split(pkg, ".") {
+		if !token.IsIdent(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRenamePlan(originPath, targetLabel string, raw map[string][]TextEdit) (*RenamePlan, error) {
+	clean := make(map[string][]TextEdit, len(raw))
+	for fp, edits := range raw {
+		if len(edits) == 0 {
+			continue
+		}
+		slices.SortFunc(edits, func(a, b TextEdit) int {
+			if c := cmp.Compare(a.Span.Start, b.Span.Start); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Span.End, b.Span.End)
+		})
+		var dedup []TextEdit
+		for _, ed := range edits {
+			if len(dedup) > 0 {
+				prev := dedup[len(dedup)-1]
+				if ed.Span == prev.Span && ed.NewText == prev.NewText {
+					continue
+				}
+				if ed.Span.Start < prev.Span.End {
+					return nil, &RenameError{
+						Path:   fp,
+						Target: targetLabel,
+						Reason: fmt.Sprintf("conflicting overlapping edits at %v and %v", prev.Span, ed.Span),
+						Err:    ErrRenameConflict,
+					}
+				}
+			}
+			dedup = append(dedup, ed)
+		}
+		if len(dedup) > 0 {
+			clean[fp] = dedup
+		}
+	}
+	_ = originPath
+	return &RenamePlan{Changes: clean}, nil
+}
+
+func adjustOffsetAfterEdits(origOffset int, edits []TextEdit) int {
+	delta := 0
+	for _, ed := range edits {
+		if ed.Span.End <= origOffset {
+			delta += len(ed.NewText) - ed.Span.Len()
+		} else if ed.Span.Start <= origOffset {
+			return ed.Span.Start + delta
+		} else {
+			break
+		}
+	}
+	return origOffset + delta
+}

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-workspace-incremental-snapshots"
-reason: "Design obligation scheduled for Chunk 7 (workspace)"
-content_hash: "2956d9cddeeb29e0671bdb9acc4cdb5bf45aebbe1ee77029ac9b87a6d6e5f754"
-source_hash: "b3baf0cfc834d7867e709df62396d03f91368dc62760c41e8e84507d3d9b5510"
-lands { covered: "REQ-workspace-incremental-snapshots" }

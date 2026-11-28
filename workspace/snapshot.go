@@ -1,0 +1,1051 @@
+package workspace
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
+	"github.com/greatliontech/protoc-go/wkt"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+// Options configures a Workspace and its initial file inventory. Use
+// DefaultOptions() for standard defaults (`IncludeStandardImports: true`).
+type Options struct {
+	// Resolver resolves virtual forward-slash .proto paths for workspace and
+	// dependency files.
+	Resolver source.Resolver
+
+	// Files lists initial editable workspace .proto paths known in Resolver.
+	Files []string
+
+	// ReadOnlyFiles lists additional visible .proto paths from read-only
+	// dependencies (available for import completion, definition, hover, and
+	// find-references, and refused by mutating overlays and Rename).
+	ReadOnlyFiles []string
+
+	// IncludeStandardImports exposes the canonical 20-file embedded
+	// google/protobuf/*.proto bundle as read-only standard imports when true.
+	IncludeStandardImports bool
+
+	// RequireSyntaxIdentifier requires an explicit `syntax` or `edition` header.
+	RequireSyntaxIdentifier bool
+
+	// AllowUnstable admits EDITION_UNSTABLE (9999) when true.
+	AllowUnstable bool
+
+	// StrictUnusedImports upgrades unused-import warnings on direct entry files
+	// to errors when true.
+	StrictUnusedImports bool
+}
+
+// DefaultOptions returns standard Workspace Options (`IncludeStandardImports: true`).
+func DefaultOptions() Options {
+	return Options{
+		IncludeStandardImports: true,
+	}
+}
+
+// CompileOptions configures a Snapshot.Compile invocation. Use
+// DefaultCompileOptions() for standard defaults (`IncludeImports: true`,
+// `RetainSourceOptions: true`).
+type CompileOptions struct {
+	IncludeImports      bool
+	IncludeSourceInfo   bool
+	RetainSourceOptions bool
+	Partial             bool
+}
+
+// DefaultCompileOptions returns standard Snapshot.Compile options
+// (`IncludeImports: true`, `RetainSourceOptions: true`).
+func DefaultCompileOptions() CompileOptions {
+	return CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+	}
+}
+
+// CacheStats reports cumulative CST parse-cache and FileSummary link-firewall
+// hit/miss counters for a Workspace.
+type CacheStats struct {
+	ParseHits   uint64
+	ParseMisses uint64
+	LinkHits    uint64
+	LinkMisses  uint64
+}
+
+type parseCacheKey struct {
+	contentHash   [32]byte
+	path          string
+	requireSyntax bool
+}
+
+type parsedUnit struct {
+	path        string
+	src         []byte
+	contentHash [32]byte
+	tree        *syntax.Tree
+	summary     *compile.FileSummary
+	exactKey    bool // true when lexical/header anomalies require exact contentHash in firewall key
+}
+
+type linkedCacheEntry struct {
+	res                   *compile.Result
+	err                   error
+	contentSensitiveFiles map[string][32]byte
+}
+
+// Workspace owns immutable base configuration and concurrency-safe memoization
+// caches shared across all derived immutable Snapshots.
+type Workspace struct {
+	baseResolver        source.Resolver
+	baseFiles           []string
+	readOnlyFiles       []string
+	includeStd          bool
+	requireSyntax       bool
+	allowUnstable       bool
+	strictUnusedImports bool
+
+	parseMu    sync.RWMutex
+	parseCache map[parseCacheKey]*parsedUnit
+
+	linkMu    sync.RWMutex
+	linkCache map[[32]byte][]*linkedCacheEntry
+
+	parseHits   atomic.Uint64
+	parseMisses atomic.Uint64
+	linkHits    atomic.Uint64
+	linkMisses  atomic.Uint64
+
+	initial *Snapshot
+}
+
+// New constructs a concurrency-safe Workspace from opts.
+func New(opts Options) (*Workspace, error) {
+	roFiles, err := normalizePathSet(opts.ReadOnlyFiles)
+	if err != nil {
+		return nil, err
+	}
+	baseFiles, err := normalizePathSet(opts.Files)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range baseFiles {
+		if _, isRO := slices.BinarySearch(roFiles, f); isRO {
+			return nil, fmt.Errorf("%w: %s is listed in both Files and ReadOnlyFiles", ErrReadOnly, f)
+		}
+		if opts.IncludeStandardImports && wkt.Contains(f) {
+			return nil, fmt.Errorf("%w: %s is a standard well-known type", ErrReadOnly, f)
+		}
+	}
+
+	ws := &Workspace{
+		baseResolver:        opts.Resolver,
+		baseFiles:           baseFiles,
+		readOnlyFiles:       roFiles,
+		includeStd:          opts.IncludeStandardImports,
+		requireSyntax:       opts.RequireSyntaxIdentifier,
+		allowUnstable:       opts.AllowUnstable,
+		strictUnusedImports: opts.StrictUnusedImports,
+		parseCache:          make(map[parseCacheKey]*parsedUnit),
+		linkCache:           make(map[[32]byte][]*linkedCacheEntry),
+	}
+	ws.initial = &Snapshot{
+		ws:      ws,
+		overlay: source.NewOverlay(opts.Resolver),
+		files:   baseFiles,
+	}
+	return ws, nil
+}
+
+// Snapshot returns the initial immutable Snapshot of w.
+func (w *Workspace) Snapshot() *Snapshot {
+	if w == nil {
+		return nil
+	}
+	return w.initial
+}
+
+// Stats returns a snapshot of w's cumulative parse and link-firewall cache counters.
+func (w *Workspace) Stats() CacheStats {
+	if w == nil {
+		return CacheStats{}
+	}
+	return CacheStats{
+		ParseHits:   w.parseHits.Load(),
+		ParseMisses: w.parseMisses.Load(),
+		LinkHits:    w.linkHits.Load(),
+		LinkMisses:  w.linkMisses.Load(),
+	}
+}
+
+func (w *Workspace) isReadOnlyPath(path string) bool {
+	if w == nil {
+		return false
+	}
+	if w.includeStd && wkt.Contains(path) {
+		return true
+	}
+	_, ok := slices.BinarySearch(w.readOnlyFiles, path)
+	return ok
+}
+
+func (w *Workspace) getOrParse(path string, src []byte) *parsedUnit {
+	sum := sha256.Sum256(src)
+	key := parseCacheKey{
+		contentHash:   sum,
+		path:          path,
+		requireSyntax: w.requireSyntax,
+	}
+
+	w.parseMu.RLock()
+	if existing, ok := w.parseCache[key]; ok {
+		w.parseMu.RUnlock()
+		w.parseHits.Add(1)
+		return existing
+	}
+	w.parseMu.RUnlock()
+
+	cloned := bytes.Clone(src)
+	tree := syntax.Parse(cloned, syntax.Options{
+		File:                    path,
+		RequireSyntaxIdentifier: w.requireSyntax,
+	})
+	summary := compile.ExtractSummary(tree)
+	exact := hasFirewallExactTriggers(tree)
+	unit := &parsedUnit{
+		path:        path,
+		src:         cloned,
+		contentHash: sum,
+		tree:        tree,
+		summary:     summary,
+		exactKey:    exact,
+	}
+
+	w.parseMu.Lock()
+	if existing, ok := w.parseCache[key]; ok {
+		w.parseMu.Unlock()
+		w.parseHits.Add(1)
+		return existing
+	}
+	w.parseCache[key] = unit
+	w.parseMu.Unlock()
+	w.parseMisses.Add(1)
+	return unit
+}
+
+func hasFirewallExactTriggers(tree *syntax.Tree) bool {
+	if len(tree.Diagnostics()) > 0 {
+		return true
+	}
+	pkgCount := 0
+	for range tree.View().Packages() {
+		pkgCount++
+		if pkgCount > 1 {
+			return true
+		}
+	}
+	synOrEdCount := 0
+	for ch := range tree.Root().ChildNodes() {
+		if ch.Kind() == cst.KindSyntaxDecl || ch.Kind() == cst.KindEditionDecl {
+			synOrEdCount++
+			if synOrEdCount > 1 {
+				return true
+			}
+		}
+	}
+	for tok := range tree.Root().Tokens() {
+		if tok.Kind() == token.KindSymbol && tok.Text() == "#" {
+			return true
+		}
+	}
+	return false
+}
+
+// Snapshot is an immutable, concurrency-safe point-in-time view of a Workspace
+// paired with copy-on-write file overlays.
+type Snapshot struct {
+	ws      *Workspace
+	overlay *source.Overlay
+	files   []string // sorted editable workspace paths active in this snapshot
+}
+
+// Workspace returns the parent *Workspace owning s's memoization caches.
+func (s *Snapshot) Workspace() *Workspace {
+	if s == nil {
+		return nil
+	}
+	return s.ws
+}
+
+// Files returns a sorted copy of the editable workspace .proto paths active in s.
+func (s *Snapshot) Files() []string {
+	if s == nil {
+		return nil
+	}
+	return slices.Clone(s.files)
+}
+
+// VisibleFiles returns the sorted union of editable workspace files, configured
+// read-only dependency files, and (when enabled) the 20 canonical well-known types.
+func (s *Snapshot) VisibleFiles() []string {
+	if s == nil || s.ws == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.files)+len(s.ws.readOnlyFiles)+20)
+	var out []string
+	add := func(p string) {
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, p := range s.files {
+		add(p)
+	}
+	for _, p := range s.ws.readOnlyFiles {
+		add(p)
+	}
+	if s.ws.includeStd {
+		for _, p := range wkt.Paths() {
+			add(p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// IsReadOnly reports whether path is a read-only dependency or standard
+// well-known type in s.
+func (s *Snapshot) IsReadOnly(path string) bool {
+	if s == nil || s.ws == nil {
+		return false
+	}
+	if s.ws.isReadOnlyPath(path) {
+		return true
+	}
+	if _, editable := slices.BinarySearch(s.files, path); editable {
+		return false
+	}
+	// Unlisted files resolved from baseResolver that were never opened/registered
+	// in s.files are treated as read-only dependencies during Rename unless opened.
+	if s.ws.baseResolver != nil {
+		if _, err := s.overlay.Open(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolver returns a pure virtual source.Resolver reflecting s's overlay (plus
+// standard well-known types when IncludeStandardImports is enabled).
+func (s *Snapshot) Resolver() source.Resolver {
+	if s == nil || s.ws == nil {
+		return source.NewOverlay(nil)
+	}
+	if s.ws.includeStd {
+		return source.NewChain(s.overlay, wkt.Resolver())
+	}
+	return s.overlay
+}
+
+// Exists reports whether path resolves in s.
+func (s *Snapshot) Exists(path string) bool {
+	if s == nil {
+		return false
+	}
+	_, err := s.ReadFile(path)
+	return err == nil
+}
+
+// ReadFile returns a defensive copy of path's current bytes in s.
+func (s *Snapshot) ReadFile(path string) ([]byte, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	data, err := s.overlay.Open(path)
+	if err == nil {
+		return data, nil
+	}
+	if errors.Is(err, source.ErrNotFound) && s.ws.includeStd && wkt.Contains(path) {
+		if overridden, deleted := s.overlay.HasOverride(path); overridden && deleted {
+			return nil, err
+		}
+		return wkt.Resolver().Open(path)
+	}
+	return nil, err
+}
+
+func (s *Snapshot) parsedUnit(path string) (*parsedUnit, error) {
+	src, err := s.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return s.ws.getOrParse(path, src), nil
+}
+
+// Tree returns the memoized lossless *syntax.Tree for path in s.
+func (s *Snapshot) Tree(path string) (*syntax.Tree, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	return u.tree, nil
+}
+
+// Summary returns the memoized trivia-insensitive *compile.FileSummary for path in s.
+func (s *Snapshot) Summary(path string) (*compile.FileSummary, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	return u.summary, nil
+}
+
+// LineIndex returns the `\n` / Tab-8 *span.LineIndex for path in s.
+func (s *Snapshot) LineIndex(path string) (*span.LineIndex, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	return u.tree.LineIndex(), nil
+}
+
+// Open returns a new Snapshot with path's editor buffer set to content,
+// registering path in the active editable workspace file set. It returns
+// ErrReadOnly if path is a read-only dependency or standard well-known type.
+func (s *Snapshot) Open(path string, content []byte) (*Snapshot, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	if s.ws.isReadOnlyPath(path) {
+		return nil, fmt.Errorf("%w: %s", ErrReadOnly, path)
+	}
+	nextOverlay, err := s.overlay.WithFile(path, content)
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{
+		ws:      s.ws,
+		overlay: nextOverlay,
+		files:   insertSortedUnique(s.files, path),
+	}, nil
+}
+
+// Update returns a new Snapshot updating an existing editable workspace file's
+// content. It returns source.ErrNotFound if path does not currently exist in s,
+// or ErrReadOnly if path is read-only.
+func (s *Snapshot) Update(path string, content []byte) (*Snapshot, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	if s.ws.isReadOnlyPath(path) || s.IsReadOnly(path) {
+		return nil, fmt.Errorf("%w: %s", ErrReadOnly, path)
+	}
+	if !s.Exists(path) {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	nextOverlay, err := s.overlay.WithFile(path, content)
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{
+		ws:      s.ws,
+		overlay: nextOverlay,
+		files:   insertSortedUnique(s.files, path),
+	}, nil
+}
+
+// Create returns a new Snapshot creating a new editable workspace file at path.
+// It returns ErrAlreadyExists if path already exists in s, or ErrReadOnly if
+// path is reserved as read-only.
+func (s *Snapshot) Create(path string, content []byte) (*Snapshot, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	if s.ws.isReadOnlyPath(path) {
+		return nil, fmt.Errorf("%w: %s", ErrReadOnly, path)
+	}
+	if s.Exists(path) {
+		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, path)
+	}
+	nextOverlay, err := s.overlay.WithFile(path, content)
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{
+		ws:      s.ws,
+		overlay: nextOverlay,
+		files:   insertSortedUnique(s.files, path),
+	}, nil
+}
+
+// Delete returns a new Snapshot masking path with a deletion tombstone and
+// removing it from the active workspace file set. It returns source.ErrNotFound
+// if path does not exist in s, or ErrReadOnly if path is read-only.
+func (s *Snapshot) Delete(path string) (*Snapshot, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	if s.ws.isReadOnlyPath(path) || s.IsReadOnly(path) {
+		return nil, fmt.Errorf("%w: %s", ErrReadOnly, path)
+	}
+	if !s.Exists(path) {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	nextOverlay, err := s.overlay.WithDeleted(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{
+		ws:      s.ws,
+		overlay: nextOverlay,
+		files:   removeSorted(s.files, path),
+	}, nil
+}
+
+// Close removes any in-memory overlay override or deletion tombstone on path,
+// reverting path to the Workspace's base Resolver and initial Files state.
+func (s *Snapshot) Close(path string) (*Snapshot, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	nextOverlay, err := s.overlay.WithoutOverride(path)
+	if err != nil {
+		return nil, err
+	}
+	nextFiles := removeSorted(s.files, path)
+	if _, inBase := slices.BinarySearch(s.ws.baseFiles, path); inBase {
+		nextFiles = insertSortedUnique(nextFiles, path)
+	}
+	return &Snapshot{
+		ws:      s.ws,
+		overlay: nextOverlay,
+		files:   nextFiles,
+	}, nil
+}
+
+func (s *Snapshot) allScanFiles(compRes *compile.Result) []string {
+	visible := s.VisibleFiles()
+	if compRes == nil {
+		return visible
+	}
+	for _, cf := range compRes.Files() {
+		visible = insertSortedUnique(visible, cf.Path())
+	}
+	return visible
+}
+
+// CompileResult holds the output of a Snapshot.Compile invocation, pairing
+// firewall-memoized descriptors and diagnostics with the snapshot's exact
+// current CSTs and FileSummaries.
+type CompileResult struct {
+	snap          *Snapshot
+	entries       []string
+	opts          CompileOptions
+	raw           *compile.Result
+	units         map[string]*parsedUnit
+	hasShiftedSCI bool
+
+	sciOnce  sync.Once
+	freshRaw *compile.Result
+}
+
+func newCompileResult(
+	snap *Snapshot,
+	entries []string,
+	opts CompileOptions,
+	raw *compile.Result,
+	units map[string]*parsedUnit,
+) *CompileResult {
+	shifted := false
+	if opts.IncludeSourceInfo && raw != nil {
+		for _, cf := range raw.Files() {
+			if u, ok := units[cf.Path()]; ok && cf.Tree() != u.tree {
+				shifted = true
+				break
+			}
+		}
+	}
+	return &CompileResult{
+		snap:          snap,
+		entries:       slices.Clone(entries),
+		opts:          opts,
+		raw:           raw,
+		units:         units,
+		hasShiftedSCI: shifted,
+	}
+}
+
+func (r *CompileResult) effectiveRaw() *compile.Result {
+	if r == nil || r.raw == nil {
+		return nil
+	}
+	if !r.hasShiftedSCI || r.snap == nil || r.snap.ws == nil {
+		return r.raw
+	}
+	r.sciOnce.Do(func() {
+		trees := make(map[string]*syntax.Tree, len(r.units))
+		summaries := make(map[string]*compile.FileSummary, len(r.units))
+		for p, u := range r.units {
+			trees[p] = u.tree
+			summaries[p] = u.summary
+		}
+		fresh, _ := compile.Compile(r.entries, compile.Options{
+			Resolver:                r.snap.overlay,
+			IncludeStandardImports:  r.snap.ws.includeStd,
+			IncludeImports:          r.opts.IncludeImports,
+			IncludeSourceInfo:       true,
+			RetainSourceOptions:     r.opts.RetainSourceOptions,
+			RequireSyntaxIdentifier: r.snap.ws.requireSyntax,
+			AllowUnstable:           r.snap.ws.allowUnstable,
+			StrictUnusedImports:     r.snap.ws.strictUnusedImports,
+			Partial:                 r.opts.Partial,
+			Trees:                   trees,
+			Summaries:               summaries,
+		})
+		if fresh != nil {
+			r.freshRaw = fresh
+		} else {
+			r.freshRaw = r.raw
+		}
+	})
+	return r.freshRaw
+}
+
+// DescriptorSet returns a fresh FileDescriptorSet honoring CompileOptions.
+func (r *CompileResult) DescriptorSet() *descriptorpb.FileDescriptorSet {
+	if r == nil || r.raw == nil {
+		return &descriptorpb.FileDescriptorSet{}
+	}
+	return r.raw.DescriptorSet()
+}
+
+// SourceProto returns a defensive copy of path's source-retention
+// FileDescriptorProto in r, or nil if path is not in r.
+func (r *CompileResult) SourceProto(path string) *descriptorpb.FileDescriptorProto {
+	raw := r.effectiveRaw()
+	if raw == nil {
+		return nil
+	}
+	cf, ok := raw.FileByPath(path)
+	if !ok {
+		return nil
+	}
+	return cf.SourceProto()
+}
+
+// RuntimeProto returns a defensive copy of path's runtime-retention
+// FileDescriptorProto in r, or nil if path is not in r.
+func (r *CompileResult) RuntimeProto(path string) *descriptorpb.FileDescriptorProto {
+	raw := r.effectiveRaw()
+	if raw == nil {
+		return nil
+	}
+	cf, ok := raw.FileByPath(path)
+	if !ok {
+		return nil
+	}
+	return cf.RuntimeProto()
+}
+
+// Set returns the isolated *descriptor.Set materialized by compilation.
+func (r *CompileResult) Set() *descriptor.Set {
+	raw := r.effectiveRaw()
+	if raw == nil {
+		return nil
+	}
+	return raw.Set()
+}
+
+// FileDescriptor looks up path's *descriptor.File in r.
+func (r *CompileResult) FileDescriptor(path string) (*descriptor.File, bool) {
+	raw := r.effectiveRaw()
+	if raw == nil || raw.Set() == nil {
+		return nil, false
+	}
+	return raw.Set().FileByPath(path)
+}
+
+// Tree returns the snapshot's current lossless *syntax.Tree for path.
+func (r *CompileResult) Tree(path string) (*syntax.Tree, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if u, ok := r.units[path]; ok {
+		return u.tree, true
+	}
+	if r.raw != nil {
+		if cf, ok := r.raw.FileByPath(path); ok && cf.Tree() != nil {
+			return cf.Tree(), true
+		}
+	}
+	return nil, false
+}
+
+// Summary returns the snapshot's current *compile.FileSummary for path.
+func (r *CompileResult) Summary(path string) (*compile.FileSummary, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if u, ok := r.units[path]; ok {
+		return u.summary, true
+	}
+	if r.raw != nil {
+		if cf, ok := r.raw.FileByPath(path); ok && cf.Summary() != nil {
+			return cf.Summary(), true
+		}
+	}
+	return nil, false
+}
+
+// Symbols returns the compilation-local *compile.SymbolTable.
+func (r *CompileResult) Symbols() *compile.SymbolTable {
+	if r == nil || r.raw == nil {
+		return nil
+	}
+	return r.raw.Symbols()
+}
+
+// Diagnostics returns a defensive copy of all diagnostics in deterministic
+// source order.
+func (r *CompileResult) Diagnostics() []diag.Diagnostic {
+	if r == nil || r.raw == nil {
+		return nil
+	}
+	return r.raw.Diagnostics()
+}
+
+// HasErrors reports whether r contains any error-severity diagnostic.
+func (r *CompileResult) HasErrors() bool {
+	return r != nil && r.raw != nil && r.raw.HasErrors()
+}
+
+// Compile compiles entries and their reachable import closure against s,
+// reusing content-addressed CSTs and serving unchanged downstream compilations
+// from the trivia-insensitive FileSummary firewall cache whenever valid.
+func (s *Snapshot) Compile(entries []string, opts CompileOptions) (*CompileResult, error) {
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: nil snapshot", source.ErrNotFound)
+	}
+	raw, units, err := s.compileInternal(entries, opts)
+	if err != nil {
+		if raw != nil {
+			return newCompileResult(s, entries, opts, raw, units), err
+		}
+		return nil, err
+	}
+	return newCompileResult(s, entries, opts, raw, units), nil
+}
+
+// Diagnostics compiles path and its reachable closure in resilient partial mode
+// and returns all diagnostics belonging to path in deterministic source order.
+func (s *Snapshot) Diagnostics(path string) ([]diag.Diagnostic, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	if !s.Exists(path) {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	res, _, err := s.compileInternal([]string{path}, CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []diag.Diagnostic
+	for _, d := range res.Diagnostics() {
+		if d.File == path {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// WorkspaceDiagnostics compiles all active editable workspace files in
+// resilient partial mode and returns diagnostics grouped by canonical file path.
+func (s *Snapshot) WorkspaceDiagnostics() (map[string][]diag.Diagnostic, error) {
+	if s == nil || s.ws == nil {
+		return nil, nil
+	}
+	out := make(map[string][]diag.Diagnostic, len(s.files))
+	if len(s.files) == 0 {
+		return out, nil
+	}
+	res, _, err := s.compileInternal(s.files, CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range s.files {
+		out[p] = nil
+	}
+	for _, d := range res.Diagnostics() {
+		out[d.File] = append(out[d.File], d)
+	}
+	return out, nil
+}
+
+func (s *Snapshot) compileInternal(
+	entries []string,
+	opts CompileOptions,
+) (*compile.Result, map[string]*parsedUnit, error) {
+	units := make(map[string]*parsedUnit, len(entries)*2)
+	trees := make(map[string]*syntax.Tree, len(entries)*2)
+	summaries := make(map[string]*compile.FileSummary, len(entries)*2)
+
+	h := sha256.New()
+	writeBool := func(v bool) {
+		if v {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	writeStr := func(str string) {
+		var lenBuf [4]byte
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(str)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(str))
+	}
+
+	writeBool(s.ws.includeStd)
+	writeBool(s.ws.requireSyntax)
+	writeBool(s.ws.allowUnstable)
+	writeBool(s.ws.strictUnusedImports)
+	writeBool(opts.IncludeImports)
+	writeBool(opts.IncludeSourceInfo)
+	writeBool(opts.RetainSourceOptions)
+	writeBool(opts.Partial)
+
+	var countBuf [4]byte
+	binary.LittleEndian.PutUint32(countBuf[:], uint32(len(entries)))
+	_, _ = h.Write(countBuf[:])
+	for _, e := range entries {
+		writeStr(e)
+	}
+
+	visited := make(map[string]bool, len(entries)*2)
+	var visit func(p string)
+	visit = func(p string) {
+		if visited[p] {
+			return
+		}
+		visited[p] = true
+		if err := source.ValidatePath(p); err != nil {
+			_, _ = h.Write([]byte{0xEE})
+			writeStr(p)
+			return
+		}
+		u, err := s.parsedUnit(p)
+		if err != nil {
+			_, _ = h.Write([]byte{0xFF})
+			writeStr(p)
+			writeStr(err.Error())
+			return
+		}
+		units[p] = u
+		trees[p] = u.tree
+		summaries[p] = u.summary
+
+		_, _ = h.Write([]byte{0x01})
+		writeStr(p)
+		fp := u.summary.Fingerprint()
+		_, _ = h.Write(fp[:])
+		if u.exactKey {
+			_, _ = h.Write([]byte{0x02})
+			_, _ = h.Write(u.contentHash[:])
+		} else {
+			_, _ = h.Write([]byte{0x00})
+		}
+
+		for _, imp := range u.summary.Imports {
+			visit(imp.Path)
+		}
+	}
+	for _, e := range entries {
+		visit(e)
+	}
+
+	var closureDigest [32]byte
+	copy(closureDigest[:], h.Sum(nil))
+
+	matchesContentSensitive := func(cand *linkedCacheEntry) bool {
+		for fp, wantHash := range cand.contentSensitiveFiles {
+			u, ok := units[fp]
+			if !ok {
+				var err error
+				u, err = s.parsedUnit(fp)
+				if err != nil {
+					return false
+				}
+			}
+			if u.contentHash != wantHash {
+				return false
+			}
+		}
+		return true
+	}
+
+	s.ws.linkMu.RLock()
+	bucket := s.ws.linkCache[closureDigest]
+	for _, cand := range bucket {
+		if matchesContentSensitive(cand) {
+			s.ws.linkMu.RUnlock()
+			s.ws.linkHits.Add(1)
+			return cand.res, units, cand.err
+		}
+	}
+	s.ws.linkMu.RUnlock()
+
+	res, err := compile.Compile(entries, compile.Options{
+		Resolver:                s.overlay,
+		IncludeStandardImports:  s.ws.includeStd,
+		IncludeImports:          opts.IncludeImports,
+		IncludeSourceInfo:       opts.IncludeSourceInfo,
+		RetainSourceOptions:     opts.RetainSourceOptions,
+		RequireSyntaxIdentifier: s.ws.requireSyntax,
+		AllowUnstable:           s.ws.allowUnstable,
+		StrictUnusedImports:     s.ws.strictUnusedImports,
+		Partial:                 opts.Partial,
+		Trees:                   trees,
+		Summaries:               summaries,
+	})
+
+	sensitive := make(map[string][32]byte)
+	recordSensitive := func(fp string) {
+		if fp == "" {
+			return
+		}
+		if u, ok := units[fp]; ok {
+			sensitive[fp] = u.contentHash
+		} else if u2, uErr := s.parsedUnit(fp); uErr == nil {
+			sensitive[fp] = u2.contentHash
+		}
+	}
+
+	if res != nil {
+		for _, d := range res.Diagnostics() {
+			recordSensitive(d.File)
+			for _, lbl := range d.Labels {
+				recordSensitive(lbl.File)
+			}
+		}
+		if opts.IncludeSourceInfo {
+			if opts.IncludeImports {
+				for _, cf := range res.Files() {
+					recordSensitive(cf.Path())
+				}
+			} else {
+				for _, cf := range res.DirectFiles() {
+					recordSensitive(cf.Path())
+				}
+			}
+		}
+	}
+	var compErr *compile.Error
+	if errors.As(err, &compErr) {
+		for _, d := range compErr.Diagnostics() {
+			recordSensitive(d.File)
+			for _, lbl := range d.Labels {
+				recordSensitive(lbl.File)
+			}
+		}
+	}
+
+	entry := &linkedCacheEntry{
+		res:                   res,
+		err:                   err,
+		contentSensitiveFiles: sensitive,
+	}
+
+	s.ws.linkMu.Lock()
+	curBucket := s.ws.linkCache[closureDigest]
+	// Cap bucket size to 8 recent content-shifted variants per structural digest.
+	if len(curBucket) >= 8 {
+		curBucket = slices.Clone(curBucket[len(curBucket)-7:])
+	}
+	s.ws.linkCache[closureDigest] = append(curBucket, entry)
+	s.ws.linkMu.Unlock()
+	s.ws.linkMisses.Add(1)
+
+	return res, units, err
+}
+
+func normalizePathSet(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if err := source.ValidatePath(p); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func insertSortedUnique(sorted []string, item string) []string {
+	idx, found := slices.BinarySearch(sorted, item)
+	if found {
+		return sorted
+	}
+	out := make([]string, 0, len(sorted)+1)
+	out = append(out, sorted[:idx]...)
+	out = append(out, item)
+	out = append(out, sorted[idx:]...)
+	return out
+}
+
+func removeSorted(sorted []string, item string) []string {
+	idx, found := slices.BinarySearch(sorted, item)
+	if !found {
+		return sorted
+	}
+	out := make([]string, 0, len(sorted)-1)
+	out = append(out, sorted[:idx]...)
+	out = append(out, sorted[idx+1:]...)
+	return out
+}

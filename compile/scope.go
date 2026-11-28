@@ -396,6 +396,34 @@ func (t *SymbolTable) Lookup(
 	mode ResolveMode,
 	allowOptionExt bool,
 ) LookupResult {
+	return t.lookupInternal(fromFile, rtDeps, optDeps, name, relativeTo, mode, allowOptionExt, true)
+}
+
+// Resolve performs non-backtracking C++ lexical scope resolution identically
+// to Lookup without recording file/symbol references on t, making it safe for
+// concurrent read-only queries over shared compilation results.
+func (t *SymbolTable) Resolve(
+	fromFile string,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	name string,
+	relativeTo protoreflect.FullName,
+	mode ResolveMode,
+	allowOptionExt bool,
+) LookupResult {
+	return t.lookupInternal(fromFile, rtDeps, optDeps, name, relativeTo, mode, allowOptionExt, false)
+}
+
+func (t *SymbolTable) lookupInternal(
+	fromFile string,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	name string,
+	relativeTo protoreflect.FullName,
+	mode ResolveMode,
+	allowOptionExt bool,
+	record bool,
+) LookupResult {
 	if t == nil || name == "" {
 		return LookupResult{Status: LookupNotFound}
 	}
@@ -435,7 +463,9 @@ func (t *SymbolTable) Lookup(
 
 	finishRoot := func(fn protoreflect.FullName) LookupResult {
 		if sym, unimp := probe(fn); sym != nil {
-			t.RecordReference(fromFile, sym)
+			if record {
+				t.RecordReference(fromFile, sym)
+			}
 			return LookupResult{
 				Status:       LookupOK,
 				Symbol:       sym,
@@ -486,7 +516,9 @@ func (t *SymbolTable) Lookup(
 			}
 			fullCand := protoreflect.FullName(scope + "." + name)
 			if fullSym, fullUnimp := probe(fullCand); fullSym != nil {
-				t.RecordReference(fromFile, fullSym)
+				if record {
+					t.RecordReference(fromFile, fullSym)
+				}
 				return LookupResult{
 					Status:       LookupOK,
 					Symbol:       fullSym,
@@ -507,7 +539,9 @@ func (t *SymbolTable) Lookup(
 		if mode == LookupTypes && !firstSym.Kind.IsType() {
 			continue
 		}
-		t.RecordReference(fromFile, firstSym)
+		if record {
+			t.RecordReference(fromFile, firstSym)
+		}
 		return LookupResult{
 			Status:       LookupOK,
 			Symbol:       firstSym,

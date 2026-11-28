@@ -1,0 +1,172 @@
+package workspace
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/source"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"pgregory.net/rapid"
+)
+
+func TestHoverSignaturesWireInfoFeaturesDocsAndIncompleteBuffers(t *testing.T) {
+	t.Parallel()
+
+	src := []byte(`// Detached file license header.
+
+edition = "2024";
+package acme.hover;
+
+import "google/protobuf/timestamp.proto";
+
+// Status tracks lifecycle readiness.
+export enum Status {
+  // Default unspecified state.
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1; // Trailing inline doc on active!
+}
+
+/* Detached block comment above User */
+
+// User represents an account holder.
+// Second doc line.
+export message User {
+  // Primary identifier.
+  string id = 1 [features.utf8_validation = NONE, default = "anon"];
+  repeated int32 scores = 2;
+  Status status = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+
+service Directory {
+  // Fetches a single User.
+  rpc Lookup(User) returns (stream User);
+}
+`)
+
+	opts := DefaultOptions()
+	opts.Resolver = source.MustNewMap(map[string][]byte{"acme/hover.proto": src})
+	opts.Files = []string{"acme/hover.proto"}
+	ws, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	// 1. Hover on `User` message: checks export modifier, resolved FeatureSet, and stripped 2-line leading doc (excluding detached block comment!).
+	userOff := bytes.Index(src, []byte("export message User")) + len("export message ") + 1
+	hUser, err := snap.Hover("acme/hover.proto", userOff)
+	if err != nil || hUser == nil {
+		t.Fatalf("Hover(User) = %v, err=%v", hUser, err)
+	}
+	if hUser.Signature != "export message acme.hover.User" {
+		t.Fatalf("User Signature = %q", hUser.Signature)
+	}
+	if strings.Contains(hUser.Documentation, "Detached") || !strings.Contains(hUser.Documentation, "User represents an account holder.\nSecond doc line.") {
+		t.Fatalf("User Documentation = %q", hUser.Documentation)
+	}
+	if hUser.Features == nil || hUser.Features.GetFieldPresence() != descriptorpb.FeatureSet_EXPLICIT {
+		t.Fatalf("User Features = %v", hUser.Features)
+	}
+	if md := hUser.Markdown(); !strings.Contains(md, "```protobuf") || !strings.Contains(md, "Features:") {
+		t.Fatalf("Markdown() missing expected sections:\n%s", md)
+	}
+
+	// 2. Hover on `id` field: wire info (tag, bytes wire type, json, default) + overridden `utf8_validation = NONE`!
+	idOff := bytes.Index(src, []byte("string id = 1")) + len("string ") + 1
+	hID, err := snap.Hover("acme/hover.proto", idOff)
+	if err != nil || hID == nil {
+		t.Fatalf("Hover(id) = %v, err=%v", hID, err)
+	}
+	if !strings.Contains(hID.WireInfo, "tag=1") || !strings.Contains(hID.WireInfo, "wire=bytes") || !strings.Contains(hID.WireInfo, `default=anon`) {
+		t.Fatalf("id WireInfo = %q", hID.WireInfo)
+	}
+	if hID.Features.GetUtf8Validation() != descriptorpb.FeatureSet_NONE {
+		t.Fatalf("id Utf8Validation = %v, want NONE", hID.Features.GetUtf8Validation())
+	}
+
+	// 3. Hover on `STATUS_ACTIVE`: trailing inline comment fallback + `value=1`!
+	actOff := bytes.Index(src, []byte("STATUS_ACTIVE")) + 2
+	hAct, err := snap.Hover("acme/hover.proto", actOff)
+	if err != nil || hAct == nil {
+		t.Fatalf("Hover(STATUS_ACTIVE) = %v, err=%v", hAct, err)
+	}
+	if hAct.WireInfo != "value=1" || hAct.Documentation != "Trailing inline doc on active!" {
+		t.Fatalf("STATUS_ACTIVE hover = %+v", hAct)
+	}
+
+	// 4. Hover on WKT reference `google.protobuf.Timestamp` -> extracts documentation from embedded timestamp.proto!
+	tsOff := bytes.Index(src, []byte("Timestamp")) + 2
+	hTS, err := snap.Hover("acme/hover.proto", tsOff)
+	if err != nil || hTS == nil || hTS.FullName != "google.protobuf.Timestamp" || hTS.Documentation == "" {
+		t.Fatalf("Hover(Timestamp WKT) = %+v, err=%v", hTS, err)
+	}
+
+	// 5. Hover on RPC method `Lookup` -> streaming signature!
+	rpcOff := bytes.Index(src, []byte("Lookup")) + 2
+	hRPC, err := snap.Hover("acme/hover.proto", rpcOff)
+	if err != nil || hRPC == nil || !strings.Contains(hRPC.Signature, "returns (stream acme.hover.User)") {
+		t.Fatalf("Hover(Lookup) = %+v, err=%v", hRPC, err)
+	}
+
+	// 6. Graceful fallback on an incomplete broken declaration!
+	broken := []byte("syntax = \"proto3\";\npackage p;\n// Live hover on unfinished message\nmessage Draft {\n  // Half-typed field\n  string pending\n")
+	snapBroken, err := snap.Open("acme/draft.proto", broken)
+	if err != nil {
+		t.Fatalf("Open(draft): %v", err)
+	}
+	draftOff := bytes.Index(broken, []byte("Draft")) + 2
+	hDraft, err := snapBroken.Hover("acme/draft.proto", draftOff)
+	if err != nil || hDraft == nil || !strings.Contains(hDraft.Documentation, "Live hover on unfinished message") {
+		t.Fatalf("Hover(Draft on broken buffer) = %+v, err=%v", hDraft, err)
+	}
+
+	// 7. Hover on `proto3` `optional` field retains `optional ` prefix despite synthetic oneof!
+	p3Opt := []byte("syntax = \"proto3\";\npackage p;\nmessage M {\n  optional string nickname = 1;\n  oneof real_choice {\n    string alt = 2;\n  }\n}\n")
+	snapP3, err := snap.Open("acme/p3_opt.proto", p3Opt)
+	if err != nil {
+		t.Fatalf("Open(p3_opt): %v", err)
+	}
+	nickOff := bytes.Index(p3Opt, []byte("nickname")) + 2
+	hNick, err := snapP3.Hover("acme/p3_opt.proto", nickOff)
+	if err != nil || hNick == nil || hNick.Signature != "optional string nickname = 1;" {
+		t.Fatalf("Hover(proto3 optional nickname) = %+v, err=%v", hNick, err)
+	}
+	altOff := bytes.Index(p3Opt, []byte("alt = 2")) + 1
+	hAlt, err := snapP3.Hover("acme/p3_opt.proto", altOff)
+	if err != nil || hAlt == nil || hAlt.Signature != "string alt = 2;" {
+		t.Fatalf("Hover(real oneof alt) = %+v, err=%v", hAlt, err)
+	}
+}
+
+func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("edition = \"2026\";\npackage acme.v1;\n// Doc\nexport message Node {\n  string label = 1;\n}\n")
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"node.proto": src}),
+		Files:                  []string{"node.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		off := rapid.IntRange(-2, len(src)+2).Draw(rt, "off")
+		h, err := snap.Hover("node.proto", off)
+		if err != nil {
+			rt.Fatalf("Hover(%d) returned error: %v", off, err)
+		}
+		if h != nil {
+			if h.Signature == "" || h.Markdown() == "" {
+				rt.Fatalf("non-nil HoverInfo(%d) has empty Signature/Markdown: %+v", off, h)
+			}
+			if h.Span.Start < 0 || h.Span.End > len(src) {
+				rt.Fatalf("HoverInfo(%d) invalid Span %v", off, h.Span)
+			}
+		}
+	})
+}
