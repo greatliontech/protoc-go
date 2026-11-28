@@ -183,6 +183,9 @@ func TestRapidParseAggregateUniversalLossless(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		src := rapid.SliceOfN(rapid.Byte(), 0, 256).Draw(rt, "raw")
 		tr := syntax.ParseAggregate(src, syntax.Options{File: "agg.textproto"})
+		if !tr.IsAggregate() {
+			rt.Fatal("ParseAggregate must mark Tree.IsAggregate() == true")
+		}
 		if !bytes.Equal(tr.Green().Bytes(), src) {
 			rt.Fatalf("ParseAggregate bytes mismatch:\ngot:  %x\nwant: %x", tr.Green().Bytes(), src)
 		}

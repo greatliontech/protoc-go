@@ -66,6 +66,7 @@ func TestPackageDependencyGraph(t *testing.T) {
 		modulePrefix + "/token",
 		modulePrefix + "/cst",
 		modulePrefix + "/syntax",
+		modulePrefix + "/format",
 	} {
 		structural.NoImport(t, noProtoPkg, "google.golang.org/protobuf/...")
 	}
@@ -93,6 +94,15 @@ func TestPackageDependencyGraph(t *testing.T) {
 				modulePrefix + "/cst",
 				modulePrefix + "/diag",
 				modulePrefix + "/span",
+				modulePrefix + "/token",
+			},
+		},
+		modulePrefix + "/format": {
+			Internal: []string{
+				modulePrefix + "/cst",
+				modulePrefix + "/diag",
+				modulePrefix + "/span",
+				modulePrefix + "/syntax",
 				modulePrefix + "/token",
 			},
 		},

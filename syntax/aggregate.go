@@ -30,12 +30,13 @@ func ParseAggregate(src []byte, opts Options) *Tree {
 	p.b.AddToken(p.cur) // terminal KindEOF
 	green := p.b.FinishRoot()
 	return &Tree{
-		file:      opts.File,
-		mode:      ModeImplicitProto2,
-		green:     green,
-		root:      cst.NewRoot(green),
-		lineIndex: span.NewLineIndex(src),
-		diags:     p.bag.Sorted(),
+		file:        opts.File,
+		mode:        ModeImplicitProto2,
+		isAggregate: true,
+		green:       green,
+		root:        cst.NewRoot(green),
+		lineIndex:   span.NewLineIndex(src),
+		diags:       p.bag.Sorted(),
 	}
 }
 

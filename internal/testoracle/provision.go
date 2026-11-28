@@ -583,12 +583,17 @@ func sanitizedToolEnv(parentEnv []string) []string {
 
 func runTool(ctx context.Context, binPath, dir string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	cmd.Dir = dir
-	cmd.Env = sanitizedToolEnv(os.Environ())
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := runRetryingTextFileBusy(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binPath, args...)
+		cmd.Dir = dir
+		cmd.Env = sanitizedToolEnv(os.Environ())
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())

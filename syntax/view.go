@@ -270,6 +270,7 @@ func (v OptionDecl) ValueElement() (cst.Element, bool) {
 }
 
 func findAssignedValueElement(n cst.Node) (cst.Element, bool) {
+	hasMsgLiteralAfterEq := false
 	seenEq := false
 	for el := range n.Children() {
 		if !seenEq {
@@ -278,8 +279,22 @@ func findAssignedValueElement(n cst.Node) (cst.Element, bool) {
 			}
 			continue
 		}
+		if nd, ok := el.AsNode(); ok && nd.Kind() == cst.KindMessageLiteral {
+			hasMsgLiteralAfterEq = true
+			break
+		}
+	}
+
+	seenEq = false
+	for el := range n.Children() {
+		if !seenEq {
+			if tok, ok := el.AsToken(); ok && tok.Kind() == token.KindSymbol && tok.Text() == "=" {
+				seenEq = true
+			}
+			continue
+		}
 		if tok, ok := el.AsToken(); ok {
-			if tok.Kind() == token.KindSymbol && (tok.Text() == ";" || tok.Text() == "-" || tok.Text() == "," || tok.Text() == "]") {
+			if tok.Kind() == token.KindSymbol && (tok.Text() == ";" || tok.Text() == "," || tok.Text() == "]" || (hasMsgLiteralAfterEq && tok.Text() == "-")) {
 				continue
 			}
 			return el, true

@@ -1,0 +1,354 @@
+package format_test
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/format"
+	"pgregory.net/rapid"
+)
+
+func loadGoldenPairs(t *testing.T) map[string][2][]byte {
+	t.Helper()
+	entries, err := os.ReadDir("testdata")
+	if err != nil {
+		t.Fatalf("ReadDir(testdata): %v", err)
+	}
+	out := make(map[string][2][]byte)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".proto") {
+			continue
+		}
+		protoPath := filepath.ToSlash(filepath.Join("testdata", ent.Name()))
+		goldenPath := strings.TrimSuffix(protoPath, ".proto") + ".golden"
+		in, err := os.ReadFile(protoPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", protoPath, err)
+		}
+		want, err := os.ReadFile(goldenPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", goldenPath, err)
+		}
+		out[protoPath] = [2][]byte{in, want}
+	}
+	if len(out) < 5 {
+		t.Fatalf("expected >= 5 golden pairs, got %d", len(out))
+	}
+	return out
+}
+
+func TestEncodingBOMEmptyAndComments(t *testing.T) {
+	t.Parallel()
+
+	if format.DefaultOptions() != (format.Options{}) {
+		t.Fatalf("DefaultOptions() must equal zero Options")
+	}
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "bom_whitespace_and_bare_semicolons_only",
+			in:   "\xEF\xBB\xBF  \r\n ; \t ; \r\n",
+			want: "",
+		},
+		{
+			name: "bom_and_only_comment_with_leading_blank_lines",
+			in:   "\xEF\xBB\xBF\r\n\r\n// lone comment\r\n\r\n",
+			want: "// lone comment\n",
+		},
+		{
+			name: "bare_semicolons_relocate_with_blank_line_gap",
+			in:   "// first\n\n;\nmessage A {\n  ; // inner\n}\n; // eof-relocated\n",
+			want: "// first\n\nmessage A {\n  // inner\n}\n// eof-relocated\n",
+		},
+		{
+			name: "empty_line_comment_inline_and_own_line",
+			in:   "syntax = \"proto3\";\n//\nmessage A //\n{}\n",
+			want: "syntax = \"proto3\";\n\n//\nmessage A /* */ {}\n",
+		},
+		{
+			name: "lone_cr_inside_comment_normalized",
+			in:   "syntax = \"proto3\";\n// foo\rbar\r\nmessage A {}\n",
+			want: "syntax = \"proto3\";\n\n// foo bar\nmessage A {}\n",
+		},
+		{
+			name: "tabs_inside_multiline_block_comment_unindented",
+			in:   "syntax = \"proto3\";\n/*\n\t\talpha\n\t\t  beta\n*/\nmessage A {}\n",
+			want: "syntax = \"proto3\";\n\n/*\n   alpha\n     beta\n*/\nmessage A {}\n",
+		},
+		{
+			name: "inline_comment_between_dot_segments_idempotent",
+			in:   "syntax = \"proto3\";\npackage foo\n/* mid */\n.bar;\n",
+			want: "syntax = \"proto3\";\n\npackage foo /* mid */.bar;\n",
+		},
+		{
+			name: "inline_comment_inside_parenthesized_option_idempotent",
+			in:   "syntax = \"proto3\";\noption (\n  /* ext */\n  foo.bar\n) = 1;\n",
+			want: "syntax = \"proto3\";\n\noption (/* ext */foo.bar) = 1;\n",
+		},
+		{
+			name: "unspaced_trailing_comments_converted_to_midline_block",
+			in: "edition = \"2024\";\n" +
+				"package// p\nfoo;\n" +
+				"option (x) = -/* m */\n{a: 1};\n" +
+				"export// vis\nmessage M {}\n" +
+				"message// msg\nN {}\n" +
+				"service S {\n  rpc Call(M)// ret\n  returns (N);\n}\n",
+			want: "edition = \"2024\";\n\n" +
+				"package/* p */ foo;\n\n" +
+				"option (x) = /* m */ {a: 1};\n\n" +
+				"export/* vis */ message M {}\n" +
+				"message/* msg */ N {}\n" +
+				"service S {\n  rpc Call(M)/* ret */ returns (N);\n}\n",
+		},
+		{
+			name: "trailing_comment_after_line_opening_bracket_or_paren",
+			in: "syntax = \"proto3\";\n" +
+				"option (x) = {\n  [ /* ext */\n    acme.ext\n  ]: 1\n};\n" +
+				"message M {\n  int32 a = 1 [\n    ( /* opt */\n      acme.x\n    ) = 1,\n    deprecated = true\n  ];\n}\n",
+			want: "syntax = \"proto3\";\n\n" +
+				"option (x) = {\n  [/* ext */acme.ext]: 1\n};\n\n" +
+				"message M {\n  int32 a = 1 [\n    (/* opt */acme.x) = 1,\n    deprecated = true\n  ];\n}\n",
+		},
+		{
+			name: "dual_trailing_comments_across_header_and_body_boundaries",
+			in: "syntax = \"proto3\"; /* s1 */ // s2\n" +
+				"package foo; /* p1 */ // p2\n\n" +
+				"import \"a.proto\"; /* i1 */ // i2\n\n" +
+				"option java_package = \"com.foo\";\n" +
+				"message A {} /* m1 */ // m2\n\n" +
+				"message B {}\n",
+			want: "syntax = \"proto3\"; /* s1 */\n\n" +
+				"// s2\n" +
+				"package foo; /* p1 */\n\n" +
+				"// p2\n" +
+				"import \"a.proto\"; /* i1 */\n\n" +
+				"// i2\n\n" +
+				"option java_package = \"com.foo\";\n\n" +
+				"message A {} /* m1 */\n\n" +
+				"// m2\n\n" +
+				"message B {}\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := format.Format([]byte(tc.in))
+			if err != nil {
+				t.Fatalf("Format error: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("Format mismatch:\n%s", firstDiff(got, []byte(tc.want)))
+			}
+			again, err := format.Format(got)
+			if err != nil {
+				t.Fatalf("second Format error: %v", err)
+			}
+			if !bytes.Equal(again, got) {
+				t.Fatalf("not idempotent:\n%s", firstDiff(again, got))
+			}
+			if a, b := extractComments([]byte(tc.in)), extractComments(got); !slices.Equal(a, b) {
+				t.Fatalf("comments not conserved:\n  in:  %q\n  out: %q", a, b)
+			}
+		})
+	}
+}
+
+func TestIdempotenceAndWhitespacePerturbationProperty(t *testing.T) {
+	t.Parallel()
+
+	pairs := loadGoldenPairs(t)
+	names := make([]string, 0, len(pairs))
+	for name := range pairs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		name := rapid.SampledFrom(names).Draw(rt, "pair")
+		in, want := pairs[name][0], pairs[name][1]
+
+		perturbed := perturbWhitespace(rt, string(in))
+		if rapid.Bool().Draw(rt, "prepend_bom") && !strings.HasPrefix(perturbed, "\xEF\xBB\xBF") {
+			perturbed = "\xEF\xBB\xBF" + perturbed
+		}
+
+		got, err := format.FormatWithOptions([]byte(perturbed), format.Options{File: name})
+		if err != nil {
+			rt.Fatalf("%s perturbed failed to format: %v\ninput:\n%s", name, err, perturbed)
+		}
+		if !bytes.Equal(got, want) {
+			rt.Fatalf("%s perturbed formatted differently from golden:\n%s", name, firstDiff(got, want))
+		}
+		again, err := format.FormatWithOptions(got, format.Options{File: name})
+		if err != nil || !bytes.Equal(again, got) {
+			rt.Fatalf("%s not idempotent: %v\n%s", name, err, firstDiff(again, got))
+		}
+		if a, b := extractComments(in), extractComments(got); !slices.Equal(a, b) {
+			rt.Fatalf("%s comments differ:\n  in:  %q\n  out: %q", name, a, b)
+		}
+		if bytes.ContainsRune(got, '\r') || bytes.HasPrefix(got, []byte("\xEF\xBB\xBF")) {
+			rt.Fatalf("%s output retained CR or UTF-8 BOM", name)
+		}
+		if bytes.Contains(got, []byte("\n\n\n")) {
+			rt.Fatalf("%s output contains > 1 consecutive blank line:\n%s", name, got)
+		}
+	})
+}
+
+func perturbWhitespace(rt *rapid.T, s string) string {
+	s = strings.TrimPrefix(s, "\xEF\xBB\xBF")
+	type seg struct {
+		kind byte
+		text string
+	}
+	var segs []seg
+	scanProtoSurface(s, func(kind byte, text string) {
+		segs = append(segs, seg{kind: kind, text: text})
+	})
+
+	var b strings.Builder
+	horiz := rapid.SampledFrom([]string{"", " ", "  ", "\t", " \t "})
+	nlChoice := rapid.SampledFrom([]string{"\n", "\r\n"})
+
+	for idx, cur := range segs {
+		if cur.kind != 'w' {
+			b.WriteString(cur.text)
+			continue
+		}
+		nls := strings.Count(cur.text, "\n")
+		if nls > 1 {
+			nls = rapid.IntRange(2, 4).Draw(rt, "blank_lines")
+		}
+		if nls == 0 {
+			// Allow shrinking horizontal whitespace to "" after /* ... */ block
+			// comments when followed by a non-'/' token (before inline comments,
+			// c.ws != "" vs "" is preserved intentionally).
+			prevText, nextText := "", ""
+			if idx > 0 {
+				prevText = segs[idx-1].text
+			}
+			if idx+1 < len(segs) {
+				nextText = segs[idx+1].text
+			}
+			if strings.HasSuffix(prevText, "*/") && nextText != "" && !strings.HasPrefix(nextText, "/") {
+				b.WriteString(horiz.Draw(rt, "horiz_after_block_comment"))
+			} else {
+				b.WriteString(rapid.SampledFrom([]string{" ", "  ", "\t", " \t "}).Draw(rt, "horiz"))
+			}
+			continue
+		}
+		for range nls {
+			b.WriteString(horiz.Draw(rt, "ws_before_nl"))
+			b.WriteString(nlChoice.Draw(rt, "nl"))
+		}
+		b.WriteString(horiz.Draw(rt, "ws_after_nl"))
+	}
+	return b.String()
+}
+
+func extractComments(src []byte) []string {
+	var out []string
+	s := strings.TrimPrefix(string(src), "\xEF\xBB\xBF")
+	scanProtoSurface(s, func(kind byte, text string) {
+		if kind != 'c' {
+			return
+		}
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = strings.TrimRight(text, "\r")
+		text = strings.ReplaceAll(text, "\r", " ")
+		text = strings.TrimPrefix(text, "//")
+		text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+		lines := strings.Split(text, "\n")
+		for k := range lines {
+			lines[k] = strings.TrimSpace(lines[k])
+		}
+		out = append(out, strings.TrimSpace(strings.Join(lines, " ")))
+	})
+	sort.Strings(out)
+	return out
+}
+
+func scanProtoSurface(s string, visit func(kind byte, text string)) {
+	for k := 0; k < len(s); {
+		c := s[k]
+		switch {
+		case c == '"' || c == '\'':
+			q, from := c, k
+			for k++; k < len(s); k++ {
+				if s[k] == '\\' && k+1 < len(s) {
+					k++
+				} else if s[k] == q || s[k] == '\n' {
+					break
+				}
+			}
+			k++
+			visit('s', s[from:min(k, len(s))])
+		case c == '/' && k+1 < len(s) && s[k+1] == '/':
+			from := k
+			for k < len(s) && s[k] != '\n' {
+				k++
+			}
+			visit('c', s[from:k])
+		case c == '/' && k+1 < len(s) && s[k+1] == '*':
+			end := strings.Index(s[k+2:], "*/")
+			if end < 0 {
+				visit('c', s[k:])
+				return
+			}
+			visit('c', s[k:k+2+end+2])
+			k += 2 + end + 2
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			from := k
+			for k < len(s) && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
+				k++
+			}
+			visit('w', s[from:k])
+		default:
+			from := k
+			for k < len(s) && !strings.ContainsRune("\"'/ \t\n\r", rune(s[k])) {
+				k++
+			}
+			if k == from {
+				k++
+			}
+			visit('o', s[from:k])
+		}
+	}
+}
+
+func firstDiff(got, want []byte) string {
+	gl, wl := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
+	for k := 0; k < len(gl) || k < len(wl); k++ {
+		var g, w string
+		if k < len(gl) {
+			g = gl[k]
+		}
+		if k < len(wl) {
+			w = wl[k]
+		}
+		if g != w {
+			from := max(k-2, 0)
+			return "line " + strconv.Itoa(k+1) + ":\n  got:  " +
+				strings.Join(gl[from:min(k+3, len(gl))], "\n        ") +
+				"\n  want: " +
+				strings.Join(wl[from:min(k+3, len(wl))], "\n        ")
+		}
+	}
+	return "byte lengths differ"
+}

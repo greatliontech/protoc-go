@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -123,12 +124,17 @@ func AdmitBinary(ctx context.Context, binaryPath string, pin PinSpec) (AdmittedO
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, binaryPath, "--version")
-	cmd.Path = binaryPath
-	cmd.Env = closedOracleEnv(os.TempDir())
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err = runRetryingTextFileBusy(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, binaryPath, "--version")
+		cmd.Path = binaryPath
+		cmd.Env = closedOracleEnv(os.TempDir())
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if err != nil {
 		found := strings.TrimSpace(stderr.String())
 		if found == "" {
 			found = err.Error()
@@ -441,13 +447,18 @@ func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (
 	args = append(args, req.Targets...)
 
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, o.admitted.Binary, args...)
-	cmd.Path = o.admitted.Binary
-	cmd.Dir = workDir
-	cmd.Env = closedOracleEnv(workDir)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if runErr := cmd.Run(); runErr != nil {
+	runErr := runRetryingTextFileBusy(ctx, func() error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(ctx, o.admitted.Binary, args...)
+		cmd.Path = o.admitted.Binary
+		cmd.Dir = workDir
+		cmd.Env = closedOracleEnv(workDir)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	})
+	if runErr != nil {
 		code := -1
 		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			code = exitErr.ExitCode()
@@ -482,4 +493,23 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// runRetryingTextFileBusy retries fn when spawning a freshly written executable
+// hits a transient kernel ETXTBSY race caused by a concurrent fork/exec in
+// another goroutine before its child closes O_CLOEXEC descriptors on execve.
+func runRetryingTextFileBusy(ctx context.Context, fn func() error) error {
+	delay := time.Millisecond
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil || !isTextFileBusy(err) || attempt >= 10 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 50*time.Millisecond)
+	}
 }

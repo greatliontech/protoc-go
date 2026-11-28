@@ -509,6 +509,40 @@ func TestCastMismatchReturnsFalse(t *testing.T) {
 			}
 		}
 	}
+
+	// Regression: ValueElement preserves single-token '-' on unresolved user-type
+	// default options while skipping leading '-' before '{...}' option aggregates.
+	defMinusTree := syntax.Parse([]byte(`syntax = "proto2";
+option (agg) = -{ a: 1 };
+message M {
+  optional MyEnum x = 1 [default = -];
+}
+`), syntax.DefaultOptions())
+	if defMinusTree.HasErrors() || defMinusTree.IsAggregate() {
+		t.Fatalf("unexpected errors or IsAggregate on defMinusTree: %v", defMinusTree.Diagnostics())
+	}
+	for opt := range defMinusTree.View().Options() {
+		vel, ok := opt.ValueElement()
+		if !ok {
+			t.Fatal("expected ValueElement on option (agg) = -{ a: 1 }")
+		}
+		if nd, ok := vel.AsNode(); !ok || nd.Kind() != cst.KindMessageLiteral {
+			t.Fatalf("option (agg) ValueElement = %v, want KindMessageLiteral", vel)
+		}
+	}
+	for m := range defMinusTree.View().Messages() {
+		for fd := range m.Fields() {
+			co, _ := fd.Options()
+			entries := slices.Collect(co.Entries())
+			vel, ok := entries[0].ValueElement()
+			if !ok {
+				t.Fatal("expected ValueElement on [default = -]")
+			}
+			if tok, ok := vel.AsToken(); !ok || tok.Text() != "-" {
+				t.Fatalf("[default = -] ValueElement = %v, want '-' token", vel)
+			}
+		}
+	}
 }
 
 func mustValueNode(t *testing.T, mf syntax.MessageField) (cst.Node, bool) {

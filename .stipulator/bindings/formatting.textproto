@@ -1,0 +1,202 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.Format"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "917437e01c25ee6fe8c947a283cfd3fa59c8f1a32d3bf2d6486f3b3a34e665e8"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.FormatWithOptions"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4443f70cd5b77f2cda6405edec8264dcae406ef5dcfb89c911fdbabb39d2a219"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.FormatTree"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8f02e8d00e2a77a7ce3a763bcb8e3970dce337e989f86bfac1d47149655eb7ec"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.ParseError.Error"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "98acce5a82747a52f2826215e09d3088133fdf9c98b9f727305f016a74e0a0e5"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestParseErrorFormattingAndUnwrap"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "98d479973d519463ff2b80bd202cc2077de2eff62507255f4e9e55ec5da10cca"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestEncodingBOMEmptyAndComments"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "27ae018494e0b106c36be3f33c59e18b0c0db2f607eb9761f3e785583b1393db"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestIdempotenceAndWhitespacePerturbationProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5bb66f5365a0d6449b21f4705613f7aad6e0c871aa16ac58f8a2b84e49408f53"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestGeneratedProtoIdempotenceAndCommentConservation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "964c24cea747184d79ec8f153756af544252f787087c85d7db9356e2a75568c7"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestOracleSemanticDescriptorEquivalenceAcrossEditions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5c82ab66866de6939de85837c387b8d0fbb0d4daa6a84aa155cc7e5ad0e7090"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-idempotence-and-comments"
+  content_hash: "1553dbe765646eae502c880c557a54a8bfe805a2f82f8a94961f0c9d867e378d"
+  source_hash: "f57ba0d674668d003a1ffed7a2154087efc11ad84db3f3f7073abfd2bd11c121"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestOracleStandardIncludeCorpusRoundtrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "79fae78a2a1af3752c0f6d8bb620c6b70efdafb0472c497c7734b7fe8794eea6"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-header-normalization"
+  content_hash: "7e014210a8aa1381ff5c3ceeb08a4c5f064c0d607f5315a2903b21b910060b46"
+  source_hash: "6ff5ee7cfc0b761f384baa132f21e5621fb6a140b79f7f77a58bf489eb60ebd1"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.FormatWithOptions"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4443f70cd5b77f2cda6405edec8264dcae406ef5dcfb89c911fdbabb39d2a219"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-header-normalization"
+  content_hash: "7e014210a8aa1381ff5c3ceeb08a4c5f064c0d607f5315a2903b21b910060b46"
+  source_hash: "6ff5ee7cfc0b761f384baa132f21e5621fb6a140b79f7f77a58bf489eb60ebd1"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestEncodingBOMEmptyAndComments"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "27ae018494e0b106c36be3f33c59e18b0c0db2f607eb9761f3e785583b1393db"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-header-normalization"
+  content_hash: "7e014210a8aa1381ff5c3ceeb08a4c5f064c0d607f5315a2903b21b910060b46"
+  source_hash: "6ff5ee7cfc0b761f384baa132f21e5621fb6a140b79f7f77a58bf489eb60ebd1"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestHeaderPreambleAndEditionDeclarations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1c9fcb17663c3584e21b5b93183455a94baeaecdd423946e4ef11bb864380140"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-header-normalization"
+  content_hash: "7e014210a8aa1381ff5c3ceeb08a4c5f064c0d607f5315a2903b21b910060b46"
+  source_hash: "6ff5ee7cfc0b761f384baa132f21e5621fb6a140b79f7f77a58bf489eb60ebd1"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestGoldenCorpusAndDeclarations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f77f8128a87ca2d7f319327d76a65ba0e5ca1392ffef82ddc51bbd32ce22006f"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-header-normalization"
+  content_hash: "7e014210a8aa1381ff5c3ceeb08a4c5f064c0d607f5315a2903b21b910060b46"
+  source_hash: "6ff5ee7cfc0b761f384baa132f21e5621fb6a140b79f7f77a58bf489eb60ebd1"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestOracleSemanticDescriptorEquivalenceAcrossEditions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5c82ab66866de6939de85837c387b8d0fbb0d4daa6a84aa155cc7e5ad0e7090"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-declarations-and-aggregates"
+  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.FormatTree"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8f02e8d00e2a77a7ce3a763bcb8e3970dce337e989f86bfac1d47149655eb7ec"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-declarations-and-aggregates"
+  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestGoldenCorpusAndDeclarations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f77f8128a87ca2d7f319327d76a65ba0e5ca1392ffef82ddc51bbd32ce22006f"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-declarations-and-aggregates"
+  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestCompactOptionsArraysAndMessageLiterals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d49e400d28a9740cec915bc2409c529d837dc1b36b663cc577dcf8f74913f5e0"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-declarations-and-aggregates"
+  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestGeneratedProtoIdempotenceAndCommentConservation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "964c24cea747184d79ec8f153756af544252f787087c85d7db9356e2a75568c7"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-declarations-and-aggregates"
+  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
+  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/format.TestOracleStandardIncludeCorpusRoundtrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "79fae78a2a1af3752c0f6d8bb620c6b70efdafb0472c497c7734b7fe8794eea6"
+}

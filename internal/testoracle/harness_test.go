@@ -417,3 +417,24 @@ func TestAdmitSourceRefusesMissingAndNonDirectory(t *testing.T) {
 		t.Fatalf("expected *RefusedError on commit mismatch, got %v", err)
 	}
 }
+
+func TestRunRetryingTextFileBusy(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	sentinel := errors.New("non-etxtbsy failure")
+	if err := runRetryingTextFileBusy(t.Context(), func() error {
+		calls++
+		return sentinel
+	}); !errors.Is(err, sentinel) || calls != 1 {
+		t.Fatalf("non-ETXTBSY retried unexpectedly: calls=%d err=%v", calls, err)
+	}
+
+	calls = 0
+	if err := runRetryingTextFileBusy(t.Context(), func() error {
+		calls++
+		return nil
+	}); err != nil || calls != 1 {
+		t.Fatalf("nil error mismatch: calls=%d err=%v", calls, err)
+	}
+}

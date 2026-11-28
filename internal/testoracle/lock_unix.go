@@ -47,3 +47,7 @@ func acquireFileLock(ctx context.Context, lockPath string) (func(), error) {
 		}
 	}
 }
+
+func isTextFileBusy(err error) bool {
+	return errors.Is(err, unix.ETXTBSY)
+}

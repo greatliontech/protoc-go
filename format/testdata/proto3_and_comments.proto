@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package acme.proto3;
+
+import "acme/opt.proto";
+
+/*
+   * Star-prefixed block comment
+     * indented unevenly
+ */
+message Envelope // inline-msg-comment
+{
+  /*
+      Prefixless block
+        indented two deeper
+  */
+  /*
+    • UTF-8 bullet 1
+    • UTF-8 bullet 2
+  */
+  map < string , Envelope > children = 1 ;
+  oneof choice {
+    option (acme.oneof_opt) = 1;
+    string text = 2;
+  }; // oneof-trailing-semi
+  int32 tricky = 3 [(acme.f_opt) = // keep */ line-comment
+  {
+    a: 1
+    b: 2
+  }];
+  int32 inline_agg = 4 [(acme.f_opt) = {
+    a: 1
+    b: 2
+  }];
+  int32 dual = 5; /* first-trailing */ // second-trailing
+  ; // before-close-brace
+}
+
+message EmptyWithInnerComment {
+  // inside-empty
+}
+
+// trailing-eof-comment

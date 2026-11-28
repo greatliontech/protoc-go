@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package acme.agg;
+
+import "acme/agg_opts.proto";
+
+option (acme.doc) = "line1 "   "line2";
+
+option (acme.payload) = - /* dropped-minus */ {
+  angle < x: 1 > , /* sep-comment */
+  nested {
+    items: [ { k: 1 } , { k: 2, v: 3 } ],
+    words: [ "alpha " "beta", "gamma" ];
+    matrix: [ [ 1 ], [ -2, 3 ] ];
+  };
+  [acme.agg.ext_val]: -42,
+  [type.googleapis.com/acme.agg.AnyBody] <
+    greeting: "hi " "there"
+  >;
+};
+
+message AnyBody {
+  string greeting = 1 [
+    (acme.short_str) = "a" "b"
+  ];
+  string multi_opt = 2 [
+    (acme.short_str) = "c" "d",
+    deprecated = true
+  ];
+}

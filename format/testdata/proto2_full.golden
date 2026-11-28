@@ -1,0 +1,39 @@
+syntax = "proto2";
+
+package acme.proto2;
+
+import "acme/ext.proto";
+
+message SearchResponse {
+  required int32 status = 1 [default = 0x10];
+  optional double score = 2 [default = -inf];
+  optional group Result = 3 [deprecated = true] {
+    required string url = 1;
+    repeated string snippets = 2;
+  }
+  // semi-after-group
+  extensions 100, 200 to 299, 1000 to max [(acme.ext_info) = "open"];
+  reserved 4, 10 to 12, 50 to max;
+  reserved "legacy_url", 'single_quoted';
+}
+
+enum Code {
+  option allow_alias = true;
+  CODE_ZERO = 0;
+  CODE_ALIAS = 0;
+  CODE_NEG = -5 [(acme.ev_opt) = true];
+  reserved -10 to -6, 100 to max;
+}
+
+extend SearchResponse {
+  optional string trace_id = 100;
+  optional group Extra = 101 {}
+}
+
+service SearchService {
+  rpc Find(SearchResponse) returns (SearchResponse);
+  rpc Watch(stream SearchResponse) returns (stream SearchResponse) {}
+  rpc Admin(SearchResponse) returns (SearchResponse) {
+    option deprecated = true;
+  }
+}

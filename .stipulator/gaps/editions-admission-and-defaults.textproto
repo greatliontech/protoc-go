@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-editions-admission-and-defaults"
 reason: "Design obligation scheduled for Chunk 4 (source, edition, descriptor, wkt)"
-content_hash: "f79e577e539844bd0459b417885b83db00f69ffd6dae8192835418068d51bdd6"
-source_hash: "6f9e3f995b2750edd59c478d314878b47de184a93e1819a16508fbc1e912f4a3"
+content_hash: "6db393f16e56068a1eec7755edcc4d3a2b866356ae9b2d4b9d5509c33e4d3ec7"
+source_hash: "7686e7a920188e9de0b23222d62d208e2ecae1b58146231eed5bf30cc6aa1e67"
 lands { covered: "REQ-editions-admission-and-defaults" }

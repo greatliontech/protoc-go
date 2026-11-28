@@ -90,12 +90,13 @@ func DefaultOptions() Options {
 // Tree is an immutable parsed CST, line index, and diagnostic set for a .proto
 // file or standalone textformat aggregate.
 type Tree struct {
-	file      string
-	mode      SyntaxMode
-	green     *cst.GreenNode
-	root      cst.Node
-	lineIndex *span.LineIndex
-	diags     []diag.Diagnostic
+	file        string
+	mode        SyntaxMode
+	isAggregate bool
+	green       *cst.GreenNode
+	root        cst.Node
+	lineIndex   *span.LineIndex
+	diags       []diag.Diagnostic
 }
 
 // File returns the virtual file path associated with t.
@@ -103,6 +104,10 @@ func (t *Tree) File() string { return t.file }
 
 // Mode returns the parsed (or implicit Proto2) SyntaxMode of t.
 func (t *Tree) Mode() SyntaxMode { return t.mode }
+
+// IsAggregate reports whether t was produced by ParseAggregate over a
+// standalone textformat message stream rather than Parse over a .proto file.
+func (t *Tree) IsAggregate() bool { return t.isAggregate }
 
 // Green returns the position-independent root *cst.GreenNode of t.
 func (t *Tree) Green() *cst.GreenNode { return t.green }

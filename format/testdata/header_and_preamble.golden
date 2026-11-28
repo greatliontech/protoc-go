@@ -1,0 +1,28 @@
+// Copyright 2026 Acme Corp.
+// All rights reserved.
+
+// Overview paragraph pinned in preamble.
+
+syntax = "proto2";
+
+package acme.v1;
+
+import public "a/shared.proto";
+// Commented duplicate stays
+import "a/shared.proto";
+import weak "a/shared.proto";
+// dropped-after-syntax-semi
+import "z/last.proto";
+
+option (acme.tag) = "z_first";
+option (acme.cfg) = {
+  tags: ["second"]
+};
+option (acme.tag) = "a_third";
+
+// Explicit optimization group kept in source order
+option optimize_for = SPEED;
+
+message Ping {
+  optional string id = 1;
+}

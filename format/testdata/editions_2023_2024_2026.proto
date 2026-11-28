@@ -1,0 +1,23 @@
+edition = "2026";
+package local.v1;
+import "z/runtime.proto";
+import public "b/public.proto";
+import option "z/opt_last.proto";
+import option "a/opt_first.proto";
+
+export message PublicWidget {
+  .local.v1.InternalDetail detail = 1 [
+    features.field_presence = EXPLICIT,
+    default = "none"
+  ];
+  local enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_READY = 1;
+  }
+  export message NestedExport {}
+  reserved old_name, another_old_name;
+}
+
+local message InternalDetail {
+  string value = 1;
+}

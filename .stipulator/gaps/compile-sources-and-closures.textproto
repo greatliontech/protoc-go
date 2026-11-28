@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-compile-sources-and-closures"
 reason: "Design obligation scheduled across Chunks 5-6 (compile Phase 1 & Phase 2 + differential oracle suite)"
-content_hash: "9ed602290b6d9b3cffd4b71ca16beafb1c9b8fea07599127782fca4eb5c96036"
-source_hash: "8e2e68aba74eda7932bf57708909d6ebbf62ab5d84a872708f8e4249684ece01"
+content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
 lands { covered: "REQ-compile-sources-and-closures" }

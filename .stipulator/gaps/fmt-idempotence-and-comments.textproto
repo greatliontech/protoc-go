@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-fmt-idempotence-and-comments"
-reason: "Design obligation scheduled for Chunk 3 (format)"
-content_hash: "b08a07e794d4008afde5ca5777ee95f50fbc5d24ac59ecee7162c31eff1cb907"
-source_hash: "68c2513a722162efc5f3b8ceb4b03e1bd2575d78b791c91af415c78175f78aca"
-lands { covered: "REQ-fmt-idempotence-and-comments" }
