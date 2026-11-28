@@ -1,0 +1,961 @@
+//go:build protocgo_oracle
+
+package compile_test
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/internal/testoracle"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/wkt"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"pgregory.net/rapid"
+)
+
+func hydrateFDS(
+	t *testing.T,
+	fds *descriptorpb.FileDescriptorSet,
+	resolver protoregistry.ExtensionTypeResolver,
+) *descriptorpb.FileDescriptorSet {
+	t.Helper()
+	out := &descriptorpb.FileDescriptorSet{
+		File: make([]*descriptorpb.FileDescriptorProto, len(fds.GetFile())),
+	}
+	for i, fdp := range fds.GetFile() {
+		wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(fdp)
+		if err != nil {
+			t.Fatalf("Marshal(%s): %v", fdp.GetName(), err)
+		}
+		hydrated := &descriptorpb.FileDescriptorProto{}
+		if err := (proto.UnmarshalOptions{Resolver: resolver}).Unmarshal(wire, hydrated); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", fdp.GetName(), err)
+		}
+		out.File[i] = hydrated
+	}
+	return out
+}
+
+func assertDescriptorSetsEqual(
+	t *testing.T,
+	label string,
+	gotRaw *descriptorpb.FileDescriptorSet,
+	wantRaw *descriptorpb.FileDescriptorSet,
+	resolver protoregistry.ExtensionTypeResolver,
+) {
+	t.Helper()
+	got := hydrateFDS(t, gotRaw, resolver)
+	want := hydrateFDS(t, wantRaw, resolver)
+	if len(got.GetFile()) != len(want.GetFile()) {
+		var gotNames, wantNames []string
+		for _, f := range got.GetFile() {
+			gotNames = append(gotNames, f.GetName())
+		}
+		for _, f := range want.GetFile() {
+			wantNames = append(wantNames, f.GetName())
+		}
+		t.Fatalf("%s: file count/order mismatch:\ngot:  %v\nwant: %v", label, gotNames, wantNames)
+	}
+	for i := range got.GetFile() {
+		gf := got.GetFile()[i]
+		wf := want.GetFile()[i]
+		if gf.GetName() != wf.GetName() {
+			t.Fatalf("%s: file[%d] name = %q, want %q", label, i, gf.GetName(), wf.GetName())
+		}
+		// Compare non-SourceCodeInfo fields first for pinpoint diagnostics.
+		gfNoSCI := proto.Clone(gf).(*descriptorpb.FileDescriptorProto)
+		wfNoSCI := proto.Clone(wf).(*descriptorpb.FileDescriptorProto)
+		gfNoSCI.SourceCodeInfo = nil
+		wfNoSCI.SourceCodeInfo = nil
+		if !proto.Equal(gfNoSCI, wfNoSCI) {
+			t.Fatalf("%s (%s): FileDescriptorProto (excluding SourceCodeInfo) mismatch:\ngot:  %v\nwant: %v", label, gf.GetName(), gfNoSCI, wfNoSCI)
+		}
+		if !proto.Equal(gf.GetSourceCodeInfo(), wf.GetSourceCodeInfo()) {
+			gLocs := gf.GetSourceCodeInfo().GetLocation()
+			wLocs := wf.GetSourceCodeInfo().GetLocation()
+			limit := min(len(gLocs), len(wLocs))
+			for j := range limit {
+				if !proto.Equal(gLocs[j], wLocs[j]) {
+					t.Fatalf(
+						"%s (%s): SourceCodeInfo.Location[%d] mismatch (got %d locs, want %d locs):\ngot:  %v\nwant: %v",
+						label, gf.GetName(), j, len(gLocs), len(wLocs), gLocs[j], wLocs[j],
+					)
+				}
+			}
+			t.Fatalf(
+				"%s (%s): SourceCodeInfo location count mismatch: got %d, want %d",
+				label, gf.GetName(), len(gLocs), len(wLocs),
+			)
+		}
+	}
+}
+
+func TestOracleAll20WKTFullSourceAndRuntimeParity(t *testing.T) {
+	t.Parallel()
+
+	oracle := testoracle.Require(t)
+	targets := wkt.Paths()
+
+	for _, retain := range []bool{true, false} {
+		label := fmt.Sprintf("wkt-20(retain=%v)", retain)
+		res, err := compile.Compile(targets, compile.Options{
+			Resolver:               wkt.Resolver(),
+			IncludeStandardImports: false,
+			IncludeImports:         true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    retain,
+		})
+		if err != nil {
+			t.Fatalf("%s: compile.Compile error: %v", label, err)
+		}
+		oracleFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+			Targets:           targets,
+			StandardImports:   testoracle.StandardImportsBefore,
+			IncludeImports:    true,
+			IncludeSourceInfo: true,
+			RetainOptions:     retain,
+		})
+		if err != nil {
+			t.Fatalf("%s: oracle compile error: %v (%s)", label, err, stderr)
+		}
+		assertDescriptorSetsEqual(t, label, res.DescriptorSet(), oracleFDS, res.Set().Types())
+	}
+}
+
+func TestOracleMultiEditionOptionsAggregatesAnyMessageSetVisibilityAndRetention(t *testing.T) {
+	t.Parallel()
+
+	oracle := testoracle.Require(t)
+
+	files := map[string][]byte{
+		"acme/feat.proto": []byte(`edition = "2024";
+package acme.feat;
+
+import "google/protobuf/descriptor.proto";
+
+export message CustomFeatures {
+  bool strict_audit = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    targets = TARGET_TYPE_MESSAGE,
+    targets = TARGET_TYPE_FIELD,
+    feature_support = {
+      edition_introduced: EDITION_2024
+    },
+    edition_defaults = { edition: EDITION_LEGACY, value: "false" },
+    edition_defaults = { edition: EDITION_2024, value: "true" }
+  ];
+  bool source_hint = 2 [
+    retention = RETENTION_SOURCE,
+    targets = TARGET_TYPE_FILE,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = {
+      edition_introduced: EDITION_2024
+    },
+    edition_defaults = { edition: EDITION_LEGACY, value: "false" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  CustomFeatures acme_feat = 9995;
+}
+`),
+		"acme/opts.proto": []byte(`edition = "2024";
+package acme.opts;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+
+export enum Tier {
+  TIER_UNSPECIFIED = 0;
+  TIER_GOLD = 1;
+  TIER_SILVER = 2;
+}
+
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+
+export message WireItem {
+  string tag = 1;
+  int32 weight = 2;
+  extend WireSet {
+    WireItem wire_ext = 1000000;
+  }
+}
+
+export message ComplexOpt {
+  reserved old_removed_field;
+  string title = 1;
+  repeated int32 codes = 2;
+  map<string, int32> scores = 3;
+  Tier tier = 4;
+  float ratio = 5;
+  google.protobuf.Any detail = 6;
+  google.protobuf.Any prod_detail = 7;
+  WireSet wire_set = 8;
+  string secret_doc = 9 [retention = RETENTION_SOURCE];
+  extensions 100 to 200;
+}
+
+extend ComplexOpt {
+  string nested_note = 100;
+}
+
+extend google.protobuf.MessageOptions {
+  ComplexOpt complex = 50001;
+  repeated string tags = 50002;
+  string only_source = 50003 [retention = RETENTION_SOURCE];
+}
+`),
+		"acme/legacy_p2.proto": []byte(`// Detached preamble for proto2
+// second line
+
+// Leading syntax comment
+syntax = "proto2"; // trailing syntax comment
+
+package acme.p2;
+
+import "google/protobuf/descriptor.proto";
+
+// Leading Holder comment
+message Holder { // trailing Holder brace comment
+  optional string label = 1 [default = "hello\nworld"];
+  optional bytes raw = 2 [default = "\x00\x01\xffabc\n"];
+  optional double rate = 3 [default = -0.0];
+  optional float inf_val = 4 [default = -inf];
+  optional int32 hex_def = 5 [default = -0x2a, json_name = "hexDefCustom"];
+
+  // Group comment attaches to synthetic message, not field!
+  optional group Details = 6 {
+    required int32 count = 1 [default = 7];
+  }
+
+  extensions 100 [
+    declaration = {
+      number: 100
+      full_name: ".acme.p2.declared_ext"
+      type: "string"
+    }
+  ];
+  extensions 200 to 250 [
+    declaration = {
+      number: 200
+      reserved: true
+    }
+  ];
+  extensions 300, 310 to 320 [verification = UNVERIFIED];
+
+  reserved 50, 60 to 70;
+  reserved "legacy_a", "legacy_b";
+}
+
+extend Holder {
+  optional string declared_ext = 100;
+}
+
+enum ClosedCode {
+  FIRST_NONZERO = 5;
+  SECOND_VAL = -3;
+  reserved -5;
+  reserved -20 to -10;
+  reserved "OLD_ENUM";
+}
+`),
+		"acme/payload.proto": []byte(`syntax = "proto3";
+package acme.payload;
+
+message EventPayload {
+  string event_name = 1;
+  optional int32 _underscore = 2;
+  optional int32 plain = 3;
+  string X_underscore = 4;
+}
+`),
+		"acme/app2026.proto": []byte(`edition = "2026";
+package acme.app;
+
+import "acme/legacy_p2.proto";
+import "acme/opts.proto";
+import "acme/payload.proto";
+import "google/protobuf/json_enumvalue_options.proto";
+import option "acme/feat.proto";
+
+option features.(acme.feat.acme_feat).strict_audit = false;
+option features.(acme.feat.acme_feat).source_hint = true;
+
+local message StatusSpace {
+  export enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_ACTIVE = 1 [(pb.enumvalue.json).string = "active"];
+  }
+  reserved 1 to max;
+}
+
+export message OnlySourceMsg {
+  option (acme.opts.only_source) = "ephemeral";
+  string id = 1;
+}
+
+export message ServiceEnvelope {
+  option (acme.opts.tags) = "alpha";
+  option (acme.opts.tags) = "beta";
+  option (acme.opts.complex) = {
+    # textproto hash comment inside .proto aggregate!
+    /* proto block comment inside aggregate */
+    old_removed_field: "silently skipped reserved name!"
+    title: "envelope" " " "v1"
+    codes: [10, 20, 30]
+    scores: { key: "z" value: 1 }
+    scores: { key: "a" value: 2 }
+    scores: { key: "z" value: 99 }
+    tier: TIER_GOLD
+    ratio: 1.5
+    secret_doc: "strip-me"
+    [acme.opts.nested_note]: "ext-inside-aggregate"
+    detail: {
+      [type.googleapis.com/acme.payload.EventPayload] {
+        event_name: "clicked"
+        plain: 42
+      }
+    }
+    prod_detail <
+      [type.googleprod.com/acme.payload.EventPayload]: <
+        event_name: "prod_clicked"
+      >
+    >
+    wire_set {
+      [acme.opts.WireItem] {
+        tag: "mset-item"
+        weight: 7
+      }
+    }
+  };
+
+  StatusSpace.Status status = 1;
+  acme.p2.Holder legacy = 2 [features.message_encoding = DELIMITED];
+  map<string, acme.payload.EventPayload> events = 3 [features.utf8_validation = VERIFY];
+}
+
+service AppService {
+  rpc Dispatch(stream ServiceEnvelope) returns (OnlySourceMsg) {
+    option deprecated = true;
+  }
+}
+`),
+	}
+
+	targets := []string{"acme/app2026.proto"}
+
+	for _, includeImports := range []bool{true, false} {
+		for _, retain := range []bool{true, false} {
+			label := fmt.Sprintf("app2026(imports=%v,retain=%v)", includeImports, retain)
+			res, err := compile.Compile(targets, compile.Options{
+				Resolver:               source.MustNewMap(files),
+				IncludeStandardImports: true,
+				IncludeImports:         includeImports,
+				IncludeSourceInfo:      true,
+				RetainSourceOptions:    retain,
+			})
+			if err != nil {
+				t.Fatalf("%s: compile.Compile error: %v", label, err)
+			}
+
+			oracleFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+				Files:             files,
+				Targets:           targets,
+				StandardImports:   testoracle.StandardImportsBefore,
+				IncludeImports:    includeImports,
+				IncludeSourceInfo: true,
+				RetainOptions:     retain,
+			})
+			if err != nil {
+				t.Fatalf("%s: oracle compile error: %v (%s)", label, err, stderr)
+			}
+
+			assertDescriptorSetsEqual(t, label, res.DescriptorSet(), oracleFDS, res.Set().Types())
+		}
+	}
+
+	// Verify exact raw UnknownFields wire parity (WITHOUT dynamicpb re-marshaling)
+	// on proto3 explicit-zero subfield options (`option (raw.q).a = 0;`)!
+	rawWireFiles := map[string][]byte{
+		"raw_wire.proto": []byte(`syntax = "proto3";
+package raw;
+import "google/protobuf/descriptor.proto";
+
+message Sub {
+  int32 a = 1;
+  string b = 2;
+}
+
+extend google.protobuf.MessageOptions {
+  Sub q = 50000;
+}
+
+message Carrier {
+  option (raw.q).a = 0;
+  option (raw.q).b = "hi";
+}
+`),
+	}
+	gotWireRes, err := compile.Compile([]string{"raw_wire.proto"}, compile.Options{
+		Resolver:               source.MustNewMap(rawWireFiles),
+		IncludeStandardImports: true,
+		IncludeImports:         false,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		t.Fatalf("compile.Compile(raw_wire.proto): %v", err)
+	}
+	wantWireFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+		Files:           rawWireFiles,
+		Targets:         []string{"raw_wire.proto"},
+		StandardImports: testoracle.StandardImportsBefore,
+		IncludeImports:  false,
+		RetainOptions:   true,
+	})
+	if err != nil {
+		t.Fatalf("oracle(raw_wire.proto): %v (%s)", err, stderr)
+	}
+	gotUnknown := gotWireRes.DescriptorSet().GetFile()[0].GetMessageType()[1].GetOptions().ProtoReflect().GetUnknown()
+	wantUnknown := wantWireFDS.GetFile()[0].GetMessageType()[1].GetOptions().ProtoReflect().GetUnknown()
+	if !bytes.Equal(gotUnknown, wantUnknown) {
+		t.Fatalf("raw MessageOptions UnknownFields wire mismatch:\ngot:  %x\nwant: %x", gotUnknown, wantUnknown)
+	}
+
+	// Verify non-entry imported OptionTargetType (`targets`) parity with the reference compiler!
+	nonEntryTargetFiles := map[string][]byte{
+		"dep.proto": []byte(`edition = "2024";
+package dep;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string field_only_opt = 50000 [targets = TARGET_TYPE_FIELD];
+}
+export message DepMsg {
+  option (dep.field_only_opt) = "non-entry-import";
+}
+`),
+		"main.proto": []byte(`edition = "2024";
+package app;
+import "dep.proto";
+export message MainMsg {
+  dep.DepMsg d = 1;
+}
+`),
+	}
+	gotDepRes, err := compile.Compile([]string{"main.proto"}, compile.Options{
+		Resolver:               source.MustNewMap(nonEntryTargetFiles),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		t.Fatalf("compile.Compile(non-entry targets): %v", err)
+	}
+	wantDepFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+		Files:           nonEntryTargetFiles,
+		Targets:         []string{"main.proto"},
+		StandardImports: testoracle.StandardImportsBefore,
+		IncludeImports:  true,
+		RetainOptions:   true,
+	})
+	if err != nil {
+		t.Fatalf("oracle(non-entry targets): %v (%s)", err, stderr)
+	}
+	assertDescriptorSetsEqual(t, "non_entry_targets", gotDepRes.DescriptorSet(), wantDepFDS, gotDepRes.Set().Types())
+}
+
+func TestOracleDiagnosticRejectionParity(t *testing.T) {
+	t.Parallel()
+
+	oracle := testoracle.Require(t)
+
+	cases := []struct {
+		name    string
+		files   map[string][]byte
+		targets []string
+	}{
+		{
+			name: "any_payload_from_option_dependency_rejected",
+			files: map[string][]byte{
+				"opt_payload.proto": []byte(`edition = "2024";
+package p;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+export message HiddenPayload { string x = 1; }
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any any_opt = 50000;
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package p;
+import option "opt_payload.proto";
+message M {
+  option (p.any_opt) = {
+    [type.googleapis.com/p.HiddenPayload] { x: "nope" }
+  };
+}
+`),
+			},
+			targets: []string{"main.proto"},
+		},
+		{
+			name: "messageset_typename_from_option_dependency_rejected",
+			files: map[string][]byte{
+				"mset.proto": []byte(`edition = "2024";
+package p;
+import "google/protobuf/descriptor.proto";
+export message Bus {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+extend google.protobuf.MessageOptions {
+  Bus bus_opt = 50000;
+}
+`),
+				"item_opt.proto": []byte(`edition = "2024";
+package p;
+import "mset.proto";
+export message Item {
+  string s = 1;
+  extend Bus { Item ext = 100; }
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package p;
+import "mset.proto";
+import option "item_opt.proto";
+message M {
+  option (p.bus_opt) = {
+    [p.Item] { s: "nope" }
+  };
+}
+`),
+			},
+			targets: []string{"main.proto"},
+		},
+		{
+			name: "option_dependency_enum_value_debug_redact_rejected",
+			files: map[string][]byte{
+				"redact_opt.proto": []byte(`edition = "2024";
+package p;
+import "google/protobuf/descriptor.proto";
+export enum Kind {
+  K_NONE = 0;
+  K_SECRET = 1 [debug_redact = true];
+}
+extend google.protobuf.FieldOptions {
+  Kind kind_opt = 50000;
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package p;
+import option "redact_opt.proto";
+export message M {
+  string s = 1 [(p.kind_opt) = K_SECRET];
+}
+`),
+			},
+			targets: []string{"main.proto"},
+		},
+		{
+			name: "same_file_custom_feature_rejected",
+			files: map[string][]byte{
+				"same.proto": []byte(`edition = "2024";
+package p;
+import "google/protobuf/descriptor.proto";
+message Feat {
+  bool f = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2024 },
+    edition_defaults = { edition: EDITION_LEGACY, value: "false" }
+  ];
+}
+extend google.protobuf.FeatureSet {
+  Feat feat = 9995;
+}
+option features.(p.feat).f = true;
+`),
+			},
+			targets: []string{"same.proto"},
+		},
+		{
+			name: "dotted_then_aggregate_option_duplicate_rejected",
+			files: map[string][]byte{
+				"dup.proto": []byte(`syntax = "proto3";
+package p;
+import "google/protobuf/descriptor.proto";
+message Sub { int32 a = 1; int32 b = 2; }
+extend google.protobuf.MessageOptions { Sub sub = 50000; }
+message M {
+  option (sub).a = 1;
+  option (sub) = { b: 2 };
+}
+`),
+			},
+			targets: []string{"dup.proto"},
+		},
+		{
+			name: "missing_required_field_in_aggregate_rejected",
+			files: map[string][]byte{
+				"req.proto": []byte(`edition = "2024";
+package p;
+import "google/protobuf/descriptor.proto";
+message ReqOpt {
+  int32 must_set = 1 [features.field_presence = LEGACY_REQUIRED];
+}
+extend google.protobuf.MessageOptions { ReqOpt opt = 50000; }
+message M {
+  option (opt) = {};
+}
+`),
+			},
+			targets: []string{"req.proto"},
+		},
+		{
+			name: "strict_nested_export_message_rejected_in_2026",
+			files: map[string][]byte{
+				"vis.proto": []byte(`edition = "2026";
+package p;
+export message Outer {
+  export message Inner {}
+}
+`),
+			},
+			targets: []string{"vis.proto"},
+		},
+		{
+			name: "cross_file_local_same_package_rejected",
+			files: map[string][]byte{
+				"a.proto": []byte(`edition = "2026";
+package samepkg;
+message DefaultLocal { string x = 1; }
+`),
+				"b.proto": []byte(`edition = "2026";
+package samepkg;
+import "a.proto";
+export message Use { DefaultLocal d = 1; }
+`),
+			},
+			targets: []string{"b.proto"},
+		},
+		{
+			name: "style2026_accessor_collision_rejected",
+			files: map[string][]byte{
+				"style.proto": []byte(`edition = "2026";
+package p;
+export message M {
+  int32 count = 1;
+  bool has_count = 2;
+}
+`),
+			},
+			targets: []string{"style.proto"},
+		},
+		{
+			name: "option_target_mismatch_enforce_proto_limits_on_file_rejected",
+			files: map[string][]byte{
+				"lim.proto": []byte(`edition = "2026";
+package p;
+option features.enforce_proto_limits = LEGACY_NO_EXPLICIT_LIMITS;
+export message M { int32 x = 1; }
+`),
+			},
+			targets: []string{"lim.proto"},
+		},
+		{
+			name: "removed_option_cc_enable_arenas_in_2026_rejected",
+			files: map[string][]byte{
+				"rem.proto": []byte(`edition = "2026";
+package p;
+option cc_enable_arenas = true;
+export message M { int32 x = 1; }
+`),
+			},
+			targets: []string{"rem.proto"},
+		},
+		{
+			name: "undeclared_extension_in_declared_range_rejected",
+			files: map[string][]byte{
+				"decl.proto": []byte(`syntax = "proto2";
+package p;
+message Base {
+  extensions 100 to 200 [
+    declaration = {
+      number: 100
+      full_name: ".p.ext_a"
+      type: "int32"
+    }
+  ];
+}
+extend Base {
+  optional int32 ext_a = 100;
+  optional int32 undeclared_b = 101;
+}
+`),
+			},
+			targets: []string{"decl.proto"},
+		},
+		{
+			name: "jstype_on_int32_rejected",
+			files: map[string][]byte{
+				"jst.proto": []byte(`syntax = "proto3"; package p; message M { int32 bad = 1 [jstype = JS_STRING]; }`),
+			},
+			targets: []string{"jst.proto"},
+		},
+		{
+			name: "delimited_suboption_feature_support_rejected",
+			files: map[string][]byte{
+				"opt.proto": []byte(`edition = "2024";
+package opt;
+import "google/protobuf/descriptor.proto";
+option features.message_encoding = DELIMITED;
+export message SubOpt {
+  string future_flag = 1 [feature_support = { edition_introduced: EDITION_2026 }];
+}
+extend google.protobuf.MessageOptions {
+  SubOpt sub_opt = 50000;
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package p;
+import "opt.proto";
+export message M {
+  option (opt.sub_opt).future_flag = "early";
+}
+`),
+			},
+			targets: []string{"main.proto"},
+		},
+		{
+			name: "enum_custom_json_whitespace_integer_rejected",
+			files: map[string][]byte{
+				"ej.proto": []byte(`edition = "2026";
+package p;
+import "google/protobuf/json_enumvalue_options.proto";
+export enum Code {
+  CODE_ZERO = 0;
+  CODE_ONE = 1 [(pb.enumvalue.json).string = " 99 "];
+}
+`),
+			},
+			targets: []string{"ej.proto"},
+		},
+		{
+			name: "parenthesized_uninterpreted_option_rejected",
+			files: map[string][]byte{
+				"uo.proto": []byte(`syntax = "proto2";
+package p;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional int32 uninterpreted_option = 50099;
+}
+message M { option (uninterpreted_option) = 1; }
+`),
+			},
+			targets: []string{"uo.proto"},
+		},
+		{
+			name: "map_enum_suboption_feature_support_rejected",
+			files: map[string][]byte{
+				"opt.proto": []byte(`edition = "2024";
+package opt;
+import "google/protobuf/descriptor.proto";
+export enum Mode {
+  MODE_ZERO = 0;
+  MODE_FUTURE = 1 [feature_support = { edition_introduced: EDITION_2026 }];
+}
+export message MapOpt {
+  map<string, Mode> modes = 1;
+}
+extend google.protobuf.MessageOptions {
+  MapOpt map_opt = 50000;
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package app;
+import "opt.proto";
+export message M {
+  option (opt.map_opt) = {
+    modes: { key: "k", value: MODE_FUTURE }
+  };
+}
+`),
+			},
+			targets: []string{"main.proto"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, gotErr := compile.Compile(tc.targets, compile.Options{
+				Resolver:               source.MustNewMap(tc.files),
+				IncludeStandardImports: true,
+				IncludeImports:         true,
+			})
+			if gotErr == nil {
+				t.Fatalf("compile.Compile unexpectedly succeeded; want error")
+			}
+
+			_, stderr, oracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+				Files:           tc.files,
+				Targets:         tc.targets,
+				StandardImports: testoracle.StandardImportsBefore,
+				IncludeImports:  true,
+			})
+			if oracleErr == nil {
+				t.Fatalf("oracle unexpectedly succeeded (stderr=%s); protoc-go failed with: %v", stderr, gotErr)
+			}
+		})
+	}
+}
+
+func TestOracleDifferentialRapidSchemas(t *testing.T) {
+	t.Parallel()
+
+	oracle := testoracle.Require(t)
+
+	headers := []struct {
+		header     string
+		isEditions bool
+		is2024Plus bool
+		isProto2   bool
+		isProto3   bool
+	}{
+		{`syntax = "proto2";`, false, false, true, false},
+		{`syntax = "proto3";`, false, false, false, true},
+		{`edition = "2023";`, true, false, false, false},
+		{`edition = "2024";`, true, true, false, false},
+		{`edition = "2026";`, true, true, false, false},
+	}
+
+	scalars := []string{"int32", "int64", "uint32", "string", "bytes", "bool", "double"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		mode := rapid.SampledFrom(headers).Draw(rt, "mode")
+		var sb strings.Builder
+
+		if rapid.Bool().Draw(rt, "preamble") {
+			sb.WriteString("// File preamble comment\n\n")
+		}
+		if rapid.Bool().Draw(rt, "lead_header") {
+			sb.WriteString("/* header block comment */\n")
+		}
+		sb.WriteString(mode.header + "\n\n")
+		sb.WriteString("package gen.v1;\n\n")
+
+		if rapid.Bool().Draw(rt, "file_opt") {
+			sb.WriteString("// File option doc\n")
+			sb.WriteString("option go_package = \"example.com/gen/v1\"; // inline opt\n\n")
+		}
+
+		visPrefix := ""
+		if mode.is2024Plus && rapid.Bool().Draw(rt, "export_top") {
+			visPrefix = "export "
+		}
+
+		sb.WriteString("// Status enum comment\n")
+		sb.WriteString(visPrefix + "enum Status {\n")
+		sb.WriteString("\tSTATUS_UNSPECIFIED = 0; // zero val\n")
+		valCount := rapid.IntRange(1, 3).Draw(rt, "enum_vals")
+		for i := 1; i <= valCount; i++ {
+			fmt.Fprintf(&sb, "  STATUS_KIND_%c = %d;\n", 'A'+i-1, i)
+		}
+		if mode.isEditions {
+			sb.WriteString("  reserved OLD_STATUS;\n")
+		} else {
+			sb.WriteString("  reserved \"OLD_STATUS\";\n")
+		}
+		sb.WriteString("}\n\n")
+
+		msgCount := rapid.IntRange(1, 2).Draw(rt, "msg_count")
+		for m := 0; m < msgCount; m++ {
+			msgName := fmt.Sprintf("Record%c", 'A'+m)
+			if rapid.Bool().Draw(rt, fmt.Sprintf("msg_doc_%d", m)) {
+				fmt.Fprintf(&sb, "// Doc for %s\n", msgName)
+			}
+			fmt.Fprintf(&sb, "%smessage %s {\n", visPrefix, msgName)
+			fCount := rapid.IntRange(1, 4).Draw(rt, fmt.Sprintf("f_count_%d", m))
+			tag := 1
+			for f := 0; f < fCount; f++ {
+				sc := rapid.SampledFrom(scalars).Draw(rt, fmt.Sprintf("sc_%d_%d", m, f))
+				fName := fmt.Sprintf("field_%c", 'a'+f)
+				lbl := ""
+				if mode.isProto2 {
+					lbl = rapid.SampledFrom([]string{"optional ", "repeated "}).Draw(rt, fmt.Sprintf("lbl2_%d_%d", m, f))
+				} else if mode.isProto3 {
+					lbl = rapid.SampledFrom([]string{"", "optional ", "repeated "}).Draw(rt, fmt.Sprintf("lbl3_%d_%d", m, f))
+				} else if rapid.Bool().Draw(rt, fmt.Sprintf("rep_ed_%d_%d", m, f)) {
+					lbl = "repeated "
+				}
+				fmt.Fprintf(&sb, "  %s%s %s = %d;\n", lbl, sc, fName, tag)
+				tag++
+			}
+			if rapid.Bool().Draw(rt, fmt.Sprintf("use_enum_%d", m)) {
+				lbl := ""
+				if mode.isProto2 {
+					lbl = "optional "
+				}
+				fmt.Fprintf(&sb, "  %sStatus status = %d;\n", lbl, tag)
+				tag++
+			}
+			if rapid.Bool().Draw(rt, fmt.Sprintf("use_map_%d", m)) {
+				fmt.Fprintf(&sb, "  map<string, int32> attrs = %d;\n", tag)
+				tag++
+			}
+			if rapid.Bool().Draw(rt, fmt.Sprintf("use_oneof_%d", m)) {
+				sb.WriteString("  oneof choice {\n")
+				fmt.Fprintf(&sb, "    string choice_text = %d;\n", tag)
+				tag++
+				fmt.Fprintf(&sb, "    int32 choice_num = %d;\n", tag)
+				tag++
+				sb.WriteString("  }\n")
+			}
+			sb.WriteString("}\n\n")
+		}
+
+		if rapid.Bool().Draw(rt, "has_svc") {
+			sb.WriteString("service GenService {\n")
+			sb.WriteString("  // Call RPC comment\n")
+			sb.WriteString("  rpc Call(RecordA) returns (RecordA);\n")
+			sb.WriteString("}\n")
+		}
+
+		files := map[string][]byte{
+			"gen/schema.proto": []byte(sb.String()),
+		}
+		res, err := compile.Compile([]string{"gen/schema.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeImports:         false,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    false,
+		})
+		if err != nil {
+			rt.Fatalf("compile.Compile failed on generated schema:\n%s\nerr: %v", sb.String(), err)
+		}
+
+		oracleFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+			Files:             files,
+			Targets:           []string{"gen/schema.proto"},
+			StandardImports:   testoracle.StandardImportsBefore,
+			IncludeImports:    false,
+			IncludeSourceInfo: true,
+			RetainOptions:     false,
+		})
+		if err != nil {
+			rt.Fatalf("oracle failed on generated schema:\n%s\nerr: %v (%s)", sb.String(), err, stderr)
+		}
+
+		assertDescriptorSetsEqual(t, "rapid-schema", res.DescriptorSet(), oracleFDS, res.Set().Types())
+	})
+}

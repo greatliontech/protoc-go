@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-compile-sources-and-closures"
-reason: "Design obligation scheduled across Chunks 5-6 (compile Phase 1 & Phase 2 + differential oracle suite)"
-content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
-lands { covered: "REQ-compile-sources-and-closures" }

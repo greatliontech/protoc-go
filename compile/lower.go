@@ -16,6 +16,7 @@ import (
 	"github.com/greatliontech/protoc-go/token"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -61,13 +62,10 @@ var descriptorOptionExtendees = map[protoreflect.FullName]bool{
 type rawOptionEntry struct {
 	proto         *descriptorpb.UninterpretedOption
 	uninterpIndex int
-	isStatement   bool
-	stmtSpan      span.Span
 	nameView      syntax.OptionName
 	valueElem     cst.Element
 	msgLiteral    syntax.MessageLiteral
 	hasMsgLiteral bool
-	valSourceTag  int32 // 3..8 for SourceCodeInfo Stage-1 option value path
 }
 
 type optionSite struct {
@@ -80,62 +78,67 @@ type optionSite struct {
 }
 
 type loweredField struct {
-	proto          *descriptorpb.FieldDescriptorProto
-	fullName       protoreflect.FullName
-	lookupAnchor   protoreflect.FullName
-	scope          protoreflect.FullName
-	containingMsg  *loweredMessage
-	isExtension    bool
-	isGroup        bool
-	isMap          bool
-	isMapEntryPart bool
-	hasExplicitOpt bool
-	inRealOneof    bool
-	hasValidTag    bool
-	typeRefSpan    span.Span
-	extendeeSpan   span.Span
-	tagSpan        span.Span
-	nameSpan       span.Span
-	defaultElem    cst.Element
-	hasDefaultElem bool
-	defaultSpan    span.Span
-	hasCustomJSON  bool
-	jsonSpan       span.Span
-	mapValueType   string
-	mapValueSpan   span.Span
-	resolvedMsg    *loweredMessage
-	resolvedEnum   *loweredEnum
+	proto            *descriptorpb.FieldDescriptorProto
+	fullName         protoreflect.FullName
+	lookupAnchor     protoreflect.FullName
+	containingMsg    *loweredMessage
+	extendeeMsg      *loweredMessage
+	isExtension      bool
+	isGroup          bool
+	isMap            bool
+	isMapEntryPart   bool
+	hasExplicitOpt   bool
+	inRealOneof      bool
+	hasValidTag      bool
+	typeRefSpan      span.Span
+	extendeeSpan     span.Span
+	tagSpan          span.Span
+	nameSpan         span.Span
+	defaultElem      cst.Element
+	hasDefaultElem   bool
+	defaultSpan      span.Span
+	hasCustomJSON    bool
+	jsonSpan         span.Span
+	resolvedMsg      *loweredMessage
+	resolvedEnum     *loweredEnum
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredEnumValue struct {
-	proto    *descriptorpb.EnumValueDescriptorProto
-	fullName protoreflect.FullName
-	span     span.Span
-	nameSpan span.Span
-	numSpan  span.Span
+	proto            *descriptorpb.EnumValueDescriptorProto
+	fullName         protoreflect.FullName
+	span             span.Span
+	nameSpan         span.Span
+	numSpan          span.Span
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredEnum struct {
-	file            *loweredFile
-	proto           *descriptorpb.EnumDescriptorProto
-	fullName        protoreflect.FullName
-	containingMsg   *loweredMessage
-	span            span.Span
-	nameSpan        span.Span
-	values          []*loweredEnumValue
-	resRangeSpans   []span.Span
-	resRangeValid   []bool
-	resNameSpans    []span.Span
-	explicitAliasOn bool
+	file             *loweredFile
+	proto            *descriptorpb.EnumDescriptorProto
+	fullName         protoreflect.FullName
+	containingMsg    *loweredMessage
+	span             span.Span
+	nameSpan         span.Span
+	values           []*loweredEnumValue
+	resRangeSpans    []span.Span
+	resRangeValid    []bool
+	resNameSpans     []span.Span
+	explicitAliasOn  bool
+	effectiveVis     descriptorpb.SymbolVisibility
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredExtRange struct {
-	proto       *descriptorpb.DescriptorProto_ExtensionRange
-	span        span.Span
-	isMax       bool
-	validSyntax bool
-	optSite     *optionSite
-	declView    syntax.ExtensionRange
+	proto            *descriptorpb.DescriptorProto_ExtensionRange
+	span             span.Span
+	isMax            bool
+	validSyntax      bool
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredMessage struct {
@@ -156,62 +159,88 @@ type loweredMessage struct {
 	resRangeIsMax    []bool
 	resRangeValid    []bool
 	resNameSpans     []span.Span
+	oneofNameSpans   []span.Span
 	realOneofCount   int
+	effectiveVis     descriptorpb.SymbolVisibility
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
+	oneofAuthored    []*descriptorpb.FeatureSet
+	oneofResolved    []*descriptorpb.FeatureSet
 }
 
 type loweredMethod struct {
-	proto        *descriptorpb.MethodDescriptorProto
-	fullName     protoreflect.FullName
-	lookupAnchor protoreflect.FullName
-	span         span.Span
-	nameSpan     span.Span
-	inSpan       span.Span
-	outSpan      span.Span
-	resolvedIn   *loweredMessage
-	resolvedOut  *loweredMessage
+	proto            *descriptorpb.MethodDescriptorProto
+	fullName         protoreflect.FullName
+	lookupAnchor     protoreflect.FullName
+	span             span.Span
+	nameSpan         span.Span
+	inSpan           span.Span
+	outSpan          span.Span
+	resolvedIn       *loweredMessage
+	resolvedOut      *loweredMessage
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredService struct {
-	file     *loweredFile
-	proto    *descriptorpb.ServiceDescriptorProto
-	fullName protoreflect.FullName
-	span     span.Span
-	nameSpan span.Span
-	methods  []*loweredMethod
+	file             *loweredFile
+	proto            *descriptorpb.ServiceDescriptorProto
+	fullName         protoreflect.FullName
+	span             span.Span
+	nameSpan         span.Span
+	methods          []*loweredMethod
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
 }
 
 type loweredFile struct {
-	lf          *LoadedFile
-	ed          edition.Edition
-	pkg         protoreflect.FullName
-	fdp         *descriptorpb.FileDescriptorProto
-	ann         *descriptor.SourceAnnotations
-	enums       []*loweredEnum
-	messages    []*loweredMessage // top-level messages (including top-level extend groups)
-	allMessages []*loweredMessage
-	allEnums    []*loweredEnum
-	allFields   []*loweredField
-	extensions  []*loweredField // top-level + nested extensions
-	services    []*loweredService
-	optionSites []*optionSite
-	hadError    bool
+	lf               *LoadedFile
+	ed               edition.Edition
+	pkg              protoreflect.FullName
+	pkgSpan          span.Span
+	importSpans      map[string]span.Span
+	fdp              *descriptorpb.FileDescriptorProto
+	ann              *descriptor.SourceAnnotations
+	enums            []*loweredEnum
+	messages         []*loweredMessage // top-level messages (including top-level extend groups)
+	allMessages      []*loweredMessage
+	allEnums         []*loweredEnum
+	allFields        []*loweredField
+	extensions       []*loweredField // top-level + nested extensions
+	services         []*loweredService
+	optionSites      []*optionSite
+	interpretedPaths map[string][]int32
+	authoredFeatures *descriptorpb.FeatureSet
+	resolvedFeatures *descriptorpb.FeatureSet
+	hadError         bool
 }
 
 type lowerConfig struct {
-	allowUnstable bool
-	resilient     bool
+	includeStd          bool
+	includeSourceInfo   bool
+	strictUnusedImports bool
+	allowUnstable       bool
+	resilient           bool
 }
 
 type compilerState struct {
-	closure          *Closure
-	syms             *SymbolTable
-	bag              *diag.Bag
-	cfg              lowerConfig
-	fileHadLoadError map[string]bool
-	filesByPath      map[string]*loweredFile
-	filesOrder       []*loweredFile
-	msgsByFull       map[protoreflect.FullName]*loweredMessage
-	enumsByFull      map[protoreflect.FullName]*loweredEnum
+	closure           *Closure
+	syms              *SymbolTable
+	bag               *diag.Bag
+	cfg               lowerConfig
+	fileHadLoadError  map[string]bool
+	filesByPath       map[string]*loweredFile
+	filesOrder        []*loweredFile
+	msgsByFull        map[protoreflect.FullName]*loweredMessage
+	enumsByFull       map[protoreflect.FullName]*loweredEnum
+	schemaProtoReg    *protoregistry.Files
+	builtFiles        map[string]*descriptor.File
+	msgsDescByFull    map[protoreflect.FullName]protoreflect.MessageDescriptor
+	enumsDescByFull   map[protoreflect.FullName]protoreflect.EnumDescriptor
+	extsDescByFull    map[protoreflect.FullName]protoreflect.ExtensionDescriptor
+	extTypesByFull    map[protoreflect.FullName]protoreflect.ExtensionType
+	extsDescByMsgNum  map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor
+	customFeatureExts []protoreflect.ExtensionDescriptor
 }
 
 func newCompilerState(closure *Closure, cfg lowerConfig, initDiags []diag.Diagnostic) *compilerState {
@@ -232,6 +261,13 @@ func newCompilerState(closure *Closure, cfg lowerConfig, initDiags []diag.Diagno
 		filesByPath:      make(map[string]*loweredFile, len(closure.Order)),
 		msgsByFull:       make(map[protoreflect.FullName]*loweredMessage),
 		enumsByFull:      make(map[protoreflect.FullName]*loweredEnum),
+		schemaProtoReg:   new(protoregistry.Files),
+		builtFiles:       make(map[string]*descriptor.File, len(closure.Order)),
+		msgsDescByFull:   make(map[protoreflect.FullName]protoreflect.MessageDescriptor),
+		enumsDescByFull:  make(map[protoreflect.FullName]protoreflect.EnumDescriptor),
+		extsDescByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionDescriptor),
+		extTypesByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionType),
+		extsDescByMsgNum: make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor),
 	}
 }
 
@@ -303,8 +339,9 @@ func (cs *compilerState) lowerOneFile(lf *LoadedFile) *loweredFile {
 	}
 
 	low := &loweredFile{
-		lf: lf,
-		ed: ed,
+		lf:          lf,
+		ed:          ed,
+		importSpans: make(map[string]span.Span, len(lf.Dependencies)+len(lf.OptionDependencies)),
 		ann: &descriptor.SourceAnnotations{
 			FileMeta: descriptor.SourceMeta{
 				Span: fv.Node().Span(),
@@ -312,6 +349,13 @@ func (cs *compilerState) lowerOneFile(lf *LoadedFile) *loweredFile {
 			},
 		},
 		hadError: lf.Tree.HasProtoErrors() || cs.fileHadLoadError[lf.Path],
+	}
+	for impDecl := range fv.Imports() {
+		if p, ok := impDecl.UnquotedPath(); ok {
+			if _, exists := low.importSpans[p]; !exists {
+				low.importSpans[p] = impDecl.Node().Span()
+			}
+		}
 	}
 
 	if ed != edition.Unknown {
@@ -347,6 +391,7 @@ func (cs *compilerState) lowerOneFile(lf *LoadedFile) *loweredFile {
 				if cleanPkg != "" {
 					fdp.Package = proto.String(cleanPkg)
 					low.pkg = protoreflect.FullName(cleanPkg)
+					low.pkgSpan = q.Node().Span()
 				}
 				regTarget := rawPkg
 				if lf.Tree.HasProtoErrors() {
@@ -938,6 +983,7 @@ func (cs *compilerState) lowerOneof(
 		Name: proto.String(oName),
 	}
 	mdp.OneofDecl = append(mdp.OneofDecl, odp)
+	lm.oneofNameSpans = append(lm.oneofNameSpans, oNameSpan)
 	low.ann.RecordMeta(oPath, descriptor.SourceMeta{
 		Span:     odView.Node().Span(),
 		NameSpan: oNameSpan,
@@ -1046,7 +1092,6 @@ func (cs *compilerState) lowerRegularOrMapField(
 		proto:         fdp,
 		fullName:      fullName,
 		lookupAnchor:  anchor,
-		scope:         lm.fullName,
 		containingMsg: lm,
 		inRealOneof:   oneofIdx != nil,
 		hasValidTag:   hasValidTag,
@@ -1147,8 +1192,6 @@ func (cs *compilerState) populateMapEntry(
 	valSpan := mt.Node().Span()
 	if vt, ok := mt.ValueType(); ok {
 		valSpan = vt.Node().Span()
-		lf.mapValueType = vt.Text()
-		lf.mapValueSpan = valSpan
 		applyTypeRefToFieldProto(low.lf.Tree.Mode(), vt, valFDP)
 	}
 
@@ -1176,7 +1219,6 @@ func (cs *compilerState) populateMapEntry(
 		proto:          keyFDP,
 		fullName:       keyFullName,
 		lookupAnchor:   scopeAnchor(entryFullName, "key"),
-		scope:          entryFullName,
 		containingMsg:  entryLM,
 		isMapEntryPart: true,
 		hasValidTag:    true,
@@ -1188,7 +1230,6 @@ func (cs *compilerState) populateMapEntry(
 		proto:          valFDP,
 		fullName:       valFullName,
 		lookupAnchor:   scopeAnchor(entryFullName, "value"),
-		scope:          entryFullName,
 		containingMsg:  entryLM,
 		isMapEntryPart: true,
 		hasValidTag:    true,
@@ -1349,7 +1390,6 @@ func (cs *compilerState) lowerGroup(
 		proto:         fdp,
 		fullName:      fldFullName,
 		lookupAnchor:  fldAnchor,
-		scope:         lexicalScope,
 		containingMsg: containingMsg,
 		isExtension:   isExtension,
 		isGroup:       true,
@@ -1525,7 +1565,6 @@ func (cs *compilerState) lowerExtensionField(
 		proto:         fdp,
 		fullName:      fullName,
 		lookupAnchor:  anchor,
-		scope:         lexicalScope,
 		containingMsg: lexicalParentMsg,
 		isExtension:   true,
 		hasValidTag:   hasValidTag,
@@ -1610,7 +1649,6 @@ func (cs *compilerState) lowerExtensionsDecl(
 			span:        rng.Node().Span(),
 			isMax:       isMax,
 			validSyntax: validSyntax,
-			declView:    rng,
 		}
 		rPath := append(slices.Clone(msgSrcPath), descriptor.PathMessageExtensionRange, rIdx)
 		low.ann.RecordMeta(rPath, descriptor.SourceMeta{
@@ -1629,7 +1667,6 @@ func (cs *compilerState) lowerExtensionsDecl(
 			}
 			cs.appendCompactOptions(low, site, &xrProto.Options.UninterpretedOption, copts, nil, nil)
 			if len(xrProto.Options.UninterpretedOption) > 0 {
-				lxr.optSite = site
 				low.optionSites = append(low.optionSites, site)
 			} else {
 				xrProto.Options = nil
@@ -1954,7 +1991,7 @@ func (cs *compilerState) appendOptionDecl(
 	if !vOK {
 		return
 	}
-	entry, eOK := cs.buildUninterpretedOption(low, oname, val, true, od.Node().Span())
+	entry, eOK := buildUninterpretedOption(oname, val)
 	if !eOK {
 		return
 	}
@@ -1964,7 +2001,7 @@ func (cs *compilerState) appendOptionDecl(
 }
 
 func (cs *compilerState) appendCompactOptions(
-	low *loweredFile,
+	_ *loweredFile,
 	site *optionSite,
 	dst *[]*descriptorpb.UninterpretedOption,
 	copts syntax.CompactOptions,
@@ -1989,7 +2026,7 @@ func (cs *compilerState) appendCompactOptions(
 			onJSONName(assign, val)
 			continue
 		}
-		entry, eOK := cs.buildUninterpretedOption(low, oname, val, false, assign.Node().Span())
+		entry, eOK := buildUninterpretedOption(oname, val)
 		if !eOK {
 			continue
 		}
@@ -1999,147 +2036,177 @@ func (cs *compilerState) appendCompactOptions(
 	}
 }
 
-func (cs *compilerState) buildUninterpretedOption(
-	low *loweredFile,
+func hasNonEmptyOptionNameParts(oname syntax.OptionName) bool {
+	for part := range oname.Parts() {
+		if part.Text() != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildUninterpretedOption(
 	oname syntax.OptionName,
 	val cst.Element,
-	isStmt bool,
-	stmtSpan span.Span,
 ) (rawOptionEntry, bool) {
-	uo := &descriptorpb.UninterpretedOption{}
+	var parts []*descriptorpb.UninterpretedOption_NamePart
 	for part := range oname.Parts() {
 		txt := part.Text()
 		if txt == "" {
 			continue
 		}
-		uo.Name = append(uo.Name, &descriptorpb.UninterpretedOption_NamePart{
+		parts = append(parts, &descriptorpb.UninterpretedOption_NamePart{
 			NamePart:    proto.String(txt),
 			IsExtension: proto.Bool(part.IsExtension()),
 		})
 	}
-	if len(uo.Name) == 0 {
-		return rawOptionEntry{}, false
-	}
-	if !uo.Name[0].GetIsExtension() && uo.Name[0].GetNamePart() == "uninterpreted_option" {
-		cs.addError(low, oname.Node().Span(), CodeOptionReservedName, "Option must not use reserved name \"uninterpreted_option\".")
+	if len(parts) == 0 {
 		return rawOptionEntry{}, false
 	}
 
-	entry := rawOptionEntry{
-		proto:       uo,
-		isStatement: isStmt,
-		stmtSpan:    stmtSpan,
-		nameView:    oname,
-		valueElem:   val,
+	uo, msgLit, hasMsgLit, _, ok := decodeStage1OptionValue(val, true)
+	if !ok {
+		return rawOptionEntry{}, false
 	}
+	uo.Name = parts
+	return rawOptionEntry{
+		proto:         uo,
+		nameView:      oname,
+		valueElem:     val,
+		msgLiteral:    msgLit,
+		hasMsgLiteral: hasMsgLit,
+	}, true
+}
 
-	if tok, ok := val.AsToken(); ok {
+// decodeStage1OptionValue classifies a CST option value element into its
+// Stage-1 UninterpretedOption scalar/aggregate slot and corresponding
+// SourceCodeInfo value field tag (3..8). Both lowering and SourceCodeInfo
+// synthesis call this single helper so UninterpretedOption indices never drift.
+func decodeStage1OptionValue(
+	val cst.Element,
+	populateProto bool,
+) (uo *descriptorpb.UninterpretedOption, msgLit syntax.MessageLiteral, hasMsgLit bool, valTag int32, ok bool) {
+	if populateProto {
+		uo = &descriptorpb.UninterpretedOption{}
+	}
+	if tok, tOK := val.AsToken(); tOK {
 		switch tok.Kind() {
 		case token.KindIdent:
-			uo.IdentifierValue = proto.String(tok.Text())
-			entry.valSourceTag = 3
-			return entry, true
+			if populateProto {
+				uo.IdentifierValue = proto.String(tok.Text())
+			}
+			return uo, syntax.MessageLiteral{}, false, 3, true
 		case token.KindInt:
 			raw := tok.Text()
 			if u, uOK := token.ParseUintLiteral(raw, math.MaxUint64); uOK && raw != "0x" && raw != "0X" {
-				uo.PositiveIntValue = proto.Uint64(u)
-				entry.valSourceTag = 4
-				return entry, true
+				if populateProto {
+					uo.PositiveIntValue = proto.Uint64(u)
+				}
+				return uo, syntax.MessageLiteral{}, false, 4, true
 			}
 			if token.IntBase(raw) == 10 {
 				if f, fOK := token.ParseFloatLiteral(raw); fOK {
-					uo.DoubleValue = proto.Float64(f)
-					entry.valSourceTag = 6
-					return entry, true
+					if populateProto {
+						uo.DoubleValue = proto.Float64(f)
+					}
+					return uo, syntax.MessageLiteral{}, false, 6, true
 				}
 			}
-			return rawOptionEntry{}, false
+			return nil, syntax.MessageLiteral{}, false, 0, false
 		case token.KindFloat:
 			if f, fOK := token.ParseFloatLiteral(tok.Text()); fOK {
-				uo.DoubleValue = proto.Float64(f)
-				entry.valSourceTag = 6
-				return entry, true
+				if populateProto {
+					uo.DoubleValue = proto.Float64(f)
+				}
+				return uo, syntax.MessageLiteral{}, false, 6, true
 			}
-			return rawOptionEntry{}, false
+			return nil, syntax.MessageLiteral{}, false, 0, false
 		default:
-			return rawOptionEntry{}, false
+			return nil, syntax.MessageLiteral{}, false, 0, false
 		}
 	}
 
-	nd, ok := val.AsNode()
-	if !ok {
-		return rawOptionEntry{}, false
+	nd, nOK := val.AsNode()
+	if !nOK {
+		return nil, syntax.MessageLiteral{}, false, 0, false
 	}
 	switch nd.Kind() {
 	case cst.KindStringLiteral:
 		sl, _ := syntax.CastStringLiteral(nd)
 		if unq, uOK := sl.Unescaped(); uOK {
-			uo.StringValue = []byte(unq)
-			entry.valSourceTag = 7
-			return entry, true
+			if populateProto {
+				uo.StringValue = []byte(unq)
+			}
+			return uo, syntax.MessageLiteral{}, false, 7, true
 		}
 	case cst.KindMessageLiteral:
 		ml, _ := syntax.CastMessageLiteral(nd)
-		uo.AggregateValue = proto.String(formatAggregateBody(ml))
-		entry.msgLiteral = ml
-		entry.hasMsgLiteral = true
-		entry.valSourceTag = 8
-		return entry, true
+		if populateProto {
+			uo.AggregateValue = proto.String(formatAggregateBody(ml))
+		}
+		return uo, ml, true, 8, true
 	case cst.KindSignedNumber:
 		sn, _ := syntax.CastSignedNumber(nd)
 		_, neg := sn.Minus()
 		lit, lOK := sn.Literal()
 		if !lOK {
-			return rawOptionEntry{}, false
+			return nil, syntax.MessageLiteral{}, false, 0, false
 		}
 		switch lit.Kind() {
 		case token.KindIdent:
 			if neg {
 				switch lit.Text() {
 				case "inf":
-					uo.DoubleValue = proto.Float64(math.Inf(-1))
-					entry.valSourceTag = 3
-					return entry, true
+					if populateProto {
+						uo.DoubleValue = proto.Float64(math.Inf(-1))
+					}
+					return uo, syntax.MessageLiteral{}, false, 3, true
 				case "nan":
-					uo.DoubleValue = proto.Float64(math.NaN())
-					entry.valSourceTag = 3
-					return entry, true
+					if populateProto {
+						uo.DoubleValue = proto.Float64(math.NaN())
+					}
+					return uo, syntax.MessageLiteral{}, false, 3, true
 				}
-				return rawOptionEntry{}, false
+				return nil, syntax.MessageLiteral{}, false, 0, false
 			}
-			uo.IdentifierValue = proto.String(lit.Text())
-			entry.valSourceTag = 3
-			return entry, true
+			if populateProto {
+				uo.IdentifierValue = proto.String(lit.Text())
+			}
+			return uo, syntax.MessageLiteral{}, false, 3, true
 		case token.KindInt:
 			raw := lit.Text()
 			if raw == "0x" || raw == "0X" {
-				return rawOptionEntry{}, false
+				return nil, syntax.MessageLiteral{}, false, 0, false
 			}
 			if neg {
 				if u, uOK := token.ParseUintLiteral(raw, 1<<63); uOK {
-					uo.NegativeIntValue = proto.Int64(-int64(u))
-					entry.valSourceTag = 5
-					return entry, true
+					if populateProto {
+						uo.NegativeIntValue = proto.Int64(-int64(u))
+					}
+					return uo, syntax.MessageLiteral{}, false, 5, true
 				}
 				if token.IntBase(raw) == 10 {
 					if f, fOK := token.ParseFloatLiteral(raw); fOK {
-						uo.DoubleValue = proto.Float64(-f)
-						entry.valSourceTag = 6
-						return entry, true
+						if populateProto {
+							uo.DoubleValue = proto.Float64(-f)
+						}
+						return uo, syntax.MessageLiteral{}, false, 6, true
 					}
 				}
-				return rawOptionEntry{}, false
+				return nil, syntax.MessageLiteral{}, false, 0, false
 			}
 			if u, uOK := token.ParseUintLiteral(raw, math.MaxUint64); uOK {
-				uo.PositiveIntValue = proto.Uint64(u)
-				entry.valSourceTag = 4
-				return entry, true
+				if populateProto {
+					uo.PositiveIntValue = proto.Uint64(u)
+				}
+				return uo, syntax.MessageLiteral{}, false, 4, true
 			}
 			if token.IntBase(raw) == 10 {
 				if f, fOK := token.ParseFloatLiteral(raw); fOK {
-					uo.DoubleValue = proto.Float64(f)
-					entry.valSourceTag = 6
-					return entry, true
+					if populateProto {
+						uo.DoubleValue = proto.Float64(f)
+					}
+					return uo, syntax.MessageLiteral{}, false, 6, true
 				}
 			}
 		case token.KindFloat:
@@ -2147,13 +2214,14 @@ func (cs *compilerState) buildUninterpretedOption(
 				if neg {
 					f = -f
 				}
-				uo.DoubleValue = proto.Float64(f)
-				entry.valSourceTag = 6
-				return entry, true
+				if populateProto {
+					uo.DoubleValue = proto.Float64(f)
+				}
+				return uo, syntax.MessageLiteral{}, false, 6, true
 			}
 		}
 	}
-	return rawOptionEntry{}, false
+	return nil, syntax.MessageLiteral{}, false, 0, false
 }
 
 // formatAggregateBody strips the outer `{` and `}` delimiters of ml and blanks
@@ -2495,6 +2563,7 @@ func (cs *compilerState) crossLinkField(low *loweredFile, lf *loweredField) {
 			} else {
 				fdp.Extendee = proto.String("." + string(res.Symbol.FullName))
 				extendeeMsg := cs.msgsByFull[res.Symbol.FullName]
+				lf.extendeeMsg = extendeeMsg
 				cs.validateExtensionAgainstExtendee(low, lf, res.Symbol.FullName, extendeeMsg)
 			}
 		default:

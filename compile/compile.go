@@ -273,10 +273,14 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	})
 
 	cs := newCompilerState(closure, lowerConfig{
-		allowUnstable: opts.AllowUnstable,
-		resilient:     opts.Partial,
+		includeStd:          opts.IncludeStandardImports,
+		includeSourceInfo:   opts.IncludeSourceInfo,
+		strictUnusedImports: opts.StrictUnusedImports,
+		allowUnstable:       opts.AllowUnstable,
+		resilient:           opts.Partial,
 	}, loadDiags)
 	cs.lowerAndLinkAll()
+	cs.evaluateOptionsAndValidateAll()
 
 	diags := cs.bag.Sorted()
 	hasErrors := false
@@ -305,8 +309,9 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	}
 
 	buildOpts := descriptor.BuildOptions{
-		AllowUnstable: opts.AllowUnstable,
-		Annotations:   anns,
+		FeatureDefaults: cs.currentFeatureDefaults(),
+		AllowUnstable:   opts.AllowUnstable,
+		Annotations:     anns,
 	}
 	if opts.IncludeStandardImports {
 		buildOpts.Fallback = wkt.FallbackResolver()
@@ -342,10 +347,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		descSet = buildPartialDescriptorSet(cs.filesOrder, buildOpts, opts.IncludeStandardImports)
 	}
 
-	var extResolver interface {
-		FindExtensionByName(protoreflect.FullName) (protoreflect.ExtensionType, error)
-		FindExtensionByNumber(protoreflect.FullName, protoreflect.FieldNumber) (protoreflect.ExtensionType, error)
-	}
+	extResolver := cs.extResolverForOptions()
 	if descSet != nil {
 		extResolver = descSet.Types()
 	}
