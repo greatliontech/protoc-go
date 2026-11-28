@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-compile-descriptors"
-reason: "Design obligation scheduled for Chunk 4 (source, edition, descriptor, wkt)"
-content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
-source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
-lands { covered: "REQ-compile-descriptors" }

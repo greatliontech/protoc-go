@@ -1,0 +1,192 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.BuildFileDescriptorSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e289250fd882ee6875b0492a03294fc253879d742f64e80e097a27b26fffdb86"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.BuildFile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b8a54e921b280af58cbbf9ca03ea088698f0e2b1cf03573f86f396b3b4f616da"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.ToFileDescriptorProto"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0e4bbf4368bac166663b77e9a8ccfab9b2a8d13cfb538f3ccd8a7a584546f87b"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.StripSourceRetention"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d2395d43e61dd1b2f345a1633ba4d483624d7ec54a0d6ece8bf1c108d185aa14"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.NewTypes"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "93d8e6ab0dcca41d1d770dafa72ac1a1fd7060d64e9e08314a776d6668804acd"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/wkt.Resolver"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f3413e3bb95e617c69be02e42ea03b7086e616ad3c95d92ec31566f76e5d298b"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/wkt.DescriptorSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6d358298638577a23a43bd3c108330c19be0559f10a3c905f8ab09b3bd3a74cd"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestCanonicalPointerIdentityAndDuckTypedMethods"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fb4d9a7c90ee6c9931b314f99a77793f3ec01bd023a9c3a73bed05cec406552c"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestCollectionsLookupAndSourceLocations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ff1f69ac8ba959a00f57f802541d8e11635903d3ad3caac7be1ef4cc5827fb9d"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestBuildFileDescriptorSetTopologicalOrderFallbackAndDefaults"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5630a9c8d2773c51c5739b770e0a675d3651770928f8f077426870cc3767dd16"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestToFileDescriptorProtoLosslessPreservation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7fd0677397e1913f70461729a33d15ad0329982992e1e69520e50539705dec65"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestStripSourceRetentionRulesAndPathPruning"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6ecf638cdccadbdb2f0f67a3684ed9046b3f5844afb1ed1fe0ebc893cfff5845"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestMessageSetRegistryTypeNameResolutionAndNestedCodecs"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a64f8a790c3c33d4008fceed7b089d1f0454ae65aa5b87e1b4155c26dc508948"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestMessageSetWireRoundTripRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5e4b1270a865c307047de445617d9b96cad64c79c7e049701cca517e0bee9102"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestOracleRoundTripRetentionAndMessageSetWireParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "88061dda55f3a08eed902fbb9258d3c486b551e27c20455080aff2bbd074aa2b"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/wkt.TestCanonical20FileBundleAndPreMaterializedDescriptors"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8164cc5b87eb2b8c64f02dcf2349d928a4fad1423ed933c2dac9a11a0b5708b4"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/wkt.TestOracleCanonicalIncludeBundleByteAndDescriptorParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cfd894b5cec4aea73b49aa8bea04ff2eba7d996d2afc8d475038ddad886f2cca"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestBuildImportVisibilityPlaceholderAndScoping"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "37da3a0d3e67248e8c311fd58789561e37e613e058915e648855d89e69b9b138"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestExplicitDefaultValidation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "01f6ce1df39676603a1828c2527af3086ea4159de90a1a505f860de1c8ec303e"
+}

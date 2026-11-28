@@ -365,22 +365,13 @@ func validateCanonicalRelativePath(rel string) (string, error) {
 	return localRel, nil
 }
 
-// CompileDescriptorSet invokes the admitted `protoc` binary in an isolated
-// temporary directory with closed environment variables and unmarshals the
-// resulting FileDescriptorSet.
-func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (*descriptorpb.FileDescriptorSet, string, error) {
-	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
-	}
-	workDir, err := os.MkdirTemp("", "protocgo-oracle-*")
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = os.RemoveAll(workDir) }()
-
-	outPath := filepath.Join(workDir, "out.binpb")
+func (o *Oracle) prepareIncludeArgs(
+	workDir string,
+	files map[string][]byte,
+	includeDirs []string,
+	stdMode StandardImportsMode,
+) ([]string, error) {
 	var args []string
-
 	addStandardInclude := func() error {
 		if o.admitted.IncludeDir == "" {
 			return &RefusedError{
@@ -393,59 +384,50 @@ func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (
 		return nil
 	}
 
-	switch req.StandardImports {
+	switch stdMode {
 	case StandardImportsBefore:
 		if err := addStandardInclude(); err != nil {
-			return nil, "", err
+			return nil, err
 		}
 	case StandardImportsAfter, StandardImportsOmit:
 	default:
-		return nil, "", fmt.Errorf("testoracle: unknown StandardImportsMode %d", req.StandardImports)
+		return nil, fmt.Errorf("testoracle: unknown StandardImportsMode %d", stdMode)
 	}
 
-	if len(req.Files) > 0 {
+	if len(files) > 0 {
 		srcRoot := filepath.Join(workDir, "src")
 		if err := os.MkdirAll(srcRoot, 0o755); err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		for _, rel := range sortedKeys(req.Files) {
+		for _, rel := range sortedKeys(files) {
 			localRel, pathErr := validateCanonicalRelativePath(rel)
 			if pathErr != nil {
-				return nil, "", pathErr
+				return nil, pathErr
 			}
 			full := filepath.Join(srcRoot, localRel)
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				return nil, "", err
+				return nil, err
 			}
-			if err := os.WriteFile(full, req.Files[rel], 0o644); err != nil {
-				return nil, "", err
+			if err := os.WriteFile(full, files[rel], 0o644); err != nil {
+				return nil, err
 			}
 		}
 		args = append(args, "-I"+srcRoot)
 	}
 
-	for _, dir := range req.IncludeDirs {
+	for _, dir := range includeDirs {
 		args = append(args, "-I"+dir)
 	}
 
-	if req.StandardImports == StandardImportsAfter {
+	if stdMode == StandardImportsAfter {
 		if err := addStandardInclude(); err != nil {
-			return nil, "", err
+			return nil, err
 		}
 	}
+	return args, nil
+}
 
-	args = append(args, "--descriptor_set_out="+outPath)
-	if req.IncludeImports {
-		args = append(args, "--include_imports")
-	}
-	if req.IncludeSourceInfo {
-		args = append(args, "--include_source_info")
-	}
-	if req.RetainOptions {
-		args = append(args, "--retain_options")
-	}
-	args = append(args, req.Targets...)
-
+func (o *Oracle) execProtoc(ctx context.Context, workDir string, stdin []byte, args []string) ([]byte, string, error) {
 	var stdout, stderr bytes.Buffer
 	runErr := runRetryingTextFileBusy(ctx, func() error {
 		stdout.Reset()
@@ -454,6 +436,9 @@ func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (
 		cmd.Path = o.admitted.Binary
 		cmd.Dir = workDir
 		cmd.Env = closedOracleEnv(workDir)
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		return cmd.Run()
@@ -469,10 +454,47 @@ func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (
 			Err:      runErr,
 		}
 	}
+	return stdout.Bytes(), stderr.String(), nil
+}
+
+// CompileDescriptorSet invokes the admitted `protoc` binary in an isolated
+// temporary directory with closed environment variables and unmarshals the
+// resulting FileDescriptorSet.
+func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (*descriptorpb.FileDescriptorSet, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+	}
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	outPath := filepath.Join(workDir, "out.binpb")
+	args, err := o.prepareIncludeArgs(workDir, req.Files, req.IncludeDirs, req.StandardImports)
+	if err != nil {
+		return nil, "", err
+	}
+	args = append(args, "--descriptor_set_out="+outPath)
+	if req.IncludeImports {
+		args = append(args, "--include_imports")
+	}
+	if req.IncludeSourceInfo {
+		args = append(args, "--include_source_info")
+	}
+	if req.RetainOptions {
+		args = append(args, "--retain_options")
+	}
+	args = append(args, req.Targets...)
+
+	_, stderr, err := o.execProtoc(ctx, workDir, nil, args)
+	if err != nil {
+		return nil, stderr, err
+	}
 
 	raw, err := os.ReadFile(outPath)
 	if err != nil {
-		return nil, stderr.String(), fmt.Errorf("reading protoc descriptor output: %w", err)
+		return nil, stderr, fmt.Errorf("reading protoc descriptor output: %w", err)
 	}
 	fds := &descriptorpb.FileDescriptorSet{}
 	// Pass an explicit empty *protoregistry.Types so unmarshaling the oracle's
@@ -481,9 +503,107 @@ func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (
 		Resolver: new(protoregistry.Types),
 	}
 	if err := unmarshalOpts.Unmarshal(raw, fds); err != nil {
-		return nil, stderr.String(), fmt.Errorf("unmarshaling protoc descriptor output: %w", err)
+		return nil, stderr, fmt.Errorf("unmarshaling protoc descriptor output: %w", err)
 	}
-	return fds, stderr.String(), nil
+	return fds, stderr, nil
+}
+
+// EditionDefaultsRequest configures a closed-environment `protoc --edition_defaults_out`
+// invocation against an admitted Oracle.
+type EditionDefaultsRequest struct {
+	Files           map[string][]byte
+	IncludeDirs     []string
+	Targets         []string
+	StandardImports StandardImportsMode
+	MinimumEdition  string
+	MaximumEdition  string
+}
+
+// CompileEditionDefaults invokes `protoc --edition_defaults_out` in a closed
+// environment and unmarshals the resulting FeatureSetDefaults with an isolated
+// empty extension registry.
+func (o *Oracle) CompileEditionDefaults(ctx context.Context, req EditionDefaultsRequest) (*descriptorpb.FeatureSetDefaults, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: EditionDefaultsRequest.Targets must not be empty")
+	}
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-defaults-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	outPath := filepath.Join(workDir, "defaults.binpb")
+	args, err := o.prepareIncludeArgs(workDir, req.Files, req.IncludeDirs, req.StandardImports)
+	if err != nil {
+		return nil, "", err
+	}
+	args = append(args, "--edition_defaults_out="+outPath)
+	if req.MinimumEdition != "" {
+		args = append(args, "--edition_defaults_minimum="+req.MinimumEdition)
+	}
+	if req.MaximumEdition != "" {
+		args = append(args, "--edition_defaults_maximum="+req.MaximumEdition)
+	}
+	args = append(args, req.Targets...)
+
+	_, stderr, err := o.execProtoc(ctx, workDir, nil, args)
+	if err != nil {
+		return nil, stderr, err
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, stderr, fmt.Errorf("reading protoc edition_defaults output: %w", err)
+	}
+	defs := &descriptorpb.FeatureSetDefaults{}
+	unmarshalOpts := proto.UnmarshalOptions{
+		Resolver: new(protoregistry.Types),
+	}
+	if err := unmarshalOpts.Unmarshal(raw, defs); err != nil {
+		return nil, stderr, fmt.Errorf("unmarshaling protoc edition_defaults output: %w", err)
+	}
+	return defs, stderr, nil
+}
+
+// EncodeMessage invokes `protoc --encode=<messageFullName>` over textformat stdin
+// and returns the serialized wire bytes.
+func (o *Oracle) EncodeMessage(ctx context.Context, req CompileRequest, messageFullName string, textproto []byte) ([]byte, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+	}
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-encode-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	args, err := o.prepareIncludeArgs(workDir, req.Files, req.IncludeDirs, req.StandardImports)
+	if err != nil {
+		return nil, "", err
+	}
+	args = append(args, "--encode="+messageFullName)
+	args = append(args, req.Targets...)
+	return o.execProtoc(ctx, workDir, textproto, args)
+}
+
+// DecodeMessage invokes `protoc --decode=<messageFullName>` over wire stdin and
+// returns the formatted textformat output.
+func (o *Oracle) DecodeMessage(ctx context.Context, req CompileRequest, messageFullName string, wire []byte) ([]byte, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+	}
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-decode-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	args, err := o.prepareIncludeArgs(workDir, req.Files, req.IncludeDirs, req.StandardImports)
+	if err != nil {
+		return nil, "", err
+	}
+	args = append(args, "--decode="+messageFullName)
+	args = append(args, req.Targets...)
+	return o.execProtoc(ctx, workDir, wire, args)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

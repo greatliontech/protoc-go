@@ -67,6 +67,7 @@ func TestPackageDependencyGraph(t *testing.T) {
 		modulePrefix + "/cst",
 		modulePrefix + "/syntax",
 		modulePrefix + "/format",
+		modulePrefix + "/source",
 	} {
 		structural.NoImport(t, noProtoPkg, "google.golang.org/protobuf/...")
 	}
@@ -104,6 +105,52 @@ func TestPackageDependencyGraph(t *testing.T) {
 				modulePrefix + "/span",
 				modulePrefix + "/syntax",
 				modulePrefix + "/token",
+			},
+		},
+		modulePrefix + "/source": {},
+		modulePrefix + "/edition": {
+			Internal: []string{
+				modulePrefix + "/syntax",
+				modulePrefix + "/token",
+			},
+			ThirdParty: []string{
+				"google.golang.org/protobuf/encoding/protowire",
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/reflect/protodesc",
+				"google.golang.org/protobuf/reflect/protoreflect",
+				"google.golang.org/protobuf/reflect/protoregistry",
+				"google.golang.org/protobuf/types/descriptorpb",
+				"google.golang.org/protobuf/types/dynamicpb",
+			},
+		},
+		modulePrefix + "/descriptor": {
+			Internal: []string{
+				modulePrefix + "/cst",
+				modulePrefix + "/edition",
+				modulePrefix + "/span",
+				modulePrefix + "/token",
+			},
+			ThirdParty: []string{
+				"google.golang.org/protobuf/encoding/protowire",
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/reflect/protoreflect",
+				"google.golang.org/protobuf/reflect/protoregistry",
+				"google.golang.org/protobuf/runtime/protoiface",
+				"google.golang.org/protobuf/runtime/protoimpl",
+				"google.golang.org/protobuf/types/descriptorpb",
+				"google.golang.org/protobuf/types/dynamicpb",
+			},
+		},
+		modulePrefix + "/wkt": {
+			Internal: []string{
+				modulePrefix + "/descriptor",
+				modulePrefix + "/source",
+			},
+			ThirdParty: []string{
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/reflect/protoreflect",
+				"google.golang.org/protobuf/reflect/protoregistry",
+				"google.golang.org/protobuf/types/descriptorpb",
 			},
 		},
 		modulePrefix + "/internal/testoracle": {

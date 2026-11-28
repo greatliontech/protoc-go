@@ -438,3 +438,76 @@ func TestRunRetryingTextFileBusy(t *testing.T) {
 		t.Fatalf("nil error mismatch: calls=%d err=%v", calls, err)
 	}
 }
+
+func TestCompileEditionDefaultsAndEncodeDecode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	t.Parallel()
+
+	pin := DefaultPin()
+	installDir := t.TempDir()
+	wktDir := filepath.Join(installDir, "include", "google", "protobuf")
+	if err := os.MkdirAll(wktDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wktDir, "descriptor.proto"), []byte("syntax = \"proto2\";\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantDefs := &descriptorpb.FeatureSetDefaults{
+		MinimumEdition: descriptorpb.Edition_EDITION_PROTO2.Enum(),
+		MaximumEdition: descriptorpb.Edition_EDITION_2026.Enum(),
+	}
+	defsBytes, err := proto.Marshal(wantDefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defsFile := filepath.Join(installDir, "defs.binpb")
+	if err := os.WriteFile(defsFile, defsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath := writeFakeOracleScript(t, installDir, `
+if [ "${1:-}" = "--version" ]; then
+  echo "`+pin.VersionLine+`"
+  exit 0
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --edition_defaults_out=*) cp "`+defsFile+`" "${arg#--edition_defaults_out=}"; exit 0 ;;
+    --encode=*) cat; exit 0 ;;
+    --decode=*) cat; exit 0 ;;
+  esac
+done
+exit 1
+`)
+	admitted, err := AdmitBinary(t.Context(), binPath, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oracle := NewOracle(admitted)
+
+	if _, _, err := oracle.CompileEditionDefaults(t.Context(), EditionDefaultsRequest{}); err == nil {
+		t.Fatalf("empty Targets should fail on CompileEditionDefaults")
+	}
+	gotDefs, _, err := oracle.CompileEditionDefaults(t.Context(), EditionDefaultsRequest{
+		StandardImports: StandardImportsBefore,
+		Targets:         []string{"google/protobuf/descriptor.proto"},
+		MinimumEdition:  "PROTO2",
+		MaximumEdition:  "2026",
+	})
+	if err != nil || !proto.Equal(gotDefs, wantDefs) {
+		t.Fatalf("CompileEditionDefaults = (%v, %v), want (%v, nil)", gotDefs, err, wantDefs)
+	}
+
+	req := CompileRequest{Targets: []string{"google/protobuf/descriptor.proto"}, StandardImports: StandardImportsBefore}
+	enc, _, err := oracle.EncodeMessage(t.Context(), req, "acme.Msg", []byte("wire-in"))
+	if err != nil || string(enc) != "wire-in" {
+		t.Fatalf("EncodeMessage = (%q, %v), want wire-in", enc, err)
+	}
+	dec, _, err := oracle.DecodeMessage(t.Context(), req, "acme.Msg", []byte("text-out"))
+	if err != nil || string(dec) != "text-out" {
+		t.Fatalf("DecodeMessage = (%q, %v), want text-out", dec, err)
+	}
+}

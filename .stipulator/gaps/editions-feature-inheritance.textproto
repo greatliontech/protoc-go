@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-editions-feature-inheritance"
-reason: "Design obligation scheduled for Chunk 4 (source, edition, descriptor, wkt)"
-content_hash: "6be0e26e20003ffca899b6668314f6bccd0eee1eac2ab854463f17c9fbab955a"
-source_hash: "1cb9c5a0f427adda55e81c095fa70188b18c4932ec9478f252b0a70249597e26"
-lands { covered: "REQ-editions-feature-inheritance" }

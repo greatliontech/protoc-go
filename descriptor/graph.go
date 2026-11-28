@@ -1,0 +1,615 @@
+// Package descriptor materializes canonical-pointer protoreflect.FileDescriptor
+// graphs, lossless FileDescriptorProto projections, schema-aware RETENTION_SOURCE
+// stripping, and isolated MessageSet-capable runtime type/extension registries.
+package descriptor
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/span"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+// SourceMeta records optional CST span and green-node metadata attached to a
+// materialized descriptor when compiled from .proto source.
+type SourceMeta struct {
+	Span     span.Span
+	NameSpan span.Span
+	Node     *cst.Node
+}
+
+type (
+	fileDescPragma      interface{ protoreflect.FileDescriptor }
+	messageDescPragma   interface{ protoreflect.MessageDescriptor }
+	fieldDescPragma     interface{ protoreflect.FieldDescriptor }
+	oneofDescPragma     interface{ protoreflect.OneofDescriptor }
+	enumDescPragma      interface{ protoreflect.EnumDescriptor }
+	enumValueDescPragma interface {
+		protoreflect.EnumValueDescriptor
+	}
+	serviceDescPragma interface{ protoreflect.ServiceDescriptor }
+	methodDescPragma  interface{ protoreflect.MethodDescriptor }
+)
+
+// Set holds an immutable, topologically ordered graph of materialized *File
+// descriptors together with isolated protoregistry.Files and *Types registries.
+type Set struct {
+	files        []*File
+	byPath       map[string]*File
+	allDescFiles []protoreflect.FileDescriptor
+	protoReg     *protoregistry.Files
+	types        *Types
+}
+
+// Files returns a fresh slice of the materialized *File descriptors in
+// dependency-before-importer order.
+func (s *Set) Files() []*File {
+	if s == nil || len(s.files) == 0 {
+		return nil
+	}
+	return slices.Clone(s.files)
+}
+
+// FileByPath looks up a materialized *File in s by canonical virtual path.
+func (s *Set) FileByPath(path string) (*File, bool) {
+	if s == nil {
+		return nil, false
+	}
+	f, ok := s.byPath[path]
+	return f, ok
+}
+
+// ProtoRegistry returns a fresh isolated *protoregistry.Files populated with
+// every file in s (and any fallback imports resolved while building s), ensuring
+// caller registrations never mutate s.
+func (s *Set) ProtoRegistry() *protoregistry.Files {
+	reg := new(protoregistry.Files)
+	if s == nil {
+		return reg
+	}
+	for _, fd := range s.allDescFiles {
+		_ = reg.RegisterFile(fd)
+	}
+	return reg
+}
+
+// Types returns the isolated MessageSet-capable MessageTypeResolver and
+// ExtensionTypeResolver for s.
+func (s *Set) Types() *Types {
+	if s == nil {
+		return &Types{}
+	}
+	return s.types
+}
+
+// FindFileByPath satisfies FallbackResolver directly so a *Set can serve as a
+// fallback dependency pool for downstream BuildFileDescriptorSet calls.
+func (s *Set) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
+	if s == nil || s.protoReg == nil {
+		return nil, protoregistry.NotFound
+	}
+	return s.protoReg.FindFileByPath(path)
+}
+
+// File is a canonical-pointer implementation of protoreflect.FileDescriptor.
+type File struct {
+	fileDescPragma
+
+	path              string
+	pkg               protoreflect.FullName
+	ed                edition.Edition
+	syntax            protoreflect.Syntax
+	isPlaceholder     bool
+	opts              *descriptorpb.FileOptions
+	resolvedFeatures  *descriptorpb.FeatureSet
+	imports           fileImports
+	optionImports     fileImports
+	messages          messageDescriptors
+	enums             enumDescriptors
+	extensions        extensionDescriptors
+	services          serviceDescriptors
+	hasSourceCodeInfo bool
+	locations         sourceLocations
+	meta              SourceMeta
+	referencedSymbols []protoreflect.FullName
+	extResolver       protoregistry.ExtensionTypeResolver
+}
+
+func (f *File) ParentFile() protoreflect.FileDescriptor       { return f }
+func (f *File) Parent() protoreflect.Descriptor               { return nil }
+func (f *File) Index() int                                    { return 0 }
+func (f *File) Syntax() protoreflect.Syntax                   { return f.syntax }
+func (f *File) Name() protoreflect.Name                       { return f.pkg.Name() }
+func (f *File) FullName() protoreflect.FullName               { return f.pkg }
+func (f *File) IsPlaceholder() bool                           { return f.isPlaceholder }
+func (f *File) Options() protoreflect.ProtoMessage            { return f.opts }
+func (f *File) Path() string                                  { return f.path }
+func (f *File) Package() protoreflect.FullName                { return f.pkg }
+func (f *File) Imports() protoreflect.FileImports             { return &f.imports }
+func (f *File) Enums() protoreflect.EnumDescriptors           { return &f.enums }
+func (f *File) Messages() protoreflect.MessageDescriptors     { return &f.messages }
+func (f *File) Extensions() protoreflect.ExtensionDescriptors { return &f.extensions }
+func (f *File) Services() protoreflect.ServiceDescriptors     { return &f.services }
+func (f *File) SourceLocations() protoreflect.SourceLocations { return &f.locations }
+func (f *File) ProtoType(protoreflect.FileDescriptor)         {}
+func (f *File) String() string                                { return fmt.Sprintf("FileDescriptor(%s)", f.path) }
+
+// Edition returns the wire int32 value of the file's effective Edition,
+// satisfying google.golang.org/protobuf's duck-typed FileDescriptor contract.
+func (f *File) Edition() int32 { return int32(f.ed) }
+
+// EditionValue returns the typed edition.Edition of f.
+func (f *File) EditionValue() edition.Edition { return f.ed }
+
+// OptionImports returns the list of Edition 2024+ `import option` dependencies,
+// satisfying google.golang.org/protobuf's duck-typed FileDescriptor contract.
+func (f *File) OptionImports() protoreflect.FileImports { return &f.optionImports }
+
+// ResolvedFeatures returns the effective merged FeatureSet for f.
+// The caller must not modify the returned message.
+func (f *File) ResolvedFeatures() *descriptorpb.FeatureSet { return f.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for f (zero value when built from .binpb).
+func (f *File) Meta() SourceMeta { return f.meta }
+
+// ReferencedSymbols returns a copy of the fully qualified symbols referenced by f.
+func (f *File) ReferencedSymbols() []protoreflect.FullName {
+	if len(f.referencedSymbols) == 0 {
+		return nil
+	}
+	return slices.Clone(f.referencedSymbols)
+}
+
+// ToSourceProto serializes f into a lossless source-retention FileDescriptorProto.
+func (f *File) ToSourceProto() *descriptorpb.FileDescriptorProto {
+	return ToFileDescriptorProto(f)
+}
+
+// ToRuntimeProto serializes f into a runtime-retention FileDescriptorProto with
+// all RETENTION_SOURCE options and their SourceCodeInfo paths stripped.
+func (f *File) ToRuntimeProto() *descriptorpb.FileDescriptorProto {
+	return StripSourceRetention(ToFileDescriptorProto(f), f.extResolver)
+}
+
+// Message is a canonical-pointer implementation of protoreflect.MessageDescriptor.
+type Message struct {
+	messageDescPragma
+
+	file             *File
+	parent           protoreflect.Descriptor
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	opts             *descriptorpb.MessageOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+	visibility       descriptorpb.SymbolVisibility
+	effectiveVis     descriptorpb.SymbolVisibility
+	isMapEntry       bool
+	isMessageSet     bool
+
+	fields          fieldDescriptors
+	oneofs          oneofDescriptors
+	reservedNames   namesList
+	reservedRanges  fieldRanges
+	requiredNumbers fieldNumbers
+	extRanges       fieldRanges
+	extRangeOpts    []*descriptorpb.ExtensionRangeOptions
+	extRangeFeats   []*descriptorpb.FeatureSet
+	extRangeMetas   []SourceMeta
+	enums           enumDescriptors
+	messages        messageDescriptors
+	extensions      extensionDescriptors
+	meta            SourceMeta
+}
+
+func (m *Message) ParentFile() protoreflect.FileDescriptor       { return m.file }
+func (m *Message) Parent() protoreflect.Descriptor               { return m.parent }
+func (m *Message) Index() int                                    { return m.index }
+func (m *Message) Syntax() protoreflect.Syntax                   { return m.file.syntax }
+func (m *Message) Name() protoreflect.Name                       { return m.name }
+func (m *Message) FullName() protoreflect.FullName               { return m.fullName }
+func (m *Message) IsPlaceholder() bool                           { return false }
+func (m *Message) Options() protoreflect.ProtoMessage            { return m.opts }
+func (m *Message) IsMapEntry() bool                              { return m.isMapEntry }
+func (m *Message) Fields() protoreflect.FieldDescriptors         { return &m.fields }
+func (m *Message) Oneofs() protoreflect.OneofDescriptors         { return &m.oneofs }
+func (m *Message) ReservedNames() protoreflect.Names             { return &m.reservedNames }
+func (m *Message) ReservedRanges() protoreflect.FieldRanges      { return &m.reservedRanges }
+func (m *Message) RequiredNumbers() protoreflect.FieldNumbers    { return &m.requiredNumbers }
+func (m *Message) ExtensionRanges() protoreflect.FieldRanges     { return &m.extRanges }
+func (m *Message) Enums() protoreflect.EnumDescriptors           { return &m.enums }
+func (m *Message) Messages() protoreflect.MessageDescriptors     { return &m.messages }
+func (m *Message) Extensions() protoreflect.ExtensionDescriptors { return &m.extensions }
+func (m *Message) ProtoType(protoreflect.MessageDescriptor)      {}
+func (m *Message) String() string                                { return fmt.Sprintf("MessageDescriptor(%s)", m.fullName) }
+
+func (m *Message) ExtensionRangeOptions(i int) protoreflect.ProtoMessage {
+	return m.extRangeOpts[i]
+}
+
+// Visibility returns the explicit SymbolVisibility wire int32 value (0 when unset),
+// satisfying google.golang.org/protobuf's duck-typed MessageDescriptor contract.
+func (m *Message) Visibility() int32 { return int32(m.visibility) }
+
+// SymbolVisibility returns the explicitly authored SymbolVisibility modifier on m.
+func (m *Message) SymbolVisibility() descriptorpb.SymbolVisibility { return m.visibility }
+
+// EffectiveVisibility returns the resolved SymbolVisibility of m after applying
+// default_symbol_visibility.
+func (m *Message) EffectiveVisibility() descriptorpb.SymbolVisibility { return m.effectiveVis }
+
+// IsMessageSet reports whether m uses legacy MessageSet wire framing, satisfying
+// google.golang.org/protobuf's duck-typed MessageDescriptor contract.
+func (m *Message) IsMessageSet() bool { return m.isMessageSet }
+
+// ResolvedFeatures returns the effective merged FeatureSet for m.
+// The caller must not modify the returned message.
+func (m *Message) ResolvedFeatures() *descriptorpb.FeatureSet { return m.resolvedFeatures }
+
+// ExtensionRangeResolvedFeatures returns the effective merged FeatureSet for the
+// ith ExtensionRange on m.
+func (m *Message) ExtensionRangeResolvedFeatures(i int) *descriptorpb.FeatureSet {
+	return m.extRangeFeats[i]
+}
+
+// ExtensionRangeMeta returns the CST span metadata for the ith ExtensionRange on m.
+func (m *Message) ExtensionRangeMeta(i int) SourceMeta {
+	if i < 0 || i >= len(m.extRangeMetas) {
+		return SourceMeta{}
+	}
+	return m.extRangeMetas[i]
+}
+
+// Meta returns the CST span metadata recorded for m.
+func (m *Message) Meta() SourceMeta { return m.meta }
+
+// Field is a canonical-pointer implementation of protoreflect.FieldDescriptor
+// (used for both regular message fields and `extend` extension fields).
+type Field struct {
+	fieldDescPragma
+
+	file             *File
+	parent           protoreflect.Descriptor
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	opts             *descriptorpb.FieldOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+
+	number           protoreflect.FieldNumber
+	cardinality      protoreflect.Cardinality
+	kind             protoreflect.Kind
+	hasJSONName      bool
+	jsonName         string
+	protoJSONName    string
+	textName         string
+	hasPresence      bool
+	isExtension      bool
+	isProto3Optional bool
+	isPacked         bool
+	isLazy           bool
+	enforceUTF8      bool
+
+	hasDefault      bool
+	defaultVal      protoreflect.Value
+	defaultBytes    []byte
+	defaultEnumVal  protoreflect.EnumValueDescriptor
+	containingOneof *Oneof
+	containingMsg   protoreflect.MessageDescriptor
+	msgDesc         protoreflect.MessageDescriptor
+	enumDesc        protoreflect.EnumDescriptor
+	meta            SourceMeta
+}
+
+func (f *Field) ParentFile() protoreflect.FileDescriptor { return f.file }
+func (f *Field) Parent() protoreflect.Descriptor         { return f.parent }
+func (f *Field) Index() int                              { return f.index }
+func (f *Field) Syntax() protoreflect.Syntax             { return f.file.syntax }
+func (f *Field) Name() protoreflect.Name                 { return f.name }
+func (f *Field) FullName() protoreflect.FullName         { return f.fullName }
+func (f *Field) IsPlaceholder() bool                     { return false }
+func (f *Field) Options() protoreflect.ProtoMessage      { return f.opts }
+func (f *Field) Number() protoreflect.FieldNumber        { return f.number }
+func (f *Field) Cardinality() protoreflect.Cardinality   { return f.cardinality }
+func (f *Field) Kind() protoreflect.Kind                 { return f.kind }
+func (f *Field) HasJSONName() bool                       { return f.hasJSONName }
+func (f *Field) JSONName() string                        { return f.jsonName }
+func (f *Field) TextName() string                        { return f.textName }
+func (f *Field) HasPresence() bool                       { return f.hasPresence }
+func (f *Field) IsExtension() bool                       { return f.isExtension }
+func (f *Field) IsWeak() bool                            { return false }
+func (f *Field) IsPacked() bool                          { return f.isPacked }
+func (f *Field) IsList() bool                            { return f.cardinality == protoreflect.Repeated && !f.IsMap() }
+func (f *Field) IsMap() bool {
+	if f.isExtension || f.cardinality != protoreflect.Repeated || f.kind != protoreflect.MessageKind || f.msgDesc == nil || !f.msgDesc.IsMapEntry() {
+		return false
+	}
+	flds := f.msgDesc.Fields()
+	return flds.ByNumber(1) != nil && flds.ByNumber(2) != nil
+}
+func (f *Field) HasDefault() bool                                   { return f.hasDefault }
+func (f *Field) DefaultEnumValue() protoreflect.EnumValueDescriptor { return f.defaultEnumVal }
+func (f *Field) ContainingMessage() protoreflect.MessageDescriptor  { return f.containingMsg }
+func (f *Field) Enum() protoreflect.EnumDescriptor                  { return f.enumDesc }
+func (f *Field) Message() protoreflect.MessageDescriptor            { return f.msgDesc }
+func (f *Field) ProtoType(protoreflect.FieldDescriptor)             {}
+func (f *Field) String() string                                     { return fmt.Sprintf("FieldDescriptor(%s)", f.fullName) }
+
+func (f *Field) ContainingOneof() protoreflect.OneofDescriptor {
+	if f.containingOneof == nil {
+		return nil
+	}
+	return f.containingOneof
+}
+
+func (f *Field) HasOptionalKeyword() bool {
+	if f.file.syntax == protoreflect.Proto2 {
+		if f.isExtension {
+			return f.cardinality == protoreflect.Optional
+		}
+		return f.cardinality == protoreflect.Optional && f.containingOneof == nil
+	}
+	return f.isProto3Optional
+}
+
+func (f *Field) MapKey() protoreflect.FieldDescriptor {
+	if !f.IsMap() {
+		return nil
+	}
+	return f.msgDesc.Fields().ByNumber(1)
+}
+
+func (f *Field) MapValue() protoreflect.FieldDescriptor {
+	if !f.IsMap() {
+		return nil
+	}
+	return f.msgDesc.Fields().ByNumber(2)
+}
+
+func (f *Field) Default() protoreflect.Value {
+	if f.kind == protoreflect.BytesKind && f.hasDefault {
+		return protoreflect.ValueOfBytes(bytes.Clone(f.defaultBytes))
+	}
+	return f.defaultVal
+}
+
+// IsMapEntry reports whether f is a key/value field inside a synthetic MapEntry message.
+func (f *Field) IsMapEntry() bool {
+	if f.isExtension {
+		return false
+	}
+	md, ok := f.parent.(protoreflect.MessageDescriptor)
+	return ok && md.IsMapEntry()
+}
+
+// IsLazy reports whether lazy or unverified_lazy is enabled on f, satisfying
+// google.golang.org/protobuf's duck-typed FieldDescriptor contract.
+func (f *Field) IsLazy() bool { return f.isLazy }
+
+// EnforceUTF8 reports whether strict UTF-8 wire validation applies to f,
+// satisfying google.golang.org/protobuf's duck-typed FieldDescriptor contract.
+func (f *Field) EnforceUTF8() bool { return f.enforceUTF8 }
+
+// RawDefaultValue returns the canonical descriptor default_value string when HasDefault is true.
+func (f *Field) RawDefaultValue() string {
+	if !f.hasDefault {
+		return ""
+	}
+	return FormatDefaultValue(f.Default(), f.defaultEnumVal, f.kind)
+}
+
+// ResolvedFeatures returns the effective merged FeatureSet for f.
+// The caller must not modify the returned message.
+func (f *Field) ResolvedFeatures() *descriptorpb.FeatureSet { return f.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for f.
+func (f *Field) Meta() SourceMeta { return f.meta }
+
+// Oneof is a canonical-pointer implementation of protoreflect.OneofDescriptor.
+type Oneof struct {
+	oneofDescPragma
+
+	file             *File
+	parent           *Message
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	opts             *descriptorpb.OneofOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+	isSynthetic      bool
+	fields           fieldDescriptors
+	meta             SourceMeta
+}
+
+func (o *Oneof) ParentFile() protoreflect.FileDescriptor { return o.file }
+func (o *Oneof) Parent() protoreflect.Descriptor         { return o.parent }
+func (o *Oneof) Index() int                              { return o.index }
+func (o *Oneof) Syntax() protoreflect.Syntax             { return o.file.syntax }
+func (o *Oneof) Name() protoreflect.Name                 { return o.name }
+func (o *Oneof) FullName() protoreflect.FullName         { return o.fullName }
+func (o *Oneof) IsPlaceholder() bool                     { return false }
+func (o *Oneof) Options() protoreflect.ProtoMessage      { return o.opts }
+func (o *Oneof) IsSynthetic() bool                       { return o.isSynthetic }
+func (o *Oneof) Fields() protoreflect.FieldDescriptors   { return &o.fields }
+func (o *Oneof) ProtoType(protoreflect.OneofDescriptor)  {}
+func (o *Oneof) String() string                          { return fmt.Sprintf("OneofDescriptor(%s)", o.fullName) }
+
+// ResolvedFeatures returns the effective merged FeatureSet for o.
+// The caller must not modify the returned message.
+func (o *Oneof) ResolvedFeatures() *descriptorpb.FeatureSet { return o.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for o.
+func (o *Oneof) Meta() SourceMeta { return o.meta }
+
+// Enum is a canonical-pointer implementation of protoreflect.EnumDescriptor.
+type Enum struct {
+	enumDescPragma
+
+	file             *File
+	parent           protoreflect.Descriptor
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	opts             *descriptorpb.EnumOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+	visibility       descriptorpb.SymbolVisibility
+	effectiveVis     descriptorpb.SymbolVisibility
+	isClosed         bool
+	values           enumValueDescriptors
+	reservedNames    namesList
+	reservedRanges   enumRanges
+	meta             SourceMeta
+}
+
+func (e *Enum) ParentFile() protoreflect.FileDescriptor   { return e.file }
+func (e *Enum) Parent() protoreflect.Descriptor           { return e.parent }
+func (e *Enum) Index() int                                { return e.index }
+func (e *Enum) Syntax() protoreflect.Syntax               { return e.file.syntax }
+func (e *Enum) Name() protoreflect.Name                   { return e.name }
+func (e *Enum) FullName() protoreflect.FullName           { return e.fullName }
+func (e *Enum) IsPlaceholder() bool                       { return false }
+func (e *Enum) Options() protoreflect.ProtoMessage        { return e.opts }
+func (e *Enum) Values() protoreflect.EnumValueDescriptors { return &e.values }
+func (e *Enum) ReservedNames() protoreflect.Names         { return &e.reservedNames }
+func (e *Enum) ReservedRanges() protoreflect.EnumRanges   { return &e.reservedRanges }
+func (e *Enum) IsClosed() bool                            { return e.isClosed }
+func (e *Enum) ProtoType(protoreflect.EnumDescriptor)     {}
+func (e *Enum) String() string                            { return fmt.Sprintf("EnumDescriptor(%s)", e.fullName) }
+
+// Visibility returns the explicit SymbolVisibility wire int32 value (0 when unset),
+// satisfying google.golang.org/protobuf's duck-typed EnumDescriptor contract.
+func (e *Enum) Visibility() int32 { return int32(e.visibility) }
+
+// SymbolVisibility returns the explicitly authored SymbolVisibility modifier on e.
+func (e *Enum) SymbolVisibility() descriptorpb.SymbolVisibility { return e.visibility }
+
+// EffectiveVisibility returns the resolved SymbolVisibility of e after applying
+// default_symbol_visibility.
+func (e *Enum) EffectiveVisibility() descriptorpb.SymbolVisibility { return e.effectiveVis }
+
+// ResolvedFeatures returns the effective merged FeatureSet for e.
+// The caller must not modify the returned message.
+func (e *Enum) ResolvedFeatures() *descriptorpb.FeatureSet { return e.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for e.
+func (e *Enum) Meta() SourceMeta { return e.meta }
+
+// EnumValue is a canonical-pointer implementation of protoreflect.EnumValueDescriptor.
+type EnumValue struct {
+	enumValueDescPragma
+
+	file             *File
+	parent           *Enum
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	number           protoreflect.EnumNumber
+	opts             *descriptorpb.EnumValueOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+	meta             SourceMeta
+}
+
+func (v *EnumValue) ParentFile() protoreflect.FileDescriptor    { return v.file }
+func (v *EnumValue) Parent() protoreflect.Descriptor            { return v.parent }
+func (v *EnumValue) Index() int                                 { return v.index }
+func (v *EnumValue) Syntax() protoreflect.Syntax                { return v.file.syntax }
+func (v *EnumValue) Name() protoreflect.Name                    { return v.name }
+func (v *EnumValue) FullName() protoreflect.FullName            { return v.fullName }
+func (v *EnumValue) IsPlaceholder() bool                        { return false }
+func (v *EnumValue) Options() protoreflect.ProtoMessage         { return v.opts }
+func (v *EnumValue) Number() protoreflect.EnumNumber            { return v.number }
+func (v *EnumValue) ProtoType(protoreflect.EnumValueDescriptor) {}
+func (v *EnumValue) String() string                             { return fmt.Sprintf("EnumValueDescriptor(%s)", v.fullName) }
+
+// ResolvedFeatures returns the effective merged FeatureSet for v.
+// The caller must not modify the returned message.
+func (v *EnumValue) ResolvedFeatures() *descriptorpb.FeatureSet { return v.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for v.
+func (v *EnumValue) Meta() SourceMeta { return v.meta }
+
+// Service is a canonical-pointer implementation of protoreflect.ServiceDescriptor.
+type Service struct {
+	serviceDescPragma
+
+	file             *File
+	index            int
+	name             protoreflect.Name
+	fullName         protoreflect.FullName
+	sourcePath       protoreflect.SourcePath
+	opts             *descriptorpb.ServiceOptions
+	resolvedFeatures *descriptorpb.FeatureSet
+	methods          methodDescriptors
+	meta             SourceMeta
+}
+
+func (s *Service) ParentFile() protoreflect.FileDescriptor  { return s.file }
+func (s *Service) Parent() protoreflect.Descriptor          { return s.file }
+func (s *Service) Index() int                               { return s.index }
+func (s *Service) Syntax() protoreflect.Syntax              { return s.file.syntax }
+func (s *Service) Name() protoreflect.Name                  { return s.name }
+func (s *Service) FullName() protoreflect.FullName          { return s.fullName }
+func (s *Service) IsPlaceholder() bool                      { return false }
+func (s *Service) Options() protoreflect.ProtoMessage       { return s.opts }
+func (s *Service) Methods() protoreflect.MethodDescriptors  { return &s.methods }
+func (s *Service) ProtoType(protoreflect.ServiceDescriptor) {}
+func (s *Service) String() string                           { return fmt.Sprintf("ServiceDescriptor(%s)", s.fullName) }
+
+// ResolvedFeatures returns the effective merged FeatureSet for s.
+// The caller must not modify the returned message.
+func (s *Service) ResolvedFeatures() *descriptorpb.FeatureSet { return s.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for s.
+func (s *Service) Meta() SourceMeta { return s.meta }
+
+// Method is a canonical-pointer implementation of protoreflect.MethodDescriptor.
+type Method struct {
+	methodDescPragma
+
+	file              *File
+	parent            *Service
+	index             int
+	name              protoreflect.Name
+	fullName          protoreflect.FullName
+	sourcePath        protoreflect.SourcePath
+	opts              *descriptorpb.MethodOptions
+	resolvedFeatures  *descriptorpb.FeatureSet
+	input             protoreflect.MessageDescriptor
+	output            protoreflect.MessageDescriptor
+	isStreamingClient bool
+	isStreamingServer bool
+	meta              SourceMeta
+}
+
+func (m *Method) ParentFile() protoreflect.FileDescriptor { return m.file }
+func (m *Method) Parent() protoreflect.Descriptor         { return m.parent }
+func (m *Method) Index() int                              { return m.index }
+func (m *Method) Syntax() protoreflect.Syntax             { return m.file.syntax }
+func (m *Method) Name() protoreflect.Name                 { return m.name }
+func (m *Method) FullName() protoreflect.FullName         { return m.fullName }
+func (m *Method) IsPlaceholder() bool                     { return false }
+func (m *Method) Options() protoreflect.ProtoMessage      { return m.opts }
+func (m *Method) Input() protoreflect.MessageDescriptor   { return m.input }
+func (m *Method) Output() protoreflect.MessageDescriptor  { return m.output }
+func (m *Method) IsStreamingClient() bool                 { return m.isStreamingClient }
+func (m *Method) IsStreamingServer() bool                 { return m.isStreamingServer }
+func (m *Method) ProtoType(protoreflect.MethodDescriptor) {}
+func (m *Method) String() string                          { return fmt.Sprintf("MethodDescriptor(%s)", m.fullName) }
+
+// ResolvedFeatures returns the effective merged FeatureSet for m.
+// The caller must not modify the returned message.
+func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet { return m.resolvedFeatures }
+
+// Meta returns the CST span metadata recorded for m.
+func (m *Method) Meta() SourceMeta { return m.meta }
