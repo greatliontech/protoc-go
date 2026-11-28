@@ -411,6 +411,11 @@ func TestZeroGlobalRegistryTouch(t *testing.T) {
 				for _, elt := range node.Elts {
 					if kv, ok := elt.(*ast.KeyValueExpr); ok {
 						if kIdent, ok := kv.Key.(*ast.Ident); ok && kIdent.Name == "Resolver" {
+							if vIdent, isIdent := kv.Value.(*ast.Ident); isIdent && vIdent.Name == "nil" {
+								pos := fset.Position(kv.Value.Pos())
+								t.Errorf("%s:%d:%d %s.%s literal sets Resolver: nil (falls back to GlobalTypes; forbidden by REQ-arch-registry-isolation)",
+									relSlash, pos.Line, pos.Column, pkgIdent.Name, typeName)
+							}
 							hasResolver = true
 							break
 						}

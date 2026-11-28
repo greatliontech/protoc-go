@@ -88,6 +88,9 @@ func runOraclePluginHelper() error {
 	case "base":
 		return Run(context.Background(), bytes.NewReader(rawIn), os.Stdout, DefaultRunOptions(), baseHelperHandler)
 
+	case "base_no_meta":
+		return Run(context.Background(), bytes.NewReader(rawIn), os.Stdout, DefaultRunOptions(), baseNoMetaHelperHandler)
+
 	case "ins":
 		respProto, err := Execute(context.Background(), reqProto, DefaultRunOptions(), insHelperHandler)
 		if err != nil {
@@ -117,7 +120,15 @@ func noopHandler(_ context.Context, _ *Request, resp *Response) error {
 	return nil
 }
 
-func baseHelperHandler(_ context.Context, req *Request, resp *Response) error {
+func baseHelperHandler(ctx context.Context, req *Request, resp *Response) error {
+	if err := baseNoMetaHelperHandler(ctx, req, resp); err != nil {
+		return err
+	}
+	_, err := resp.EmitMetadataSidecar(resp.Files()[0])
+	return err
+}
+
+func baseNoMetaHelperHandler(_ context.Context, req *Request, resp *Response) error {
 	f := req.FilesToGenerate()[0]
 	msg := f.Messages().Get(0)
 
@@ -133,9 +144,7 @@ func baseHelperHandler(_ context.Context, req *Request, resp *Response) error {
 	sTail := gf.Len()
 	gf.P("} /* ", InsertionPointMarker("inline_doc"), " */")
 	gf.Annotate(msg, span.Span{Start: sTail, End: sTail + 1})
-
-	_, err = resp.EmitMetadataSidecar(gf)
-	return err
+	return nil
 }
 
 func insHelperHandler(_ context.Context, req *Request, resp *Response) error {
@@ -404,6 +413,54 @@ export message Order {
 	}
 	if !proto.Equal(parsedGotSidecar, wantMeta) {
 		t.Fatalf(".pb.meta sidecar GeneratedCodeInfo mismatch against reference compiler")
+	}
+
+	// 1b. Base plugin WITHOUT pre-existing `.pb.meta` + insertion plugin WITH GeneratedCodeInfo:
+	// verify `.pb.meta` binary wire sidecar creation matches the reference compiler!
+	oracleNoBaseMeta, stderrNoMeta, err := oracle.RunPlugins(t.Context(), testoracle.PluginRequest{
+		Files:           ed2026Files,
+		Targets:         []string{"order.proto"},
+		StandardImports: testoracle.StandardImportsBefore,
+		ExtraEnv:        []string{helperEnvKey + "=1"},
+		Plugins: []testoracle.PluginDirective{
+			{Name: "base", Parameter: "mode=base_no_meta"},
+			{Name: "ins", Parameter: "mode=ins"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("oracle.RunPlugins(base_no_meta+ins) failed: %v\nstderr:\n%s", err, stderrNoMeta)
+	}
+	baseNoMetaResp, err := Execute(t.Context(), rawReq, DefaultRunOptions(), baseNoMetaHelperHandler)
+	if err != nil {
+		t.Fatalf("Execute(base_no_meta): %v", err)
+	}
+	// Strip in-memory GeneratedCodeInfo on base file chunk to match subprocess wire protocol!
+	for _, f := range baseNoMetaResp.File {
+		f.GeneratedCodeInfo = nil
+	}
+	outNoMeta1, err := ApplyResponse("protoc-gen-base", hydrated.FilesToGenerate(), nil, baseNoMetaResp)
+	if err != nil {
+		t.Fatalf("ApplyResponse(base_no_meta): %v", err)
+	}
+	outNoMeta2, err := ApplyResponse("protoc-gen-ins", hydrated.FilesToGenerate(), outNoMeta1, insResp)
+	if err != nil {
+		t.Fatalf("ApplyResponse(ins onto base_no_meta): %v", err)
+	}
+	gotCreatedSidecar, ok := outNoMeta2.File("gen/model.txt.pb.meta")
+	if !ok {
+		t.Fatalf("expected gen/model.txt.pb.meta to be created by ApplyResponse")
+	}
+	wantWireMeta := &descriptorpb.GeneratedCodeInfo{}
+	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(oracleNoBaseMeta["gen/model.txt.pb.meta"], wantWireMeta); err != nil {
+		t.Fatalf("Unmarshal(oracle wire .pb.meta): %v", err)
+	}
+	gotWireMeta := &descriptorpb.GeneratedCodeInfo{}
+	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(gotCreatedSidecar.Bytes(), gotWireMeta); err != nil {
+		t.Fatalf("Unmarshal(got wire .pb.meta): %v", err)
+	}
+	if !proto.Equal(gotWireMeta, wantWireMeta) {
+		t.Fatalf("created binary wire .pb.meta mismatch against reference compiler:\ngot:\n%s\nwant:\n%s",
+			prototext.Format(gotWireMeta), prototext.Format(wantWireMeta))
 	}
 
 	// 2. Capability gate rejection parity (`no_editions`, `max_2024`, and `no_p3opt`)!

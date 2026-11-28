@@ -69,6 +69,7 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 			Err:    ErrInvalidRequest,
 		}
 	}
+	targetSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		if err := source.ValidatePath(t); err != nil {
 			return nil, &Error{
@@ -84,9 +85,60 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 				Err:    ErrInvalidRequest,
 			}
 		}
+		targetSet[t] = true
 	}
-	opts.FilesToGenerate = targets
-	return BuildRequestFromSet(res.Set(), opts)
+
+	req := &pluginpb.CodeGeneratorRequest{
+		FileToGenerate: targets,
+	}
+	if opts.Parameter != "" {
+		req.Parameter = proto.String(opts.Parameter)
+	}
+	if opts.CompilerVersion != nil {
+		req.CompilerVersion = proto.Clone(opts.CompilerVersion).(*pluginpb.Version)
+	}
+
+	seen := make(map[string]bool, len(res.Files())+4)
+	var visit func(path string)
+	visit = func(path string) {
+		if path == "" || seen[path] {
+			return
+		}
+		cf, ok := res.FileByPath(path)
+		if !ok || cf == nil {
+			return
+		}
+		seen[path] = true
+		srcProto := cf.SourceProto()
+		if srcProto == nil {
+			return
+		}
+		descriptor.HydrateOptions(srcProto, res.Set().Types())
+		for _, dep := range srcProto.GetDependency() {
+			visit(dep)
+		}
+		for _, odep := range srcProto.GetOptionDependency() {
+			visit(odep)
+		}
+		if !opts.IncludeSourceInfo {
+			srcProto.SourceCodeInfo = nil
+		}
+		if targetSet[path] {
+			req.SourceFileDescriptors = append(req.SourceFileDescriptors, srcProto)
+			rtProto := cf.RuntimeProto()
+			if !opts.IncludeSourceInfo && rtProto != nil {
+				rtProto.SourceCodeInfo = nil
+			}
+			req.ProtoFile = append(req.ProtoFile, rtProto)
+		} else {
+			req.ProtoFile = append(req.ProtoFile, srcProto)
+		}
+	}
+
+	for _, t := range targets {
+		visit(t)
+	}
+	return req, nil
 }
 
 // BuildRequestFromSet projects an arbitrary *descriptor.Set (such as one loaded

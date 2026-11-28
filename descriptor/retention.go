@@ -52,6 +52,107 @@ func StripSourceRetention(
 	return cloned
 }
 
+// HydrateOptions resolves unknown extension fields inside fdp's *Options
+// submessages (and nested FeatureSets) in place against resolver backed by
+// built-in language FeatureSet extensions, performing zero allocations on
+// options messages without unknown extension bytes.
+func HydrateOptions(
+	fdp *descriptorpb.FileDescriptorProto,
+	resolver protoregistry.ExtensionTypeResolver,
+) {
+	if fdp == nil {
+		return
+	}
+	effResolver := combinedExtensionResolver{
+		primary:  resolver,
+		fallback: edition.BuiltInExtensionResolver(),
+	}
+	hydrateMsg := func(m proto.Message) {
+		if m == nil || !hasUnknownExtensionFields(m.ProtoReflect()) {
+			return
+		}
+		wire, err := proto.MarshalOptions{AllowPartial: true, Deterministic: true}.Marshal(m)
+		if err != nil {
+			return
+		}
+		proto.Reset(m)
+		_ = (proto.UnmarshalOptions{AllowPartial: true, Resolver: effResolver}).Unmarshal(wire, m)
+	}
+	hydrateEnum := func(edp *descriptorpb.EnumDescriptorProto) {
+		if edp == nil {
+			return
+		}
+		if opts := edp.GetOptions(); opts != nil {
+			hydrateMsg(opts)
+		}
+		for _, ev := range edp.GetValue() {
+			if opts := ev.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+	}
+	var walkMsg func(mdp *descriptorpb.DescriptorProto)
+	walkMsg = func(mdp *descriptorpb.DescriptorProto) {
+		if mdp == nil {
+			return
+		}
+		if opts := mdp.GetOptions(); opts != nil {
+			hydrateMsg(opts)
+		}
+		for _, fld := range mdp.GetField() {
+			if opts := fld.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+		for _, xdp := range mdp.GetExtension() {
+			if opts := xdp.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+		for _, odp := range mdp.GetOneofDecl() {
+			if opts := odp.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+		for _, er := range mdp.GetExtensionRange() {
+			if opts := er.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+		for _, edp := range mdp.GetEnumType() {
+			hydrateEnum(edp)
+		}
+		for _, nested := range mdp.GetNestedType() {
+			walkMsg(nested)
+		}
+	}
+
+	if opts := fdp.GetOptions(); opts != nil {
+		hydrateMsg(opts)
+	}
+	for _, edp := range fdp.GetEnumType() {
+		hydrateEnum(edp)
+	}
+	for _, xdp := range fdp.GetExtension() {
+		if opts := xdp.GetOptions(); opts != nil {
+			hydrateMsg(opts)
+		}
+	}
+	for _, mdp := range fdp.GetMessageType() {
+		walkMsg(mdp)
+	}
+	for _, sdp := range fdp.GetService() {
+		if opts := sdp.GetOptions(); opts != nil {
+			hydrateMsg(opts)
+		}
+		for _, meth := range sdp.GetMethod() {
+			if opts := meth.GetOptions(); opts != nil {
+				hydrateMsg(opts)
+			}
+		}
+	}
+}
+
 func hydrateExtensionsOnProto(
 	fdp *descriptorpb.FileDescriptorProto,
 	resolver protoregistry.ExtensionTypeResolver,

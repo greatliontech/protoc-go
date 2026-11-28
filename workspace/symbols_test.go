@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -70,6 +71,14 @@ service OrderService {
 	wsSyms, err := snap.WorkspaceSymbols("order_state_paid")
 	if err != nil || len(wsSyms) != 1 || wsSyms[0].FullName != "acme.sym.ORDER_STATE_PAID" || wsSyms[0].ContainerName != "acme.sym.OrderState" {
 		t.Fatalf("WorkspaceSymbols(order_state_paid) = %+v (err=%v)", wsSyms, err)
+	}
+	if !containsFoldPrelowered("Acme.Sym.OrderState", "orderstate", true) ||
+		containsFoldPrelowered("Short", "longer_needle", true) ||
+		!containsFoldPrelowered("anything", "", true) ||
+		!containsFoldPrelowered("Πρωτόκολλο", "πρωτό", false) ||
+		!containsFoldPrelowered("Ⱥ", "ⱥ", false) ||
+		containsFoldPrelowered("x", "ⱥ", false) {
+		t.Fatalf("containsFoldPrelowered ASCII/Unicode boundary check failed")
 	}
 
 	// 3. SemanticTokens: contextual keyword `message` on `export message Order` -> SemKeyword,
@@ -186,4 +195,61 @@ func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testin
 			}
 		}
 	})
+}
+
+func BenchmarkWorkspaceSymbolsAndSemanticTokens(b *testing.B) {
+	files := make(map[string][]byte, 16)
+	paths := make([]string, 0, 16)
+	for i := range 16 {
+		p := fmt.Sprintf("acme/v1/svc_%02d.proto", i)
+		paths = append(paths, p)
+		files[p] = []byte(fmt.Sprintf(`edition = "2024";
+package acme.v1;
+
+export enum Status%02d {
+  STATUS_%02d_UNSPECIFIED = 0;
+  STATUS_%02d_ACTIVE = 1;
+}
+
+export message Record%02d {
+  string id = 1;
+  Status%02d status = 2;
+  int64 updated_unix = 3;
+}
+
+service Service%02d {
+  rpc Get(Record%02d) returns (Record%02d);
+}
+`, i, i, i, i, i, i, i, i))
+	}
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(files),
+		Files:                  paths,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap := ws.Snapshot()
+	// Warm initial parse & partial link caches to measure steady-state editor query latency.
+	if _, err := snap.WorkspaceSymbols("record"); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := snap.SemanticTokens(paths[0]); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		syms, err := snap.WorkspaceSymbols("record1")
+		if err != nil {
+			b.Fatal(err)
+		}
+		toks, err := snap.SemanticTokens(paths[0])
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(syms)
+		runtime.KeepAlive(toks)
+	}
 }

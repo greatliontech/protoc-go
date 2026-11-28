@@ -1408,11 +1408,11 @@ func (s *Snapshot) visibleTypeCompletions(
 	// Fallback to CST declarations in filePath and runtime-imported files when broken
 	// buffers prevent full descriptor materialization!
 	for depPath := range rtDeps {
-		depTree, err := s.Tree(depPath)
+		decls, depTree, err := s.fileDeclarations(depPath)
 		if err != nil {
 			continue
 		}
-		for _, d := range indexCSTDeclarations(depTree) {
+		for _, d := range decls {
 			if seen[d.fullName] {
 				continue
 			}

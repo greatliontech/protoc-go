@@ -223,6 +223,14 @@ func (r *Resolver) ResolveVirtualPath(diskPath string) (string, error) {
 	return virtualPath, nil
 }
 
+type preparedMapping struct {
+	mapping      Mapping
+	missing      bool
+	exactLinkErr error
+	info         os.FileInfo
+	root         *os.Root
+}
+
 // DiscoverProtoFiles walks r's configured mappings in precedence order and
 // returns a sorted, deduplicated slice of all visible canonical `.proto`
 // virtual paths resolvable through r.
@@ -230,10 +238,52 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 	if r == nil {
 		return nil, nil
 	}
-	seen := make(map[string]bool)
-	var out []string
 
-	consider := func(vp string) {
+	pms := make([]preparedMapping, len(r.mappings))
+	defer func() {
+		for _, pm := range pms {
+			if pm.root != nil {
+				_ = pm.root.Close()
+			}
+		}
+	}()
+
+	for i, m := range r.mappings {
+		pm := preparedMapping{mapping: m}
+		if !r.opts.AllowExternalSymlinks && m.VirtualPrefix != "" {
+			if linfo, lErr := os.Lstat(m.DiskPath); lErr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+				pm.exactLinkErr = fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", m.DiskPath)
+			}
+		}
+		info, err := os.Stat(m.DiskPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				pm.missing = true
+				pms[i] = pm
+				continue
+			}
+			return nil, err
+		}
+		pm.info = info
+		if info.IsDir() && !r.opts.AllowExternalSymlinks {
+			openedRoot, rErr := os.OpenRoot(m.DiskPath)
+			if rErr != nil {
+				if errors.Is(rErr, fs.ErrNotExist) {
+					pm.missing = true
+					pms[i] = pm
+					continue
+				}
+				return nil, rErr
+			}
+			pm.root = openedRoot
+		}
+		pms[i] = pm
+	}
+
+	seen := make(map[string]bool, 32)
+	out := make([]string, 0, 32)
+
+	consider := func(srcIdx int, vp string) {
 		if !strings.HasSuffix(vp, ".proto") {
 			return
 		}
@@ -244,49 +294,38 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 			return
 		}
 		seen[vp] = true
-		if _, err := r.ResolveDiskPath(vp); err == nil {
+
+		for j := range srcIdx {
+			ok, err := r.probePrepared(pms[j], vp)
+			if err != nil || ok {
+				return
+			}
+		}
+		relSlash, exact, matched := matchVirtualPrefix(vp, pms[srcIdx].mapping.VirtualPrefix)
+		if !matched {
+			return
+		}
+		if exact {
+			out = append(out, vp)
+			return
+		}
+		if _, lErr := filepath.Localize(relSlash); lErr == nil {
 			out = append(out, vp)
 		}
 	}
 
-	for _, m := range r.mappings {
-		if !r.opts.AllowExternalSymlinks && m.VirtualPrefix != "" {
-			if linfo, lErr := os.Lstat(m.DiskPath); lErr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
-				consider(m.VirtualPrefix)
-				continue
-			}
+	for i, pm := range pms {
+		if pm.missing || pm.info == nil {
+			continue
 		}
-		info, err := os.Stat(m.DiskPath)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return nil, err
-		}
-		if !info.IsDir() {
-			if m.VirtualPrefix != "" {
-				consider(m.VirtualPrefix)
+		if !pm.info.IsDir() {
+			if pm.mapping.VirtualPrefix != "" && pm.exactLinkErr == nil {
+				consider(i, pm.mapping.VirtualPrefix)
 			}
 			continue
 		}
-
-		var root *os.Root
-		if !r.opts.AllowExternalSymlinks {
-			openedRoot, rErr := os.OpenRoot(m.DiskPath)
-			if rErr != nil {
-				if errors.Is(rErr, fs.ErrNotExist) {
-					continue
-				}
-				return nil, rErr
-			}
-			root = openedRoot
-		}
-		walkErr := r.walkMappingDir(m, root, "", m.DiskPath, []os.FileInfo{info}, consider)
-		if root != nil {
-			_ = root.Close()
-		}
-		if walkErr != nil {
-			return nil, walkErr
+		if err := r.walkMappingDir(i, pm.mapping, pm.root, "", pm.mapping.DiskPath, []os.FileInfo{pm.info}, consider); err != nil {
+			return nil, err
 		}
 	}
 
@@ -294,13 +333,56 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 	return out, nil
 }
 
+func (r *Resolver) probePrepared(pm preparedMapping, virtualPath string) (bool, error) {
+	relSlash, exact, matched := matchVirtualPrefix(virtualPath, pm.mapping.VirtualPrefix)
+	if !matched {
+		return false, nil
+	}
+	if exact {
+		if pm.exactLinkErr != nil {
+			return false, pm.exactLinkErr
+		}
+		if pm.missing || pm.info == nil || pm.info.IsDir() {
+			return false, nil
+		}
+		return true, nil
+	}
+	if pm.missing || pm.info == nil || !pm.info.IsDir() {
+		return false, nil
+	}
+	localRel, err := filepath.Localize(relSlash)
+	if err != nil {
+		return false, nil
+	}
+	if pm.root != nil {
+		info, sErr := pm.root.Stat(localRel)
+		if sErr != nil {
+			if errors.Is(sErr, fs.ErrNotExist) || isNonDirRootAncestor(pm.root, localRel) {
+				return false, nil
+			}
+			return false, sErr
+		}
+		return !info.IsDir(), nil
+	}
+	full := filepath.Join(pm.mapping.DiskPath, localRel)
+	info, sErr := os.Stat(full)
+	if sErr != nil {
+		if errors.Is(sErr, fs.ErrNotExist) || isNonDirOSAncestor(pm.mapping.DiskPath, localRel) {
+			return false, nil
+		}
+		return false, sErr
+	}
+	return !info.IsDir(), nil
+}
+
 func (r *Resolver) walkMappingDir(
+	srcIdx int,
 	m Mapping,
 	root *os.Root,
 	relSlashPrefix string,
 	diskDir string,
 	activeDirs []os.FileInfo,
-	consider func(vp string),
+	consider func(srcIdx int, vp string),
 ) error {
 	entries, err := os.ReadDir(diskDir)
 	if err != nil {
@@ -314,13 +396,17 @@ func (r *Resolver) walkMappingDir(
 		if name == ".git" {
 			continue
 		}
+		isDir := entry.IsDir()
+		isSymlink := entry.Type()&fs.ModeSymlink != 0
+		if !isDir && !isSymlink && !strings.HasSuffix(name, ".proto") {
+			continue
+		}
 		childRelSlash := name
 		if relSlashPrefix != "" {
 			childRelSlash = relSlashPrefix + "/" + name
 		}
-		childDisk := filepath.Join(diskDir, name)
 
-		if entry.IsDir() {
+		if isDir {
 			subInfo, infoErr := entry.Info()
 			if infoErr != nil {
 				continue
@@ -328,13 +414,15 @@ func (r *Resolver) walkMappingDir(
 			if containsSameFile(activeDirs, subInfo) {
 				continue
 			}
-			if err := r.walkMappingDir(m, root, childRelSlash, childDisk, append(activeDirs, subInfo), consider); err != nil {
+			childDisk := filepath.Join(diskDir, name)
+			if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, subInfo), consider); err != nil {
 				return err
 			}
 			continue
 		}
 
-		if entry.Type()&fs.ModeSymlink != 0 {
+		if isSymlink {
+			childDisk := filepath.Join(diskDir, name)
 			var targetInfo os.FileInfo
 			var statErr error
 			if root != nil {
@@ -347,23 +435,23 @@ func (r *Resolver) walkMappingDir(
 				targetInfo, statErr = os.Stat(childDisk)
 			}
 			if statErr != nil {
-				// Escaping or broken symlink: mark a .proto leaf as seen so
-				// lower-precedence mappings cannot bypass fail-closed precedence.
-				consider(joinVirtualPrefix(m.VirtualPrefix, childRelSlash))
+				// Escaping or broken symlink cannot supply a file from this mapping;
+				// any lower-precedence candidate with the same virtual path will probe
+				// pms[srcIdx] first via probePrepared and fail closed if escaping.
 				continue
 			}
 			if targetInfo.IsDir() {
 				if containsSameFile(activeDirs, targetInfo) {
 					continue
 				}
-				if err := r.walkMappingDir(m, root, childRelSlash, childDisk, append(activeDirs, targetInfo), consider); err != nil {
+				if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, targetInfo), consider); err != nil {
 					return err
 				}
 				continue
 			}
 		}
 
-		consider(joinVirtualPrefix(m.VirtualPrefix, childRelSlash))
+		consider(srcIdx, joinVirtualPrefix(m.VirtualPrefix, childRelSlash))
 	}
 	return nil
 }

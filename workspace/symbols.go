@@ -406,22 +406,27 @@ func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 		return nil, nil
 	}
 	needle := strings.ToLower(strings.TrimSpace(query))
+	needleASCII := isASCIIString(needle)
 	var searchPaths []string
 	searchPaths = append(searchPaths, s.files...)
 	for _, ro := range s.ws.readOnlyFiles {
 		searchPaths = insertSortedUnique(searchPaths, ro)
 	}
 
-	var out []WorkspaceSymbol
+	initCap := 16
+	if needle == "" {
+		initCap = max(len(searchPaths)*4, 16)
+	}
+	out := make([]WorkspaceSymbol, 0, initCap)
 	for _, fp := range searchPaths {
-		tree, err := s.Tree(fp)
+		decls, _, err := s.fileDeclarations(fp)
 		if err != nil {
 			continue
 		}
-		for _, d := range indexCSTDeclarations(tree) {
+		for _, d := range decls {
 			if needle != "" &&
-				!strings.Contains(strings.ToLower(d.name), needle) &&
-				!strings.Contains(strings.ToLower(string(d.fullName)), needle) {
+				!containsFoldPrelowered(d.name, needle, needleASCII) &&
+				!containsFoldPrelowered(string(d.fullName), needle, needleASCII) {
 				continue
 			}
 			container := d.parent
@@ -452,6 +457,54 @@ func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 	return out, nil
 }
 
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldPrelowered(s, needleLower string, needleASCII bool) bool {
+	if needleLower == "" {
+		return true
+	}
+	if needleASCII && isASCIIString(s) {
+		if len(s) < len(needleLower) {
+			return false
+		}
+		n := len(needleLower)
+		first := needleLower[0]
+		limit := len(s) - n
+		for i := 0; i <= limit; i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != first {
+				continue
+			}
+			match := true
+			for j := 1; j < n; j++ {
+				sc := s[i+j]
+				if sc >= 'A' && sc <= 'Z' {
+					sc += 'a' - 'A'
+				}
+				if sc != needleLower[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), needleLower)
+}
+
 // SemanticTokens classifies comments, contextual keywords, modifiers, types,
 // declarations, options, strings, and numbers in path into strictly ordered,
 // non-overlapping byte-offset SemanticTokens.
@@ -459,17 +512,18 @@ func (s *Snapshot) SemanticTokens(path string) ([]SemanticToken, error) {
 	if err := source.ValidatePath(path); err != nil {
 		return nil, err
 	}
-	tree, err := s.Tree(path)
+	u, err := s.parsedUnit(path)
 	if err != nil {
 		return nil, err
 	}
 	compRes, _, _ := s.compileFilePartial(path)
-	return buildSemanticTokens(path, tree, s, compRes), nil
+	return buildSemanticTokens(path, u.tree, u.declarations(), s, compRes), nil
 }
 
 func buildSemanticTokens(
 	filePath string,
 	tree *syntax.Tree,
+	decls []cstDeclEntry,
 	s *Snapshot,
 	compRes *compile.Result,
 ) []SemanticToken {
@@ -478,8 +532,8 @@ func buildSemanticTokens(
 	}
 
 	// Pre-index declaration name spans and resolved reference spans for O(1) lookup!
-	bySpan := make(map[span.Span]SemanticTokenKind)
-	for _, d := range indexCSTDeclarations(tree) {
+	bySpan := make(map[span.Span]SemanticTokenKind, len(decls))
+	for _, d := range decls {
 		bySpan[d.nameSpan] = symbolKindToSemantic(d.kind)
 	}
 	if compRes != nil {
@@ -496,7 +550,7 @@ func buildSemanticTokens(
 		}
 	}
 
-	var out []SemanticToken
+	out := make([]SemanticToken, 0, max(len(decls)*8, 32))
 	appendTok := func(sp span.Span, kind SemanticTokenKind) {
 		if sp.End <= sp.Start || kind == 0 {
 			return

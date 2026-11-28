@@ -560,6 +560,22 @@ func (s *OutputSet) File(name string) (*OutputFile, bool) {
 	return f, ok
 }
 
+// UnmarshalResponse decodes a wire-encoded CodeGeneratorResponse using an
+// isolated empty extension registry without touching GlobalTypes.
+func UnmarshalResponse(wire []byte) (*pluginpb.CodeGeneratorResponse, error) {
+	resp := &pluginpb.CodeGeneratorResponse{}
+	unmarshalOpts := proto.UnmarshalOptions{
+		Resolver: new(protoregistry.Types),
+	}
+	if err := unmarshalOpts.Unmarshal(wire, resp); err != nil {
+		return nil, &Error{
+			Reason: fmt.Sprintf("unmarshaling CodeGeneratorResponse: %v", err),
+			Err:    ErrInvalidResponse,
+		}
+	}
+	return resp, nil
+}
+
 // CheckCapabilities enforces FEATURE_PROTO3_OPTIONAL and FEATURE_SUPPORTS_EDITIONS
 // + [minimum_edition, maximum_edition] bounds declared by resp against filesToGenerate.
 func CheckCapabilities(
@@ -718,6 +734,29 @@ func ApplyResponse(
 	}
 
 	for _, f := range resp.GetFile() {
+		if f == nil {
+			return nil, &Error{
+				Plugin: pluginName,
+				Reason: "nil File entry in CodeGeneratorResponse",
+				Err:    ErrInvalidResponse,
+			}
+		}
+		if f.InsertionPoint != nil && f.GetInsertionPoint() == "" {
+			return nil, &Error{
+				Plugin: pluginName,
+				File:   f.GetName(),
+				Reason: "empty insertion_point in CodeGeneratorResponse.File",
+				Err:    ErrInvalidResponse,
+			}
+		}
+		if f.Name != nil && f.GetName() == "" {
+			return nil, &Error{
+				Plugin:         pluginName,
+				InsertionPoint: f.GetInsertionPoint(),
+				Reason:         "empty file name in CodeGeneratorResponse.File",
+				Err:            ErrInvalidResponse,
+			}
+		}
 		insPoint := f.GetInsertionPoint()
 		name := f.GetName()
 
@@ -777,10 +816,14 @@ func ApplyResponse(
 	if err := CheckCapabilities(pluginName, filesToGenerate, resp); err != nil {
 		return nil, err
 	}
-	if resp.GetError() != "" {
+	if resp.Error != nil {
+		reason := resp.GetError()
+		if reason == "" {
+			reason = "code generator returned empty error"
+		}
 		return nil, &Error{
 			Plugin: pluginName,
-			Reason: resp.GetError(),
+			Reason: reason,
 			Err:    ErrGeneratorFailure,
 		}
 	}
@@ -874,7 +917,8 @@ func applyInsertionStream(
 	}
 
 	// If a `<filename>.pb.meta` sidecar file exists in out, update it in place
-	// preserving wire vs textformat encoding.
+	// preserving wire vs textformat encoding; otherwise, when infoToInsert has
+	// annotations, create `<filename>.pb.meta` with wire-encoded shifted metadata.
 	metaName := filename + ".pb.meta"
 	if metaFile, hasMeta := out.byName[metaName]; hasMeta {
 		parsedMeta, isText, ok := parseGeneratedCodeInfoSidecar(metaFile.content)
@@ -891,6 +935,15 @@ func applyInsertionStream(
 				if wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(merged); err == nil {
 					metaFile.content = wire
 				}
+			}
+		}
+	} else if len(infoToInsert.GetAnnotation()) > 0 {
+		merged := mergeShiftedGeneratedCodeInfo(&descriptorpb.GeneratedCodeInfo{}, infoToInsert, data, pos, len(spliced), len(indent))
+		if wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(merged); err == nil {
+			out.order = append(out.order, metaName)
+			out.byName[metaName] = &OutputFile{
+				name:    metaName,
+				content: wire,
 			}
 		}
 	}

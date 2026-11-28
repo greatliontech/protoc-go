@@ -236,4 +236,33 @@ func TestStripSourceRetentionRulesAndPathPruning(t *testing.T) {
 	if len(mapLocs) != 1 || !slices.Equal(mapLocs[0].GetPath(), []int32{8, 50010, 1, 1, 2, 2}) {
 		t.Fatalf("map SourceCodeInfo paths after stripping = %v, want [[8 50010 1 1 2 2]]", mapLocs)
 	}
+
+	// Verify HydrateOptions resolves raw unknown extension bytes across *Options in place
+	// and tolerates sparse nil slice elements without panicking.
+	HydrateOptions(nil, schemaSet.Types())
+	HydrateOptions(&descriptorpb.FileDescriptorProto{
+		EnumType:    []*descriptorpb.EnumDescriptorProto{nil, {Value: []*descriptorpb.EnumValueDescriptorProto{nil}}},
+		Extension:   []*descriptorpb.FieldDescriptorProto{nil},
+		MessageType: []*descriptorpb.DescriptorProto{nil, {Field: []*descriptorpb.FieldDescriptorProto{nil}, Extension: []*descriptorpb.FieldDescriptorProto{nil}, OneofDecl: []*descriptorpb.OneofDescriptorProto{nil}, ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{nil}, EnumType: []*descriptorpb.EnumDescriptorProto{nil}, NestedType: []*descriptorpb.DescriptorProto{nil}}},
+		Service:     []*descriptorpb.ServiceDescriptorProto{nil, {Method: []*descriptorpb.MethodDescriptorProto{nil}}},
+	}, schemaSet.Types())
+	wireTarget, err := proto.Marshal(targetFDP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unhydrated := &descriptorpb.FileDescriptorProto{}
+	emptyTypes := &Types{}
+	if err := (proto.UnmarshalOptions{Resolver: emptyTypes}).Unmarshal(wireTarget, unhydrated); err != nil {
+		t.Fatal(err)
+	}
+	if len(unhydrated.GetMessageType()[0].GetOptions().ProtoReflect().GetUnknown()) == 0 {
+		t.Fatalf("expected unhydrated MessageOptions to carry unknown extension bytes")
+	}
+	HydrateOptions(unhydrated, schemaSet.Types())
+	if got := proto.GetExtension(unhydrated.GetMessageType()[0].GetOptions(), srcNoteExt); got != "internal-only" {
+		t.Fatalf("HydrateOptions MessageOptions.(acme.src_note) = %v, want \"internal-only\"", got)
+	}
+	if len(unhydrated.GetMessageType()[0].GetField()[0].GetOptions().ProtoReflect().GetUnknown()) != 0 {
+		t.Fatalf("expected FieldOptions unknown extension bytes to be hydrated")
+	}
 }

@@ -87,9 +87,12 @@ export message Order {
 		t.Fatalf("Run(base): %v", err)
 	}
 
-	baseResp := &pluginpb.CodeGeneratorResponse{}
-	if err := proto.Unmarshal(baseOutBuf.Bytes(), baseResp); err != nil {
-		t.Fatalf("Unmarshal(baseResp): %v", err)
+	baseResp, err := UnmarshalResponse(baseOutBuf.Bytes())
+	if err != nil {
+		t.Fatalf("UnmarshalResponse(baseResp): %v", err)
+	}
+	if _, err := UnmarshalResponse([]byte{0xff, 0xff, 0xff}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("expected ErrInvalidResponse on truncated wire response, got %v", err)
 	}
 	hydratedReq, _ := NewRequest(rawReq, DefaultHydrateOptions())
 	outSet, err := ApplyResponse("protoc-gen-base", hydratedReq.FilesToGenerate(), nil, baseResp)
@@ -288,6 +291,74 @@ extend google.protobuf.MessageOptions {
 	}
 	if _, err := ApplyResponse("gen-err", hydratedReq.FilesToGenerate(), nil, errResp); !errors.Is(err, ErrGeneratorFailure) {
 		t.Fatalf("expected ErrGeneratorFailure on non-empty CodeGeneratorResponse.error, got %v", err)
+	}
+	// Explicitly present empty `error`, `name`, or `insertion_point` fields must fail closed!
+	if _, err := ApplyResponse("gen-empty-err", nil, nil, &pluginpb.CodeGeneratorResponse{
+		Error: proto.String(""),
+	}); !errors.Is(err, ErrGeneratorFailure) {
+		t.Fatalf("expected ErrGeneratorFailure on explicit empty error field, got %v", err)
+	}
+	if _, err := ApplyResponse("gen-empty-name", nil, contSet, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("a/ok.txt"), Content: proto.String("1")},
+			{Name: proto.String(""), Content: proto.String("2")},
+		},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("expected ErrInvalidResponse on explicit empty File.name, got %v", err)
+	}
+	if _, err := ApplyResponse("gen-empty-ins", nil, contSet, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("a/chunked.txt"), InsertionPoint: proto.String(""), Content: proto.String("x")},
+		},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("expected ErrInvalidResponse on explicit empty File.insertion_point, got %v", err)
+	}
+	if _, err := ApplyResponse("gen-nil-file", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{nil},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("expected ErrInvalidResponse on nil File entry, got %v", err)
+	}
+
+	// Base file WITHOUT pre-existing `.pb.meta`: inserting with GeneratedCodeInfo annotations
+	// creates `<file>.pb.meta` automatically with wire-encoded shifted annotations!
+	noMetaBase, err := ApplyResponse("gen-no-meta-base", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("plain.rs"), Content: proto.String("mod p {\n  // @@protoc_insertion_point(defs)\n}\n")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(no-meta-base): %v", err)
+	}
+	afterCreatedMeta, err := ApplyResponse("gen-create-meta", nil, noMetaBase, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("plain.rs"),
+			InsertionPoint: proto.String("defs"),
+			Content:        proto.String("const X: i32 = 1;\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					Path:       []int32{4, 0},
+					SourceFile: proto.String("svc.proto"),
+					Begin:      proto.Int32(6),
+					End:        proto.Int32(7),
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(create-meta): %v", err)
+	}
+	createdMetaFile, hasCreatedMeta := afterCreatedMeta.File("plain.rs.pb.meta")
+	if !hasCreatedMeta {
+		t.Fatalf("expected plain.rs.pb.meta sidecar to be created when insertion supplies GeneratedCodeInfo")
+	}
+	decodedCreatedMeta := &descriptorpb.GeneratedCodeInfo{}
+	if err := proto.Unmarshal(createdMetaFile.Bytes(), decodedCreatedMeta); err != nil {
+		t.Fatalf("Unmarshal(plain.rs.pb.meta): %v", err)
+	}
+	plainOut, _ := afterCreatedMeta.File("plain.rs")
+	if len(decodedCreatedMeta.GetAnnotation()) != 1 ||
+		plainOut.String()[decodedCreatedMeta.Annotation[0].GetBegin():decodedCreatedMeta.Annotation[0].GetEnd()] != "X" {
+		t.Fatalf("created .pb.meta annotation mismatch: %v in %q", decodedCreatedMeta, plainOut.String())
 	}
 
 	// 5. Continuation chunks after an insertion chunk, nested/enclosing annotations, wire-format .pb.meta sidecar,

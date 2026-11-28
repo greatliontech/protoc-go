@@ -504,6 +504,39 @@ message Annotated {
 	}); !errors.Is(err, ErrRenameConflict) {
 		t.Fatalf("expected ErrRenameConflict on overlapping edits, got %v", err)
 	}
+
+	// 5. Unreferenced type/service declarations must refuse scalar type names and language keywords with ErrInvalidName
+	// (tested under syntax = "proto3" where naming-style capitalization lints are inactive)!
+	unreferencedSrc := []byte(`syntax = "proto3";
+package acme.kw;
+
+message UnusedMsg { int32 x = 1; }
+enum UnusedEnum { UNUSED_ZERO = 0; }
+service UnusedSvc {}
+`)
+	wsUnused, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"unused.proto": unreferencedSrc}),
+		Files:                  []string{"unused.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(wsUnused): %v", err)
+	}
+	sUnused := wsUnused.Snapshot()
+	unusedMsgOff := bytes.Index(unreferencedSrc, []byte("UnusedMsg")) + 2
+	unusedEnumOff := bytes.Index(unreferencedSrc, []byte("UnusedEnum")) + 2
+	unusedSvcOff := bytes.Index(unreferencedSrc, []byte("UnusedSvc")) + 2
+	for _, badType := range []string{"int32", "string", "map", "group", "message", "syntax", "stream", "export", "local"} {
+		if _, err := sUnused.Rename("unused.proto", unusedMsgOff, badType); !errors.Is(err, ErrInvalidName) {
+			t.Fatalf("Rename(UnusedMsg -> %q) = %v, want ErrInvalidName", badType, err)
+		}
+		if _, err := sUnused.Rename("unused.proto", unusedEnumOff, badType); !errors.Is(err, ErrInvalidName) {
+			t.Fatalf("Rename(UnusedEnum -> %q) = %v, want ErrInvalidName", badType, err)
+		}
+		if _, err := sUnused.Rename("unused.proto", unusedSvcOff, badType); !errors.Is(err, ErrInvalidName) {
+			t.Fatalf("Rename(UnusedSvc -> %q) = %v, want ErrInvalidName", badType, err)
+		}
+	}
 }
 
 func mustReadBytes(t *testing.T, s *Snapshot, path string) []byte {

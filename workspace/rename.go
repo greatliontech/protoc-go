@@ -290,6 +290,22 @@ func (s *Snapshot) planPackageRename(originPath string, oldPkg protoreflect.Full
 	return plan, nil
 }
 
+var forbiddenTypeDeclNames = map[string]bool{
+	// Built-in scalar and compound field type names
+	"bool": true, "bytes": true, "double": true, "fixed32": true, "fixed64": true,
+	"float": true, "int32": true, "int64": true, "sfixed32": true, "sfixed64": true,
+	"sint32": true, "sint64": true, "string": true, "uint32": true, "uint64": true,
+	"group": true, "map": true,
+	// Protocol Buffers statement, declaration, modifier, and literal keywords
+	"syntax": true, "edition": true, "import": true, "weak": true, "public": true,
+	"package": true, "option": true, "inf": true, "nan": true, "true": true, "false": true,
+	"max": true, "to": true, "message": true, "enum": true, "service": true,
+	"rpc": true, "returns": true, "stream": true, "oneof": true,
+	"extensions": true, "extend": true, "reserved": true,
+	"optional": true, "repeated": true, "required": true,
+	"export": true, "local": true,
+}
+
 func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName string) (*RenamePlan, error) {
 	if sym.IsReadOnly || s.IsReadOnly(sym.File) {
 		return nil, &RenameError{
@@ -307,8 +323,17 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 			Err:    ErrInvalidName,
 		}
 	}
+	if (sym.Kind == compile.SymbolMessage || sym.Kind == compile.SymbolEnum || sym.Kind == compile.SymbolService) &&
+		forbiddenTypeDeclNames[newName] {
+		return nil, &RenameError{
+			Path:   originPath,
+			Target: string(sym.FullName),
+			Reason: fmt.Sprintf("%q is a reserved Protocol Buffers type or keyword", newName),
+			Err:    ErrInvalidName,
+		}
+	}
 
-	defTree, err := s.Tree(sym.File)
+	defDecls, defTree, err := s.fileDeclarations(sym.File)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +386,7 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 
 	// 2. Check CST-level siblings & reserved names on the enclosing Message or Enum
 	// (covers both valid files and incomplete buffers!).
-	if conflictReason := checkCSTEnclosingReservedAndSiblings(defTree, sym, newName, isGroupDecl); conflictReason != "" {
+	if conflictReason := checkCSTEnclosingReservedAndSiblings(defTree, defDecls, sym, newName, isGroupDecl); conflictReason != "" {
 		return nil, &RenameError{
 			Path:   sym.File,
 			Target: string(sym.FullName),
@@ -563,12 +588,12 @@ func (s *Snapshot) verifyPostRenameSoundness(
 	return nil
 }
 
-func checkCSTEnclosingReservedAndSiblings(tree *syntax.Tree, sym *SymbolInfo, newName string, isGroupDecl bool) string {
+func checkCSTEnclosingReservedAndSiblings(tree *syntax.Tree, decls []cstDeclEntry, sym *SymbolInfo, newName string, isGroupDecl bool) string {
 	candidates := []string{newName}
 	if isGroupDecl && strings.ToLower(newName) != newName {
 		candidates = append(candidates, strings.ToLower(newName))
 	}
-	for _, d := range indexCSTDeclarations(tree) {
+	for _, d := range decls {
 		for _, cand := range candidates {
 			if d.fullName == joinScope(sym.Parent, cand) && d.nameSpan != sym.NameSpan {
 				return fmt.Sprintf("%q is already declared in %q", cand, sym.Parent)

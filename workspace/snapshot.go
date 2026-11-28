@@ -101,6 +101,19 @@ type parsedUnit struct {
 	summary          *compile.FileSummary
 	exactKey         bool // true when lexical/header anomalies require exact contentHash in firewall key
 	fromCanonicalWKT bool
+
+	declsOnce sync.Once
+	decls     []cstDeclEntry
+}
+
+func (u *parsedUnit) declarations() []cstDeclEntry {
+	if u == nil {
+		return nil
+	}
+	u.declsOnce.Do(func() {
+		u.decls = indexCSTDeclarations(u.tree)
+	})
+	return u.decls
 }
 
 var getCanonicalWKTUnits = sync.OnceValue(func() map[string]*parsedUnit {
@@ -487,6 +500,14 @@ func (s *Snapshot) Tree(path string) (*syntax.Tree, error) {
 		return nil, err
 	}
 	return u.tree, nil
+}
+
+func (s *Snapshot) fileDeclarations(path string) ([]cstDeclEntry, *syntax.Tree, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return u.declarations(), u.tree, nil
 }
 
 // Summary returns the memoized trivia-insensitive *compile.FileSummary for path in s.

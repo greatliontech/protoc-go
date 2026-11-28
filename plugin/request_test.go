@@ -237,6 +237,94 @@ export message Account {
 		t.Fatalf("BuildRequest vs BuildRequestFromSet mismatch:\ngot:  %v\nwant: %v", fromSetReq, rawReq)
 	}
 
+	// Verify BuildRequest and BuildRequestFromSet also match on schemas with custom options
+	// and built-in feature extensions when no custom FeatureSet extension is declared!
+	noCustomFeatRes, err := compile.Compile([]string{"acme/plain.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/opt.proto": []byte(`syntax = "proto2";
+package acme.opt;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional string src_note = 50001 [retention = RETENTION_SOURCE];
+  optional string rt_note = 50002;
+}
+`),
+			"acme/dep.proto": []byte(`edition = "2024";
+package acme.dep;
+import option "acme/opt.proto";
+export message Dep {
+  option (acme.opt.src_note) = "dep_src";
+  option (acme.opt.rt_note) = "dep_rt";
+}
+`),
+			"acme/plain.proto": []byte(`edition = "2024";
+package acme.plain;
+import "acme/dep.proto";
+import "google/protobuf/go_features.proto";
+import option "acme/opt.proto";
+option features.(pb.go).api_level = API_OPAQUE;
+export message Plain {
+  option (acme.opt.src_note) = "plain_src";
+  option (acme.opt.rt_note) = "plain_rt";
+  acme.dep.Dep dep = 1;
+}
+`),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		t.Fatalf("compile.Compile(no custom FeatureSet ext): %v", err)
+	}
+	noCustomFeatReq, err := BuildRequest(noCustomFeatRes, RequestOptions{
+		FilesToGenerate:   []string{"acme/plain.proto"},
+		IncludeSourceInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildRequest(no custom FeatureSet ext): %v", err)
+	}
+	noCustomFeatFromSet, err := BuildRequestFromSet(noCustomFeatRes.Set(), RequestOptions{
+		FilesToGenerate:   []string{"acme/plain.proto"},
+		IncludeSourceInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildRequestFromSet(no custom FeatureSet ext): %v", err)
+	}
+	if !proto.Equal(noCustomFeatReq, noCustomFeatFromSet) {
+		t.Fatalf("BuildRequest vs BuildRequestFromSet mismatch without custom FeatureSet extensions:\ngot:  %v\nwant: %v", noCustomFeatFromSet, noCustomFeatReq)
+	}
+
+	// Verify IncludeSourceInfo: false strips SourceCodeInfo identically on BuildRequest and BuildRequestFromSet!
+	noSCIReq, err := BuildRequest(compRes, RequestOptions{
+		FilesToGenerate:   []string{"acme/service.proto"},
+		IncludeSourceInfo: false,
+	})
+	if err != nil {
+		t.Fatalf("BuildRequest(IncludeSourceInfo=false): %v", err)
+	}
+	noSCIFromSet, err := BuildRequestFromSet(compRes.Set(), RequestOptions{
+		FilesToGenerate:   []string{"acme/service.proto"},
+		IncludeSourceInfo: false,
+	})
+	if err != nil {
+		t.Fatalf("BuildRequestFromSet(IncludeSourceInfo=false): %v", err)
+	}
+	if !proto.Equal(noSCIReq, noSCIFromSet) {
+		t.Fatalf("IncludeSourceInfo=false BuildRequest vs BuildRequestFromSet mismatch")
+	}
+	for _, fp := range noSCIReq.GetProtoFile() {
+		if fp.GetSourceCodeInfo() != nil {
+			t.Fatalf("expected nil SourceCodeInfo in proto_file when IncludeSourceInfo=false")
+		}
+	}
+	for _, sfp := range noSCIReq.GetSourceFileDescriptors() {
+		if sfp.GetSourceCodeInfo() != nil {
+			t.Fatalf("expected nil SourceCodeInfo in source_file_descriptors when IncludeSourceInfo=false")
+		}
+	}
+
 	// Verify BuildRequest with empty FilesToGenerate preserves reverse-topological caller entry order!
 	revRes, err := compile.Compile([]string{"acme/service.proto", "acme/dep.proto"}, compOpts)
 	if err != nil {
@@ -444,5 +532,39 @@ func BenchmarkBuildAndHydrateRequest(b *testing.B) {
 			b.Fatal(err)
 		}
 		runtime.KeepAlive(req)
+	}
+}
+
+func BenchmarkBuildRequestMultiPlugin(b *testing.B) {
+	cRes, err := compile.Compile([]string{"acme/service.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/opt.proto":     []byte("edition = \"2024\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string src_note = 50001 [retention = RETENTION_SOURCE]; }\n"),
+			"acme/common.proto":  []byte("edition = \"2024\";\npackage acme;\nimport option \"acme/opt.proto\";\nexport message Item { option (acme.src_note) = \"kept\"; string id = 1; }\n"),
+			"acme/service.proto": []byte("edition = \"2024\";\npackage acme;\nimport \"acme/common.proto\";\nimport \"google/protobuf/timestamp.proto\";\nimport option \"acme/opt.proto\";\nexport message Envelope { option (acme.src_note) = \"stripped\"; Item item = 1; google.protobuf.Timestamp ts = 2; }\nservice Api { rpc Send(Envelope) returns (Envelope); }\n"),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	pluginOpts := []RequestOptions{
+		{FilesToGenerate: []string{"acme/service.proto"}, Parameter: "paths=source_relative", IncludeSourceInfo: true},
+		{FilesToGenerate: []string{"acme/service.proto"}, Parameter: "paths=source_relative,require_unimplemented_servers=false", IncludeSourceInfo: true},
+		{FilesToGenerate: []string{"acme/service.proto"}, Parameter: "lang=go", IncludeSourceInfo: true},
+		{FilesToGenerate: []string{"acme/service.proto"}, Parameter: "annotate_code", IncludeSourceInfo: true},
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, opt := range pluginOpts {
+			raw, err := BuildRequest(cRes, opt)
+			if err != nil {
+				b.Fatal(err)
+			}
+			runtime.KeepAlive(raw)
+		}
 	}
 }

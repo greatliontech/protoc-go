@@ -184,7 +184,7 @@ func (s *Snapshot) Locate(path string, offset int) (*CursorTarget, error) {
 	compRes, _, _ := s.compileFilePartial(path)
 
 	// 3. Check if tok is the declaration name token of a CST declaration in path.
-	decls := indexCSTDeclarations(u.tree)
+	decls := u.declarations()
 	for i := range decls {
 		d := &decls[i]
 		if d.nameSpan == tok.Span() {
@@ -606,11 +606,11 @@ func (s *Snapshot) lookupSymbolInfo(
 }
 
 func (s *Snapshot) currentDeclSpans(file string, fullName protoreflect.FullName) (span.Span, span.Span, bool) {
-	t, err := s.Tree(file)
+	decls, _, err := s.fileDeclarations(file)
 	if err != nil {
 		return span.Span{}, span.Span{}, false
 	}
-	for _, d := range indexCSTDeclarations(t) {
+	for _, d := range decls {
 		if d.fullName == fullName {
 			return d.span, d.nameSpan, true
 		}
