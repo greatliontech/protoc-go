@@ -643,4 +643,24 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			t.Errorf("%s: BuildFile succeeded, want error", tc.name)
 		}
 	}
+
+	// Unlinked FileDescriptorProto with Type == nil infers MessageKind/EnumKind from TypeName!
+	unlinkedFile, err := BuildFile(&descriptorpb.FileDescriptorProto{
+		Name: proto.String("unlinked.proto"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{Name: proto.String("Sub")},
+			{
+				Name: proto.String("Holder"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("sub"), Number: proto.Int32(1), TypeName: proto.String("Sub")},
+				},
+			},
+		},
+	}, nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatalf("BuildFile(unlinked Type==nil) error: %v", err)
+	}
+	if got := unlinkedFile.Messages().ByName("Holder").Fields().ByName("sub").Kind(); got != protoreflect.MessageKind {
+		t.Fatalf("unlinked field Kind() = %v, want MessageKind", got)
+	}
 }

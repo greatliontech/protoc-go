@@ -1,0 +1,665 @@
+package compile
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/wkt"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+// Options configures semantic .proto compilation. Use DefaultOptions() for
+// standard compiler defaults (`IncludeStandardImports: true`,
+// `IncludeImports: true`).
+type Options struct {
+	// Resolver loads virtual .proto source files by canonical forward-slash path.
+	Resolver source.Resolver
+
+	// IncludeStandardImports appends the canonical 20-file embedded
+	// google/protobuf/*.proto bundle behind Resolver when true.
+	IncludeStandardImports bool
+
+	// IncludeImports includes transitive dependency and option_dependency files
+	// in Result.DescriptorSet() in post-order topological order when true; when
+	// false, Result.DescriptorSet() contains only the direct entry files (still
+	// topologically ordered relative to one another).
+	IncludeImports bool
+
+	// IncludeSourceInfo attaches google.protobuf.SourceCodeInfo to emitted
+	// FileDescriptorProtos when true.
+	IncludeSourceInfo bool
+
+	// RetainSourceOptions preserves RETENTION_SOURCE options on
+	// Result.DescriptorSet() when true; when false, Result.DescriptorSet()
+	// projects runtime-retention FileDescriptorProtos.
+	RetainSourceOptions bool
+
+	// RequireSyntaxIdentifier requires an explicit `syntax` or `edition` header.
+	RequireSyntaxIdentifier bool
+
+	// AllowUnstable admits EDITION_UNSTABLE (9999) when true.
+	AllowUnstable bool
+
+	// StrictUnusedImports upgrades unused-import warnings on direct entry files
+	// to errors when true.
+	StrictUnusedImports bool
+
+	// Partial enables resilient partial compilation for incomplete in-editor
+	// buffers: Compile returns (*Result, nil) with partial CSTs, FileSummary
+	// skeletons, SymbolTable entries, and best-effort descriptors even when
+	// lexical, syntax, or semantic error diagnostics are present.
+	Partial bool
+
+	// Trees optionally supplies pre-parsed *syntax.Tree instances keyed by
+	// canonical virtual path (avoiding re-parsing unchanged files in workspace
+	// snapshots).
+	Trees map[string]*syntax.Tree
+
+	// Summaries optionally supplies pre-extracted *FileSummary instances keyed
+	// by canonical virtual path.
+	Summaries map[string]*FileSummary
+}
+
+// DefaultOptions returns the standard compiler Options (`IncludeStandardImports:
+// true`, `IncludeImports: true`).
+func DefaultOptions() Options {
+	return Options{
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+	}
+}
+
+// CompiledFile holds the parsed syntax tree, trivia-insensitive FileSummary,
+// source- and runtime-retention FileDescriptorProtos, materialized *descriptor.File,
+// and referenced symbols for a single compiled .proto file.
+type CompiledFile struct {
+	path        string
+	directInput bool
+	tree        *syntax.Tree
+	summary     *FileSummary
+	sourceFDP   *descriptorpb.FileDescriptorProto
+	runtimeFDP  *descriptorpb.FileDescriptorProto
+	desc        *descriptor.File
+	refs        []protoreflect.FullName
+}
+
+// Path returns the canonical virtual forward-slash path of f.
+func (f *CompiledFile) Path() string {
+	if f == nil {
+		return ""
+	}
+	return f.path
+}
+
+// IsDirectInput reports whether f was one of the requested entry files passed
+// to Compile.
+func (f *CompiledFile) IsDirectInput() bool {
+	return f != nil && f.directInput
+}
+
+// Tree returns f's lossless parsed *syntax.Tree.
+func (f *CompiledFile) Tree() *syntax.Tree {
+	if f == nil {
+		return nil
+	}
+	return f.tree
+}
+
+// Summary returns f's trivia-insensitive structural *FileSummary.
+func (f *CompiledFile) Summary() *FileSummary {
+	if f == nil {
+		return nil
+	}
+	return f.summary
+}
+
+// SourceProto returns a defensive deep copy of f's source-retention
+// FileDescriptorProto.
+func (f *CompiledFile) SourceProto() *descriptorpb.FileDescriptorProto {
+	if f == nil || f.sourceFDP == nil {
+		return nil
+	}
+	return proto.Clone(f.sourceFDP).(*descriptorpb.FileDescriptorProto)
+}
+
+// RuntimeProto returns a defensive deep copy of f's runtime-retention
+// FileDescriptorProto (with RETENTION_SOURCE options stripped).
+func (f *CompiledFile) RuntimeProto() *descriptorpb.FileDescriptorProto {
+	if f == nil || f.runtimeFDP == nil {
+		return nil
+	}
+	return proto.Clone(f.runtimeFDP).(*descriptorpb.FileDescriptorProto)
+}
+
+// Descriptor returns f's canonical-pointer *descriptor.File (may be nil in
+// Partial mode when f could not be materialized).
+func (f *CompiledFile) Descriptor() *descriptor.File {
+	if f == nil {
+		return nil
+	}
+	return f.desc
+}
+
+// ReferencedSymbols returns a defensive copy of all distinct non-package symbol
+// FullNames resolved from f.
+func (f *CompiledFile) ReferencedSymbols() []protoreflect.FullName {
+	if f == nil {
+		return nil
+	}
+	return slices.Clone(f.refs)
+}
+
+// Result holds the complete output of a Compile invocation.
+type Result struct {
+	opts      Options
+	files     []*CompiledFile
+	direct    []*CompiledFile
+	byPath    map[string]*CompiledFile
+	syms      *SymbolTable
+	set       *descriptor.Set
+	diags     []diag.Diagnostic
+	hasErrors bool
+}
+
+// Files returns a fresh slice of all compiled files in the reachable closure in
+// deterministic post-order topological dependency order.
+func (r *Result) Files() []*CompiledFile {
+	if r == nil {
+		return nil
+	}
+	return slices.Clone(r.files)
+}
+
+// DirectFiles returns a fresh slice of the direct entry files in topological
+// order.
+func (r *Result) DirectFiles() []*CompiledFile {
+	if r == nil {
+		return nil
+	}
+	return slices.Clone(r.direct)
+}
+
+// FileByPath looks up a CompiledFile in r by canonical virtual path.
+func (r *Result) FileByPath(path string) (*CompiledFile, bool) {
+	if r == nil {
+		return nil, false
+	}
+	cf, ok := r.byPath[path]
+	return cf, ok
+}
+
+// Symbols returns the compilation-local *SymbolTable.
+func (r *Result) Symbols() *SymbolTable {
+	if r == nil {
+		return nil
+	}
+	return r.syms
+}
+
+// Set returns the materialized *descriptor.Set with isolated protoregistry.Files
+// and MessageSet-capable *descriptor.Types registries.
+func (r *Result) Set() *descriptor.Set {
+	if r == nil {
+		return nil
+	}
+	return r.set
+}
+
+// DescriptorSet constructs a fresh FileDescriptorSet honoring
+// Options.IncludeImports and Options.RetainSourceOptions.
+func (r *Result) DescriptorSet() *descriptorpb.FileDescriptorSet {
+	if r == nil {
+		return &descriptorpb.FileDescriptorSet{}
+	}
+	srcList := r.files
+	if !r.opts.IncludeImports {
+		srcList = r.direct
+	}
+	out := &descriptorpb.FileDescriptorSet{
+		File: make([]*descriptorpb.FileDescriptorProto, 0, len(srcList)),
+	}
+	for _, cf := range srcList {
+		if r.opts.RetainSourceOptions {
+			if p := cf.SourceProto(); p != nil {
+				out.File = append(out.File, p)
+			}
+		} else {
+			if p := cf.RuntimeProto(); p != nil {
+				out.File = append(out.File, p)
+			}
+		}
+	}
+	return out
+}
+
+// Diagnostics returns a defensive copy of all lexical, syntax, and semantic
+// diagnostics sorted in deterministic source order.
+func (r *Result) Diagnostics() []diag.Diagnostic {
+	if r == nil {
+		return nil
+	}
+	out := make([]diag.Diagnostic, len(r.diags))
+	for i, d := range r.diags {
+		out[i] = d.Clone()
+	}
+	return out
+}
+
+// HasErrors reports whether r contains any error-severity diagnostic.
+func (r *Result) HasErrors() bool {
+	return r != nil && r.hasErrors
+}
+
+// Compile compiles the reachable transitive closure of entries against
+// opts.Resolver into linked FileDescriptorProtos and an isolated *descriptor.Set.
+// In strict mode (`opts.Partial == false`), Compile returns a *Error whenever
+// any error-severity diagnostic occurs; in Partial mode (`opts.Partial == true`),
+// Compile returns (*Result, nil) alongside r.Diagnostics() for live editor use.
+func Compile(entries []string, opts Options) (*Result, error) {
+	closure, loadDiags := LoadClosure(entries, opts.Resolver, ClosureOptions{
+		IncludeStandardImports:  opts.IncludeStandardImports,
+		RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
+		Trees:                   opts.Trees,
+		Summaries:               opts.Summaries,
+		Resilient:               opts.Partial,
+	})
+
+	cs := newCompilerState(closure, lowerConfig{
+		allowUnstable: opts.AllowUnstable,
+		resilient:     opts.Partial,
+	}, loadDiags)
+	cs.lowerAndLinkAll()
+
+	diags := cs.bag.Sorted()
+	hasErrors := false
+	for _, d := range diags {
+		if d.Severity == diag.SeverityError {
+			hasErrors = true
+			break
+		}
+	}
+
+	lineIndices := make(map[string]*span.LineIndex, len(closure.Order))
+	for _, lf := range closure.Order {
+		if lf.Tree != nil {
+			lineIndices[lf.Path] = lf.Tree.LineIndex()
+		}
+	}
+
+	if hasErrors && !opts.Partial {
+		return nil, NewError(diags, lineIndices)
+	}
+
+	anns := make(map[string]*descriptor.SourceAnnotations, len(cs.filesOrder))
+	for _, low := range cs.filesOrder {
+		low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
+		anns[low.lf.Path] = low.ann
+	}
+
+	buildOpts := descriptor.BuildOptions{
+		AllowUnstable: opts.AllowUnstable,
+		Annotations:   anns,
+	}
+	if opts.IncludeStandardImports {
+		buildOpts.Fallback = wkt.FallbackResolver()
+	}
+
+	var descSet *descriptor.Set
+	if !hasErrors {
+		rawSet := &descriptorpb.FileDescriptorSet{
+			File: make([]*descriptorpb.FileDescriptorProto, 0, len(cs.filesOrder)),
+		}
+		for _, low := range cs.filesOrder {
+			rawSet.File = append(rawSet.File, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto))
+		}
+		built, buildErr := descriptor.BuildFileDescriptorSet(rawSet, buildOpts)
+		if buildErr != nil {
+			errDiag := diag.Diagnostic{
+				Severity: diag.SeverityError,
+				Code:     CodeSymbolUndefined,
+				Message:  buildErr.Error(),
+			}
+			diags = append(diags, errDiag)
+			slices.SortFunc(diags, diag.Compare)
+			if !opts.Partial {
+				return nil, NewError(diags, lineIndices)
+			}
+			hasErrors = true
+		} else {
+			descSet = built
+		}
+	}
+
+	if descSet == nil && opts.Partial {
+		descSet = buildPartialDescriptorSet(cs.filesOrder, buildOpts, opts.IncludeStandardImports)
+	}
+
+	var extResolver interface {
+		FindExtensionByName(protoreflect.FullName) (protoreflect.ExtensionType, error)
+		FindExtensionByNumber(protoreflect.FullName, protoreflect.FieldNumber) (protoreflect.ExtensionType, error)
+	}
+	if descSet != nil {
+		extResolver = descSet.Types()
+	}
+
+	res := &Result{
+		opts:      opts,
+		files:     make([]*CompiledFile, 0, len(cs.filesOrder)),
+		byPath:    make(map[string]*CompiledFile, len(cs.filesOrder)),
+		syms:      cs.syms,
+		set:       descSet,
+		diags:     diags,
+		hasErrors: hasErrors,
+	}
+
+	for _, low := range cs.filesOrder {
+		srcProto := proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto)
+		rtProto := descriptor.StripSourceRetention(srcProto, extResolver)
+		var df *descriptor.File
+		if descSet != nil {
+			df, _ = descSet.FileByPath(low.lf.Path)
+		}
+		cf := &CompiledFile{
+			path:        low.lf.Path,
+			directInput: low.lf.IsDirectInput,
+			tree:        low.lf.Tree,
+			summary:     low.lf.Summary,
+			sourceFDP:   srcProto,
+			runtimeFDP:  rtProto,
+			desc:        df,
+			refs:        cs.syms.ReferencedSymbols(low.lf.Path),
+		}
+		res.files = append(res.files, cf)
+		if cf.directInput {
+			res.direct = append(res.direct, cf)
+		}
+		res.byPath[cf.path] = cf
+	}
+
+	return res, nil
+}
+
+// buildPartialDescriptorSet incrementally materializes each file in topological
+// order so healthy dependencies and siblings always build cleanly, and even
+// partially broken files materialize best-effort *descriptor.File instances.
+func buildPartialDescriptorSet(
+	filesOrder []*loweredFile,
+	buildOpts descriptor.BuildOptions,
+	includeStd bool,
+) *descriptor.Set {
+	protoReg := new(protoregistry.Files)
+	builtByPath := make(map[string]*descriptor.File, len(filesOrder))
+	builtList := make([]*descriptor.File, 0, len(filesOrder))
+
+	for _, low := range filesOrder {
+		canTryExact := !low.hadError
+		if canTryExact {
+			for _, dep := range low.fdp.GetDependency() {
+				if _, ok := builtByPath[dep]; !ok && !(includeStd && wkt.Contains(dep)) {
+					canTryExact = false
+					break
+				}
+			}
+		}
+
+		var builtFile *descriptor.File
+		if canTryExact {
+			if df, err := descriptor.BuildFile(proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), protoReg, buildOpts, low.ann); err == nil {
+				builtFile = df
+			}
+		}
+		if builtFile == nil {
+			sanitized := sanitizePartialFileProto(low.fdp, builtByPath, includeStd)
+			if df, err := descriptor.BuildFile(sanitized, protoReg, buildOpts, low.ann); err == nil {
+				builtFile = df
+			}
+		}
+		if builtFile != nil {
+			if err := protoReg.RegisterFile(builtFile); err == nil {
+				builtByPath[low.lf.Path] = builtFile
+				builtList = append(builtList, builtFile)
+			}
+		}
+	}
+
+	set, err := descriptor.NewSet(builtList...)
+	if err != nil {
+		return nil
+	}
+	return set
+}
+
+func sanitizePartialFileProto(
+	orig *descriptorpb.FileDescriptorProto,
+	builtByPath map[string]*descriptor.File,
+	includeStd bool,
+) *descriptorpb.FileDescriptorProto {
+	fdp := proto.Clone(orig).(*descriptorpb.FileDescriptorProto)
+
+	// 1. Filter unbuilt dependencies while remapping public/weak indices.
+	pubOld := make(map[int32]bool, len(fdp.GetPublicDependency()))
+	for _, idx := range fdp.GetPublicDependency() {
+		pubOld[idx] = true
+	}
+	weakOld := make(map[int32]bool, len(fdp.GetWeakDependency()))
+	for _, idx := range fdp.GetWeakDependency() {
+		weakOld[idx] = true
+	}
+	var newDeps []string
+	var newPub, newWeak []int32
+	for i, dep := range fdp.GetDependency() {
+		if _, ok := builtByPath[dep]; ok || (includeStd && wkt.Contains(dep)) {
+			newIdx := int32(len(newDeps))
+			newDeps = append(newDeps, dep)
+			if pubOld[int32(i)] {
+				newPub = append(newPub, newIdx)
+			}
+			if weakOld[int32(i)] {
+				newWeak = append(newWeak, newIdx)
+			}
+		}
+	}
+	fdp.Dependency = newDeps
+	fdp.PublicDependency = newPub
+	fdp.WeakDependency = newWeak
+
+	var newOptDeps []string
+	droppedOptDep := false
+	for _, odep := range fdp.GetOptionDependency() {
+		if _, ok := builtByPath[odep]; ok || (includeStd && wkt.Contains(odep)) {
+			newOptDeps = append(newOptDeps, odep)
+		} else {
+			droppedOptDep = true
+		}
+	}
+	fdp.OptionDependency = newOptDeps
+	if droppedOptDep && fdp.Options != nil {
+		fdp.Options.UninterpretedOption = nil
+	}
+
+	// Collect visible runtime types from direct dependencies + transitive public imports.
+	outerKnownTypes := make(map[protoreflect.FullName]bool)
+	outerKnownMsgs := make(map[protoreflect.FullName]bool)
+	seenVisDep := make(map[string]bool)
+	var indexVisFile func(fd protoreflect.FileDescriptor)
+	indexVisFile = func(fd protoreflect.FileDescriptor) {
+		if fd == nil || fd.IsPlaceholder() || seenVisDep[fd.Path()] {
+			return
+		}
+		seenVisDep[fd.Path()] = true
+		var walkMsg func(md protoreflect.MessageDescriptor)
+		walkMsg = func(md protoreflect.MessageDescriptor) {
+			outerKnownTypes[md.FullName()] = true
+			outerKnownMsgs[md.FullName()] = true
+			for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
+				outerKnownTypes[enums.Get(i).FullName()] = true
+			}
+			for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
+				walkMsg(nested.Get(i))
+			}
+		}
+		for i, enums := 0, fd.Enums(); i < enums.Len(); i++ {
+			outerKnownTypes[enums.Get(i).FullName()] = true
+		}
+		for i, msgs := 0, fd.Messages(); i < msgs.Len(); i++ {
+			walkMsg(msgs.Get(i))
+		}
+		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+			if imps.Get(i).IsPublic {
+				indexVisFile(imps.Get(i).FileDescriptor)
+			}
+		}
+	}
+	for _, dep := range newDeps {
+		if df, ok := builtByPath[dep]; ok {
+			indexVisFile(df)
+		} else if includeStd {
+			if wf, ok := wkt.LookupReflect(dep); ok {
+				indexVisFile(wf)
+			}
+		}
+	}
+
+	// Prune unnamed incomplete declarations and collect local types declared in this file.
+	localTypes := make(map[protoreflect.FullName]bool)
+	localMsgs := make(map[protoreflect.FullName]bool)
+	pkg := protoreflect.FullName(fdp.GetPackage())
+
+	sanitizeEnumList := func(enums []*descriptorpb.EnumDescriptorProto, scope protoreflect.FullName) []*descriptorpb.EnumDescriptorProto {
+		var kept []*descriptorpb.EnumDescriptorProto
+		for _, edp := range enums {
+			if edp.GetName() == "" {
+				continue
+			}
+			var vals []*descriptorpb.EnumValueDescriptorProto
+			for _, v := range edp.GetValue() {
+				if v.GetName() != "" {
+					vals = append(vals, v)
+				}
+			}
+			if len(vals) == 0 {
+				vals = []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("UNKNOWN_" + edp.GetName()), Number: proto.Int32(0)},
+				}
+			}
+			edp.Value = vals
+			localTypes[joinFullName(scope, edp.GetName())] = true
+			kept = append(kept, edp)
+		}
+		return kept
+	}
+	fdp.EnumType = sanitizeEnumList(fdp.GetEnumType(), pkg)
+
+	var collectMsg func(msgs []*descriptorpb.DescriptorProto, scope protoreflect.FullName) []*descriptorpb.DescriptorProto
+	collectMsg = func(msgs []*descriptorpb.DescriptorProto, scope protoreflect.FullName) []*descriptorpb.DescriptorProto {
+		var kept []*descriptorpb.DescriptorProto
+		for _, mdp := range msgs {
+			if mdp.GetName() == "" {
+				continue
+			}
+			fn := joinFullName(scope, mdp.GetName())
+			localTypes[fn] = true
+			localMsgs[fn] = true
+			mdp.EnumType = sanitizeEnumList(mdp.GetEnumType(), fn)
+			mdp.NestedType = collectMsg(mdp.GetNestedType(), fn)
+			kept = append(kept, mdp)
+		}
+		return kept
+	}
+	fdp.MessageType = collectMsg(fdp.GetMessageType(), pkg)
+
+	isKnownType := func(raw string) bool {
+		if !strings.HasPrefix(raw, ".") {
+			return false
+		}
+		fn := protoreflect.FullName(raw[1:])
+		return localTypes[fn] || outerKnownTypes[fn]
+	}
+	isKnownMsg := func(raw string) bool {
+		if !strings.HasPrefix(raw, ".") {
+			return false
+		}
+		fn := protoreflect.FullName(raw[1:])
+		return localMsgs[fn] || outerKnownMsgs[fn]
+	}
+
+	nextSynNum := maxNormalFieldNumber
+	sanitizeField := func(fld *descriptorpb.FieldDescriptorProto) {
+		if fld.GetNumber() <= 0 || fld.GetNumber() > maxNormalFieldNumber {
+			fld.Number = proto.Int32(nextSynNum)
+			nextSynNum--
+		}
+		if fld.Type == nil || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_GROUP || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_ENUM {
+			if !isKnownType(fld.GetTypeName()) {
+				fld.Type = descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()
+				fld.TypeName = nil
+				fld.DefaultValue = nil
+			}
+		}
+	}
+
+	sanitizeExtensions := func(exts []*descriptorpb.FieldDescriptorProto) []*descriptorpb.FieldDescriptorProto {
+		var kept []*descriptorpb.FieldDescriptorProto
+		for _, ext := range exts {
+			if ext.GetName() == "" || !isKnownMsg(ext.GetExtendee()) {
+				continue
+			}
+			sanitizeField(ext)
+			kept = append(kept, ext)
+		}
+		return kept
+	}
+
+	var sanitizeMsg func(mdp *descriptorpb.DescriptorProto)
+	sanitizeMsg = func(mdp *descriptorpb.DescriptorProto) {
+		var keptFields []*descriptorpb.FieldDescriptorProto
+		for _, fld := range mdp.GetField() {
+			if fld.GetName() == "" {
+				continue
+			}
+			if fld.OneofIndex != nil {
+				oidx := int(fld.GetOneofIndex())
+				if oidx < 0 || oidx >= len(mdp.GetOneofDecl()) || mdp.GetOneofDecl()[oidx].GetName() == "" {
+					fld.OneofIndex = nil
+				}
+			}
+			sanitizeField(fld)
+			keptFields = append(keptFields, fld)
+		}
+		mdp.Field = keptFields
+		mdp.Extension = sanitizeExtensions(mdp.GetExtension())
+		for _, nmdp := range mdp.GetNestedType() {
+			sanitizeMsg(nmdp)
+		}
+	}
+	for _, mdp := range fdp.GetMessageType() {
+		sanitizeMsg(mdp)
+	}
+	fdp.Extension = sanitizeExtensions(fdp.GetExtension())
+
+	var keptSvcs []*descriptorpb.ServiceDescriptorProto
+	for _, sdp := range fdp.GetService() {
+		if sdp.GetName() == "" {
+			continue
+		}
+		var kept []*descriptorpb.MethodDescriptorProto
+		for _, m := range sdp.GetMethod() {
+			if m.GetName() != "" && isKnownMsg(m.GetInputType()) && isKnownMsg(m.GetOutputType()) {
+				kept = append(kept, m)
+			}
+		}
+		sdp.Method = kept
+		keptSvcs = append(keptSvcs, sdp)
+	}
+	fdp.Service = keptSvcs
+
+	return fdp
+}

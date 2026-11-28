@@ -153,6 +153,27 @@ func TestPackageDependencyGraph(t *testing.T) {
 				"google.golang.org/protobuf/types/descriptorpb",
 			},
 		},
+		modulePrefix + "/compile": {
+			Internal: []string{
+				modulePrefix + "/cst",
+				modulePrefix + "/descriptor",
+				modulePrefix + "/diag",
+				modulePrefix + "/edition",
+				modulePrefix + "/source",
+				modulePrefix + "/span",
+				modulePrefix + "/syntax",
+				modulePrefix + "/token",
+				modulePrefix + "/wkt",
+			},
+			ThirdParty: []string{
+				"google.golang.org/protobuf/encoding/protowire",
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/reflect/protoreflect",
+				"google.golang.org/protobuf/reflect/protoregistry",
+				"google.golang.org/protobuf/types/descriptorpb",
+				"google.golang.org/protobuf/types/dynamicpb",
+			},
+		},
 		modulePrefix + "/internal/testoracle": {
 			ThirdParty: []string{
 				"golang.org/x/sys/unix",

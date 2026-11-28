@@ -1,0 +1,133 @@
+package compile
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/source"
+)
+
+func TestLoadClosureReachabilityTopologicalOrderAndPublicVsOptionDeps(t *testing.T) {
+	t.Parallel()
+
+	files := source.MustNewMap(map[string][]byte{
+		"d.proto":       []byte(`edition = "2024"; package d;`),
+		"c.proto":       []byte(`edition = "2024"; package c; import public "d.proto";`),
+		"opt_pub.proto": []byte(`edition = "2024"; package op;`),
+		"opt.proto":     []byte(`edition = "2024"; package o; import public "opt_pub.proto";`),
+		"b.proto":       []byte(`edition = "2024"; package b; import public "c.proto"; import "priv.proto"; import option "opt.proto";`),
+		"priv.proto":    []byte(`edition = "2024"; package priv;`),
+		"a.proto":       []byte(`edition = "2024"; package a; import "b.proto"; import "google/protobuf/timestamp.proto"; import option "opt.proto";`),
+		// Poison unimported file with broken syntax — must NEVER be read or parsed!
+		"unimported_broken.proto": []byte(`@@@ NOT VALID PROTO @@@`),
+	})
+
+	closure, diags := LoadClosure([]string{"a.proto"}, files, ClosureOptions{
+		IncludeStandardImports: true,
+	})
+	if len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+
+	if _, touched := closure.ByPath["unimported_broken.proto"]; touched {
+		t.Fatalf("LoadClosure touched unimported_broken.proto!")
+	}
+
+	// Verify post-order topological invariant: every dependency and option_dependency
+	// appears strictly before its importer in closure.Order.
+	pos := make(map[string]int, len(closure.Order))
+	for i, lf := range closure.Order {
+		pos[lf.Path] = i
+	}
+	for _, lf := range closure.Order {
+		for _, dep := range lf.Dependencies {
+			if pos[dep] >= pos[lf.Path] {
+				t.Fatalf("dependency %s (%d) did not precede importer %s (%d)", dep, pos[dep], lf.Path, pos[lf.Path])
+			}
+		}
+		for _, odep := range lf.OptionDependencies {
+			if pos[odep] >= pos[lf.Path] {
+				t.Fatalf("option_dependency %s (%d) did not precede importer %s (%d)", odep, pos[odep], lf.Path, pos[lf.Path])
+			}
+		}
+	}
+
+	a := closure.ByPath["a.proto"]
+	// RuntimeDeps of a: b.proto, c.proto, d.proto, timestamp.proto — NOT priv.proto, NOT opt.proto!
+	for _, wantRT := range []string{"b.proto", "c.proto", "d.proto", "google/protobuf/timestamp.proto"} {
+		if !a.RuntimeDeps[wantRT] {
+			t.Errorf("a.RuntimeDeps missing %s", wantRT)
+		}
+	}
+	for _, notRT := range []string{"priv.proto", "opt.proto", "opt_pub.proto"} {
+		if a.RuntimeDeps[notRT] {
+			t.Errorf("a.RuntimeDeps unexpectedly contains %s", notRT)
+		}
+	}
+
+	// OptionDeps of a: opt.proto AND opt_pub.proto (via `import public` behind `import option`!).
+	for _, wantOpt := range []string{"opt.proto", "opt_pub.proto"} {
+		if !a.OptionDeps[wantOpt] {
+			t.Errorf("a.OptionDeps missing %s", wantOpt)
+		}
+	}
+
+	// Verify `import public` NEVER forwards `option_dependency`:
+	pubOptFiles := source.MustNewMap(map[string][]byte{
+		"leaf_opt.proto": []byte(`edition = "2024";`),
+		"reexport.proto": []byte(`edition = "2024"; import option "leaf_opt.proto";`),
+		"top.proto":      []byte(`edition = "2024"; import public "reexport.proto";`),
+		"consumer.proto": []byte(`edition = "2024"; import "top.proto";`),
+	})
+	c2, d2 := LoadClosure([]string{"consumer.proto"}, pubOptFiles, ClosureOptions{})
+	if len(d2) != 0 {
+		t.Fatalf("unexpected diagnostics: %v", d2)
+	}
+	cons := c2.ByPath["consumer.proto"]
+	if cons.RuntimeDeps["leaf_opt.proto"] || cons.OptionDeps["leaf_opt.proto"] {
+		t.Fatalf("import public must NEVER forward option_dependency into downstream consumer")
+	}
+}
+
+func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
+	t.Parallel()
+
+	// 1. Multi-file cycle across regular + option imports.
+	cycFiles := source.MustNewMap(map[string][]byte{
+		"a.proto": []byte(`edition = "2024"; import "b.proto";`),
+		"b.proto": []byte(`edition = "2024"; import option "c.proto";`),
+		"c.proto": []byte(`edition = "2024"; import "a.proto";`),
+	})
+	_, diags := LoadClosure([]string{"a.proto"}, cycFiles, ClosureOptions{})
+	if len(diags) == 0 {
+		t.Fatalf("expected cycle diagnostic")
+	}
+	foundCycle := false
+	for _, d := range diags {
+		if d.Code == CodeImportCycle && strings.Contains(d.Message, "a.proto -> b.proto -> c.proto -> a.proto") {
+			foundCycle = true
+		}
+	}
+	if !foundCycle {
+		t.Fatalf("missing exact cycle chain diagnostic: %v", diags)
+	}
+
+	// 2. Duplicate direct import across `import` and `import option`.
+	dupFiles := source.MustNewMap(map[string][]byte{
+		"dep.proto": []byte(`edition = "2024";`),
+		"dup.proto": []byte(`edition = "2024"; import "dep.proto"; import option "dep.proto";`),
+	})
+	_, dupDiags := LoadClosure([]string{"dup.proto"}, dupFiles, ClosureOptions{})
+	if len(dupDiags) != 1 || dupDiags[0].Code != CodeImportDuplicate {
+		t.Fatalf("expected CodeImportDuplicate, got %v", dupDiags)
+	}
+
+	// 3. Invalid non-canonical import path (`../escape.proto`).
+	badPathFiles := source.MustNewMap(map[string][]byte{
+		"main.proto": []byte(`syntax = "proto3"; import "../escape.proto";`),
+	})
+	_, pathDiags := LoadClosure([]string{"main.proto"}, badPathFiles, ClosureOptions{})
+	if len(pathDiags) != 1 || pathDiags[0].Code != CodeImportPath {
+		t.Fatalf("expected CodeImportPath, got %v", pathDiags)
+	}
+}

@@ -15,22 +15,69 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-// FileDescriptorProto path field numbers used in SourceCodeInfo.Location.path.
+// FileDescriptorProto path field numbers used in SourceCodeInfo.Location.path
+// and SourceAnnotations.
 const (
-	pathFileMessageType = 4
-	pathFileEnumType    = 5
-	pathFileService     = 6
-	pathFileExtension   = 7
+	PathFilePackage          int32 = 2
+	PathFileDependency       int32 = 3
+	PathFileMessageType      int32 = 4
+	PathFileEnumType         int32 = 5
+	PathFileService          int32 = 6
+	PathFileExtension        int32 = 7
+	PathFileOptions          int32 = 8
+	PathFilePublicDependency int32 = 10
+	PathFileWeakDependency   int32 = 11
+	PathFileSyntax           int32 = 12
+	PathFileOptionDependency int32 = 15
 
-	pathMsgField      = 2
-	pathMsgNestedType = 3
-	pathMsgEnumType   = 4
-	pathMsgExtension  = 6
-	pathMsgOneofDecl  = 8
+	PathMessageName           int32 = 1
+	PathMessageField          int32 = 2
+	PathMessageNestedType     int32 = 3
+	PathMessageEnumType       int32 = 4
+	PathMessageExtensionRange int32 = 5
+	PathMessageExtension      int32 = 6
+	PathMessageOptions        int32 = 7
+	PathMessageOneofDecl      int32 = 8
+	PathMessageReservedRange  int32 = 9
+	PathMessageReservedName   int32 = 10
 
-	pathEnumValue = 2
+	PathFieldName         int32 = 1
+	PathFieldExtendee     int32 = 2
+	PathFieldNumber       int32 = 3
+	PathFieldLabel        int32 = 4
+	PathFieldType         int32 = 5
+	PathFieldTypeName     int32 = 6
+	PathFieldDefaultValue int32 = 7
+	PathFieldOptions      int32 = 8
+	PathFieldJSONName     int32 = 10
 
-	pathServiceMethod = 2
+	PathOneofName    int32 = 1
+	PathOneofOptions int32 = 2
+
+	PathExtensionRangeStart   int32 = 1
+	PathExtensionRangeEnd     int32 = 2
+	PathExtensionRangeOptions int32 = 3
+
+	PathEnumName          int32 = 1
+	PathEnumValue         int32 = 2
+	PathEnumOptions       int32 = 3
+	PathEnumReservedRange int32 = 4
+	PathEnumReservedName  int32 = 5
+
+	PathEnumValueName    int32 = 1
+	PathEnumValueNumber  int32 = 2
+	PathEnumValueOptions int32 = 3
+
+	PathServiceName    int32 = 1
+	PathServiceMethod  int32 = 2
+	PathServiceOptions int32 = 3
+
+	PathMethodName            int32 = 1
+	PathMethodInputType       int32 = 2
+	PathMethodOutputType      int32 = 3
+	PathMethodOptions         int32 = 4
+	PathMethodClientStreaming int32 = 5
+	PathMethodServerStreaming int32 = 6
 )
 
 // FallbackResolver supplies pre-materialized protoreflect.FileDescriptors for
@@ -88,6 +135,10 @@ type BuildOptions struct {
 
 	// AllowUnstable admits EDITION_UNSTABLE (9999) when true.
 	AllowUnstable bool
+
+	// Annotations optionally supplies per-file CST SourceAnnotations keyed by
+	// canonical virtual file path during BuildFileDescriptorSet.
+	Annotations map[string]*SourceAnnotations
 }
 
 // DefaultBuildOptions returns standard BuildOptions.
@@ -221,7 +272,11 @@ func BuildFileDescriptorSet(fds *descriptorpb.FileDescriptorSet, opts BuildOptio
 			// Omitted option_dependency files in runtime FileDescriptorSets are
 			// represented as placeholder FileImports on the importing file.
 		}
-		f, err := BuildFile(fdp, protoReg, opts, nil)
+		var ann *SourceAnnotations
+		if opts.Annotations != nil {
+			ann = opts.Annotations[path]
+		}
+		f, err := BuildFile(fdp, protoReg, opts, ann)
 		if err != nil {
 			return err
 		}
@@ -238,6 +293,73 @@ func BuildFileDescriptorSet(fds *descriptorpb.FileDescriptorSet, opts BuildOptio
 		if err := buildOne(path, rawByPath[path]); err != nil {
 			return nil, err
 		}
+	}
+
+	types, err := NewTypes(allDescFiles...)
+	if err != nil {
+		return nil, err
+	}
+	return &Set{
+		files:        builtOrder,
+		byPath:       builtByPath,
+		allDescFiles: allDescFiles,
+		protoReg:     protoReg,
+		types:        types,
+	}, nil
+}
+
+// NewSet constructs an immutable *Set from pre-built *File descriptors (and all
+// non-placeholder transitive imports reachable from them), registering them
+// into isolated protoregistry.Files and *Types registries.
+func NewSet(files ...*File) (*Set, error) {
+	protoReg := new(protoregistry.Files)
+	builtOrder := make([]*File, 0, len(files))
+	builtByPath := make(map[string]*File, len(files))
+	var allDescFiles []protoreflect.FileDescriptor
+	seenReg := make(map[string]bool, len(files)*2)
+
+	var registerClosure func(fd protoreflect.FileDescriptor) error
+	registerClosure = func(fd protoreflect.FileDescriptor) error {
+		if fd == nil || fd.IsPlaceholder() || seenReg[fd.Path()] {
+			return nil
+		}
+		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+			if err := registerClosure(imps.Get(i).FileDescriptor); err != nil {
+				return err
+			}
+		}
+		if hasOpt, ok := fd.(interface {
+			OptionImports() protoreflect.FileImports
+		}); ok {
+			for i, oimps := 0, hasOpt.OptionImports(); i < oimps.Len(); i++ {
+				if err := registerClosure(oimps.Get(i).FileDescriptor); err != nil {
+					return err
+				}
+			}
+		}
+		if seenReg[fd.Path()] {
+			return nil
+		}
+		seenReg[fd.Path()] = true
+		if err := protoReg.RegisterFile(fd); err != nil {
+			return fmt.Errorf("descriptor: registering %q: %w", fd.Path(), err)
+		}
+		allDescFiles = append(allDescFiles, fd)
+		return nil
+	}
+
+	for _, f := range files {
+		if f == nil || f.IsPlaceholder() {
+			continue
+		}
+		if _, dup := builtByPath[f.Path()]; dup {
+			continue
+		}
+		if err := registerClosure(f); err != nil {
+			return nil, err
+		}
+		builtByPath[f.Path()] = f
+		builtOrder = append(builtOrder, f)
 	}
 
 	types, err := NewTypes(allDescFiles...)
@@ -737,7 +859,7 @@ func (b *fileBuilder) build(
 	// Pass 1: Allocate canonical descriptor skeletons & resolve pre-order FeatureSets.
 	topEnums := make([]*Enum, len(b.fdp.GetEnumType()))
 	for i, edp := range b.fdp.GetEnumType() {
-		en, enumErr := b.buildEnum(edp, f, i, f.pkg, []int32{pathFileEnumType, int32(i)}, false, defaultVis, fileResolved)
+		en, enumErr := b.buildEnum(edp, f, i, f.pkg, []int32{PathFileEnumType, int32(i)}, false, defaultVis, fileResolved)
 		if enumErr != nil {
 			return nil, enumErr
 		}
@@ -747,7 +869,7 @@ func (b *fileBuilder) build(
 
 	topMsgs := make([]*Message, len(b.fdp.GetMessageType()))
 	for i, mdp := range b.fdp.GetMessageType() {
-		msg, msgErr := b.buildMessage(mdp, f, i, f.pkg, []int32{pathFileMessageType, int32(i)}, false, defaultVis, fileResolved)
+		msg, msgErr := b.buildMessage(mdp, f, i, f.pkg, []int32{PathFileMessageType, int32(i)}, false, defaultVis, fileResolved)
 		if msgErr != nil {
 			return nil, msgErr
 		}
@@ -757,7 +879,7 @@ func (b *fileBuilder) build(
 
 	topExts := make([]*Field, len(b.fdp.GetExtension()))
 	for i, xdp := range b.fdp.GetExtension() {
-		ext, extErr := b.buildField(xdp, f, i, f.pkg, []int32{pathFileExtension, int32(i)}, true, nil, fileResolved)
+		ext, extErr := b.buildField(xdp, f, i, f.pkg, []int32{PathFileExtension, int32(i)}, true, nil, fileResolved)
 		if extErr != nil {
 			return nil, extErr
 		}
@@ -767,7 +889,7 @@ func (b *fileBuilder) build(
 
 	svcs := make([]*Service, len(b.fdp.GetService()))
 	for i, sdp := range b.fdp.GetService() {
-		svc, svcErr := b.buildService(sdp, i, []int32{pathFileService, int32(i)}, fileResolved)
+		svc, svcErr := b.buildService(sdp, i, []int32{PathFileService, int32(i)}, fileResolved)
 		if svcErr != nil {
 			return nil, svcErr
 		}
@@ -863,7 +985,7 @@ func (b *fileBuilder) buildEnum(
 			return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, vdp.GetName(), vErr)
 		}
 		vName := protoreflect.Name(vdp.GetName())
-		vPath := append(slices.Clone(srcPath), pathEnumValue, int32(i))
+		vPath := append(slices.Clone(srcPath), PathEnumValue, int32(i))
 		// Enum values live in the sibling scope of their containing enum!
 		vals[i] = &EnumValue{
 			file:             b.file,
@@ -956,7 +1078,7 @@ func (b *fileBuilder) buildMessage(
 				return nil, fmt.Errorf("descriptor %s (%s extension range %d): %w", b.file.path, fullName, i, xrErr)
 			}
 			xrFeats[i] = xrResolved
-			xrMetas[i] = b.ann.MetaForPath(append(slices.Clone(srcPath), 5, int32(i)))
+			xrMetas[i] = b.ann.MetaForPath(append(slices.Clone(srcPath), PathMessageExtensionRange, int32(i)))
 		}
 		msg.extRanges = fieldRanges{items: xrs}
 		msg.extRangeOpts = xrOpts
@@ -976,7 +1098,7 @@ func (b *fileBuilder) buildMessage(
 			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, odp.GetName(), oErr)
 		}
 		oName := protoreflect.Name(odp.GetName())
-		oPath := append(slices.Clone(srcPath), pathMsgOneofDecl, int32(i))
+		oPath := append(slices.Clone(srcPath), PathMessageOneofDecl, int32(i))
 		oneofs[i] = &Oneof{
 			file:             b.file,
 			parent:           msg,
@@ -1005,7 +1127,7 @@ func (b *fileBuilder) buildMessage(
 			containingOneof = oneofs[oidx]
 			featParent = containingOneof.resolvedFeatures
 		}
-		fPath := append(slices.Clone(srcPath), pathMsgField, int32(i))
+		fPath := append(slices.Clone(srcPath), PathMessageField, int32(i))
 		fld, fErr := b.buildField(fdp, msg, i, fullName, fPath, false, containingOneof, featParent)
 		if fErr != nil {
 			return nil, fErr
@@ -1024,7 +1146,7 @@ func (b *fileBuilder) buildMessage(
 
 	nestedEnums := make([]*Enum, len(mdp.GetEnumType()))
 	for i, edp := range mdp.GetEnumType() {
-		ePath := append(slices.Clone(srcPath), pathMsgEnumType, int32(i))
+		ePath := append(slices.Clone(srcPath), PathMessageEnumType, int32(i))
 		en, enumErr := b.buildEnum(edp, msg, i, fullName, ePath, true, defaultVis, resolved)
 		if enumErr != nil {
 			return nil, enumErr
@@ -1035,7 +1157,7 @@ func (b *fileBuilder) buildMessage(
 
 	nestedMsgs := make([]*Message, len(mdp.GetNestedType()))
 	for i, nmdp := range mdp.GetNestedType() {
-		nPath := append(slices.Clone(srcPath), pathMsgNestedType, int32(i))
+		nPath := append(slices.Clone(srcPath), PathMessageNestedType, int32(i))
 		nm, nmErr := b.buildMessage(nmdp, msg, i, fullName, nPath, true, defaultVis, resolved)
 		if nmErr != nil {
 			return nil, nmErr
@@ -1046,7 +1168,7 @@ func (b *fileBuilder) buildMessage(
 
 	nestedExts := make([]*Field, len(mdp.GetExtension()))
 	for i, xdp := range mdp.GetExtension() {
-		xPath := append(slices.Clone(srcPath), pathMsgExtension, int32(i))
+		xPath := append(slices.Clone(srcPath), PathMessageExtension, int32(i))
 		ext, extErr := b.buildField(xdp, msg, i, fullName, xPath, true, nil, resolved)
 		if extErr != nil {
 			return nil, extErr
@@ -1090,7 +1212,10 @@ func (b *fileBuilder) buildField(
 	if b.ed.IsEditions() && card == protoreflect.Optional && edition.IsLegacyRequired(resolved) {
 		card = protoreflect.Required
 	}
-	kind := protoreflect.Kind(fdp.GetType())
+	var kind protoreflect.Kind
+	if fdp.Type != nil {
+		kind = protoreflect.Kind(fdp.GetType())
+	}
 
 	fld := &Field{
 		file:             b.file,
@@ -1158,7 +1283,7 @@ func (b *fileBuilder) buildService(
 			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, mdp.GetName(), mErr)
 		}
 		mName := protoreflect.Name(mdp.GetName())
-		mPath := append(slices.Clone(srcPath), pathServiceMethod, int32(i))
+		mPath := append(slices.Clone(srcPath), PathServiceMethod, int32(i))
 		meth := &Method{
 			file:              b.file,
 			parent:            svc,

@@ -55,6 +55,7 @@ invocations {
     bracket_paths: "README.md"
     bracket_paths: "Taskfile.yml"
     bracket_paths: "docs"
+    bracket_paths: "compile"
     bracket_paths: "cst"
     bracket_paths: "descriptor"
     bracket_paths: "diag"
