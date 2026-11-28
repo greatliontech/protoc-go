@@ -175,6 +175,9 @@ func (cs *compilerState) evaluateOptionsAndValidateAll() {
 }
 
 func (cs *compilerState) processFilePhase2(low *loweredFile) {
+	if low.fromCanonicalWKT {
+		return
+	}
 	low.interpretedPaths = make(map[string][]int32)
 	repeatedCounts := make(map[string]int32)
 
@@ -205,16 +208,18 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	cs.resolveFileFeatures(low, compiledDefaults)
 
 	// 3. Build a Stage-1 protoreflect schema for `low` (without registering it in
-	// `cs.schemaProtoReg` yet) so custom options, nested extensions, MessageSet
-	// items, and Any payloads defined in `low` itself are available during Pass 2!
-	stageProto := cloneWithoutUninterpretedOptions(low.fdp)
-	if stageDF := cs.buildOneDescriptorFile(low, stageProto, compiledDefaults); stageDF != nil {
-		cs.indexBuiltFileDescriptors(stageDF)
-	}
+	// `cs.schemaProtoReg` yet) when `low` contains custom extension options so
+	// custom options, nested extensions, MessageSet items, and Any payloads
+	// defined in `low` itself are available during Pass 2!
+	if lowHasCustomExtensionOptions(low) {
+		stageProto := cloneWithoutUninterpretedOptions(low.fdp)
+		if stageDF, _ := cs.buildOneDescriptorFile(low, stageProto, compiledDefaults); stageDF != nil {
+			cs.indexBuiltFileDescriptors(stageDF)
+		}
 
-	// 4. Pass 2: Interpret custom extension options (`name[0].is_extension`) and
-	// clear all UninterpretedOption slices on `low.fdp`.
-	cs.interpretFileOptionsPass(low, true, repeatedCounts)
+		// 4. Pass 2: Interpret custom extension options (`name[0].is_extension`).
+		cs.interpretFileOptionsPass(low, true, repeatedCounts)
+	}
 	clearAllUninterpretedOnFileProto(low.fdp)
 
 	// 5. Synthesize Stage-1 SourceCodeInfo and apply Stage-2 option path rewriting.
@@ -228,10 +233,11 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	// *descriptor.File for `low`, register it once in `cs.schemaProtoReg`, and
 	// validate/register any custom FeatureSet extensions declared in `low`.
 	low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
-	if finalDF := cs.buildOneDescriptorFile(low, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), compiledDefaults); finalDF != nil {
+	if finalDF, exact := cs.buildOneDescriptorFile(low, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), compiledDefaults); finalDF != nil {
 		cs.indexBuiltFileDescriptors(finalDF)
 		if err := cs.schemaProtoReg.RegisterFile(finalDF); err == nil {
 			cs.builtFiles[low.lf.Path] = finalDF
+			low.builtExact = exact
 		}
 	}
 	cs.registerFileCustomFeatureExtensions(low)
@@ -241,16 +247,34 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	// references recorded across both Pass 1 and Pass 2!).
 	cs.validatePostOptions(low)
 	// Refresh ReferencedSymbols in case enum-value or option checks recorded any tail refs.
-	low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
+	newRefs := cs.syms.ReferencedSymbols(low.lf.Path)
+	if len(newRefs) != len(low.ann.ReferencedSymbols) {
+		low.builtExact = false
+	}
+	low.ann.ReferencedSymbols = newRefs
+}
+
+func lowHasCustomExtensionOptions(low *loweredFile) bool {
+	for _, site := range low.optionSites {
+		if site == nil {
+			continue
+		}
+		for _, entry := range site.entries {
+			if parts := entry.proto.GetName(); len(parts) > 0 && parts[0].GetIsExtension() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (cs *compilerState) currentFeatureDefaults() *descriptorpb.FeatureSetDefaults {
 	if len(cs.customFeatureExts) == 0 {
-		return edition.DefaultFeatureSetDefaults()
+		return nil
 	}
 	defs, err := edition.CompileDefaults(edition.DefaultCompileOptions(), cs.customFeatureExts...)
 	if err != nil {
-		return edition.DefaultFeatureSetDefaults()
+		return nil
 	}
 	return defs
 }
@@ -273,11 +297,9 @@ func (cs *compilerState) registerFileCustomFeatureExtensions(low *loweredFile) {
 			continue
 		}
 		candidateList := append(slices.Clone(cs.customFeatureExts), xd)
-		if _, err := edition.CompileDefaults(edition.DefaultCompileOptions(), candidateList...); err != nil {
-			cs.addError(low, lf.nameSpan, CodeFeatureInvalid, err.Error())
-			continue
+		if _, err := edition.CompileDefaults(edition.DefaultCompileOptions(), candidateList...); err == nil {
+			cs.customFeatureExts = candidateList
 		}
-		cs.customFeatureExts = candidateList
 	}
 }
 
@@ -285,7 +307,7 @@ func (cs *compilerState) buildOneDescriptorFile(
 	low *loweredFile,
 	fdp *descriptorpb.FileDescriptorProto,
 	defaults *descriptorpb.FeatureSetDefaults,
-) *descriptor.File {
+) (*descriptor.File, bool) {
 	bopts := descriptor.BuildOptions{
 		FeatureDefaults: defaults,
 		AllowUnstable:   cs.cfg.allowUnstable,
@@ -305,15 +327,15 @@ func (cs *compilerState) buildOneDescriptorFile(
 	}
 	if canTryExact {
 		if df, err := descriptor.BuildFile(fdp, cs.schemaProtoReg, bopts, low.ann); err == nil {
-			return df
+			return df, true
 		}
 	}
 	sanitized := sanitizePartialFileProto(fdp, cs.builtFiles, cs.cfg.includeStd)
 	df, err := descriptor.BuildFile(sanitized, cs.schemaProtoReg, bopts, low.ann)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return df
+	return df, false
 }
 
 func (cs *compilerState) interpretFileOptionsPass(
@@ -337,13 +359,11 @@ func (cs *compilerState) interpretFileOptionsPass(
 			if len(parts) == 0 {
 				continue
 			}
-			if parts[0].GetNamePart() == "uninterpreted_option" {
-				if extPass {
-					cs.addError(low, entry.nameView.Node().Span(), CodeOptionReservedName, "Option must not use reserved name \"uninterpreted_option\".")
-				}
+			if parts[0].GetIsExtension() != extPass {
 				continue
 			}
-			if parts[0].GetIsExtension() != extPass {
+			if parts[0].GetNamePart() == "uninterpreted_option" {
+				cs.addError(low, entry.nameView.Node().Span(), CodeOptionReservedName, "Option must not use reserved name \"uninterpreted_option\".")
 				continue
 			}
 			cs.interpretSingleOption(low, site, entry, &accumWire, repeatedCounts)
@@ -868,6 +888,9 @@ func (cs *compilerState) resolveFileFeatures(low *loweredFile, defaults *descrip
 			cs.addError(low, sp, CodeFeatureInvalid, "Features are only valid under editions.")
 			child = nil
 		}
+		if parent != nil && child == nil {
+			return parent
+		}
 		merged, mErr := featRes.Merge(parent, child)
 		if mErr != nil {
 			cs.addError(low, sp, CodeFeatureInvalid, mErr.Error())
@@ -908,6 +931,10 @@ func (cs *compilerState) resolveFileFeatures(low *loweredFile, defaults *descrip
 			lf.authoredFeatures = nil
 		}
 		base := edition.SynthesizeFieldFeatures(low.ed, lf.proto, lf.authoredFeatures)
+		if base == nil && extParent != nil {
+			lf.resolvedFeatures = extParent
+			continue
+		}
 		merged, mErr := featRes.Merge(extParent, base)
 		if mErr != nil {
 			cs.addError(low, lf.nameSpan, CodeFeatureInvalid, mErr.Error())
@@ -975,6 +1002,10 @@ func (cs *compilerState) resolveMessageFeatures(
 			lf.authoredFeatures = nil
 		}
 		base := edition.SynthesizeFieldFeatures(low.ed, lf.proto, lf.authoredFeatures)
+		if base == nil && fldParent != nil {
+			lf.resolvedFeatures = fldParent
+			continue
+		}
 		merged, mErr := featRes.Merge(fldParent, base)
 		if mErr != nil {
 			cs.addError(low, lf.nameSpan, CodeFeatureInvalid, mErr.Error())

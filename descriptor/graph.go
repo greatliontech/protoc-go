@@ -97,6 +97,16 @@ func (s *Set) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
 	return s.protoReg.FindFileByPath(path)
 }
 
+// FindDescriptorByName looks up any registered descriptor in s (or its
+// transitive fallback imports) by fully qualified name without cloning s's
+// underlying file registry.
+func (s *Set) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
+	if s == nil || s.protoReg == nil {
+		return nil, protoregistry.NotFound
+	}
+	return s.protoReg.FindDescriptorByName(name)
+}
+
 // File is a canonical-pointer implementation of protoreflect.FileDescriptor.
 type File struct {
 	fileDescPragma

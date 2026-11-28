@@ -105,6 +105,7 @@ type fileRefTracker struct {
 // scope tables, package file sets, and per-file symbol reference tracking.
 type SymbolTable struct {
 	byFull       map[protoreflect.FullName]*Symbol
+	regOrder     []*Symbol
 	pkgFiles     map[protoreflect.FullName]map[string]bool
 	enumValues   map[enumValKey]*Symbol
 	refsByFile   map[string]*fileRefTracker
@@ -299,6 +300,7 @@ func (t *SymbolTable) Register(sym *Symbol, bag *diag.Bag) bool {
 	}
 
 	t.byFull[sym.FullName] = sym
+	t.regOrder = append(t.regOrder, sym)
 	return true
 }
 

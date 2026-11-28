@@ -213,6 +213,9 @@ type loweredFile struct {
 	authoredFeatures *descriptorpb.FeatureSet
 	resolvedFeatures *descriptorpb.FeatureSet
 	hadError         bool
+	fromCanonicalWKT bool
+	builtExact       bool
+	wktExtNums       []wktExtNumEntry
 }
 
 type lowerConfig struct {
@@ -278,13 +281,50 @@ func nodePtr(n cst.Node) *cst.Node {
 func (cs *compilerState) lowerAndLinkAll() {
 	// Pass A: Lower AST into FileDescriptorProto skeletons & register all symbols.
 	for _, lf := range cs.closure.Order {
-		low := cs.lowerOneFile(lf)
+		var low *loweredFile
+		if lf.fromCanonicalWKT {
+			low = cs.adoptCanonicalWKTFile(lf)
+		} else {
+			low = cs.lowerOneFile(lf)
+		}
 		cs.filesByPath[lf.Path] = low
 		cs.filesOrder = append(cs.filesOrder, low)
 	}
 
 	// Pass B: Cross-link field types, extendees, map entries, RPC types, and
 	// validate structural numbers/ranges/defaults across all lowered files.
+	for _, low := range cs.filesOrder {
+		if low.fromCanonicalWKT {
+			cs.registerCanonicalWKTExtensions(low)
+			continue
+		}
+		cs.crossLinkAndValidateStructure(low)
+	}
+}
+
+func (cs *compilerState) registerCanonicalWKTExtensions(low *loweredFile) {
+	for _, en := range low.wktExtNums {
+		if prev := cs.syms.RegisterExtensionNumber(en.extendee, en.num, en.sym); prev != nil && en.sym != nil {
+			msg := fmt.Sprintf(
+				"Extension number %d has already been used in %q by extension %q defined in %s.",
+				en.num, en.extendee, prev.FullName, prev.File,
+			)
+			lbl := diag.Label{File: prev.File, Span: prev.NameSpan, Message: "previous extension here"}
+			if prev.File == low.lf.Path {
+				cs.addError(low, en.tagSpan, CodeExtensionDuplicate, msg, lbl)
+			} else {
+				cs.addWarning(low, en.tagSpan, CodeExtensionDuplicate, msg, lbl)
+			}
+		}
+	}
+}
+
+func (cs *compilerState) lowerAllBootstrap() {
+	for _, lf := range cs.closure.Order {
+		low := cs.lowerOneFile(lf)
+		cs.filesByPath[lf.Path] = low
+		cs.filesOrder = append(cs.filesOrder, low)
+	}
 	for _, low := range cs.filesOrder {
 		cs.crossLinkAndValidateStructure(low)
 	}
@@ -1557,6 +1597,11 @@ func (cs *compilerState) lowerExtensionField(
 		fdp.Label = descriptorpb.FieldDescriptorProto_LABEL_REQUIRED.Enum()
 	case syntax.LabelRepeated:
 		fdp.Label = descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()
+	case syntax.LabelOptional:
+		fdp.Label = descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum()
+		if low.ed == edition.Proto3 {
+			fdp.Proto3Optional = proto.Bool(true)
+		}
 	default:
 		fdp.Label = descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum()
 	}
@@ -1906,10 +1951,17 @@ func (cs *compilerState) lowerMethod(
 		}
 	}
 
+	if _, hasBrace := mdView.LBrace(); hasBrace {
+		// Braced RPC declarations (`rpc Foo(In) returns (Out) {}`) always
+		// materialize an explicit MethodOptions message even when empty.
+		mdp.Options = &descriptorpb.MethodOptions{}
+	}
 	var methOptSite *optionSite
 	for od := range mdView.Options() {
-		if mdp.Options == nil {
-			mdp.Options = &descriptorpb.MethodOptions{}
+		if methOptSite == nil {
+			if mdp.Options == nil {
+				mdp.Options = &descriptorpb.MethodOptions{}
+			}
 			methOptSite = &optionSite{
 				optionsMsg:  mdp.Options,
 				optionsPath: append(slices.Clone(srcPath), descriptor.PathMethodOptions),

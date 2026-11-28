@@ -240,4 +240,7 @@ func TestFeatureInheritanceAssociativityRapid(t *testing.T) {
 	if !strings.Contains(string(mergedAdHoc.ProtoReflect().GetUnknown()), "abc") {
 		t.Fatalf("ad-hoc non-varint subfield inside FeatureSet extension was dropped during Merge")
 	}
+	if res2026.Edition() != Edition2026 {
+		t.Fatalf("res2026.Edition() = %v, want %v", res2026.Edition(), Edition2026)
+	}
 }

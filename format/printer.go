@@ -156,7 +156,8 @@ type printer struct {
 }
 
 func newPrinter(root cst.Node) *printer {
-	tokens := make(map[tokKey]tokInfo)
+	fullLen := root.FullSpan().End
+	tokens := make(map[tokKey]tokInfo, max(fullLen/8, 16))
 	var eof cst.Token
 	carryWS := ""
 
@@ -211,11 +212,13 @@ func newPrinter(root cst.Node) *printer {
 		}
 	}
 
-	return &printer{
+	p := &printer{
 		root:   root,
 		eof:    eof,
 		tokens: tokens,
 	}
+	p.out.Grow(fullLen + 64)
+	return p
 }
 
 func normalizeCommentCRLF(s string) string {

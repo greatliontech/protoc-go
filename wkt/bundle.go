@@ -26,7 +26,16 @@ var rawDescriptorSet []byte
 
 var (
 	getResolver = sync.OnceValue(func() source.Resolver {
-		return source.NewFS(protoFS)
+		paths, _ := getPathsAndSet()
+		files := make(map[string][]byte, len(paths))
+		for _, p := range paths {
+			data, err := fs.ReadFile(protoFS, p)
+			if err != nil {
+				panic(fmt.Sprintf("wkt: reading embedded %s: %v", p, err))
+			}
+			files[p] = data
+		}
+		return source.MustNewMap(files)
 	})
 
 	getPathsAndSet = sync.OnceValues(func() ([]string, map[string]struct{}) {

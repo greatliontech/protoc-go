@@ -9,6 +9,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -406,11 +407,18 @@ func BuildFile(
 			collectCustomFeatureExtensions(df, &customFeatExts)
 		}
 		if len(customFeatExts) > 0 {
-			compiled, compErr := edition.CompileDefaults(edition.DefaultCompileOptions(), customFeatExts...)
-			if compErr != nil {
-				return nil, fmt.Errorf("descriptor %s: compiling custom feature defaults: %w", fdp.GetName(), compErr)
+			if compiled, compErr := edition.CompileDefaults(edition.DefaultCompileOptions(), customFeatExts...); compErr == nil {
+				defaults = compiled
+			} else {
+				var validExts []protoreflect.ExtensionDescriptor
+				for _, xd := range customFeatExts {
+					tryList := append(slices.Clone(validExts), xd)
+					if c, tryErr := edition.CompileDefaults(edition.DefaultCompileOptions(), tryList...); tryErr == nil {
+						validExts = tryList
+						defaults = c
+					}
+				}
 			}
-			defaults = compiled
 		}
 	}
 
@@ -906,12 +914,16 @@ func (b *fileBuilder) build(
 
 	// Pass 3: Hydrate custom option/feature extensions onto all *Options messages
 	// using an isolated *Types registry spanning this file and its import closures.
-	allFiles := make([]protoreflect.FileDescriptor, 0, len(b.depFiles)+1)
-	allFiles = append(allFiles, b.depFiles...)
-	allFiles = append(allFiles, f)
-	localTypes, err := NewTypes(allFiles...)
-	if err != nil {
-		return nil, err
+	var localTypes protoregistry.ExtensionTypeResolver
+	if fileDeclaresExtensions(f) || anyFileDeclaresExtensions(b.depFiles) {
+		allFiles := make([]protoreflect.FileDescriptor, 0, len(b.depFiles)+1)
+		allFiles = append(allFiles, b.depFiles...)
+		allFiles = append(allFiles, f)
+		builtTypes, err := NewTypes(allFiles...)
+		if err != nil {
+			return nil, err
+		}
+		localTypes = builtTypes
 	}
 	extRes := combinedExtensionResolver{
 		primary:  localTypes,
@@ -921,6 +933,51 @@ func (b *fileBuilder) build(
 	b.hydrateAllOptions(extRes)
 
 	return f, nil
+}
+
+func (b *fileBuilder) mergeChildFeatures(parent, child *descriptorpb.FeatureSet) (*descriptorpb.FeatureSet, error) {
+	if parent != nil && child == nil {
+		return parent, nil
+	}
+	return b.featResolver.Merge(parent, child)
+}
+
+func anyFileDeclaresExtensions(files []protoreflect.FileDescriptor) bool {
+	for _, fd := range files {
+		if fileDeclaresExtensions(fd) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileDeclaresExtensions(fd protoreflect.FileDescriptor) bool {
+	if fd == nil || fd.IsPlaceholder() {
+		return false
+	}
+	if fd.Extensions().Len() > 0 {
+		return true
+	}
+	msgs := fd.Messages()
+	for i := range msgs.Len() {
+		if msgDeclaresExtensions(msgs.Get(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func msgDeclaresExtensions(md protoreflect.MessageDescriptor) bool {
+	if md.Extensions().Len() > 0 {
+		return true
+	}
+	nested := md.Messages()
+	for i := range nested.Len() {
+		if msgDeclaresExtensions(nested.Get(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *fileBuilder) buildEnum(
@@ -937,7 +994,7 @@ func (b *fileBuilder) buildEnum(
 	if edp.Options != nil {
 		opts = proto.Clone(edp.Options).(*descriptorpb.EnumOptions)
 	}
-	resolved, err := b.featResolver.Merge(parentFeatures, opts.GetFeatures())
+	resolved, err := b.mergeChildFeatures(parentFeatures, opts.GetFeatures())
 	if err != nil {
 		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, edp.GetName(), err)
 	}
@@ -980,7 +1037,7 @@ func (b *fileBuilder) buildEnum(
 		if vdp.Options != nil {
 			vopts = proto.Clone(vdp.Options).(*descriptorpb.EnumValueOptions)
 		}
-		vResolved, vErr := b.featResolver.Merge(resolved, vopts.GetFeatures())
+		vResolved, vErr := b.mergeChildFeatures(resolved, vopts.GetFeatures())
 		if vErr != nil {
 			return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, vdp.GetName(), vErr)
 		}
@@ -1021,7 +1078,7 @@ func (b *fileBuilder) buildMessage(
 	if mdp.Options != nil {
 		opts = proto.Clone(mdp.Options).(*descriptorpb.MessageOptions)
 	}
-	resolved, err := b.featResolver.Merge(parentFeatures, opts.GetFeatures())
+	resolved, err := b.mergeChildFeatures(parentFeatures, opts.GetFeatures())
 	if err != nil {
 		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, mdp.GetName(), err)
 	}
@@ -1073,7 +1130,7 @@ func (b *fileBuilder) buildMessage(
 			if xr.Options != nil {
 				xrOpts[i] = proto.Clone(xr.Options).(*descriptorpb.ExtensionRangeOptions)
 			}
-			xrResolved, xrErr := b.featResolver.Merge(resolved, xrOpts[i].GetFeatures())
+			xrResolved, xrErr := b.mergeChildFeatures(resolved, xrOpts[i].GetFeatures())
 			if xrErr != nil {
 				return nil, fmt.Errorf("descriptor %s (%s extension range %d): %w", b.file.path, fullName, i, xrErr)
 			}
@@ -1093,7 +1150,7 @@ func (b *fileBuilder) buildMessage(
 		if odp.Options != nil {
 			oopts = proto.Clone(odp.Options).(*descriptorpb.OneofOptions)
 		}
-		oResolved, oErr := b.featResolver.Merge(resolved, oopts.GetFeatures())
+		oResolved, oErr := b.mergeChildFeatures(resolved, oopts.GetFeatures())
 		if oErr != nil {
 			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, odp.GetName(), oErr)
 		}
@@ -1195,7 +1252,7 @@ func (b *fileBuilder) buildField(
 		opts = proto.Clone(fdp.Options).(*descriptorpb.FieldOptions)
 	}
 	baseFeatures := edition.SynthesizeFieldFeatures(b.ed, fdp, opts.GetFeatures())
-	resolved, err := b.featResolver.Merge(parentFeatures, baseFeatures)
+	resolved, err := b.mergeChildFeatures(parentFeatures, baseFeatures)
 	if err != nil {
 		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, fdp.GetName(), err)
 	}
@@ -1253,7 +1310,7 @@ func (b *fileBuilder) buildService(
 	if sdp.Options != nil {
 		opts = proto.Clone(sdp.Options).(*descriptorpb.ServiceOptions)
 	}
-	resolved, err := b.featResolver.Merge(fileFeatures, opts.GetFeatures())
+	resolved, err := b.mergeChildFeatures(fileFeatures, opts.GetFeatures())
 	if err != nil {
 		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, sdp.GetName(), err)
 	}
@@ -1278,7 +1335,7 @@ func (b *fileBuilder) buildService(
 		if mdp.Options != nil {
 			mopts = proto.Clone(mdp.Options).(*descriptorpb.MethodOptions)
 		}
-		mResolved, mErr := b.featResolver.Merge(resolved, mopts.GetFeatures())
+		mResolved, mErr := b.mergeChildFeatures(resolved, mopts.GetFeatures())
 		if mErr != nil {
 			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, mdp.GetName(), mErr)
 		}
@@ -1536,12 +1593,28 @@ func (b *fileBuilder) crossLinkAll() error {
 	return nil
 }
 
-func hasAnyUnknownFields(m protoreflect.Message) bool {
+func hasUnknownExtensionFields(m protoreflect.Message) bool {
 	if !m.IsValid() {
 		return false
 	}
-	if len(m.GetUnknown()) > 0 {
-		return true
+	if raw := m.GetUnknown(); len(raw) > 0 {
+		extRanges := m.Descriptor().ExtensionRanges()
+		if extRanges.Len() > 0 {
+			for len(raw) > 0 {
+				num, wtyp, tagLen := protowire.ConsumeTag(raw)
+				if tagLen < 0 {
+					return true
+				}
+				if extRanges.Has(num) {
+					return true
+				}
+				valLen := protowire.ConsumeFieldValue(num, wtyp, raw[tagLen:])
+				if valLen < 0 {
+					return true
+				}
+				raw = raw[tagLen+valLen:]
+			}
+		}
 	}
 	found := false
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
@@ -1552,7 +1625,7 @@ func hasAnyUnknownFields(m protoreflect.Message) bool {
 		case fd.IsMap():
 			if fd.MapValue().Kind() == protoreflect.MessageKind {
 				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
-					if hasAnyUnknownFields(mv.Message()) {
+					if hasUnknownExtensionFields(mv.Message()) {
 						found = true
 						return false
 					}
@@ -1562,13 +1635,13 @@ func hasAnyUnknownFields(m protoreflect.Message) bool {
 		case fd.IsList():
 			list := v.List()
 			for i := range list.Len() {
-				if hasAnyUnknownFields(list.Get(i).Message()) {
+				if hasUnknownExtensionFields(list.Get(i).Message()) {
 					found = true
 					return false
 				}
 			}
 		default:
-			if hasAnyUnknownFields(v.Message()) {
+			if hasUnknownExtensionFields(v.Message()) {
 				found = true
 			}
 		}
@@ -1578,12 +1651,19 @@ func hasAnyUnknownFields(m protoreflect.Message) bool {
 }
 
 func (b *fileBuilder) hydrateAllOptions(resolver protoregistry.ExtensionTypeResolver) {
+	seenFeats := make(map[*descriptorpb.FeatureSet]struct{}, 4)
 	hydrateMsg := func(m proto.Message) {
 		if m == nil {
 			return
 		}
+		if fs, ok := m.(*descriptorpb.FeatureSet); ok {
+			if _, seen := seenFeats[fs]; seen {
+				return
+			}
+			seenFeats[fs] = struct{}{}
+		}
 		rm := m.ProtoReflect()
-		if !hasAnyUnknownFields(rm) {
+		if !hasUnknownExtensionFields(rm) {
 			return
 		}
 		wire, err := proto.MarshalOptions{AllowPartial: true, Deterministic: true}.Marshal(m)

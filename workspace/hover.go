@@ -197,12 +197,12 @@ func (s *Snapshot) findReflectDescriptor(
 	}
 
 	if compRes != nil && compRes.Set() != nil {
-		if d := lookupInSet(compRes.Set().ProtoRegistry()); d != nil {
+		if d := lookupInSet(compRes.Set()); d != nil {
 			return d
 		}
 	}
 	if s.ws != nil && s.ws.includeStd {
-		if d := lookupInSet(wkt.Files()); d != nil {
+		if d := lookupInSet(wkt.DescriptorSet()); d != nil {
 			return d
 		}
 	}

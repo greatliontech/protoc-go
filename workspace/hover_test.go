@@ -138,6 +138,29 @@ service Directory {
 	if err != nil || hAlt == nil || hAlt.Signature != "string alt = 2;" {
 		t.Fatalf("Hover(real oneof alt) = %+v, err=%v", hAlt, err)
 	}
+
+	// 8. Hover on `import` literal extracts target file's leading header doc, and
+	// hover on a file whose descriptor linking fails falls back to CST symbol kind labels!
+	docDep := []byte("// Top-level schema documentation.\nedition = \"2024\";\npackage acme.doc;\nexport message DocMsg {}\n")
+	snapDoc, err := snap.Create("acme/doc_dep.proto", docDep)
+	if err != nil {
+		t.Fatalf("Create(doc_dep): %v", err)
+	}
+	unlinkedImporter := []byte("edition = \"2024\";\npackage acme.imp;\nimport \"acme/doc_dep.proto\";\nexport message Unlinked {\n  MissingType broken = 1;\n}\n")
+	snapImp, err := snapDoc.Create("acme/imp.proto", unlinkedImporter)
+	if err != nil {
+		t.Fatalf("Create(imp): %v", err)
+	}
+	impOff := bytes.Index(unlinkedImporter, []byte("acme/doc_dep.proto")) + 4
+	hImp, err := snapImp.Hover("acme/imp.proto", impOff)
+	if err != nil || hImp == nil || !strings.Contains(hImp.Documentation, "Top-level schema documentation.") {
+		t.Fatalf("Hover(import literal) = %+v, err=%v", hImp, err)
+	}
+	unlinkedMsgOff := bytes.Index(unlinkedImporter, []byte("Unlinked")) + 2
+	hUnlinked, err := snapImp.Hover("acme/imp.proto", unlinkedMsgOff)
+	if err != nil || hUnlinked == nil || !strings.Contains(hUnlinked.Signature, "message") {
+		t.Fatalf("Hover(unlinked message fallback) = %+v, err=%v", hUnlinked, err)
+	}
 }
 
 func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {

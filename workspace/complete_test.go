@@ -165,6 +165,41 @@ extend google.protobuf.MessageOptions {
 	if err != nil || !hasLabel(optExtItems, "(opt.my_opt)") {
 		t.Fatalf("expected (opt.my_opt) from import option in custom option completions, got %v (err=%v)", optExtItems, err)
 	}
+
+	// 8. Enum body (`option`, `reserved`), Service body (`rpc`, `option`), and `features.(pb.go).` extension subfield completions!
+	sEnumBodySrc := "edition = \"2024\";\npackage acme.app;\nexport enum Kind {\n  "
+	sEnumBody, _ := baseSnap.Update("acme/app.proto", []byte(sEnumBodySrc))
+	enumBodyItems, err := sEnumBody.Completions("acme/app.proto", len(sEnumBodySrc))
+	if err != nil || !hasLabel(enumBodyItems, "option") || !hasLabel(enumBodyItems, "reserved") {
+		t.Fatalf("expected option and reserved in enum body completions, got %v (err=%v)", enumBodyItems, err)
+	}
+
+	sSvcBodySrc := "edition = \"2024\";\npackage acme.app;\nservice Api {\n  "
+	sSvcBody, _ := baseSnap.Update("acme/app.proto", []byte(sSvcBodySrc))
+	svcBodyItems, err := sSvcBody.Completions("acme/app.proto", len(sSvcBodySrc))
+	if err != nil || !hasLabel(svcBodyItems, "rpc") || !hasLabel(svcBodyItems, "option") {
+		t.Fatalf("expected rpc and option in service body completions, got %v (err=%v)", svcBodyItems, err)
+	}
+
+	sGoFeatSubSrc := "edition = \"2024\";\npackage acme.app;\nimport \"google/protobuf/go_features.proto\";\noption features.(pb.go)."
+	sGoFeatSub, _ := baseSnap.Update("acme/app.proto", []byte(sGoFeatSubSrc))
+	goFeatSubItems, err := sGoFeatSub.Completions("acme/app.proto", len(sGoFeatSubSrc))
+	if err != nil || !hasLabel(goFeatSubItems, "api_level") {
+		t.Fatalf("expected api_level in features.(pb.go). completions, got %v (err=%v)", goFeatSubItems, err)
+	}
+	for _, it := range goFeatSubItems {
+		if it.Kind.String() == "" {
+			t.Fatalf("empty CompletionKind.String() for %v", it)
+		}
+	}
+
+	// Unclosed outer message at EOF after nested message `}` preserves `acme.app.Outer` enclosing scope!
+	sUnclosedOuterSrc := "edition = \"2024\";\npackage acme.app;\nexport message Outer {\n  export message Inner {}\n  "
+	sUnclosedOuter, _ := baseSnap.Update("acme/app.proto", []byte(sUnclosedOuterSrc))
+	unclosedOuterItems, err := sUnclosedOuter.Completions("acme/app.proto", len(sUnclosedOuterSrc))
+	if err != nil || !hasLabel(unclosedOuterItems, "Inner") {
+		t.Fatalf("expected unqualified Inner inside unclosed Outer at EOF, got %v (err=%v)", unclosedOuterItems, err)
+	}
 }
 
 func TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid(t *testing.T) {

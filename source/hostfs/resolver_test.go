@@ -320,3 +320,88 @@ func TestMultiRootPrecedenceAndRoundTripRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	realFile := filepath.Join(tmp, "real_schema.proto")
+	wantBytes := []byte("edition = \"2026\";\npackage exact.v1;\n")
+	if err := os.WriteFile(realFile, wantBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	subDir := filepath.Join(tmp, "not_a_file")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	symlinkFile := filepath.Join(tmp, "link_schema.proto")
+	if err := os.Symlink(realFile, symlinkFile); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	mExact, err := ParseFlag("virtual/exact.proto=" + realFile)
+	if err != nil {
+		t.Fatalf("ParseFlag: %v", err)
+	}
+	res, err := NewMappings(DefaultOptions(),
+		mExact,
+		Mapping{VirtualPrefix: "virtual/dir_target.proto", DiskPath: subDir},
+		Mapping{VirtualPrefix: "virtual/missing.proto", DiskPath: filepath.Join(tmp, "does_not_exist.proto")},
+	)
+	if err != nil {
+		t.Fatalf("NewMappings: %v", err)
+	}
+
+	got, err := res.Open("virtual/exact.proto")
+	if err != nil || !bytes.Equal(got, wantBytes) {
+		t.Fatalf("Open(virtual/exact.proto) = (%q, %v), want %q", got, err, wantBytes)
+	}
+	if _, err := res.Open("virtual/exact.proto/nested.proto"); !errors.Is(err, source.ErrNotFound) {
+		t.Fatalf("Open under exact file mapping = %v, want ErrNotFound", err)
+	}
+	if _, err := res.Open("virtual/dir_target.proto"); !errors.Is(err, source.ErrNotFound) {
+		t.Fatalf("Open exact mapping targeting directory = %v, want ErrNotFound", err)
+	}
+	if _, err := res.Open("virtual/missing.proto"); !errors.Is(err, source.ErrNotFound) {
+		t.Fatalf("Open missing exact mapping = %v, want ErrNotFound", err)
+	}
+
+	diskPath, err := res.ResolveDiskPath("virtual/exact.proto")
+	if err != nil || diskPath != realFile {
+		t.Fatalf("ResolveDiskPath = (%q, %v), want %q", diskPath, err, realFile)
+	}
+	vp, err := res.ResolveVirtualPath(realFile)
+	if err != nil || vp != "virtual/exact.proto" {
+		t.Fatalf("ResolveVirtualPath = (%q, %v), want virtual/exact.proto", vp, err)
+	}
+	discovered, err := res.DiscoverProtoFiles()
+	if err != nil || !slices.Equal(discovered, []string{"virtual/exact.proto"}) {
+		t.Fatalf("DiscoverProtoFiles = (%v, %v), want [virtual/exact.proto]", discovered, err)
+	}
+
+	// Symlink on exact-file mapping must fail closed by default and succeed when AllowExternalSymlinks is true.
+	resStrictLink, err := NewMappings(DefaultOptions(), Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
+	if err != nil {
+		t.Fatalf("NewMappings(strict link): %v", err)
+	}
+	if _, err := resStrictLink.Open("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+		t.Fatalf("expected symlink rejection error on Open, got %v", err)
+	}
+	if _, err := resStrictLink.ResolveDiskPath("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+		t.Fatalf("expected symlink rejection error on ResolveDiskPath, got %v", err)
+	}
+	if strictDisc, err := resStrictLink.DiscoverProtoFiles(); err != nil || len(strictDisc) != 0 {
+		t.Fatalf("DiscoverProtoFiles(strict link) = (%v, %v), want ([], nil)", strictDisc, err)
+	}
+
+	resAllowLink, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
+	if err != nil {
+		t.Fatalf("NewMappings(allow link): %v", err)
+	}
+	if gotLink, err := resAllowLink.Open("virtual/link.proto"); err != nil || !bytes.Equal(gotLink, wantBytes) {
+		t.Fatalf("Open(virtual/link.proto with AllowExternalSymlinks) = (%q, %v)", gotLink, err)
+	}
+	if allowDisc, err := resAllowLink.DiscoverProtoFiles(); err != nil || !slices.Equal(allowDisc, []string{"virtual/link.proto"}) {
+		t.Fatalf("DiscoverProtoFiles(allow link) = (%v, %v), want [virtual/link.proto]", allowDisc, err)
+	}
+}

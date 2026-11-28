@@ -1,8 +1,10 @@
 package compile
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
@@ -86,6 +88,8 @@ type CompiledFile struct {
 	tree        *syntax.Tree
 	summary     *FileSummary
 	sourceFDP   *descriptorpb.FileDescriptorProto
+	extResolver protoregistry.ExtensionTypeResolver
+	runtimeOnce sync.Once
 	runtimeFDP  *descriptorpb.FileDescriptorProto
 	desc        *descriptor.File
 	refs        []protoreflect.FullName
@@ -133,7 +137,15 @@ func (f *CompiledFile) SourceProto() *descriptorpb.FileDescriptorProto {
 // RuntimeProto returns a defensive deep copy of f's runtime-retention
 // FileDescriptorProto (with RETENTION_SOURCE options stripped).
 func (f *CompiledFile) RuntimeProto() *descriptorpb.FileDescriptorProto {
-	if f == nil || f.runtimeFDP == nil {
+	if f == nil {
+		return nil
+	}
+	f.runtimeOnce.Do(func() {
+		if f.runtimeFDP == nil && f.sourceFDP != nil {
+			f.runtimeFDP = descriptor.StripSourceRetention(f.sourceFDP, f.extResolver)
+		}
+	})
+	if f.runtimeFDP == nil {
 		return nil
 	}
 	return proto.Clone(f.runtimeFDP).(*descriptorpb.FileDescriptorProto)
@@ -314,7 +326,9 @@ func Compile(entries []string, opts Options) (*Result, error) {
 
 	anns := make(map[string]*descriptor.SourceAnnotations, len(cs.filesOrder))
 	for _, low := range cs.filesOrder {
-		low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
+		if !low.fromCanonicalWKT {
+			low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
+		}
 		anns[low.lf.Path] = low.ann
 	}
 
@@ -329,13 +343,32 @@ func Compile(entries []string, opts Options) (*Result, error) {
 
 	var descSet *descriptor.Set
 	if !hasErrors {
-		rawSet := &descriptorpb.FileDescriptorSet{
-			File: make([]*descriptorpb.FileDescriptorProto, 0, len(cs.filesOrder)),
+		canReuseBuilt := len(cs.customFeatureExts) == 0
+		var exactFiles []*descriptor.File
+		if canReuseBuilt {
+			exactFiles = make([]*descriptor.File, 0, len(cs.filesOrder))
+			for _, low := range cs.filesOrder {
+				df := cs.builtFiles[low.lf.Path]
+				if !low.builtExact || df == nil {
+					canReuseBuilt = false
+					break
+				}
+				exactFiles = append(exactFiles, df)
+			}
 		}
-		for _, low := range cs.filesOrder {
-			rawSet.File = append(rawSet.File, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto))
+		var built *descriptor.Set
+		var buildErr error
+		if canReuseBuilt {
+			built, buildErr = descriptor.NewSet(exactFiles...)
+		} else {
+			rawSet := &descriptorpb.FileDescriptorSet{
+				File: make([]*descriptorpb.FileDescriptorProto, 0, len(cs.filesOrder)),
+			}
+			for _, low := range cs.filesOrder {
+				rawSet.File = append(rawSet.File, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto))
+			}
+			built, buildErr = descriptor.BuildFileDescriptorSet(rawSet, buildOpts)
 		}
-		built, buildErr := descriptor.BuildFileDescriptorSet(rawSet, buildOpts)
 		if buildErr != nil {
 			errDiag := diag.Diagnostic{
 				Severity: diag.SeverityError,
@@ -354,7 +387,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	}
 
 	if descSet == nil && opts.Partial {
-		descSet = buildPartialDescriptorSet(cs.filesOrder, buildOpts, opts.IncludeStandardImports)
+		descSet = buildPartialDescriptorSet(cs.filesOrder, cs.builtFiles, len(cs.customFeatureExts) == 0, buildOpts, opts.IncludeStandardImports)
 	}
 
 	extResolver := cs.extResolverForOptions()
@@ -374,21 +407,23 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	}
 
 	for _, low := range cs.filesOrder {
-		srcProto := proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto)
-		rtProto := descriptor.StripSourceRetention(srcProto, extResolver)
 		var df *descriptor.File
 		if descSet != nil {
 			df, _ = descSet.FileByPath(low.lf.Path)
+		}
+		refs := low.ann.ReferencedSymbols
+		if !low.fromCanonicalWKT {
+			refs = cs.syms.ReferencedSymbols(low.lf.Path)
 		}
 		cf := &CompiledFile{
 			path:        low.lf.Path,
 			directInput: low.lf.IsDirectInput,
 			tree:        low.lf.Tree,
 			summary:     low.lf.Summary,
-			sourceFDP:   srcProto,
-			runtimeFDP:  rtProto,
+			sourceFDP:   low.fdp,
+			extResolver: extResolver,
 			desc:        df,
-			refs:        cs.syms.ReferencedSymbols(low.lf.Path),
+			refs:        refs,
 		}
 		res.files = append(res.files, cf)
 		if cf.directInput {
@@ -400,11 +435,150 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	return res, nil
 }
 
+type wktExtNumEntry struct {
+	extendee protoreflect.FullName
+	num      int32
+	sym      *Symbol
+	tagSpan  span.Span
+}
+
+type canonicalWKTFileEntry struct {
+	low     *loweredFile
+	df      *descriptor.File
+	symbols []*Symbol
+	extNums []wktExtNumEntry
+}
+
+type canonicalWKTBundle struct {
+	byPath map[string]*canonicalWKTFileEntry
+}
+
+var (
+	getCanonicalWKTWithSCI = sync.OnceValue(func() *canonicalWKTBundle {
+		return buildCanonicalWKTBundle(true)
+	})
+	getCanonicalWKTNoSCI = sync.OnceValue(func() *canonicalWKTBundle {
+		return buildCanonicalWKTBundle(false)
+	})
+)
+
+func buildCanonicalWKTBundle(includeSCI bool) *canonicalWKTBundle {
+	paths := wkt.Paths()
+	canonParsed := getCanonicalWKTParsed()
+	trees := make(map[string]*syntax.Tree, len(paths))
+	summaries := make(map[string]*FileSummary, len(paths))
+	for p, cw := range canonParsed {
+		trees[p] = cw.tree
+		summaries[p] = cw.summary
+	}
+	closure, loadDiags := LoadClosure(paths, wkt.Resolver(), ClosureOptions{
+		Trees:     trees,
+		Summaries: summaries,
+	})
+	cs := newCompilerState(closure, lowerConfig{
+		includeSourceInfo: includeSCI,
+	}, loadDiags)
+	cs.lowerAllBootstrap()
+	cs.evaluateOptionsAndValidateAll()
+	if errs := cs.bag.Sorted(); len(errs) > 0 {
+		panic(fmt.Sprintf("compile: canonical WKT bootstrap produced diagnostics: %v", errs))
+	}
+
+	byPath := make(map[string]*canonicalWKTFileEntry, len(paths))
+	for _, low := range cs.filesOrder {
+		df := cs.builtFiles[low.lf.Path]
+		if df == nil {
+			panic(fmt.Sprintf("compile: canonical WKT bootstrap missing descriptor for %s", low.lf.Path))
+		}
+		entry := &canonicalWKTFileEntry{
+			low: low,
+			df:  df,
+		}
+		for _, lf := range low.extensions {
+			num := lf.proto.GetNumber()
+			if lf.hasValidTag && num > 0 && lf.extendeeMsg != nil {
+				if extSym := cs.syms.LookupByFullName(lf.fullName); extSym != nil {
+					entry.extNums = append(entry.extNums, wktExtNumEntry{
+						extendee: lf.extendeeMsg.fullName,
+						num:      num,
+						sym:      extSym,
+						tagSpan:  lf.tagSpan,
+					})
+				}
+			}
+		}
+		byPath[low.lf.Path] = entry
+	}
+	for _, sym := range cs.syms.regOrder {
+		if entry := byPath[sym.File]; entry != nil {
+			entry.symbols = append(entry.symbols, sym)
+		}
+	}
+	return &canonicalWKTBundle{byPath: byPath}
+}
+
+func (cs *compilerState) canonicalWKTBundle() *canonicalWKTBundle {
+	if cs.cfg.includeSourceInfo {
+		return getCanonicalWKTWithSCI()
+	}
+	return getCanonicalWKTNoSCI()
+}
+
+func (cs *compilerState) adoptCanonicalWKTFile(lf *LoadedFile) *loweredFile {
+	entry := cs.canonicalWKTBundle().byPath[lf.Path]
+	if entry == nil {
+		return cs.lowerOneFile(lf)
+	}
+	wktLow := entry.low
+	if wktLow.pkg != "" {
+		cs.syms.RegisterPackage(lf.Path, string(wktLow.pkg), wktLow.pkgSpan, cs.bag)
+	}
+	for _, sym := range entry.symbols {
+		cs.syms.Register(sym, cs.bag)
+	}
+	for _, lm := range wktLow.allMessages {
+		cs.msgsByFull[lm.fullName] = lm
+	}
+	for _, le := range wktLow.allEnums {
+		cs.enumsByFull[le.fullName] = le
+	}
+	cs.indexBuiltFileDescriptors(entry.df)
+	_ = cs.schemaProtoReg.RegisterFile(entry.df)
+	cs.builtFiles[lf.Path] = entry.df
+
+	annCopy := &descriptor.SourceAnnotations{
+		FileMeta:          wktLow.ann.FileMeta,
+		BySourcePath:      wktLow.ann.BySourcePath,
+		ReferencedSymbols: wktLow.ann.ReferencedSymbols,
+	}
+	return &loweredFile{
+		lf:               lf,
+		ed:               wktLow.ed,
+		pkg:              wktLow.pkg,
+		pkgSpan:          wktLow.pkgSpan,
+		fdp:              wktLow.fdp,
+		ann:              annCopy,
+		enums:            wktLow.enums,
+		messages:         wktLow.messages,
+		allMessages:      wktLow.allMessages,
+		allEnums:         wktLow.allEnums,
+		allFields:        wktLow.allFields,
+		extensions:       wktLow.extensions,
+		services:         wktLow.services,
+		resolvedFeatures: wktLow.resolvedFeatures,
+		fromCanonicalWKT: true,
+		builtExact:       true,
+		wktExtNums:       entry.extNums,
+	}
+}
+
 // buildPartialDescriptorSet incrementally materializes each file in topological
 // order so healthy dependencies and siblings always build cleanly, and even
 // partially broken files materialize best-effort *descriptor.File instances.
 func buildPartialDescriptorSet(
 	filesOrder []*loweredFile,
+	alreadyBuilt map[string]*descriptor.File,
+	canReuseExact bool,
 	buildOpts descriptor.BuildOptions,
 	includeStd bool,
 ) *descriptor.Set {
@@ -413,6 +587,14 @@ func buildPartialDescriptorSet(
 	builtList := make([]*descriptor.File, 0, len(filesOrder))
 
 	for _, low := range filesOrder {
+		if (low.fromCanonicalWKT || (canReuseExact && low.builtExact)) && alreadyBuilt[low.lf.Path] != nil {
+			df := alreadyBuilt[low.lf.Path]
+			if err := protoReg.RegisterFile(df); err == nil {
+				builtByPath[low.lf.Path] = df
+				builtList = append(builtList, df)
+				continue
+			}
+		}
 		canTryExact := !low.hadError
 		if canTryExact {
 			for _, dep := range low.fdp.GetDependency() {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -359,4 +360,44 @@ func firstDiff(got, want []byte) string {
 		}
 	}
 	return "byte lengths differ"
+}
+
+func BenchmarkFormat(b *testing.B) {
+	src := []byte(`// Header doc comment
+edition =   "2024" ;
+package   acme.commerce.v1 ;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/any.proto";
+
+option go_package = "example.com/acme/commerce/v1;commercev1";
+
+export enum Status {
+  STATUS_UNSPECIFIED = 0; // default
+  STATUS_ACTIVE      = 1; // active
+}
+
+// Order record with nested items and options.
+export message Order {
+  string   order_id = 1 [ features.field_presence = EXPLICIT ];
+  Status   status   = 2;
+  repeated string tags = 3;
+  map<string, int64> counters = 4;
+  google.protobuf.Timestamp updated_at = 5;
+  google.protobuf.Any details = 6;
+}
+
+service OrderService {
+  rpc Fetch(Order) returns (Order) { option idempotency_level = NO_SIDE_EFFECTS; }
+}
+`)
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := format.Format(src)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(out)
+	}
 }

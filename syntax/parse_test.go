@@ -2,6 +2,7 @@ package syntax_test
 
 import (
 	"bytes"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -495,4 +496,69 @@ func TestRapidGrammarSoupLosslessAndPanicFree(t *testing.T) {
 		}
 		assertNoZeroChildrenInteriorNodes(rt, tr.Root())
 	})
+}
+
+func BenchmarkParse(b *testing.B) {
+	src := []byte(`// Canonical service schema for parser benchmarking.
+edition = "2024";
+
+package acme.commerce.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+
+option go_package = "example.com/acme/commerce/v1;commercev1";
+option features.field_presence = IMPLICIT;
+
+export enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_PENDING = 1;
+  ORDER_STATE_PAID = 2;
+  ORDER_STATE_SHIPPED = 3;
+}
+
+export message Money {
+  string currency_code = 1;
+  int64 units = 2;
+  int32 nanos = 3;
+}
+
+export message LineItem {
+  string sku = 1;
+  int32 quantity = 2;
+  Money unit_price = 3;
+  map<string, string> attributes = 4;
+}
+
+export message Order {
+  reserved 100 to 199;
+  string order_id = 1;
+  OrderState state = 2;
+  repeated LineItem items = 3;
+  Money total = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Duration ttl = 6;
+  oneof fulfillment {
+    string shipping_address = 7;
+    string pickup_store_id = 8;
+  }
+}
+
+export message GetOrderRequest {
+  string order_id = 1 [features.field_presence = EXPLICIT];
+}
+
+service OrderService {
+  rpc GetOrder(GetOrderRequest) returns (Order) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc WatchOrders(GetOrderRequest) returns (stream Order);
+}
+`)
+	opts := syntax.Options{File: "acme/commerce/v1/order.proto"}
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	for b.Loop() {
+		runtime.KeepAlive(syntax.Parse(src, opts))
+	}
 }

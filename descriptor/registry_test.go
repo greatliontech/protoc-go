@@ -265,3 +265,111 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestDynamicMessageAndTypesFullProtoreflectSurface(t *testing.T) {
+	t.Parallel()
+
+	fdp := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/dyn.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("proto3"),
+		EnumType: []*descriptorpb.EnumDescriptorProto{{
+			Name: proto.String("State"),
+			Value: []*descriptorpb.EnumValueDescriptorProto{
+				{Name: proto.String("STATE_ZERO"), Number: proto.Int32(0)},
+				{Name: proto.String("STATE_READY"), Number: proto.Int32(1)},
+			},
+		}},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Sub"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("note"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+			{
+				Name: proto.String("Envelope"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("choice")},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("state"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".acme.State")},
+					{Name: proto.String("sub"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".acme.Sub"), OneofIndex: proto.Int32(0)},
+				},
+			},
+		},
+	}
+	set, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fdp}}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet: %v", err)
+	}
+	types := set.Types()
+
+	var nilTypes *Types
+	if _, err := nilTypes.FindEnumByName("acme.State"); err == nil {
+		t.Fatalf("nil Types.FindEnumByName succeeded")
+	}
+	et, err := types.FindEnumByName("acme.State")
+	if err != nil || et.Descriptor().FullName() != "acme.State" {
+		t.Fatalf("FindEnumByName(acme.State) = (%v, %v)", et, err)
+	}
+	if _, err := types.FindEnumByName("acme.Missing"); err == nil {
+		t.Fatalf("FindEnumByName(acme.Missing) succeeded")
+	}
+
+	mt, err := types.FindMessageByName("acme.Envelope")
+	if err != nil {
+		t.Fatalf("FindMessageByName: %v", err)
+	}
+	mft := mt.(protoreflect.MessageFieldTypes)
+	if mft.Enum(0) == nil || mft.Enum(1) != nil {
+		t.Fatalf("MessageType.Enum(0/1) mismatch")
+	}
+	if mft.Message(1) == nil || mft.Message(0) != nil {
+		t.Fatalf("MessageType.Message(1/0) mismatch")
+	}
+
+	zeroMsg := mt.Zero()
+	if zeroMsg.IsValid() {
+		t.Fatalf("mt.Zero().IsValid() = true, want false")
+	}
+
+	dyn := NewMessage(mt.Descriptor())
+	dyn.Interface().(protoiface.MessageV1).ProtoMessage()
+	if dyn.Type().Descriptor() != mt.Descriptor() {
+		t.Fatalf("dyn.Type().Descriptor() mismatch")
+	}
+	subFD := mt.Descriptor().Fields().ByName("sub")
+	oneofDesc := mt.Descriptor().Oneofs().ByName("choice")
+	if dyn.WhichOneof(oneofDesc) != nil {
+		t.Fatalf("expected nil WhichOneof before setting sub")
+	}
+	subVal := dyn.NewField(subFD)
+	subVal.Message().Set(subVal.Message().Descriptor().Fields().ByName("note"), protoreflect.ValueOfString("hello"))
+	dyn.Set(subFD, subVal)
+	if dyn.WhichOneof(oneofDesc) != subFD {
+		t.Fatalf("WhichOneof = %v, want %v", dyn.WhichOneof(oneofDesc), subFD)
+	}
+	if s := dyn.Interface().(interface{ String() string }).String(); s == "" {
+		t.Fatalf("expected non-empty dynamicMessage.String()")
+	}
+
+	// ExtensionType Zero / ValueOf / InterfaceOf / IsValidValue / IsValidInterface on MessageSet fixture.
+	mset := buildMessageSetFixture(t)
+	extA, err := mset.Types().FindExtensionByName("acme.PayloadA")
+	if err != nil {
+		t.Fatalf("FindExtensionByName(PayloadA): %v", err)
+	}
+	zeroExt := extA.Zero()
+	if extA.IsValidValue(zeroExt) || extA.IsValidInterface(zeroExt.Interface()) {
+		t.Fatalf("read-only Zero() extension value reported valid")
+	}
+	mutExt := extA.New()
+	if !extA.IsValidValue(mutExt) || !extA.IsValidInterface(mutExt.Interface()) {
+		t.Fatalf("mutable New() extension value reported invalid")
+	}
+	roundVal := extA.ValueOf(extA.InterfaceOf(mutExt))
+	if !extA.IsValidValue(roundVal) {
+		t.Fatalf("ValueOf(InterfaceOf(mutExt)) reported invalid")
+	}
+}

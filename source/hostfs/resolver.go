@@ -250,6 +250,12 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 	}
 
 	for _, m := range r.mappings {
+		if !r.opts.AllowExternalSymlinks && m.VirtualPrefix != "" {
+			if linfo, lErr := os.Lstat(m.DiskPath); lErr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+				consider(m.VirtualPrefix)
+				continue
+			}
+		}
 		info, err := os.Stat(m.DiskPath)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {

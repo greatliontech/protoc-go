@@ -225,46 +225,112 @@ type nodeAnchor struct {
 	green        *GreenNode
 	offset       int
 	parent       *nodeAnchor
-	childOffsets []int
+	childAnchors []*nodeAnchor
 }
 
 // Node is an immutable Red syntax cursor pairing a *GreenNode with its absolute
-// byte offset and parent chain, precomputing direct child start offsets on
-// anchor creation for race-free O(log B) navigation.
+// byte offset and parent chain, pre-populating interior child anchors in a
+// contiguous slab on root creation for zero-allocation, race-free navigation.
 type Node struct {
 	anchor *nodeAnchor
 }
+
+const maxPreallocatedRedNodes = 65536
 
 // NewRoot constructs a Red root Node anchored at byte offset 0 over green.
 func NewRoot(green *GreenNode) Node {
 	if green == nil {
 		return Node{}
 	}
-	return Node{
-		anchor: &nodeAnchor{
-			green:        green,
-			offset:       0,
-			childOffsets: computeChildOffsets(green, 0),
-		},
+	totalNodes, totalPtrSlots, ok := countRedSlabBudget(green)
+	if !ok {
+		return Node{
+			anchor: &nodeAnchor{
+				green:  green,
+				offset: 0,
+			},
+		}
 	}
+	anchorSlab := make([]nodeAnchor, totalNodes)
+	var ptrSlab []*nodeAnchor
+	if totalPtrSlots > 0 {
+		ptrSlab = make([]*nodeAnchor, totalPtrSlots)
+	}
+	anchorPos := 1
+	ptrPos := 0
+	rootAnchor := &anchorSlab[0]
+	*rootAnchor = nodeAnchor{
+		green:  green,
+		offset: 0,
+	}
+	populateRedSlab(rootAnchor, anchorSlab, &anchorPos, ptrSlab, &ptrPos)
+	return Node{anchor: rootAnchor}
 }
 
-func computeChildOffsets(gn *GreenNode, base int) []int {
-	if len(gn.children) == 0 {
-		return nil
+func countRedSlabBudget(gn *GreenNode) (nodes int, ptrSlots int, ok bool) {
+	var walk func(n *GreenNode) bool
+	walk = func(n *GreenNode) bool {
+		nodes++
+		if nodes > maxPreallocatedRedNodes {
+			return false
+		}
+		if n.nodeChildCnt > 0 {
+			ptrSlots += len(n.children)
+			for _, ch := range n.children {
+				if ch.node != nil {
+					if !walk(ch.node) {
+						return false
+					}
+				}
+			}
+		}
+		return true
 	}
-	offs := make([]int, len(gn.children))
-	cur := base
+	if !walk(gn) {
+		return 0, 0, false
+	}
+	return nodes, ptrSlots, true
+}
+
+func populateRedSlab(
+	cur *nodeAnchor,
+	anchorSlab []nodeAnchor,
+	anchorPos *int,
+	ptrSlab []*nodeAnchor,
+	ptrPos *int,
+) {
+	gn := cur.green
+	if gn.nodeChildCnt == 0 {
+		return
+	}
+	n := len(gn.children)
+	pStart := *ptrPos
+	pEnd := pStart + n
+	*ptrPos = pEnd
+	childPtrs := ptrSlab[pStart:pEnd:pEnd]
+	cur.childAnchors = childPtrs
+
+	base := cur.offset
 	for i, ch := range gn.children {
-		offs[i] = cur
-		cur += ch.FullLen()
+		if ch.node == nil {
+			continue
+		}
+		idx := *anchorPos
+		*anchorPos = idx + 1
+		child := &anchorSlab[idx]
+		*child = nodeAnchor{
+			green:  ch.node,
+			offset: base + gn.relOffsets[i],
+			parent: cur,
+		}
+		childPtrs[i] = child
+		populateRedSlab(child, anchorSlab, anchorPos, ptrSlab, ptrPos)
 	}
-	return offs
 }
 
 func (a *nodeAnchor) childElement(i int) Element {
 	ch := a.green.children[i]
-	off := a.childOffsets[i]
+	off := a.offset + a.green.relOffsets[i]
 	if ch.tok != nil {
 		return Element{
 			tok: Token{
@@ -274,12 +340,14 @@ func (a *nodeAnchor) childElement(i int) Element {
 			},
 		}
 	}
+	if a.childAnchors != nil {
+		return Element{node: a.childAnchors[i]}
+	}
 	return Element{
 		node: &nodeAnchor{
-			green:        ch.node,
-			offset:       off,
-			parent:       a,
-			childOffsets: computeChildOffsets(ch.node, off),
+			green:  ch.node,
+			offset: off,
+			parent: a,
 		},
 	}
 }
@@ -510,7 +578,9 @@ func findTokenAtOffset(a *nodeAnchor, offset int) (Token, bool) {
 		return Token{}, false
 	}
 
-	pos, found := slices.BinarySearchFunc(a.childOffsets, offset, cmp.Compare)
+	relOffsets := a.green.relOffsets
+	relTarget := offset - a.offset
+	pos, found := slices.BinarySearchFunc(relOffsets, relTarget, cmp.Compare)
 	idx := pos
 	if !found {
 		idx = pos - 1
@@ -521,7 +591,7 @@ func findTokenAtOffset(a *nodeAnchor, offset int) (Token, bool) {
 	// Skip forward over any 0-length non-final children starting at offset so
 	// offset < FullSpan.End lands on the non-empty token covering offset, while
 	// offset == FullSpan.End reaches the terminal KindEOF token.
-	for idx+1 < count && a.childOffsets[idx+1] <= offset {
+	for idx+1 < count && relOffsets[idx+1] <= relTarget {
 		idx++
 	}
 

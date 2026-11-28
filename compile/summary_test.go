@@ -136,3 +136,71 @@ func TestSummaryTriviaInvarianceRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestFileSummaryEnumAndServiceStubEquality(t *testing.T) {
+	t.Parallel()
+
+	base := `edition = "2024";
+package acme.v1;
+export enum Status {
+  option allow_alias = true;
+  reserved 10 to 20;
+  reserved OLD_STATUS;
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1;
+}
+export message Holder {
+  local enum NestedKind {
+    NESTED_ZERO = 0;
+  }
+}
+service Greeter {
+  option deprecated = true;
+  rpc Call(Holder) returns (stream Holder);
+}
+`
+	triviaVariant := `// leading comment
+edition = "2024";
+
+package acme.v1;
+
+/* doc */
+export enum Status {
+  option allow_alias = true; // inline
+  reserved 10 to 20;
+  reserved OLD_STATUS;
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1;
+}
+
+export message Holder {
+  local enum NestedKind { NESTED_ZERO = 0; }
+}
+
+service Greeter {
+  option deprecated = true;
+  rpc Call ( Holder ) returns ( stream Holder ) ;
+}
+`
+	sBase := ExtractSummary(syntax.Parse([]byte(base), syntax.Options{File: "svc.proto"}))
+	sTrivia := ExtractSummary(syntax.Parse([]byte(triviaVariant), syntax.Options{File: "svc.proto"}))
+	if !sBase.Equal(sTrivia) || sBase.Fingerprint() != sTrivia.Fingerprint() {
+		t.Fatalf("trivia edit broke enum/service FileSummary.Equal")
+	}
+
+	mutations := []string{
+		strings.Replace(base, "export enum Status", "local enum Status", 1),
+		strings.Replace(base, "STATUS_ACTIVE = 1;", "STATUS_ACTIVE = 2;", 1),
+		strings.Replace(base, "reserved OLD_STATUS;", "reserved OTHER_STATUS;", 1),
+		strings.Replace(base, "NESTED_ZERO = 0;", "NESTED_ONE = 0;", 1),
+		strings.Replace(base, "service Greeter", "service OtherGreeter", 1),
+		strings.Replace(base, "option deprecated = true;", "", 1),
+		strings.Replace(base, "returns (stream Holder)", "returns (Holder)", 1),
+	}
+	for i, mut := range mutations {
+		sMut := ExtractSummary(syntax.Parse([]byte(mut), syntax.Options{File: "svc.proto"}))
+		if sBase.Equal(sMut) || sBase.Fingerprint() == sMut.Fingerprint() {
+			t.Fatalf("mutation %d failed to invalidate FileSummary.Equal:\n%s", i, mut)
+		}
+	}
+}

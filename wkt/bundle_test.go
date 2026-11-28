@@ -145,4 +145,12 @@ func TestCanonical20FileBundleAndPreMaterializedDescriptors(t *testing.T) {
 	if _, err := FallbackResolver().FindFileByPath("user/pollute.proto"); err == nil {
 		t.Fatalf("mutating wkt.Files() polluted wkt.FallbackResolver()")
 	}
+
+	ds := DescriptorSet()
+	if len(ds.Files()) == 0 {
+		t.Fatalf("DescriptorSet().Files() returned empty slice")
+	}
+	if _, ok := ds.FileByPath("google/protobuf/descriptor.proto"); !ok {
+		t.Fatalf("DescriptorSet() missing descriptor.proto")
+	}
 }

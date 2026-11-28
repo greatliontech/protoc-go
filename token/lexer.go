@@ -77,15 +77,16 @@ func DefaultOptions() Options {
 // slice, guaranteeing that concatenating all Leading trivia, Token spans, and
 // Trailing trivia through the first KindEOF reproduces src verbatim.
 type Lexer struct {
-	src           []byte
-	file          string
-	mode          Mode
-	bag           *diag.Bag
-	pos           int
-	prevKind      Kind
-	prevEnd       int
-	pendingTrivia []Trivia
-	eofEmitted    bool
+	src          []byte
+	file         string
+	mode         Mode
+	bag          *diag.Bag
+	pos          int
+	prevKind     Kind
+	prevEnd      int
+	trivSlab     []Trivia
+	pendingStart int
+	eofEmitted   bool
 }
 
 // NewLexer constructs a streaming Lexer over src.
@@ -95,16 +96,19 @@ func NewLexer(src []byte, opts Options) *Lexer {
 		bag = &diag.Bag{}
 	}
 	l := &Lexer{
-		src:      src,
-		file:     opts.File,
-		mode:     opts.Mode,
-		bag:      bag,
-		prevEnd:  -1,
-		prevKind: KindEOF,
+		src:          src,
+		file:         opts.File,
+		mode:         opts.Mode,
+		bag:          bag,
+		prevEnd:      -1,
+		prevKind:     KindEOF,
+		trivSlab:     make([]Trivia, 0, max(len(src)/10+4, 16)),
+		pendingStart: -1,
 	}
 	if l.mode == ModeProto && len(src) > 0 && src[0] == 0xEF {
 		if len(src) >= 3 && src[1] == 0xBB && src[2] == 0xBF {
-			l.pendingTrivia = append(l.pendingTrivia, Trivia{
+			l.pendingStart = 0
+			l.pushTrivia(&l.pendingStart, Trivia{
 				Kind: TriviaBOM,
 				Span: span.Span{Start: 0, End: 3},
 			})
@@ -114,7 +118,8 @@ func NewLexer(src []byte, opts Options) *Lexer {
 			if len(src) >= 2 && src[1] == 0xBB {
 				mismatch = 2
 			}
-			l.pendingTrivia = append(l.pendingTrivia, Trivia{
+			l.pendingStart = 0
+			l.pushTrivia(&l.pendingStart, Trivia{
 				Kind: TriviaBOM,
 				Span: span.Span{Start: 0, End: mismatch},
 			})
@@ -128,6 +133,25 @@ func NewLexer(src []byte, opts Options) *Lexer {
 		}
 	}
 	return l
+}
+
+func (l *Lexer) pushTrivia(start *int, tr Trivia) {
+	if len(l.trivSlab) == cap(l.trivSlab) {
+		active := l.trivSlab[*start:]
+		next := make([]Trivia, len(active), max(len(active)*2+32, 128))
+		copy(next, active)
+		l.trivSlab = next
+		*start = 0
+	}
+	l.trivSlab = append(l.trivSlab, tr)
+}
+
+func (l *Lexer) finishTrivia(start int) []Trivia {
+	end := len(l.trivSlab)
+	if end <= start {
+		return nil
+	}
+	return l.trivSlab[start:end:end]
 }
 
 // Lex tokenizes src completely through and including the terminal KindEOF
@@ -254,90 +278,95 @@ func (l *Lexer) nextToken(urlMode bool) Token {
 }
 
 func (l *Lexer) scanLeadingTrivia() []Trivia {
-	out := l.pendingTrivia
-	l.pendingTrivia = nil
+	start := len(l.trivSlab)
+	if l.pendingStart >= 0 {
+		start = l.pendingStart
+		l.pendingStart = -1
+	}
 
 	for l.pos < len(l.src) {
 		b := l.src[l.pos]
 		switch {
 		case isHorizontalWhitespace(b):
-			start := l.pos
+			s := l.pos
 			l.pos++
 			for l.pos < len(l.src) && isHorizontalWhitespace(l.src[l.pos]) {
 				l.pos++
 			}
-			out = append(out, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: start, End: l.pos}})
+			l.pushTrivia(&start, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: s, End: l.pos}})
 
 		case b == '\n':
-			start := l.pos
+			s := l.pos
 			l.pos++
-			out = append(out, Trivia{Kind: TriviaNewline, Span: span.Span{Start: start, End: l.pos}})
+			l.pushTrivia(&start, Trivia{Kind: TriviaNewline, Span: span.Span{Start: s, End: l.pos}})
 
 		case isInvalidControl(b):
-			start := l.pos
+			s := l.pos
 			l.pos++
 			for l.pos < len(l.src) && isInvalidControl(l.src[l.pos]) {
 				l.pos++
 			}
-			sp := span.Span{Start: start, End: l.pos}
+			sp := span.Span{Start: s, End: l.pos}
 			l.emitError(sp, CodeControlChar, "Invalid control characters encountered in text.")
-			out = append(out, Trivia{Kind: TriviaInvalidControl, Span: sp})
+			l.pushTrivia(&start, Trivia{Kind: TriviaInvalidControl, Span: sp})
 
 		case l.mode == ModeProto && b == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/':
-			out = append(out, l.consumeLineComment(2))
+			l.pushTrivia(&start, l.consumeLineComment(2))
 
 		case l.mode == ModeProto && b == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '*':
-			start := l.pos
+			s := l.pos
 			l.pos += 2
-			out = append(out, l.consumeBlockComment(start))
+			l.pushTrivia(&start, l.consumeBlockComment(s))
 
 		case l.mode == ModeTextFormat && b == '#':
-			out = append(out, l.consumeLineComment(1))
+			l.pushTrivia(&start, l.consumeLineComment(1))
 
 		default:
-			return out
+			return l.finishTrivia(start)
 		}
 	}
-	return out
+	return l.finishTrivia(start)
 }
 
 func (l *Lexer) scanTrailingTrivia() []Trivia {
-	var cand []Trivia
+	start := len(l.trivSlab)
 	for {
 		if l.pos >= len(l.src) {
-			return cand
+			return l.finishTrivia(start)
 		}
 		b := l.src[l.pos]
 		switch {
 		case b == '\n':
-			start := l.pos
+			s := l.pos
 			l.pos++
-			cand = append(cand, Trivia{Kind: TriviaNewline, Span: span.Span{Start: start, End: l.pos}})
-			return cand
+			l.pushTrivia(&start, Trivia{Kind: TriviaNewline, Span: span.Span{Start: s, End: l.pos}})
+			return l.finishTrivia(start)
 
 		case isHorizontalWhitespace(b):
-			start := l.pos
+			s := l.pos
 			l.pos++
 			for l.pos < len(l.src) && isHorizontalWhitespace(l.src[l.pos]) {
 				l.pos++
 			}
-			cand = append(cand, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: start, End: l.pos}})
+			l.pushTrivia(&start, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: s, End: l.pos}})
 
 		case l.mode == ModeProto && b == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/':
-			cand = append(cand, l.consumeLineComment(2))
+			l.pushTrivia(&start, l.consumeLineComment(2))
 
 		case l.mode == ModeProto && b == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '*':
-			start := l.pos
+			s := l.pos
 			l.pos += 2
-			cand = append(cand, l.consumeBlockComment(start))
+			l.pushTrivia(&start, l.consumeBlockComment(s))
 
 		case l.mode == ModeTextFormat && b == '#':
-			cand = append(cand, l.consumeLineComment(1))
+			l.pushTrivia(&start, l.consumeLineComment(1))
 
 		default:
 			// Another token (or invalid control run) appears before '\n': leave
 			// scanned trivia buffered for the next token's Leading slice.
-			l.pendingTrivia = cand
+			if len(l.trivSlab) > start {
+				l.pendingStart = start
+			}
 			return nil
 		}
 	}

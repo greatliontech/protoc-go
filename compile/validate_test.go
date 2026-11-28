@@ -539,3 +539,71 @@ func TestValidateStyle2024And2026Rapid(t *testing.T) {
 		}
 	})
 }
+
+func TestMapOptionTargetValidationAcrossAllComparableKeyKinds(t *testing.T) {
+	t.Parallel()
+
+	optSchema := []byte(`edition = "2024";
+package opt;
+import "google/protobuf/descriptor.proto";
+
+export message LeafConstraint {
+  string field_only = 1 [targets = TARGET_TYPE_FIELD];
+}
+
+export message MapSuite {
+  map<bool, LeafConstraint> by_bool = 1;
+  map<int32, LeafConstraint> by_i32 = 2;
+  map<int64, LeafConstraint> by_i64 = 3;
+  map<uint32, LeafConstraint> by_u32 = 4;
+  map<uint64, LeafConstraint> by_u64 = 5;
+  map<string, LeafConstraint> by_str = 6;
+}
+
+extend google.protobuf.MessageOptions {
+  MapSuite suite = 50010;
+}
+`)
+	appSchema := []byte(`edition = "2024";
+package app;
+import "opt.proto";
+
+export message BadMsg {
+  option (opt.suite) = {
+    by_bool: { key: true, value: { field_only: "t" } }
+    by_bool: { key: false, value: { field_only: "f" } }
+    by_i32: { key: 10, value: { field_only: "10" } }
+    by_i32: { key: -5, value: { field_only: "-5" } }
+    by_i64: { key: 100, value: { field_only: "100" } }
+    by_i64: { key: -200, value: { field_only: "-200" } }
+    by_u32: { key: 9, value: { field_only: "9" } }
+    by_u32: { key: 1, value: { field_only: "1" } }
+    by_u64: { key: 99, value: { field_only: "99" } }
+    by_u64: { key: 2, value: { field_only: "2" } }
+    by_str: { key: "z", value: { field_only: "z" } }
+    by_str: { key: "a", value: { field_only: "a" } }
+  };
+}
+`)
+	res, err := Compile([]string{"app.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"opt.proto": optSchema,
+			"app.proto": appSchema,
+		}),
+		IncludeStandardImports: true,
+		Partial:                true,
+	})
+	if err != nil {
+		t.Fatalf("Partial Compile failed: %v", err)
+	}
+	targetErrors := 0
+	for _, d := range res.Diagnostics() {
+		if d.Code == CodeOptionTarget {
+			targetErrors++
+		}
+	}
+	if targetErrors != 12 {
+		t.Fatalf("expected 12 deterministic map-entry CodeOptionTarget diagnostics across bool/int/uint/string keys, got %d (%v)",
+			targetErrors, res.Diagnostics())
+	}
+}

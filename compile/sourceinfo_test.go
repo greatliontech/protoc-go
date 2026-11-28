@@ -180,6 +180,9 @@ extend google.protobuf.MessageOptions {
 	if pErr != nil {
 		t.Fatalf("Partial Compile error: %v", pErr)
 	}
+	if !partialRes.HasErrors() {
+		t.Fatalf("expected CodeOptionReservedName error diagnostic in Partial mode, got %v", partialRes.Diagnostics())
+	}
 	syncSCI := partialRes.DescriptorSet().GetFile()[0].GetSourceCodeInfo()
 	hasDepPath := false
 	for _, loc := range syncSCI.GetLocation() {

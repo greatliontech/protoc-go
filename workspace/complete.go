@@ -728,13 +728,12 @@ func (s *Snapshot) completeCustomOptionExtensions(
 		}
 	}
 	if s.ws != nil && s.ws.includeStd {
-		wkt.Files().RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		for _, fd := range wkt.DescriptorSet().Files() {
 			if !isAllowed(fd.Path()) {
-				return true
+				continue
 			}
 			collectFileExtensions(fd, addExt)
-			return true
-		})
+		}
 	}
 	return out
 }
@@ -1401,10 +1400,9 @@ func (s *Snapshot) visibleTypeCompletions(
 		}
 	}
 	if s.ws != nil && s.ws.includeStd {
-		wkt.Files().RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		for _, fd := range wkt.DescriptorSet().Files() {
 			walkFile(fd)
-			return true
-		})
+		}
 	}
 
 	// Fallback to CST declarations in filePath and runtime-imported files when broken
@@ -1603,31 +1601,51 @@ func enclosingBlockAtOffset(tree *syntax.Tree, offset int) (cst.NodeKind, cst.No
 	if tree == nil {
 		return cst.KindFile, cst.Node{}
 	}
+	root := tree.Root()
 	bestKind := cst.KindFile
-	bestNode := tree.Root()
+	bestNode := root
 
-	var walk func(n cst.Node)
-	walk = func(n cst.Node) {
+	var walk func(n cst.Node, limitEnd int)
+	walk = func(n cst.Node, limitEnd int) {
 		fs := n.FullSpan()
-		if offset < fs.Start || offset > fs.End {
+		if offset < fs.Start {
 			return
 		}
+		effectiveEnd := fs.End
+		childBound := limitEnd
 		switch n.Kind() {
 		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl, cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl, cst.KindMethodDecl:
 			lbrace, hasOpen := findChildSymbol(n, "{")
-			if hasOpen && offset >= lbrace.Span().End {
+			if hasOpen {
 				rbrace, hasClose := findLastChildSymbol(n, "}")
-				if !hasClose || offset <= rbrace.Span().Start {
-					bestKind = n.Kind()
-					bestNode = n
+				if !hasClose {
+					effectiveEnd = max(effectiveEnd, limitEnd)
+					if offset >= lbrace.Span().End && offset <= effectiveEnd {
+						bestKind = n.Kind()
+						bestNode = n
+					}
+				} else {
+					childBound = rbrace.Span().Start
+					if offset >= lbrace.Span().End && offset <= rbrace.Span().Start {
+						bestKind = n.Kind()
+						bestNode = n
+					}
 				}
 			}
 		}
-		for ch := range n.ChildNodes() {
-			walk(ch)
+		if offset > effectiveEnd {
+			return
+		}
+		children := slices.Collect(n.ChildNodes())
+		for i, ch := range children {
+			cLimit := childBound
+			if i+1 < len(children) {
+				cLimit = children[i+1].FullSpan().Start
+			}
+			walk(ch, cLimit)
 		}
 	}
-	walk(tree.Root())
+	walk(root, root.FullSpan().End)
 	return bestKind, bestNode
 }
 

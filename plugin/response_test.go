@@ -497,3 +497,60 @@ func TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid(t *te
 		}
 	})
 }
+
+func TestResponseGeneratedFileAndOutputFileAccessors(t *testing.T) {
+	t.Parallel()
+
+	resp := NewResponse(Capabilities{})
+	if resp.Capabilities().SupportedFeatures != FeatureNone {
+		t.Fatalf("expected zero initial capabilities")
+	}
+	wantCaps := DefaultCapabilities()
+	resp.SetCapabilities(wantCaps)
+	if resp.Capabilities() != wantCaps {
+		t.Fatalf("Capabilities() = %+v, want %+v", resp.Capabilities(), wantCaps)
+	}
+
+	gf, err := resp.NewGeneratedFile("gen/a.txt")
+	if err != nil {
+		t.Fatalf("NewGeneratedFile: %v", err)
+	}
+	gf.WriteString("hello")
+	if gf.InsertionPoint() != "" || gf.String() != "hello" || string(gf.Bytes()) != "hello" {
+		t.Fatalf("GeneratedFile Bytes/String/InsertionPoint mismatch")
+	}
+	gf.Skip()
+	if !gf.IsSkipped() {
+		t.Fatalf("expected IsSkipped() == true")
+	}
+	gf.Unskip()
+	if gf.IsSkipped() {
+		t.Fatalf("expected IsSkipped() == false after Unskip()")
+	}
+
+	ins, err := resp.NewInsertion("gen/a.txt", "hook")
+	if err != nil || ins.InsertionPoint() != "hook" {
+		t.Fatalf("NewInsertion InsertionPoint() = (%q, %v)", ins.InsertionPoint(), err)
+	}
+	if len(resp.Files()) != 2 {
+		t.Fatalf("resp.Files() len = %d, want 2", len(resp.Files()))
+	}
+
+	errResp := NewResponse(DefaultCapabilities())
+	errResp.Errorf("bad option %q: %d", "foo", 7)
+	if errResp.ErrorText() != `bad option "foo": 7` {
+		t.Fatalf("ErrorText() = %q", errResp.ErrorText())
+	}
+
+	baseResp := NewResponse(DefaultCapabilities())
+	baseGF, _ := baseResp.NewGeneratedFile("gen/out.txt")
+	baseGF.P("ok")
+	built, _ := baseResp.Build()
+	outSet, err := ApplyResponse("test", nil, nil, built)
+	if err != nil {
+		t.Fatalf("ApplyResponse: %v", err)
+	}
+	if outSet.Files()[0].Name() != "gen/out.txt" {
+		t.Fatalf("OutputFile.Name() = %q, want gen/out.txt", outSet.Files()[0].Name())
+	}
+}

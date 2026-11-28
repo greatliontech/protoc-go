@@ -5,6 +5,9 @@ package compile_test
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1008,4 +1011,130 @@ func FuzzDifferentialCompileOracleParity(f *testing.F) {
 			assertDescriptorSetsEqual(t, "fuzz-schema", gotRes.DescriptorSet(), oracleFDS, gotRes.Set().Types())
 		}
 	})
+}
+
+func TestOracleUpstreamProtobufUnittestCorpusParity(t *testing.T) {
+	t.Parallel()
+	oracle := testoracle.Require(t)
+	repoRoot, err := testoracle.RepoRoot()
+	if err != nil {
+		t.Fatalf("RepoRoot: %v", err)
+	}
+	refRoot := filepath.Join(repoRoot, ".ref", "protobuf")
+	srcRoot := filepath.Join(refRoot, "src")
+	if _, statErr := os.Stat(srcRoot); statErr != nil {
+		t.Fatalf("REFUSED: missing pinned reference source checkout at %s: %v", srcRoot, statErr)
+	}
+
+	baseChain := source.NewChain(
+		source.NewFS(os.DirFS(srcRoot)),
+		source.NewFS(os.DirFS(refRoot)),
+	)
+	resolver := source.ResolverFunc(func(path string) ([]byte, error) {
+		if wkt.Contains(path) {
+			return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+		}
+		return baseChain.Open(path)
+	})
+
+	var targets []string
+	gpDir := filepath.Join(srcRoot, "google", "protobuf")
+	gpEntries, err := os.ReadDir(gpDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", gpDir, err)
+	}
+	for _, e := range gpEntries {
+		name := e.Name()
+		if !e.IsDir() && strings.HasSuffix(name, ".proto") && strings.Contains(name, "unittest") {
+			targets = append(targets, "google/protobuf/"+name)
+		}
+	}
+	edGoldenDir := filepath.Join(refRoot, "editions", "golden")
+	if edEntries, edErr := os.ReadDir(edGoldenDir); edErr == nil {
+		for _, e := range edEntries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".proto") {
+				targets = append(targets, "editions/golden/"+e.Name())
+			}
+		}
+	}
+	edCodegenDir := filepath.Join(refRoot, "editions", "codegen_tests")
+	if cgEntries, cgErr := os.ReadDir(edCodegenDir); cgErr == nil {
+		for _, e := range cgEntries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".proto") {
+				targets = append(targets, "editions/codegen_tests/"+e.Name())
+			}
+		}
+	}
+	utilDir := filepath.Join(srcRoot, "google", "protobuf", "util")
+	if uEntries, uErr := os.ReadDir(utilDir); uErr == nil {
+		for _, e := range uEntries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".proto") {
+				targets = append(targets, "google/protobuf/util/"+e.Name())
+			}
+		}
+	}
+	for _, extra := range []string{
+		"conformance/conformance.proto",
+		"conformance/test_protos/test_messages_edition2023.proto",
+	} {
+		if _, sErr := os.Stat(filepath.Join(refRoot, filepath.FromSlash(extra))); sErr == nil {
+			targets = append(targets, extra)
+		}
+	}
+	slices.Sort(targets)
+	if len(targets) < 100 {
+		t.Fatalf("expected >= 100 upstream unittest/editions/conformance .proto files, found %d", len(targets))
+	}
+
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			oracleFDS, stderr, oracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+				IncludeDirs:       []string{srcRoot, refRoot},
+				Targets:           []string{target},
+				StandardImports:   testoracle.StandardImportsBefore,
+				IncludeImports:    false,
+				IncludeSourceInfo: true,
+				RetainOptions:     true,
+			})
+			gotRes, gotErr := compile.Compile([]string{target}, compile.Options{
+				Resolver:               resolver,
+				IncludeStandardImports: true,
+				IncludeImports:         false,
+				IncludeSourceInfo:      true,
+				RetainSourceOptions:    true,
+			})
+			if (gotErr == nil) != (oracleErr == nil) {
+				t.Fatalf("validity mismatch on %s:\nprotoc-go err: %v\noracle err: %v\nstderr:\n%s",
+					target, gotErr, oracleErr, stderr)
+			}
+			if gotErr == nil {
+				assertDescriptorSetsEqual(t, target+" (source)", gotRes.DescriptorSet(), oracleFDS, gotRes.Set().Types())
+
+				// Also verify runtime-retention parity!
+				oracleRtFDS, rtStderr, rtOracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+					IncludeDirs:       []string{srcRoot, refRoot},
+					Targets:           []string{target},
+					StandardImports:   testoracle.StandardImportsBefore,
+					IncludeImports:    false,
+					IncludeSourceInfo: true,
+					RetainOptions:     false,
+				})
+				if rtOracleErr != nil {
+					t.Fatalf("oracle runtime compile failed on %s: %v (%s)", target, rtOracleErr, rtStderr)
+				}
+				gotRtRes, gotRtErr := compile.Compile([]string{target}, compile.Options{
+					Resolver:               resolver,
+					IncludeStandardImports: true,
+					IncludeImports:         false,
+					IncludeSourceInfo:      true,
+					RetainSourceOptions:    false,
+				})
+				if gotRtErr != nil {
+					t.Fatalf("protoc-go runtime compile failed on %s: %v", target, gotRtErr)
+				}
+				assertDescriptorSetsEqual(t, target+" (runtime)", gotRtRes.DescriptorSet(), oracleRtFDS, gotRtRes.Set().Types())
+			}
+		})
+	}
 }

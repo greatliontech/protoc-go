@@ -94,13 +94,41 @@ type parseCacheKey struct {
 }
 
 type parsedUnit struct {
-	path        string
-	src         []byte
-	contentHash [32]byte
-	tree        *syntax.Tree
-	summary     *compile.FileSummary
-	exactKey    bool // true when lexical/header anomalies require exact contentHash in firewall key
+	path             string
+	src              []byte
+	contentHash      [32]byte
+	tree             *syntax.Tree
+	summary          *compile.FileSummary
+	exactKey         bool // true when lexical/header anomalies require exact contentHash in firewall key
+	fromCanonicalWKT bool
 }
+
+var getCanonicalWKTUnits = sync.OnceValue(func() map[string]*parsedUnit {
+	paths := wkt.Paths()
+	res := wkt.Resolver()
+	out := make(map[string]*parsedUnit, len(paths))
+	for _, p := range paths {
+		data, err := res.Open(p)
+		if err != nil {
+			panic(fmt.Sprintf("workspace: reading embedded WKT %s: %v", p, err))
+		}
+		tr, sumSummary, ok := compile.CanonicalWKT(p)
+		if !ok {
+			panic(fmt.Sprintf("workspace: missing canonical WKT AST for %s", p))
+		}
+		sum := sha256.Sum256(data)
+		out[p] = &parsedUnit{
+			path:             p,
+			src:              data,
+			contentHash:      sum,
+			tree:             tr,
+			summary:          sumSummary,
+			exactKey:         hasFirewallExactTriggers(tr),
+			fromCanonicalWKT: true,
+		}
+	}
+	return out
+})
 
 type linkedCacheEntry struct {
 	res                   *compile.Result
@@ -281,6 +309,13 @@ type Snapshot struct {
 	ws      *Workspace
 	overlay *source.Overlay
 	files   []string // sorted editable workspace paths active in this snapshot
+
+	unitsMu sync.RWMutex
+	units   map[string]*parsedUnit
+
+	partialOnce sync.Once
+	partialRes  *compile.Result
+	partialErr  error
 }
 
 // Workspace returns the parent *Workspace owning s's memoization caches.
@@ -393,11 +428,56 @@ func (s *Snapshot) ReadFile(path string) ([]byte, error) {
 }
 
 func (s *Snapshot) parsedUnit(path string) (*parsedUnit, error) {
-	src, err := s.ReadFile(path)
-	if err != nil {
+	if err := source.ValidatePath(path); err != nil {
 		return nil, err
 	}
-	return s.ws.getOrParse(path, src), nil
+	if s == nil || s.ws == nil {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+
+	s.unitsMu.RLock()
+	if s.units != nil {
+		if cached, ok := s.units[path]; ok {
+			s.unitsMu.RUnlock()
+			s.ws.parseHits.Add(1)
+			return cached, nil
+		}
+	}
+	s.unitsMu.RUnlock()
+
+	var u *parsedUnit
+	data, err := s.overlay.Open(path)
+	if err == nil {
+		u = s.ws.getOrParse(path, data)
+	} else if errors.Is(err, source.ErrNotFound) && s.ws.includeStd && wkt.Contains(path) {
+		if overridden, deleted := s.overlay.HasOverride(path); overridden && deleted {
+			return nil, err
+		}
+		if wktU, ok := getCanonicalWKTUnits()[path]; ok {
+			u = wktU
+			s.ws.parseHits.Add(1)
+		} else {
+			wktData, wErr := wkt.Resolver().Open(path)
+			if wErr != nil {
+				return nil, wErr
+			}
+			u = s.ws.getOrParse(path, wktData)
+		}
+	} else {
+		return nil, err
+	}
+
+	s.unitsMu.Lock()
+	if s.units == nil {
+		s.units = make(map[string]*parsedUnit, 4)
+	}
+	if existing, ok := s.units[path]; ok {
+		s.unitsMu.Unlock()
+		return existing, nil
+	}
+	s.units[path] = u
+	s.unitsMu.Unlock()
+	return u, nil
 }
 
 // Tree returns the memoized lossless *syntax.Tree for path in s.
@@ -619,8 +699,10 @@ func (r *CompileResult) effectiveRaw() *compile.Result {
 		trees := make(map[string]*syntax.Tree, len(r.units))
 		summaries := make(map[string]*compile.FileSummary, len(r.units))
 		for p, u := range r.units {
-			trees[p] = u.tree
-			summaries[p] = u.summary
+			if !u.fromCanonicalWKT || slices.Contains(r.entries, p) {
+				trees[p] = u.tree
+				summaries[p] = u.summary
+			}
 		}
 		fresh, _ := compile.Compile(r.entries, compile.Options{
 			Resolver:                r.snap.overlay,
@@ -881,8 +963,10 @@ func (s *Snapshot) compileInternal(
 			return
 		}
 		units[p] = u
-		trees[p] = u.tree
-		summaries[p] = u.summary
+		if !u.fromCanonicalWKT || slices.Contains(entries, p) {
+			trees[p] = u.tree
+			summaries[p] = u.summary
+		}
 
 		_, _ = h.Write([]byte{0x01})
 		writeStr(p)

@@ -327,6 +327,20 @@ export message Call {
 		t.Fatalf("References(package acme, includeDecl=false) = %v (len=%d, err=%v), want 1 (only acme.Root)",
 			acmeRefs, len(acmeRefs), err)
 	}
+
+	// 8. TargetKind.String() and WKT feature extension option locate (`features.(pb.go).api_level`).
+	for _, tk := range []TargetKind{TargetNone, TargetImport, TargetPackage, TargetSymbolDecl, TargetSymbolRef} {
+		if tk.String() == "" {
+			t.Fatalf("empty TargetKind.String() for %d", tk)
+		}
+	}
+	goFeatUse := []byte("edition = \"2024\";\npackage acme.gofeat;\nimport \"google/protobuf/go_features.proto\";\noption features.(pb.go).api_level = API_OPAQUE;\n")
+	snapGoFeat, _ := snap.Create("acme/gofeat.proto", goFeatUse)
+	goExtOff := bytes.Index(goFeatUse, []byte("pb.go")) + 3
+	goExtLoc, err := snapGoFeat.Locate("acme/gofeat.proto", goExtOff)
+	if err != nil || goExtLoc.Symbol == nil || goExtLoc.Symbol.FullName != "pb.go" {
+		t.Fatalf("Locate(pb.go feature extension) = %+v (sym=%+v, err=%v)", goExtLoc, goExtLoc.Symbol, err)
+	}
 }
 
 func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {

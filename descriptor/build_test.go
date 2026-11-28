@@ -3,6 +3,7 @@ package descriptor
 import (
 	"bytes"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -662,5 +663,130 @@ func TestExplicitDefaultValidation(t *testing.T) {
 	}
 	if got := unlinkedFile.Messages().ByName("Holder").Fields().ByName("sub").Kind(); got != protoreflect.MessageKind {
 		t.Fatalf("unlinked field Kind() = %v, want MessageKind", got)
+	}
+
+	// Verify FallbackFunc adapter (including nil FallbackFunc) and uninterpreted options rejection on enums / enum values.
+	var nilFB FallbackFunc
+	if _, err := nilFB.FindFileByPath("unlinked.proto"); err == nil {
+		t.Fatalf("nil FallbackFunc.FindFileByPath succeeded")
+	}
+	fbCalled := false
+	fbOpts := BuildOptions{
+		Fallback: FallbackFunc(func(path string) (protoreflect.FileDescriptor, error) {
+			if path == "unlinked.proto" {
+				fbCalled = true
+				return unlinkedFile, nil
+			}
+			return nil, nil
+		}),
+	}
+	if _, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:       proto.String("use_fb.proto"),
+			Dependency: []string{"unlinked.proto"},
+		}},
+	}, fbOpts); err != nil || !fbCalled {
+		t.Fatalf("FallbackResolverFunc BuildFileDescriptorSet = %v (called=%v)", err, fbCalled)
+	}
+
+	uninterpOpt := []*descriptorpb.UninterpretedOption{{
+		Name: []*descriptorpb.UninterpretedOption_NamePart{{NamePart: proto.String("foo"), IsExtension: proto.Bool(false)}},
+	}}
+	for _, enumFDP := range []*descriptorpb.FileDescriptorProto{
+		{
+			Name:             proto.String("enum_opt_uninterp.proto"),
+			Syntax:           proto.String("editions"),
+			Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+			OptionDependency: []string{"missing_opt.proto"},
+			EnumType: []*descriptorpb.EnumDescriptorProto{{
+				Name:    proto.String("E"),
+				Options: &descriptorpb.EnumOptions{UninterpretedOption: uninterpOpt},
+				Value:   []*descriptorpb.EnumValueDescriptorProto{{Name: proto.String("Z"), Number: proto.Int32(0)}},
+			}},
+		},
+		{
+			Name:             proto.String("enum_val_uninterp.proto"),
+			Syntax:           proto.String("editions"),
+			Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+			OptionDependency: []string{"missing_opt.proto"},
+			EnumType: []*descriptorpb.EnumDescriptorProto{{
+				Name: proto.String("E"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{{
+					Name:    proto.String("Z"),
+					Number:  proto.Int32(0),
+					Options: &descriptorpb.EnumValueOptions{UninterpretedOption: uninterpOpt},
+				}},
+			}},
+		},
+	} {
+		if _, err := BuildFile(enumFDP, nil, DefaultBuildOptions(), nil); err == nil {
+			t.Fatalf("expected BuildFile(%s) to reject uninterpreted enum options", enumFDP.GetName())
+		}
+	}
+}
+
+func BenchmarkBuildFileDescriptorSet(b *testing.B) {
+	fds := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("acme/common.proto"),
+				Package: proto.String("acme.common"),
+				Syntax:  proto.String("editions"),
+				Edition: descriptorpb.Edition_EDITION_2024.Enum(),
+				EnumType: []*descriptorpb.EnumDescriptorProto{{
+					Name: proto.String("Status"),
+					Value: []*descriptorpb.EnumValueDescriptorProto{
+						{Name: proto.String("STATUS_UNSPECIFIED"), Number: proto.Int32(0)},
+						{Name: proto.String("STATUS_ACTIVE"), Number: proto.Int32(1)},
+					},
+				}},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Tag"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+						{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+					},
+				}},
+			},
+			{
+				Name:       proto.String("acme/item.proto"),
+				Package:    proto.String("acme.item"),
+				Syntax:     proto.String("editions"),
+				Edition:    descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency: []string{"acme/common.proto"},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Item"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("id"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+						{Name: proto.String("status"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".acme.common.Status")},
+						{Name: proto.String("tags"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".acme.common.Tag")},
+					},
+				}},
+			},
+			{
+				Name:       proto.String("acme/service.proto"),
+				Package:    proto.String("acme.svc"),
+				Syntax:     proto.String("editions"),
+				Edition:    descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency: []string{"acme/item.proto"},
+				Service: []*descriptorpb.ServiceDescriptorProto{{
+					Name: proto.String("ItemService"),
+					Method: []*descriptorpb.MethodDescriptorProto{{
+						Name:       proto.String("GetItem"),
+						InputType:  proto.String(".acme.item.Item"),
+						OutputType: proto.String(".acme.item.Item"),
+					}},
+				}},
+			},
+		},
+	}
+	opts := DefaultBuildOptions()
+	b.ReportAllocs()
+	for b.Loop() {
+		set, err := BuildFileDescriptorSet(fds, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(set)
 	}
 }

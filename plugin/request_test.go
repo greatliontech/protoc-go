@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -154,6 +155,12 @@ export message Account {
 	}
 	if !slices.Equal(params.Values("lang"), []string{"rust", "zig"}) {
 		t.Fatalf("Parameters.Values(lang) = %v", params.Values("lang"))
+	}
+	if len(params.All()) != 4 {
+		t.Fatalf("Parameters.All() len = %d, want 4", len(params.All()))
+	}
+	if hydrated.Proto() == nil || !proto.Equal(hydrated.CompilerVersion(), ver) {
+		t.Fatalf("hydrated Proto/CompilerVersion mismatch: %v", hydrated.CompilerVersion())
 	}
 
 	// Verify RETENTION_SOURCE split between SourceSet() and RuntimeSet():
@@ -403,4 +410,39 @@ func TestParseParametersAndTopologicalOrderInvarianceRapid(t *testing.T) {
 			seen[fdp.GetName()] = true
 		}
 	})
+}
+
+func BenchmarkBuildAndHydrateRequest(b *testing.B) {
+	cRes, err := compile.Compile([]string{"acme/service.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/common.proto":  []byte("edition = \"2024\";\npackage acme;\nexport message Item { string id = 1; }\n"),
+			"acme/service.proto": []byte("edition = \"2024\";\npackage acme;\nimport \"acme/common.proto\";\nimport \"google/protobuf/timestamp.proto\";\nexport message Envelope { Item item = 1; google.protobuf.Timestamp ts = 2; }\nservice Api { rpc Send(Envelope) returns (Envelope); }\n"),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	reqOpts := RequestOptions{
+		FilesToGenerate:   []string{"acme/service.proto"},
+		Parameter:         "paths=source_relative",
+		IncludeSourceInfo: true,
+	}
+	hydOpts := DefaultHydrateOptions()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		raw, err := BuildRequest(cRes, reqOpts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		req, err := NewRequest(raw, hydOpts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(req)
+	}
 }

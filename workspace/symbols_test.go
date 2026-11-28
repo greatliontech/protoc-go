@@ -109,6 +109,16 @@ service OrderService {
 	if !hasFoldKind(FoldImports) || !hasFoldKind(FoldComment) || !hasFoldKind(FoldRegion) {
 		t.Fatalf("expected FoldImports, FoldComment, and FoldRegion in %v", folds)
 	}
+	for _, fr := range folds {
+		if fr.Kind.String() == "" {
+			t.Fatalf("empty FoldingKind.String() for %v", fr)
+		}
+	}
+	for _, st := range semToks {
+		if st.Kind.String() == "" {
+			t.Fatalf("empty SemanticTokenKind.String() for %v", st)
+		}
+	}
 }
 
 func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testing.T) {

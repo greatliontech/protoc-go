@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/descriptor"
@@ -194,5 +195,126 @@ message Outer {
 	var nilCF *CompiledFile
 	if nilCF.Path() != "" || nilCF.IsDirectInput() || nilCF.Tree() != nil || nilCF.Summary() != nil || nilCF.Descriptor() != nil || nilCF.SourceProto() != nil || nilCF.RuntimeProto() != nil || nilCF.ReferencedSymbols() != nil {
 		t.Fatalf("nil *CompiledFile accessors returned non-zero values")
+	}
+}
+
+func BenchmarkCompileSingleFile(b *testing.B) {
+	resolver := source.MustNewMap(map[string][]byte{
+		"acme/v1/account.proto": []byte(`edition = "2024";
+package acme.v1;
+
+option go_package = "example.com/acme/v1;acmev1";
+
+export enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_MEMBER = 1;
+  ROLE_ADMIN = 2;
+}
+
+export message Profile {
+  string display_name = 1;
+  string email = 2;
+  map<string, string> labels = 3;
+}
+
+export message Account {
+  string account_id = 1 [features.field_presence = EXPLICIT];
+  Role role = 2;
+  Profile profile = 3;
+  repeated string scopes = 4;
+}
+
+service AccountService {
+  rpc GetAccount(Account) returns (Account);
+}
+`),
+	})
+	entries := []string{"acme/v1/account.proto"}
+	opts := Options{
+		Resolver:               resolver,
+		IncludeStandardImports: true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := Compile(entries, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(res)
+	}
+}
+
+func BenchmarkCompileMultiFileWithWKTs(b *testing.B) {
+	resolver := source.MustNewMap(map[string][]byte{
+		"acme/opt/annotations.proto": []byte(`edition = "2024";
+package acme.opt;
+import "google/protobuf/descriptor.proto";
+export message AuditSpec {
+  string owner = 1;
+  bool pii = 2 [retention = RETENTION_SOURCE];
+}
+extend google.protobuf.MessageOptions {
+  AuditSpec audit = 50001;
+}
+`),
+		"acme/common/money.proto": []byte(`edition = "2024";
+package acme.common;
+export message Money {
+  string currency = 1;
+  int64 units = 2;
+  int32 nanos = 3;
+}
+`),
+		"acme/ledger/entry.proto": []byte(`edition = "2024";
+package acme.ledger;
+import "acme/common/money.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/any.proto";
+import option "acme/opt/annotations.proto";
+
+export message Entry {
+  option (acme.opt.audit) = { owner: "ledger", pii: true };
+  string entry_id = 1;
+  acme.common.Money amount = 2;
+  google.protobuf.Timestamp posted_at = 3;
+  google.protobuf.Any metadata = 4;
+}
+`),
+		"acme/ledger/service.proto": []byte(`edition = "2024";
+package acme.ledger;
+import "acme/ledger/entry.proto";
+import "google/protobuf/go_features.proto";
+option features.(pb.go).api_level = API_OPAQUE;
+
+export message ListEntriesRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+export message ListEntriesResponse {
+  repeated Entry entries = 1;
+  string next_page_token = 2;
+}
+service LedgerService {
+  rpc ListEntries(ListEntriesRequest) returns (ListEntriesResponse);
+}
+`),
+	})
+	entries := []string{"acme/ledger/service.proto"}
+	opts := Options{
+		Resolver:               resolver,
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := Compile(entries, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(res)
 	}
 }

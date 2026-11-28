@@ -193,4 +193,16 @@ func TestSymbolTablePackageLimitsSiblingEnumCollisionsAndLookupModes(t *testing.
 	if len(stRO.ReferencedSymbols("caller.proto")) != 0 || stRO.IsFileUsed("caller.proto", "def.proto") {
 		t.Fatalf("Resolve mutated SymbolTable reference tracking")
 	}
+
+	// Verify RecordFileUsed and boundary guards.
+	nilSymTable.RecordFileUsed("caller.proto", "def.proto")
+	stRO.RecordFileUsed("", "def.proto")
+	stRO.RecordFileUsed("caller.proto", "")
+	if stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("empty RecordFileUsed arguments unexpectedly marked file used")
+	}
+	stRO.RecordFileUsed("caller.proto", "def.proto")
+	if !stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("expected IsFileUsed(caller.proto, def.proto) == true after RecordFileUsed")
+	}
 }

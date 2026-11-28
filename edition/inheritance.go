@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -19,9 +20,37 @@ type Resolver struct {
 	baseline *descriptorpb.FeatureSet
 }
 
+var getDefaultResolvers = sync.OnceValue(func() map[Edition]*Resolver {
+	defs := getDefaultFeatureSetDefaults()
+	builtInExtRes := BuiltInExtensionResolver()
+	editions := []Edition{
+		Proto2,
+		Proto3,
+		Edition2023,
+		Edition2024,
+		Edition2026,
+		Unstable,
+	}
+	out := make(map[Edition]*Resolver, len(editions))
+	for _, ed := range editions {
+		r, err := newResolverWithDefaults(ed, defs)
+		if err != nil {
+			panic(fmt.Sprintf("edition: building default resolver for %s: %v", ed.ShortName(), err))
+		}
+		if wire, mErr := (proto.MarshalOptions{AllowPartial: true, Deterministic: true}).Marshal(r.baseline); mErr == nil {
+			hydrated := &descriptorpb.FeatureSet{}
+			if uErr := (proto.UnmarshalOptions{AllowPartial: true, Resolver: builtInExtRes}).Unmarshal(wire, hydrated); uErr == nil {
+				r.baseline = hydrated
+			}
+		}
+		out[ed] = r
+	}
+	return out
+})
+
 // NewDefaultResolver constructs a Resolver for ed using DefaultFeatureSetDefaults().
 func NewDefaultResolver(ed Edition) (*Resolver, error) {
-	return NewResolver(ed, DefaultFeatureSetDefaults())
+	return NewResolver(ed, nil)
 }
 
 // NewResolver validates defaults, checks that ed falls within defaults'
@@ -29,8 +58,15 @@ func NewDefaultResolver(ed Edition) (*Resolver, error) {
 // the baseline FeatureSet for ed.
 func NewResolver(ed Edition, defaults *descriptorpb.FeatureSetDefaults) (*Resolver, error) {
 	if defaults == nil {
-		defaults = DefaultFeatureSetDefaults()
+		if cached, ok := getDefaultResolvers()[ed]; ok {
+			return cached, nil
+		}
+		return newResolverWithDefaults(ed, getDefaultFeatureSetDefaults())
 	}
+	return newResolverWithDefaults(ed, defaults)
+}
+
+func newResolverWithDefaults(ed Edition, defaults *descriptorpb.FeatureSetDefaults) (*Resolver, error) {
 	minEd := FromProto(defaults.GetMinimumEdition())
 	maxEd := FromProto(defaults.GetMaximumEdition())
 	if ed < minEd {
@@ -105,6 +141,9 @@ func (r *Resolver) Baseline() *descriptorpb.FeatureSet {
 func (r *Resolver) Merge(parent, child *descriptorpb.FeatureSet) (*descriptorpb.FeatureSet, error) {
 	if r == nil || r.baseline == nil {
 		return nil, fmt.Errorf("edition: nil Resolver")
+	}
+	if parent == nil && child == nil {
+		return proto.Clone(r.baseline).(*descriptorpb.FeatureSet), nil
 	}
 	merged, err := mergeFeatureSetsRaw(r.baseline, parent, child)
 	if err != nil {

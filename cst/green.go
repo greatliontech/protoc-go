@@ -199,11 +199,13 @@ func (e GreenElement) FullLen() int {
 // GreenNode is an immutable, position-independent interior syntax node that
 // may be structurally shared across CST revisions and workspace snapshots.
 type GreenNode struct {
-	kind     NodeKind
-	children []GreenElement
-	fullLen  int
-	leadTrim int
-	trimEnd  int
+	kind         NodeKind
+	children     []GreenElement
+	relOffsets   []int
+	nodeChildCnt int
+	fullLen      int
+	leadTrim     int
+	trimEnd      int
 }
 
 // NewGreenNode constructs an immutable GreenNode from children, cloning the
@@ -215,15 +217,19 @@ func NewGreenNode(kind NodeKind, children []GreenElement) *GreenNode {
 			panic("cst.NewGreenNode: zero GreenElement")
 		}
 	}
-	return buildGreenNodeOwned(kind, elems)
+	var dst GreenNode
+	initGreenNodeOwned(&dst, kind, elems, make([]int, len(elems)))
+	return &dst
 }
 
-func buildGreenNodeOwned(kind NodeKind, elems []GreenElement) *GreenNode {
+func initGreenNodeOwned(dst *GreenNode, kind NodeKind, elems []GreenElement, relOffsets []int) {
 	runningOff := 0
 	firstStart := -1
 	lastEnd := -1
+	nodeCnt := 0
 
-	for _, e := range elems {
+	for i, e := range elems {
+		relOffsets[i] = runningOff
 		if e.tok != nil {
 			if e.tok.kind != token.KindEOF && len(e.tok.text) > 0 {
 				ts := runningOff + e.tok.leadingLen
@@ -235,6 +241,7 @@ func buildGreenNodeOwned(kind NodeKind, elems []GreenElement) *GreenNode {
 			}
 			runningOff += e.tok.fullLen
 		} else {
+			nodeCnt++
 			sub := e.node
 			if sub.HasTokens() {
 				ss := runningOff + sub.leadTrim
@@ -254,12 +261,14 @@ func buildGreenNodeOwned(kind NodeKind, elems []GreenElement) *GreenNode {
 		leadTrim = firstStart
 		trimEnd = lastEnd
 	}
-	return &GreenNode{
-		kind:     kind,
-		children: elems,
-		fullLen:  runningOff,
-		leadTrim: leadTrim,
-		trimEnd:  trimEnd,
+	*dst = GreenNode{
+		kind:         kind,
+		children:     elems,
+		relOffsets:   relOffsets,
+		nodeChildCnt: nodeCnt,
+		fullLen:      runningOff,
+		leadTrim:     leadTrim,
+		trimEnd:      trimEnd,
 	}
 }
 
@@ -297,7 +306,9 @@ func (n *GreenNode) WithChildReplaced(i int, replacement GreenElement) *GreenNod
 	}
 	next := slices.Clone(n.children)
 	next[i] = replacement
-	return buildGreenNodeOwned(n.kind, next)
+	var dst GreenNode
+	initGreenNodeOwned(&dst, n.kind, next, make([]int, len(next)))
+	return &dst
 }
 
 // WriteTo writes all token and trivia leaves under n verbatim into w.
@@ -351,18 +362,86 @@ type openFrame struct {
 // src so all GreenToken and GreenTrivia strings share one immutable backing
 // allocation without retaining the caller's byte slice.
 type Builder struct {
-	source string
-	elems  []GreenElement
-	frames []openFrame
+	source    string
+	elems     []GreenElement
+	frames    []openFrame
+	tokSlab   []GreenToken
+	trivSlab  []GreenTrivia
+	nodeSlab  []GreenNode
+	childSlab []GreenElement
+	offSlab   []int
 }
 
 // NewBuilder initializes a CST Builder over an immutable snapshot of src.
 func NewBuilder(src []byte) *Builder {
+	estToks := max(len(src)/10+8, 16)
+	estNodes := max(estToks/3+4, 8)
+	estElems := estToks + estNodes
 	return &Builder{
-		source: string(src),
-		elems:  make([]GreenElement, 0, len(src)/8+4),
-		frames: make([]openFrame, 0, 16),
+		source:    string(src),
+		elems:     make([]GreenElement, 0, max(estToks/4, 16)),
+		frames:    make([]openFrame, 0, 16),
+		tokSlab:   make([]GreenToken, 0, estToks),
+		trivSlab:  make([]GreenTrivia, 0, estToks),
+		nodeSlab:  make([]GreenNode, 0, estNodes),
+		childSlab: make([]GreenElement, 0, estElems),
+		offSlab:   make([]int, 0, estElems),
 	}
+}
+
+func (b *Builder) allocTrivia(n int) []GreenTrivia {
+	if n == 0 {
+		return nil
+	}
+	if cap(b.trivSlab)-len(b.trivSlab) < n {
+		b.trivSlab = make([]GreenTrivia, 0, max(n, 128))
+	}
+	start := len(b.trivSlab)
+	end := start + n
+	b.trivSlab = b.trivSlab[:end]
+	return b.trivSlab[start:end:end]
+}
+
+func (b *Builder) allocToken() *GreenToken {
+	if len(b.tokSlab) == cap(b.tokSlab) {
+		b.tokSlab = make([]GreenToken, 0, 128)
+	}
+	idx := len(b.tokSlab)
+	b.tokSlab = b.tokSlab[:idx+1]
+	return &b.tokSlab[idx]
+}
+
+func (b *Builder) allocNode() *GreenNode {
+	if len(b.nodeSlab) == cap(b.nodeSlab) {
+		b.nodeSlab = make([]GreenNode, 0, 64)
+	}
+	idx := len(b.nodeSlab)
+	b.nodeSlab = b.nodeSlab[:idx+1]
+	return &b.nodeSlab[idx]
+}
+
+func (b *Builder) allocChildren(src []GreenElement) ([]GreenElement, []int) {
+	n := len(src)
+	if n == 0 {
+		return nil, nil
+	}
+	if cap(b.childSlab)-len(b.childSlab) < n {
+		b.childSlab = make([]GreenElement, 0, max(n, 128))
+	}
+	cStart := len(b.childSlab)
+	cEnd := cStart + n
+	b.childSlab = b.childSlab[:cEnd]
+	children := b.childSlab[cStart:cEnd:cEnd]
+	copy(children, src)
+
+	if cap(b.offSlab)-len(b.offSlab) < n {
+		b.offSlab = make([]int, 0, max(n, 128))
+	}
+	oStart := len(b.offSlab)
+	oEnd := oStart + n
+	b.offSlab = b.offSlab[:oEnd]
+	offs := b.offSlab[oStart:oEnd:oEnd]
+	return children, offs
 }
 
 // Slice returns the immutable substring of the Builder's snapshotted source for sp.
@@ -400,36 +479,23 @@ func (b *Builder) StartNodeAt(cp Checkpoint, kind NodeKind) {
 // source) into a position-independent *GreenToken and pushes it onto the
 // current frame.
 func (b *Builder) AddToken(tok token.Token) *GreenToken {
-	var lead []GreenTrivia
-	if len(tok.Leading) > 0 {
-		lead = make([]GreenTrivia, len(tok.Leading))
-		for i, tr := range tok.Leading {
-			lead[i] = GreenTrivia{
-				kind: tr.Kind,
-				text: b.source[tr.Span.Start:tr.Span.End],
-			}
-		}
-	}
-	var trail []GreenTrivia
-	if len(tok.Trailing) > 0 {
-		trail = make([]GreenTrivia, len(tok.Trailing))
-		for i, tr := range tok.Trailing {
-			trail[i] = GreenTrivia{
-				kind: tr.Kind,
-				text: b.source[tr.Span.Start:tr.Span.End],
-			}
-		}
-	}
+	lead := b.allocTrivia(len(tok.Leading))
 	leadLen := 0
-	for _, tr := range lead {
-		leadLen += len(tr.text)
+	for i, tr := range tok.Leading {
+		s := b.source[tr.Span.Start:tr.Span.End]
+		lead[i] = GreenTrivia{kind: tr.Kind, text: s}
+		leadLen += len(s)
 	}
+	trail := b.allocTrivia(len(tok.Trailing))
 	trailLen := 0
-	for _, tr := range trail {
-		trailLen += len(tr.text)
+	for i, tr := range tok.Trailing {
+		s := b.source[tr.Span.Start:tr.Span.End]
+		trail[i] = GreenTrivia{kind: tr.Kind, text: s}
+		trailLen += len(s)
 	}
 	txt := b.source[tok.Span.Start:tok.Span.End]
-	gt := &GreenToken{
+	gt := b.allocToken()
+	*gt = GreenToken{
 		kind:       tok.Kind,
 		text:       txt,
 		leading:    lead,
@@ -461,9 +527,10 @@ func (b *Builder) FinishNode() *GreenNode {
 	top := b.frames[len(b.frames)-1]
 	b.frames = b.frames[:len(b.frames)-1]
 
-	children := slices.Clone(b.elems[top.start:])
+	children, relOffsets := b.allocChildren(b.elems[top.start:])
 	b.elems = b.elems[:top.start]
-	gn := buildGreenNodeOwned(top.kind, children)
+	gn := b.allocNode()
+	initGreenNodeOwned(gn, top.kind, children, relOffsets)
 	b.elems = append(b.elems, GreenElement{node: gn})
 	return gn
 }

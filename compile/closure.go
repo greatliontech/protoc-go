@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
@@ -12,6 +13,43 @@ import (
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
 )
+
+type canonicalWKTParsed struct {
+	src     []byte
+	tree    *syntax.Tree
+	summary *FileSummary
+}
+
+var getCanonicalWKTParsed = sync.OnceValue(func() map[string]canonicalWKTParsed {
+	paths := wkt.Paths()
+	res := wkt.Resolver()
+	out := make(map[string]canonicalWKTParsed, len(paths))
+	for _, p := range paths {
+		data, err := res.Open(p)
+		if err != nil {
+			panic(fmt.Sprintf("compile: reading embedded WKT %s: %v", p, err))
+		}
+		tr := syntax.Parse(data, syntax.Options{File: p})
+		out[p] = canonicalWKTParsed{
+			src:     data,
+			tree:    tr,
+			summary: ExtractSummary(tr),
+		}
+	}
+	return out
+})
+
+// CanonicalWKT returns the pre-parsed lossless CST and structural FileSummary
+// for a canonical embedded well-known type path (for example,
+// "google/protobuf/timestamp.proto"), or (nil, nil, false) when path is not a
+// canonical embedded well-known type.
+func CanonicalWKT(path string) (*syntax.Tree, *FileSummary, bool) {
+	cw, ok := getCanonicalWKTParsed()[path]
+	if !ok {
+		return nil, nil, false
+	}
+	return cw.tree, cw.summary, true
+}
 
 // ImportEdge records a validated direct import statement in a LoadedFile along
 // with its source span for cycle and unused-import diagnostics.
@@ -37,6 +75,9 @@ type LoadedFile struct {
 	OptionDependencies []string
 	RuntimeDeps        map[string]bool
 	OptionDeps         map[string]bool
+
+	loadedFromCanonicalWKT bool
+	fromCanonicalWKT       bool
 }
 
 // PublicDependencies returns the subset of f.Dependencies declared with `import public`.
@@ -174,8 +215,26 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 
 		var tree *syntax.Tree
 		var src []byte
+		var summary *FileSummary
+		loadedCanonWKT := false
 		if opts.Trees != nil {
 			tree = opts.Trees[filePath]
+		}
+		if opts.IncludeStandardImports && wkt.Contains(filePath) {
+			if cw, ok := getCanonicalWKTParsed()[filePath]; ok && (tree == nil || tree == cw.tree) {
+				notShadowed := resolver == nil
+				if !notShadowed {
+					if _, rErr := resolver.Open(filePath); errors.Is(rErr, source.ErrNotFound) {
+						notShadowed = true
+					}
+				}
+				if notShadowed {
+					src = cw.src
+					tree = cw.tree
+					summary = cw.summary
+					loadedCanonWKT = true
+				}
+			}
 		}
 		if tree == nil {
 			if effResolver == nil {
@@ -216,7 +275,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 				File:                    filePath,
 				RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
 			})
-		} else {
+		} else if !loadedCanonWKT {
 			src = tree.Green().Bytes()
 		}
 
@@ -229,8 +288,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 			}
 		}
 
-		var summary *FileSummary
-		if opts.Summaries != nil {
+		if summary == nil && opts.Summaries != nil {
 			summary = opts.Summaries[filePath]
 		}
 		if summary == nil {
@@ -238,13 +296,14 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 		}
 
 		lf := &LoadedFile{
-			Path:          filePath,
-			IsDirectInput: isDirect,
-			Src:           src,
-			Tree:          tree,
-			Summary:       summary,
-			RuntimeDeps:   make(map[string]bool),
-			OptionDeps:    make(map[string]bool),
+			Path:                   filePath,
+			IsDirectInput:          isDirect,
+			Src:                    src,
+			Tree:                   tree,
+			Summary:                summary,
+			RuntimeDeps:            make(map[string]bool),
+			OptionDeps:             make(map[string]bool),
+			loadedFromCanonicalWKT: loadedCanonWKT,
 		}
 
 		seenDirect := make(map[string]bool)
@@ -340,6 +399,24 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 	// Compute separate transitive public_dependency closures for RuntimeDeps and OptionDeps.
 	for _, lf := range c.Order {
 		computeDependencyClosures(lf, c.ByPath)
+		if lf.loadedFromCanonicalWKT && !lf.IsDirectInput {
+			allCanon := true
+			for _, dep := range lf.Dependencies {
+				if d := c.ByPath[dep]; d == nil || !d.fromCanonicalWKT {
+					allCanon = false
+					break
+				}
+			}
+			if allCanon {
+				for _, odep := range lf.OptionDependencies {
+					if d := c.ByPath[odep]; d == nil || !d.fromCanonicalWKT {
+						allCanon = false
+						break
+					}
+				}
+			}
+			lf.fromCanonicalWKT = allCanon
+		}
 	}
 
 	return c, bag.Sorted()

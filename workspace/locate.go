@@ -440,11 +440,25 @@ func (s *Snapshot) compileFilePartial(path string) (*compile.Result, map[string]
 	// Compile active workspace files together with path when path is in workspace,
 	// or path alone when path is a standalone WKT/read-only file, so cross-file
 	// symbols in the same workspace are available.
-	entries := []string{path}
 	if !s.IsReadOnly(path) && len(s.files) > 0 {
-		entries = insertSortedUnique(s.files, path)
+		entries := insertSortedUnique(s.files, path)
+		if len(entries) == len(s.files) {
+			s.partialOnce.Do(func() {
+				s.partialRes, _, s.partialErr = s.compileInternal(s.files, CompileOptions{
+					IncludeImports:      true,
+					RetainSourceOptions: true,
+					Partial:             true,
+				})
+			})
+			return s.partialRes, nil, s.partialErr
+		}
+		return s.compileInternal(entries, CompileOptions{
+			IncludeImports:      true,
+			RetainSourceOptions: true,
+			Partial:             true,
+		})
 	}
-	return s.compileInternal(entries, CompileOptions{
+	return s.compileInternal([]string{path}, CompileOptions{
 		IncludeImports:      true,
 		RetainSourceOptions: true,
 		Partial:             true,
@@ -573,7 +587,7 @@ func (s *Snapshot) lookupSymbolInfo(
 	// Fallback: search WKT DescriptorSet (e.g. descriptor.proto built-in options
 	// or unimported WKT types when referenced via options).
 	if s.ws != nil && s.ws.includeStd {
-		if desc, err := wkt.Files().FindDescriptorByName(fullName); err == nil && desc != nil {
+		if desc, err := wkt.DescriptorSet().FindDescriptorByName(fullName); err == nil && desc != nil {
 			wktFile := desc.ParentFile().Path()
 			kind := descriptorToSymbolKind(desc, fallbackKind)
 			var enumParent protoreflect.FullName
@@ -716,10 +730,49 @@ func enclosingScopeAtOffset(tree *syntax.Tree, offset int) protoreflect.FullName
 	if tree == nil {
 		return pkg
 	}
-	var walkMsg func(n cst.Node, scope protoreflect.FullName) (protoreflect.FullName, bool)
-	walkMsg = func(n cst.Node, scope protoreflect.FullName) (protoreflect.FullName, bool) {
+	root := tree.Root()
+
+	var walkChildren func(parent cst.Node, scope protoreflect.FullName, limitEnd int) (protoreflect.FullName, bool)
+	var walkMsg func(n cst.Node, scope protoreflect.FullName, limitEnd int) (protoreflect.FullName, bool)
+
+	walkChildren = func(parent cst.Node, scope protoreflect.FullName, limitEnd int) (protoreflect.FullName, bool) {
+		children := slices.Collect(parent.ChildNodes())
+		for i, ch := range children {
+			cLimit := limitEnd
+			if i+1 < len(children) {
+				cLimit = children[i+1].FullSpan().Start
+			}
+			switch ch.Kind() {
+			case cst.KindMessageDecl, cst.KindGroupDecl:
+				if sub, ok := walkMsg(ch, scope, cLimit); ok {
+					return sub, true
+				}
+			case cst.KindExtendDecl, cst.KindOneofDecl:
+				rbrace, hasR := findLastChildSymbol(ch, "}")
+				subLimit := cLimit
+				if hasR {
+					subLimit = rbrace.Span().Start
+				}
+				subChildren := slices.Collect(ch.ChildNodes())
+				for j, xch := range subChildren {
+					if xch.Kind() == cst.KindGroupDecl {
+						gLimit := subLimit
+						if j+1 < len(subChildren) {
+							gLimit = subChildren[j+1].FullSpan().Start
+						}
+						if sub, ok := walkMsg(xch, scope, gLimit); ok {
+							return sub, true
+						}
+					}
+				}
+			}
+		}
+		return "", false
+	}
+
+	walkMsg = func(n cst.Node, scope protoreflect.FullName, limitEnd int) (protoreflect.FullName, bool) {
 		fs := n.FullSpan()
-		if offset < fs.Start || offset > fs.End {
+		if offset < fs.Start {
 			return "", false
 		}
 		var name string
@@ -737,58 +790,35 @@ func enclosingScopeAtOffset(tree *syntax.Tree, offset int) protoreflect.FullName
 		default:
 			return "", false
 		}
-		// Only enter the body scope once offset is past `{`!
 		lbrace, hasBrace := findChildSymbol(n, "{")
+		rbrace, hasRBrace := findLastChildSymbol(n, "}")
+		effectiveEnd := fs.End
+		if hasBrace && !hasRBrace {
+			effectiveEnd = max(effectiveEnd, limitEnd)
+		}
+		if offset > effectiveEnd {
+			return "", false
+		}
+		// Only enter the body scope once offset is past `{`!
 		if !hasBrace || offset <= lbrace.Span().Start {
 			return scope, true
 		}
-		rbrace, hasRBrace := findLastChildSymbol(n, "}")
 		if hasRBrace && offset > rbrace.Span().Start {
 			return scope, true
 		}
 		inner := joinScope(scope, name)
-		for ch := range n.ChildNodes() {
-			switch ch.Kind() {
-			case cst.KindMessageDecl, cst.KindGroupDecl:
-				if sub, ok := walkMsg(ch, inner); ok {
-					return sub, true
-				}
-			case cst.KindExtendDecl:
-				for xch := range ch.ChildNodes() {
-					if xch.Kind() == cst.KindGroupDecl {
-						if sub, ok := walkMsg(xch, inner); ok {
-							return sub, true
-						}
-					}
-				}
-			case cst.KindOneofDecl:
-				for och := range ch.ChildNodes() {
-					if och.Kind() == cst.KindGroupDecl {
-						if sub, ok := walkMsg(och, inner); ok {
-							return sub, true
-						}
-					}
-				}
-			}
+		childBound := effectiveEnd
+		if hasRBrace {
+			childBound = rbrace.Span().Start
+		}
+		if sub, ok := walkChildren(n, inner, childBound); ok {
+			return sub, true
 		}
 		return inner, true
 	}
 
-	for ch := range tree.Root().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindMessageDecl:
-			if sub, ok := walkMsg(ch, pkg); ok {
-				return sub
-			}
-		case cst.KindExtendDecl:
-			for xch := range ch.ChildNodes() {
-				if xch.Kind() == cst.KindGroupDecl {
-					if sub, ok := walkMsg(xch, pkg); ok {
-						return sub
-					}
-				}
-			}
-		}
+	if sub, ok := walkChildren(root, pkg, root.FullSpan().End); ok {
+		return sub
 	}
 	return pkg
 }
@@ -1684,8 +1714,9 @@ func resolveWKTTypeFallback(
 	rtDeps map[string]bool,
 	mode compile.ResolveMode,
 ) protoreflect.Descriptor {
+	wktSet := wkt.DescriptorSet()
 	checkCand := func(fn protoreflect.FullName) protoreflect.Descriptor {
-		d, err := wkt.Files().FindDescriptorByName(fn)
+		d, err := wktSet.FindDescriptorByName(fn)
 		if err != nil || d == nil {
 			return nil
 		}
@@ -1759,14 +1790,14 @@ func resolveWKTExtensionFallback(
 
 func (s *Snapshot) findMessageDescriptor(fullName protoreflect.FullName, compRes *compile.Result) protoreflect.MessageDescriptor {
 	if compRes != nil && compRes.Set() != nil {
-		if d, err := compRes.Set().ProtoRegistry().FindDescriptorByName(fullName); err == nil {
+		if d, err := compRes.Set().FindDescriptorByName(fullName); err == nil {
 			if md, ok := d.(protoreflect.MessageDescriptor); ok {
 				return md
 			}
 		}
 	}
 	if s.ws != nil && s.ws.includeStd {
-		if d, err := wkt.Files().FindDescriptorByName(fullName); err == nil {
+		if d, err := wkt.DescriptorSet().FindDescriptorByName(fullName); err == nil {
 			if md, ok := d.(protoreflect.MessageDescriptor); ok {
 				return md
 			}

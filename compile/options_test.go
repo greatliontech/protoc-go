@@ -2,11 +2,13 @@ package compile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -506,4 +508,130 @@ func hydrateWithTypes(rt *rapid.T, r *Result, types *descriptor.Types) proto.Mes
 		rt.Fatal(err)
 	}
 	return out
+}
+
+func TestUninterpretedOptionRejectedWithoutCustomExtensionOptions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "file_level_unparenthesized_dotted",
+			src:  "syntax = \"proto3\";\npackage p;\noption uninterpreted_option.sub = 1;\nmessage M { int32 x = 1; }\n",
+		},
+		{
+			name: "field_level_unparenthesized",
+			src:  "syntax = \"proto3\";\npackage p;\nmessage M { int32 x = 1 [uninterpreted_option = 1]; }\n",
+		},
+		{
+			name: "file_level_parenthesized",
+			src:  "syntax = \"proto3\";\npackage p;\noption (uninterpreted_option) = 1;\nmessage M { int32 x = 1; }\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := Compile([]string{"bad.proto"}, Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"bad.proto": []byte(tc.src),
+				}),
+				IncludeStandardImports: true,
+			})
+			if err == nil || res != nil {
+				t.Fatalf("expected strict Compile error for %s, got res=%v err=%v", tc.name, res, err)
+			}
+			var compErr *Error
+			if !errors.As(err, &compErr) {
+				t.Fatalf("expected *compile.Error, got %T (%v)", err, err)
+			}
+			found := false
+			for _, d := range compErr.Diagnostics() {
+				if d.Code == CodeOptionReservedName && d.Severity == diag.SeverityError {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected CodeOptionReservedName error diagnostic, got %v", compErr.Diagnostics())
+			}
+		})
+	}
+}
+
+func TestCanonicalWKTDuplicateExtensionWarningOrderParity(t *testing.T) {
+	t.Parallel()
+
+	files := source.MustNewMap(map[string][]byte{
+		"bad_ext.proto": []byte(`syntax = "proto2";
+package conflict;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FeatureSet {
+  optional int32 clash = 1001;
+}
+`),
+		"app.proto": []byte(`edition = "2023";
+package app;
+import "google/protobuf/java_features.proto";
+option features.(pb.java).legacy_closed_enum = true;
+message M {
+  int32 x = 1;
+}
+`),
+	})
+
+	// Order 1: bad_ext.proto precedes java_features.proto in topological order,
+	// so the duplicate-extension warning lands on google/protobuf/java_features.proto
+	// referencing bad_ext.proto.
+	res1, err := Compile([]string{"bad_ext.proto", "app.proto"}, Options{
+		Resolver:               files,
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+	})
+	if err != nil {
+		t.Fatalf("Compile([bad_ext, app]) unexpected error: %v", err)
+	}
+	found1 := false
+	for _, d := range res1.Diagnostics() {
+		if d.Code == CodeExtensionDuplicate && d.Severity == diag.SeverityWarning {
+			if d.File != "google/protobuf/java_features.proto" {
+				t.Fatalf("Order 1 warning File = %q, want google/protobuf/java_features.proto (%v)", d.File, d)
+			}
+			if len(d.Labels) != 1 || d.Labels[0].File != "bad_ext.proto" {
+				t.Fatalf("Order 1 warning Labels = %v, want label in bad_ext.proto", d.Labels)
+			}
+			found1 = true
+		}
+	}
+	if !found1 {
+		t.Fatalf("Order 1 missing CodeExtensionDuplicate warning: %v", res1.Diagnostics())
+	}
+
+	// Order 2: app.proto (and therefore java_features.proto) precedes bad_ext.proto
+	// in topological order, so the warning lands on bad_ext.proto referencing
+	// google/protobuf/java_features.proto.
+	res2, err := Compile([]string{"app.proto", "bad_ext.proto"}, Options{
+		Resolver:               files,
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+	})
+	if err != nil {
+		t.Fatalf("Compile([app, bad_ext]) unexpected error: %v", err)
+	}
+	found2 := false
+	for _, d := range res2.Diagnostics() {
+		if d.Code == CodeExtensionDuplicate && d.Severity == diag.SeverityWarning {
+			if d.File != "bad_ext.proto" {
+				t.Fatalf("Order 2 warning File = %q, want bad_ext.proto (%v)", d.File, d)
+			}
+			if len(d.Labels) != 1 || d.Labels[0].File != "google/protobuf/java_features.proto" {
+				t.Fatalf("Order 2 warning Labels = %v, want label in google/protobuf/java_features.proto", d.Labels)
+			}
+			found2 = true
+		}
+	}
+	if !found2 {
+		t.Fatalf("Order 2 missing CodeExtensionDuplicate warning: %v", res2.Diagnostics())
+	}
 }

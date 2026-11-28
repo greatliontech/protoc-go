@@ -130,4 +130,17 @@ func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
 	if len(pathDiags) != 1 || pathDiags[0].Code != CodeImportPath {
 		t.Fatalf("expected CodeImportPath, got %v", pathDiags)
 	}
+
+	// 4. CanonicalWKT returns shared immutable AST and FileSummary for embedded WKTs.
+	tr1, sum1, ok := CanonicalWKT("google/protobuf/timestamp.proto")
+	if !ok || tr1 == nil || sum1 == nil {
+		t.Fatalf("CanonicalWKT(timestamp) = (%v, %v, %v), want non-nil true", tr1, sum1, ok)
+	}
+	tr2, sum2, ok2 := CanonicalWKT("google/protobuf/timestamp.proto")
+	if !ok2 || tr1 != tr2 || sum1 != sum2 {
+		t.Fatalf("CanonicalWKT did not return singleton pointers")
+	}
+	if trMiss, sumMiss, okMiss := CanonicalWKT("nonexistent.proto"); okMiss || trMiss != nil || sumMiss != nil {
+		t.Fatalf("CanonicalWKT(nonexistent) = (%v, %v, %v), want nil, nil, false", trMiss, sumMiss, okMiss)
+	}
 }

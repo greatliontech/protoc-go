@@ -340,4 +340,55 @@ extend Target { int32 x = 1; }`,
 	if unresMsg.GetField()[0].DefaultValue != nil || unresMsg.GetField()[1].DefaultValue != nil {
 		t.Fatalf("unresolved field DefaultValue populated unexpectedly: %v, %v", unresMsg.GetField()[0].DefaultValue, unresMsg.GetField()[1].DefaultValue)
 	}
+
+	// Verify proto3 `optional` on `extend` sets `proto3_optional: true`, braced
+	// `rpc ... {}` materializes empty `MethodOptions{}`, and schema-only invalid
+	// FeatureSet extensions compile as `.proto` schemas without false-positive failure.
+	parityRes, err := Compile([]string{"p3_ext.proto", "invalid_feat.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"p3_ext.proto": []byte(`syntax = "proto3";
+package p3;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional string opt_tag = 50001;
+  string plain_tag = 50002;
+}
+message Msg {}
+service Svc {
+  rpc Braced(Msg) returns (Msg) {}
+  rpc Semi(Msg) returns (Msg);
+}
+`),
+			"invalid_feat.proto": []byte(`syntax = "proto2";
+package pbtest;
+import "google/protobuf/descriptor.proto";
+message BadFeat {
+  repeated int32 rep_feat = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FIELD,
+    edition_defaults = { edition: EDITION_2023, value: "1" }
+  ];
+}
+extend google.protobuf.FeatureSet {
+  optional BadFeat bad_feat = 9996;
+}
+`),
+		}),
+		IncludeStandardImports: true,
+		RetainSourceOptions:    false,
+	})
+	if err != nil {
+		t.Fatalf("Compile(p3_ext + invalid_feat): %v", err)
+	}
+	p3CF, _ := parityRes.FileByPath("p3_ext.proto")
+	exts := p3CF.SourceProto().GetExtension()
+	if !exts[0].GetProto3Optional() || exts[1].Proto3Optional != nil {
+		t.Fatalf("proto3 extend optional flags = (%v, %v), want (true, nil)", exts[0].Proto3Optional, exts[1].Proto3Optional)
+	}
+	for _, fdp := range []*descriptorpb.FileDescriptorProto{p3CF.SourceProto(), p3CF.RuntimeProto()} {
+		meths := fdp.GetService()[0].GetMethod()
+		if meths[0].Options == nil || meths[1].Options != nil {
+			t.Fatalf("MethodOptions presence = (%v, %v), want (non-nil empty, nil)", meths[0].Options, meths[1].Options)
+		}
+	}
 }

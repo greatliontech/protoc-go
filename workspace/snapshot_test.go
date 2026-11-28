@@ -1,8 +1,10 @@
 package workspace
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -330,6 +332,29 @@ export message Island {
 			sUnlistedClosed.Files(), sUnlistedClosed.IsReadOnly("vendor/unlisted.proto"))
 	}
 
+	// Verify Snapshot & CompileResult accessors (Workspace, Summary, LineIndex, Tree, Diagnostics).
+	if s0.Workspace() != ws {
+		t.Fatalf("s0.Workspace() != ws")
+	}
+	if sum, sErr := s0.Summary("app/service.proto"); sErr != nil || sum == nil || sum.Package != "acme.app" {
+		t.Fatalf("s0.Summary(app/service.proto) = (%v, %v)", sum, sErr)
+	}
+	if li, lErr := s0.LineIndex("app/service.proto"); lErr != nil || li == nil || li.LineCount() == 0 {
+		t.Fatalf("s0.LineIndex(app/service.proto) = (%v, %v)", li, lErr)
+	}
+	if fileDiags, dErr := s0.Diagnostics("app/service.proto"); dErr != nil || len(fileDiags) != 0 {
+		t.Fatalf("s0.Diagnostics(app/service.proto) = (%v, %v)", fileDiags, dErr)
+	}
+	if tr, ok := r0.Tree("app/service.proto"); !ok || tr == nil {
+		t.Fatalf("r0.Tree(app/service.proto) = (%v, %v)", tr, ok)
+	}
+	if sum, ok := r0.Summary("app/service.proto"); !ok || sum == nil {
+		t.Fatalf("r0.Summary(app/service.proto) = (%v, %v)", sum, ok)
+	}
+	if len(r0.Diagnostics()) != 0 {
+		t.Fatalf("expected 0 diagnostics on r0, got %v", r0.Diagnostics())
+	}
+
 	// 4. Concurrency-safety stress test across shared Workspace caches and all
 	// read-only language-intelligence queries!
 	origRefs := r0.Symbols().ReferencedSymbols("app/service.proto")
@@ -614,4 +639,168 @@ func equalDiagExact(a, b diag.Diagnostic) bool {
 		a.Span == b.Span &&
 		a.Message == b.Message &&
 		slices.Equal(a.Labels, b.Labels)
+}
+
+func BenchmarkSnapshotTriviaEditCompile(b *testing.B) {
+	depA := []byte("edition = \"2024\";\npackage acme.dep;\nexport message Shared { string id = 1; int64 version = 2; }\n")
+	depB := []byte("// edited comment\nedition = \"2024\";\npackage acme.dep;\nexport message Shared { string id = 1; int64 version = 2; }\n")
+	app := []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message Req { acme.dep.Shared shared = 1; }\nservice Api { rpc Call(Req) returns (Req); }\n")
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": depA,
+			"acme/app.proto": app,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	s0 := ws.Snapshot()
+	entries := []string{"acme/app.proto"}
+	compOpts := DefaultCompileOptions()
+	if _, err := s0.Compile(entries, compOpts); err != nil {
+		b.Fatal(err)
+	}
+
+	cur := s0
+	toggle := false
+	b.ReportAllocs()
+	for b.Loop() {
+		nextBytes := depB
+		if toggle {
+			nextBytes = depA
+		}
+		toggle = !toggle
+		nextSnap, err := cur.Update("acme/dep.proto", nextBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		res, err := nextSnap.Compile(entries, compOpts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(res)
+		cur = nextSnap
+	}
+}
+
+func BenchmarkSnapshotHoverAndCompletions(b *testing.B) {
+	dep := []byte("edition = \"2024\";\npackage acme.dep;\n// Shared entity.\nexport message Shared {\n  string id = 1;\n  int64 version = 2;\n}\n")
+	app := []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nimport \"google/protobuf/timestamp.proto\";\nexport message Req {\n  acme.dep.Shared shared = 1;\n  google.protobuf.Timestamp ts = 2;\n}\n")
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": dep,
+			"acme/app.proto": app,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap := ws.Snapshot()
+	hoverOff := bytes.Index(app, []byte("Shared")) + 2
+	compOff := bytes.Index(app, []byte("acme.dep.")) + len("acme.dep.")
+
+	// Warm once so we measure steady-state queries on an open immutable snapshot.
+	if _, err := snap.Hover("acme/app.proto", hoverOff); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		h, err := snap.Hover("acme/app.proto", hoverOff)
+		if err != nil {
+			b.Fatal(err)
+		}
+		items, err := snap.Completions("acme/app.proto", compOff)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(h)
+		runtime.KeepAlive(items)
+	}
+}
+
+func TestSnapshotCanonicalWKTNoFalseShiftedSCIAndTreeIdentity(t *testing.T) {
+	t.Parallel()
+
+	depV1 := []byte("edition = \"2024\";\npackage acme.dep;\nexport message Dep {\n  string id = 1;\n}\n")
+	appV1 := []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nimport \"google/protobuf/timestamp.proto\";\nexport message Req {\n  acme.dep.Dep dep = 1;\n  google.protobuf.Timestamp ts = 2;\n}\n")
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": depV1,
+			"acme/app.proto": appV1,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap1 := ws.Snapshot()
+	compOpts := CompileOptions{
+		IncludeImports:      false,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+	}
+	res1, err := snap1.Compile([]string{"acme/app.proto"}, compOpts)
+	if err != nil {
+		t.Fatalf("snap1.Compile: %v", err)
+	}
+	if res1.hasShiftedSCI {
+		t.Fatalf("res1.hasShiftedSCI = true on unshifted snapshot with canonical WKT, want false")
+	}
+	if got := ws.Stats().LinkMisses; got != 1 {
+		t.Fatalf("initial LinkMisses = %d, want 1", got)
+	}
+
+	// Materialize SourceProto and Set on the first unshifted compilation; canonical
+	// WKT CST identity must match so effectiveRaw() does NOT trigger a redundant compile!
+	if sp := res1.SourceProto("acme/app.proto"); sp == nil || sp.GetSourceCodeInfo() == nil {
+		t.Fatalf("missing SourceCodeInfo on acme/app.proto")
+	}
+	wktPath := "google/protobuf/timestamp.proto"
+	wktTree, ok := res1.Tree(wktPath)
+	if !ok || wktTree == nil {
+		t.Fatalf("missing WKT Tree(%s)", wktPath)
+	}
+	snapWKTTree, err := snap1.Tree(wktPath)
+	if err != nil || snapWKTTree != wktTree {
+		t.Fatalf("Snapshot.Tree(%s) != CompileResult.Tree(%s)", wktPath, wktPath)
+	}
+	wktDF, ok := res1.FileDescriptor(wktPath)
+	if !ok || wktDF == nil || wktDF.Meta().Node == nil {
+		t.Fatalf("missing FileDescriptor or Meta().Node for %s", wktPath)
+	}
+	if *wktDF.Meta().Node != wktTree.Root() {
+		t.Fatalf("WKT FileDescriptor.Meta().Node != CompileResult.Tree.Root()")
+	}
+
+	// Apply a trivia-only comment prefix to imported dependency acme/dep.proto
+	// with IncludeImports: false: firewall cache hits (LinkHits=1), res2.hasShiftedSCI
+	// is true for the shifted dependency, and canonical WKT tree identity stays intact.
+	depV2 := append([]byte("// shifted dep comment\n\n"), depV1...)
+	snap2, err := snap1.Update("acme/dep.proto", depV2)
+	if err != nil {
+		t.Fatalf("snap1.Update: %v", err)
+	}
+	res2, err := snap2.Compile([]string{"acme/app.proto"}, compOpts)
+	if err != nil {
+		t.Fatalf("snap2.Compile: %v", err)
+	}
+	if !res2.hasShiftedSCI {
+		t.Fatalf("res2.hasShiftedSCI = false after trivia shift on imported acme/dep.proto, want true")
+	}
+	if stats := ws.Stats(); stats.LinkHits != 1 || stats.LinkMisses != 1 {
+		t.Fatalf("after trivia edit Stats() = %+v, want LinkHits=1 LinkMisses=1", stats)
+	}
+	wktDF2, ok := res2.FileDescriptor(wktPath)
+	if !ok || wktDF2 == nil || wktDF2.Meta().Node == nil || *wktDF2.Meta().Node != wktTree.Root() {
+		t.Fatalf("shifted CompileResult lost canonical WKT Meta().Node identity")
+	}
 }
