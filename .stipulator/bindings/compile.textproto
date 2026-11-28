@@ -193,8 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.ValidatePath"
   role: BINDING_ROLE_IMPLEMENTS
@@ -203,8 +203,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.NewMap"
   role: BINDING_ROLE_IMPLEMENTS
@@ -213,8 +213,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.NewFS"
   role: BINDING_ROLE_IMPLEMENTS
@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.NewChain"
   role: BINDING_ROLE_IMPLEMENTS
@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.NewOverlay"
   role: BINDING_ROLE_IMPLEMENTS
@@ -243,8 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/wkt.Resolver"
   role: BINDING_ROLE_IMPLEMENTS
@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.ExtractSummary"
   role: BINDING_ROLE_IMPLEMENTS
@@ -263,8 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.LoadClosure"
   role: BINDING_ROLE_IMPLEMENTS
@@ -273,8 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.Compile"
   role: BINDING_ROLE_IMPLEMENTS
@@ -283,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.TestValidatePathBoundaryMatrix"
   role: BINDING_ROLE_TESTS
@@ -293,8 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source.TestOverlayStateMachineRapid"
   role: BINDING_ROLE_TESTS
@@ -303,8 +303,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/wkt.TestOracleCanonicalIncludeBundleByteAndDescriptorParity"
   role: BINDING_ROLE_TESTS
@@ -313,8 +313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestExtractSummaryStructureAndResilience"
   role: BINDING_ROLE_TESTS
@@ -323,8 +323,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestSummaryTriviaInvarianceRapid"
   role: BINDING_ROLE_TESTS
@@ -333,8 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestLoadClosureReachabilityTopologicalOrderAndPublicVsOptionDeps"
   role: BINDING_ROLE_TESTS
@@ -343,8 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestLoadClosureCyclesDuplicatesAndInvalidPaths"
   role: BINDING_ROLE_TESTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestValidateVisibilityTargetsLifecyclesStylesLimitsAndUnusedImports"
   role: BINDING_ROLE_TESTS
@@ -363,8 +363,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestValidateErrorsExhaustiveMatrix"
   role: BINDING_ROLE_TESTS
@@ -373,8 +373,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestOracleMultiEditionOptionsAggregatesAnyMessageSetVisibilityAndRetention"
   role: BINDING_ROLE_TESTS
@@ -383,8 +383,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/compile.TestOracleDiagnosticRejectionParity"
   role: BINDING_ROLE_TESTS
@@ -393,8 +393,18 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestCompileAgainstPrebuiltDescriptorSet"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6f98e27bd7760abac983a6b9a6cbf5b976719af182e64d95581d9ec93bb18438"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.New"
   role: BINDING_ROLE_IMPLEMENTS
@@ -403,8 +413,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.NewMappings"
   role: BINDING_ROLE_IMPLEMENTS
@@ -413,8 +423,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.ParseFlag"
   role: BINDING_ROLE_IMPLEMENTS
@@ -423,8 +433,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestPrecedenceMappingsShadowingTraversalAndSymlinks"
   role: BINDING_ROLE_TESTS
@@ -433,8 +443,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestMultiRootPrecedenceAndRoundTripRapid"
   role: BINDING_ROLE_TESTS
@@ -443,8 +453,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-compile-sources-and-closures"
-  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
-  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
+  source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestHostFSIncludeDirPrecedenceOracleParity"
   role: BINDING_ROLE_TESTS

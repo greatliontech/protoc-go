@@ -214,6 +214,7 @@ type loweredFile struct {
 	resolvedFeatures *descriptorpb.FeatureSet
 	hadError         bool
 	fromCanonicalWKT bool
+	prebuiltHadSCI   bool
 	builtExact       bool
 	wktExtNums       []wktExtNumEntry
 }
@@ -224,6 +225,7 @@ type lowerConfig struct {
 	strictUnusedImports bool
 	allowUnstable       bool
 	resilient           bool
+	descriptors         *descriptor.Set
 }
 
 type compilerState struct {
@@ -282,7 +284,9 @@ func (cs *compilerState) lowerAndLinkAll() {
 	// Pass A: Lower AST into FileDescriptorProto skeletons & register all symbols.
 	for _, lf := range cs.closure.Order {
 		var low *loweredFile
-		if lf.fromCanonicalWKT {
+		if lf.Prebuilt != nil {
+			low = cs.adoptPrebuiltDescriptorFile(lf)
+		} else if lf.fromCanonicalWKT {
 			low = cs.adoptCanonicalWKTFile(lf)
 		} else {
 			low = cs.lowerOneFile(lf)

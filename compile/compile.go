@@ -8,6 +8,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -68,6 +69,10 @@ type Options struct {
 	// Summaries optionally supplies pre-extracted *FileSummary instances keyed
 	// by canonical virtual path.
 	Summaries map[string]*FileSummary
+
+	// Descriptors optionally supplies pre-materialized *descriptor.File entries
+	// resolved when source text is absent from Resolver and standard imports.
+	Descriptors *descriptor.Set
 }
 
 // DefaultOptions returns the standard compiler Options (`IncludeStandardImports:
@@ -291,6 +296,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
 		Trees:                   opts.Trees,
 		Summaries:               opts.Summaries,
+		Descriptors:             opts.Descriptors,
 		Resilient:               opts.Partial,
 	})
 
@@ -300,6 +306,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		strictUnusedImports: opts.StrictUnusedImports,
 		allowUnstable:       opts.AllowUnstable,
 		resilient:           opts.Partial,
+		descriptors:         opts.Descriptors,
 	}, loadDiags)
 	cs.lowerAndLinkAll()
 	cs.evaluateOptionsAndValidateAll()
@@ -336,9 +343,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		FeatureDefaults: cs.currentFeatureDefaults(),
 		AllowUnstable:   opts.AllowUnstable,
 		Annotations:     anns,
-	}
-	if opts.IncludeStandardImports {
-		buildOpts.Fallback = wkt.FallbackResolver()
+		Fallback:        cs.buildFallbackResolver(),
 	}
 
 	var descSet *descriptor.Set
@@ -387,7 +392,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 	}
 
 	if descSet == nil && opts.Partial {
-		descSet = buildPartialDescriptorSet(cs.filesOrder, cs.builtFiles, len(cs.customFeatureExts) == 0, buildOpts, opts.IncludeStandardImports)
+		descSet = buildPartialDescriptorSet(cs.filesOrder, cs.builtFiles, len(cs.customFeatureExts) == 0, buildOpts)
 	}
 
 	extResolver := cs.extResolverForOptions()
@@ -572,6 +577,397 @@ func (cs *compilerState) adoptCanonicalWKTFile(lf *LoadedFile) *loweredFile {
 	}
 }
 
+func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFile {
+	df := lf.Prebuilt
+	fdp := df.ToSourceProto()
+	hadSCI := fdp != nil && fdp.SourceCodeInfo != nil
+	if !cs.cfg.includeSourceInfo && fdp != nil {
+		fdp.SourceCodeInfo = nil
+	}
+
+	low := &loweredFile{
+		lf:               lf,
+		ed:               df.EditionValue(),
+		pkg:              df.Package(),
+		fdp:              fdp,
+		ann:              &descriptor.SourceAnnotations{ReferencedSymbols: df.ReferencedSymbols()},
+		resolvedFeatures: df.ResolvedFeatures(),
+		fromCanonicalWKT: true,
+		prebuiltHadSCI:   hadSCI,
+	}
+	if low.ed != edition.Unknown {
+		if err := edition.CheckSupported(low.ed, edition.AdmissionOptions{AllowUnstable: cs.cfg.allowUnstable}); err != nil {
+			cs.addError(low, span.Span{}, CodeEditionUnsupported, err.Error())
+		}
+	}
+	if low.pkg != "" {
+		if !cs.syms.RegisterPackage(lf.Path, string(low.pkg), span.Span{}, cs.bag) {
+			low.hadError = true
+		}
+	}
+
+	parentScope := func(d protoreflect.Descriptor) protoreflect.FullName {
+		if p := d.Parent(); p != nil {
+			if _, isFile := p.(protoreflect.FileDescriptor); !isFile {
+				return p.FullName()
+			}
+		}
+		return df.Package()
+	}
+
+	adoptEnum := func(ed protoreflect.EnumDescriptor, enumProto *descriptorpb.EnumDescriptorProto, containingMsg *loweredMessage) *loweredEnum {
+		scope := parentScope(ed)
+		enumRegOK := cs.syms.Register(&Symbol{
+			FullName: ed.FullName(),
+			Name:     string(ed.Name()),
+			Parent:   scope,
+			Kind:     SymbolEnum,
+			File:     lf.Path,
+		}, cs.bag)
+		if !enumRegOK {
+			low.hadError = true
+		}
+
+		var effVis descriptorpb.SymbolVisibility
+		var resFeats *descriptorpb.FeatureSet
+		if ce, ok := ed.(*descriptor.Enum); ok {
+			effVis = ce.EffectiveVisibility()
+			resFeats = ce.ResolvedFeatures()
+		}
+		le := &loweredEnum{
+			file:             low,
+			proto:            enumProto,
+			fullName:         ed.FullName(),
+			containingMsg:    containingMsg,
+			effectiveVis:     effVis,
+			resolvedFeatures: resFeats,
+		}
+		vals := ed.Values()
+		valProtos := enumProto.GetValue()
+		for i := range vals.Len() {
+			ev := vals.Get(i)
+			var vp *descriptorpb.EnumValueDescriptorProto
+			if i < len(valProtos) {
+				vp = valProtos[i]
+			}
+			le.values = append(le.values, &loweredEnumValue{
+				proto:    vp,
+				fullName: ev.FullName(),
+			})
+			if !cs.syms.Register(&Symbol{
+				FullName:   ev.FullName(),
+				Name:       string(ev.Name()),
+				Parent:     scope,
+				EnumParent: ed.FullName(),
+				Kind:       SymbolEnumValue,
+				File:       lf.Path,
+			}, cs.bag) {
+				low.hadError = true
+			}
+		}
+		if enumRegOK {
+			cs.enumsByFull[ed.FullName()] = le
+		}
+		low.allEnums = append(low.allEnums, le)
+		return le
+	}
+
+	adoptExtension := func(xd protoreflect.ExtensionDescriptor, extProto *descriptorpb.FieldDescriptorProto, containingMsg *loweredMessage) *loweredField {
+		scope := parentScope(xd)
+		if !cs.syms.Register(&Symbol{
+			FullName: xd.FullName(),
+			Name:     string(xd.Name()),
+			Parent:   scope,
+			Kind:     SymbolExtension,
+			File:     lf.Path,
+		}, cs.bag) {
+			low.hadError = true
+		}
+		var resFeats *descriptorpb.FeatureSet
+		if cf, ok := xd.(*descriptor.Field); ok {
+			resFeats = cf.ResolvedFeatures()
+		}
+		extLF := &loweredField{
+			proto:            extProto,
+			fullName:         xd.FullName(),
+			containingMsg:    containingMsg,
+			isExtension:      true,
+			isGroup:          xd.Kind() == protoreflect.GroupKind,
+			hasValidTag:      extProto.GetNumber() > 0,
+			resolvedFeatures: resFeats,
+		}
+		low.allFields = append(low.allFields, extLF)
+		low.extensions = append(low.extensions, extLF)
+		return extLF
+	}
+
+	var adoptMsg func(md protoreflect.MessageDescriptor, msgProto *descriptorpb.DescriptorProto, parentMsg *loweredMessage) *loweredMessage
+	adoptMsg = func(md protoreflect.MessageDescriptor, msgProto *descriptorpb.DescriptorProto, parentMsg *loweredMessage) *loweredMessage {
+		scope := parentScope(md)
+		msgRegOK := cs.syms.Register(&Symbol{
+			FullName:   md.FullName(),
+			Name:       string(md.Name()),
+			Parent:     scope,
+			Kind:       SymbolMessage,
+			File:       lf.Path,
+			IsMapEntry: md.IsMapEntry(),
+		}, cs.bag)
+		if !msgRegOK {
+			low.hadError = true
+		}
+
+		var effVis descriptorpb.SymbolVisibility
+		var resFeats *descriptorpb.FeatureSet
+		var isMsgSet bool
+		if cm, ok := md.(*descriptor.Message); ok {
+			effVis = cm.EffectiveVisibility()
+			resFeats = cm.ResolvedFeatures()
+			isMsgSet = cm.IsMessageSet()
+		}
+		lm := &loweredMessage{
+			file:             low,
+			proto:            msgProto,
+			fullName:         md.FullName(),
+			parentMsg:        parentMsg,
+			isSyntheticMap:   md.IsMapEntry(),
+			isMessageSetHint: isMsgSet,
+			effectiveVis:     effVis,
+			resolvedFeatures: resFeats,
+		}
+		for _, xr := range msgProto.GetExtensionRange() {
+			lm.extRanges = append(lm.extRanges, &loweredExtRange{
+				proto:       xr,
+				validSyntax: true,
+			})
+		}
+		if msgRegOK {
+			cs.msgsByFull[md.FullName()] = lm
+		}
+		low.allMessages = append(low.allMessages, lm)
+
+		oneofs := md.Oneofs()
+		for i := range oneofs.Len() {
+			oo := oneofs.Get(i)
+			if !oo.IsSynthetic() {
+				lm.realOneofCount++
+			}
+			if !cs.syms.Register(&Symbol{
+				FullName: oo.FullName(),
+				Name:     string(oo.Name()),
+				Parent:   md.FullName(),
+				Kind:     SymbolOneof,
+				File:     lf.Path,
+			}, cs.bag) {
+				low.hadError = true
+			}
+		}
+
+		enums := md.Enums()
+		enumProtos := msgProto.GetEnumType()
+		for i := range enums.Len() {
+			var ep *descriptorpb.EnumDescriptorProto
+			if i < len(enumProtos) {
+				ep = enumProtos[i]
+			}
+			lm.nestedEnums = append(lm.nestedEnums, adoptEnum(enums.Get(i), ep, lm))
+		}
+
+		nested := md.Messages()
+		nestedProtos := msgProto.GetNestedType()
+		for i := range nested.Len() {
+			var np *descriptorpb.DescriptorProto
+			if i < len(nestedProtos) {
+				np = nestedProtos[i]
+			}
+			lm.nestedMsgs = append(lm.nestedMsgs, adoptMsg(nested.Get(i), np, lm))
+		}
+
+		fields := md.Fields()
+		fieldProtos := msgProto.GetField()
+		for i := range fields.Len() {
+			fd := fields.Get(i)
+			var fp *descriptorpb.FieldDescriptorProto
+			if i < len(fieldProtos) {
+				fp = fieldProtos[i]
+			}
+			if !cs.syms.Register(&Symbol{
+				FullName: fd.FullName(),
+				Name:     string(fd.Name()),
+				Parent:   md.FullName(),
+				Kind:     SymbolField,
+				File:     lf.Path,
+			}, cs.bag) {
+				low.hadError = true
+			}
+			var fldFeats *descriptorpb.FeatureSet
+			if cf, ok := fd.(*descriptor.Field); ok {
+				fldFeats = cf.ResolvedFeatures()
+			}
+			fldLF := &loweredField{
+				proto:            fp,
+				fullName:         fd.FullName(),
+				containingMsg:    lm,
+				isGroup:          fd.Kind() == protoreflect.GroupKind,
+				isMap:            fd.IsMap(),
+				isMapEntryPart:   md.IsMapEntry(),
+				hasValidTag:      fp.GetNumber() > 0,
+				resolvedFeatures: fldFeats,
+			}
+			lm.fields = append(lm.fields, fldLF)
+			low.allFields = append(low.allFields, fldLF)
+		}
+
+		exts := md.Extensions()
+		extProtos := msgProto.GetExtension()
+		for i := range exts.Len() {
+			var xp *descriptorpb.FieldDescriptorProto
+			if i < len(extProtos) {
+				xp = extProtos[i]
+			}
+			adoptExtension(exts.Get(i), xp, lm)
+		}
+		return lm
+	}
+
+	topEnums := df.Enums()
+	topEnumProtos := fdp.GetEnumType()
+	for i := range topEnums.Len() {
+		var ep *descriptorpb.EnumDescriptorProto
+		if i < len(topEnumProtos) {
+			ep = topEnumProtos[i]
+		}
+		low.enums = append(low.enums, adoptEnum(topEnums.Get(i), ep, nil))
+	}
+
+	topMsgs := df.Messages()
+	topMsgProtos := fdp.GetMessageType()
+	for i := range topMsgs.Len() {
+		var mp *descriptorpb.DescriptorProto
+		if i < len(topMsgProtos) {
+			mp = topMsgProtos[i]
+		}
+		low.messages = append(low.messages, adoptMsg(topMsgs.Get(i), mp, nil))
+	}
+
+	topExts := df.Extensions()
+	topExtProtos := fdp.GetExtension()
+	for i := range topExts.Len() {
+		var xp *descriptorpb.FieldDescriptorProto
+		if i < len(topExtProtos) {
+			xp = topExtProtos[i]
+		}
+		adoptExtension(topExts.Get(i), xp, nil)
+	}
+
+	svcs := df.Services()
+	svcProtos := fdp.GetService()
+	for i := range svcs.Len() {
+		sd := svcs.Get(i)
+		var sp *descriptorpb.ServiceDescriptorProto
+		if i < len(svcProtos) {
+			sp = svcProtos[i]
+		}
+		if !cs.syms.Register(&Symbol{
+			FullName: sd.FullName(),
+			Name:     string(sd.Name()),
+			Parent:   low.pkg,
+			Kind:     SymbolService,
+			File:     lf.Path,
+		}, cs.bag) {
+			low.hadError = true
+		}
+		ls := &loweredService{
+			file:     low,
+			proto:    sp,
+			fullName: sd.FullName(),
+		}
+		meths := sd.Methods()
+		methProtos := sp.GetMethod()
+		for j := range meths.Len() {
+			mtd := meths.Get(j)
+			var mp *descriptorpb.MethodDescriptorProto
+			if j < len(methProtos) {
+				mp = methProtos[j]
+			}
+			if !cs.syms.Register(&Symbol{
+				FullName: mtd.FullName(),
+				Name:     string(mtd.Name()),
+				Parent:   sd.FullName(),
+				Kind:     SymbolMethod,
+				File:     lf.Path,
+			}, cs.bag) {
+				low.hadError = true
+			}
+			ls.methods = append(ls.methods, &loweredMethod{
+				proto:    mp,
+				fullName: mtd.FullName(),
+			})
+		}
+		low.services = append(low.services, ls)
+	}
+
+	for _, fld := range low.allFields {
+		if tn := strings.TrimPrefix(fld.proto.GetTypeName(), "."); tn != "" {
+			fn := protoreflect.FullName(tn)
+			fld.resolvedMsg = cs.msgsByFull[fn]
+			fld.resolvedEnum = cs.enumsByFull[fn]
+		}
+		if fld.isExtension {
+			if extName := strings.TrimPrefix(fld.proto.GetExtendee(), "."); extName != "" {
+				extFN := protoreflect.FullName(extName)
+				fld.extendeeMsg = cs.msgsByFull[extFN]
+				if fld.hasValidTag {
+					if sym := cs.syms.LookupByFullName(fld.fullName); sym != nil && sym.File == lf.Path {
+						low.wktExtNums = append(low.wktExtNums, wktExtNumEntry{
+							extendee: extFN,
+							num:      fld.proto.GetNumber(),
+							sym:      sym,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return low
+}
+
+func importsMatchBuilt(df *descriptor.File, built map[string]*descriptor.File) bool {
+	if df == nil {
+		return false
+	}
+	imps := df.Imports()
+	for i := range imps.Len() {
+		imp := imps.Get(i)
+		if b, ok := built[imp.Path()]; !ok || b != imp.FileDescriptor {
+			return false
+		}
+	}
+	optImps := df.OptionImports()
+	for i := range optImps.Len() {
+		oimp := optImps.Get(i)
+		if oimp.IsPlaceholder() {
+			if built[oimp.Path()] != nil {
+				return false
+			}
+		} else if b, ok := built[oimp.Path()]; !ok || b != oimp.FileDescriptor {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupFallbackFile(fb descriptor.FallbackResolver, path string) (protoreflect.FileDescriptor, bool) {
+	if fb == nil {
+		return nil, false
+	}
+	fd, err := fb.FindFileByPath(path)
+	if err != nil || fd == nil || fd.IsPlaceholder() {
+		return nil, false
+	}
+	return fd, true
+}
+
 // buildPartialDescriptorSet incrementally materializes each file in topological
 // order so healthy dependencies and siblings always build cleanly, and even
 // partially broken files materialize best-effort *descriptor.File instances.
@@ -580,27 +976,30 @@ func buildPartialDescriptorSet(
 	alreadyBuilt map[string]*descriptor.File,
 	canReuseExact bool,
 	buildOpts descriptor.BuildOptions,
-	includeStd bool,
 ) *descriptor.Set {
 	protoReg := new(protoregistry.Files)
 	builtByPath := make(map[string]*descriptor.File, len(filesOrder))
 	builtList := make([]*descriptor.File, 0, len(filesOrder))
 
 	for _, low := range filesOrder {
-		if (low.fromCanonicalWKT || (canReuseExact && low.builtExact)) && alreadyBuilt[low.lf.Path] != nil {
+		if canReuseExact && (low.fromCanonicalWKT || low.builtExact) && !low.hadError && alreadyBuilt[low.lf.Path] != nil {
 			df := alreadyBuilt[low.lf.Path]
-			if err := protoReg.RegisterFile(df); err == nil {
-				builtByPath[low.lf.Path] = df
-				builtList = append(builtList, df)
-				continue
+			if importsMatchBuilt(df, builtByPath) {
+				if err := protoReg.RegisterFile(df); err == nil {
+					builtByPath[low.lf.Path] = df
+					builtList = append(builtList, df)
+					continue
+				}
 			}
 		}
 		canTryExact := !low.hadError
 		if canTryExact {
 			for _, dep := range low.fdp.GetDependency() {
-				if _, ok := builtByPath[dep]; !ok && !(includeStd && wkt.Contains(dep)) {
-					canTryExact = false
-					break
+				if _, ok := builtByPath[dep]; !ok {
+					if _, fbOK := lookupFallbackFile(buildOpts.Fallback, dep); !fbOK {
+						canTryExact = false
+						break
+					}
 				}
 			}
 		}
@@ -612,7 +1011,7 @@ func buildPartialDescriptorSet(
 			}
 		}
 		if builtFile == nil {
-			sanitized := sanitizePartialFileProto(low.fdp, builtByPath, includeStd)
+			sanitized := sanitizePartialFileProto(low.fdp, builtByPath, buildOpts.Fallback)
 			if df, err := descriptor.BuildFile(sanitized, protoReg, buildOpts, low.ann); err == nil {
 				builtFile = df
 			}
@@ -635,9 +1034,17 @@ func buildPartialDescriptorSet(
 func sanitizePartialFileProto(
 	orig *descriptorpb.FileDescriptorProto,
 	builtByPath map[string]*descriptor.File,
-	includeStd bool,
+	fallback descriptor.FallbackResolver,
 ) *descriptorpb.FileDescriptorProto {
 	fdp := proto.Clone(orig).(*descriptorpb.FileDescriptorProto)
+
+	hasDep := func(p string) bool {
+		if _, ok := builtByPath[p]; ok {
+			return true
+		}
+		_, ok := lookupFallbackFile(fallback, p)
+		return ok
+	}
 
 	// 1. Filter unbuilt dependencies while remapping public/weak indices.
 	pubOld := make(map[int32]bool, len(fdp.GetPublicDependency()))
@@ -651,7 +1058,7 @@ func sanitizePartialFileProto(
 	var newDeps []string
 	var newPub, newWeak []int32
 	for i, dep := range fdp.GetDependency() {
-		if _, ok := builtByPath[dep]; ok || (includeStd && wkt.Contains(dep)) {
+		if hasDep(dep) {
 			newIdx := int32(len(newDeps))
 			newDeps = append(newDeps, dep)
 			if pubOld[int32(i)] {
@@ -669,7 +1076,7 @@ func sanitizePartialFileProto(
 	var newOptDeps []string
 	droppedOptDep := false
 	for _, odep := range fdp.GetOptionDependency() {
-		if _, ok := builtByPath[odep]; ok || (includeStd && wkt.Contains(odep)) {
+		if hasDep(odep) {
 			newOptDeps = append(newOptDeps, odep)
 		} else {
 			droppedOptDep = true
@@ -716,10 +1123,8 @@ func sanitizePartialFileProto(
 	for _, dep := range newDeps {
 		if df, ok := builtByPath[dep]; ok {
 			indexVisFile(df)
-		} else if includeStd {
-			if wf, ok := wkt.LookupReflect(dep); ok {
-				indexVisFile(wf)
-			}
+		} else if fbFD, ok := lookupFallbackFile(fallback, dep); ok {
+			indexVisFile(fbFD)
 		}
 	}
 

@@ -175,6 +175,10 @@ func (cs *compilerState) evaluateOptionsAndValidateAll() {
 }
 
 func (cs *compilerState) processFilePhase2(low *loweredFile) {
+	if low.lf.Prebuilt != nil {
+		cs.finalizePrebuiltPhase2(low)
+		return
+	}
 	if low.fromCanonicalWKT {
 		return
 	}
@@ -303,6 +307,59 @@ func (cs *compilerState) registerFileCustomFeatureExtensions(low *loweredFile) {
 	}
 }
 
+func (cs *compilerState) buildFallbackResolver() descriptor.FallbackResolver {
+	if !cs.cfg.includeStd && cs.cfg.descriptors == nil {
+		return nil
+	}
+	return descriptor.FallbackFunc(func(p string) (protoreflect.FileDescriptor, error) {
+		if _, inClosure := cs.filesByPath[p]; inClosure {
+			return nil, protoregistry.NotFound
+		}
+		if cs.cfg.includeStd {
+			if fd, err := wkt.FallbackResolver().FindFileByPath(p); err == nil {
+				return fd, nil
+			}
+		}
+		if cs.cfg.descriptors != nil {
+			return cs.cfg.descriptors.FindFileByPath(p)
+		}
+		return nil, protoregistry.NotFound
+	})
+}
+
+func (cs *compilerState) finalizePrebuiltPhase2(low *loweredFile) {
+	prebuilt := low.lf.Prebuilt
+	canReuse := !low.hadError && (cs.cfg.includeSourceInfo || !low.prebuiltHadSCI) && importsMatchBuilt(prebuilt, cs.builtFiles)
+
+	var df *descriptor.File
+	if canReuse {
+		df = prebuilt
+		low.builtExact = true
+	} else {
+		bopts := descriptor.BuildOptions{
+			FeatureDefaults: cs.currentFeatureDefaults(),
+			AllowUnstable:   cs.cfg.allowUnstable,
+			Fallback:        cs.buildFallbackResolver(),
+		}
+		rebuilt, err := descriptor.BuildFile(proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), cs.schemaProtoReg, bopts, low.ann)
+		if err != nil {
+			cs.addError(low, span.Span{}, CodeSymbolUndefined, err.Error())
+			if cs.cfg.resilient {
+				df, _ = cs.buildOneDescriptorFile(low, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), bopts.FeatureDefaults)
+			}
+		} else {
+			df = rebuilt
+			low.builtExact = !low.hadError
+		}
+	}
+	if df != nil {
+		cs.indexBuiltFileDescriptors(df)
+		_ = cs.schemaProtoReg.RegisterFile(df)
+		cs.builtFiles[low.lf.Path] = df
+		cs.registerFileCustomFeatureExtensions(low)
+	}
+}
+
 func (cs *compilerState) buildOneDescriptorFile(
 	low *loweredFile,
 	fdp *descriptorpb.FileDescriptorProto,
@@ -311,17 +368,17 @@ func (cs *compilerState) buildOneDescriptorFile(
 	bopts := descriptor.BuildOptions{
 		FeatureDefaults: defaults,
 		AllowUnstable:   cs.cfg.allowUnstable,
-	}
-	if cs.cfg.includeStd {
-		bopts.Fallback = wkt.FallbackResolver()
+		Fallback:        cs.buildFallbackResolver(),
 	}
 
 	canTryExact := !low.hadError
 	if canTryExact {
 		for _, dep := range fdp.GetDependency() {
-			if _, ok := cs.builtFiles[dep]; !ok && !(cs.cfg.includeStd && wkt.Contains(dep)) {
-				canTryExact = false
-				break
+			if _, ok := cs.builtFiles[dep]; !ok {
+				if _, fbOK := lookupFallbackFile(bopts.Fallback, dep); !fbOK {
+					canTryExact = false
+					break
+				}
 			}
 		}
 	}
@@ -330,7 +387,7 @@ func (cs *compilerState) buildOneDescriptorFile(
 			return df, true
 		}
 	}
-	sanitized := sanitizePartialFileProto(fdp, cs.builtFiles, cs.cfg.includeStd)
+	sanitized := sanitizePartialFileProto(fdp, cs.builtFiles, bopts.Fallback)
 	df, err := descriptor.BuildFile(sanitized, cs.schemaProtoReg, bopts, low.ann)
 	if err != nil {
 		return nil, false

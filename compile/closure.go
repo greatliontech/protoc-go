@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
@@ -76,6 +77,10 @@ type LoadedFile struct {
 	RuntimeDeps        map[string]bool
 	OptionDeps         map[string]bool
 
+	// Prebuilt holds a pre-materialized *descriptor.File when Path was resolved
+	// from ClosureOptions.Descriptors without .proto source text.
+	Prebuilt *descriptor.File
+
 	loadedFromCanonicalWKT bool
 	fromCanonicalWKT       bool
 }
@@ -119,6 +124,10 @@ type ClosureOptions struct {
 	// Summaries optionally supplies pre-extracted *FileSummary instances keyed by
 	// canonical virtual path.
 	Summaries map[string]*FileSummary
+
+	// Descriptors optionally supplies pre-materialized *descriptor.File entries
+	// resolved when source text is absent from resolver and standard imports.
+	Descriptors *descriptor.Set
 
 	// Resilient continues loading sibling imports and entry files when an import
 	// is missing or cyclic instead of aborting the importing file immediately.
@@ -236,30 +245,110 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 				}
 			}
 		}
-		if tree == nil {
-			if effResolver == nil {
-				target := callerFile
-				if target == "" {
-					target = filePath
-				}
-				bag.Add(diag.Diagnostic{
-					Severity: diag.SeverityError,
-					Code:     CodeImportNotFound,
-					File:     target,
-					Span:     callerSpan,
-					Message:  fmt.Sprintf("File not found: %s", filePath),
-				})
-				return nil, false
+		canResolve := func(p string) bool {
+			if opts.Trees != nil && opts.Trees[p] != nil {
+				return true
 			}
-			data, err := effResolver.Open(filePath)
-			if err != nil {
+			if effResolver != nil {
+				if _, rErr := effResolver.Open(p); rErr == nil {
+					return true
+				}
+			}
+			_, ok := lookupPrebuiltFile(opts.Descriptors, p)
+			return ok
+		}
+
+		if tree == nil {
+			var openErr error
+			if effResolver == nil {
+				openErr = source.ErrNotFound
+			} else {
+				var data []byte
+				data, openErr = effResolver.Open(filePath)
+				if openErr == nil {
+					src = data
+					tree = syntax.Parse(src, syntax.Options{
+						File:                    filePath,
+						RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
+					})
+				}
+			}
+			if openErr != nil {
+				if errors.Is(openErr, source.ErrNotFound) {
+					if prebuilt, ok := lookupPrebuiltFile(opts.Descriptors, filePath); ok {
+						lf := &LoadedFile{
+							Path:             filePath,
+							IsDirectInput:    isDirect,
+							RuntimeDeps:      make(map[string]bool),
+							OptionDeps:       make(map[string]bool),
+							Prebuilt:         prebuilt,
+							fromCanonicalWKT: true,
+						}
+						var depEdges []ImportEdge
+						var optEdges []ImportEdge
+						imps := prebuilt.Imports()
+						for i := range imps.Len() {
+							imp := imps.Get(i)
+							var mod syntax.ImportModifier
+							if imp.IsPublic {
+								mod = syntax.ImportPublic
+								lf.PublicIndices = append(lf.PublicIndices, int32(i))
+							} else if imp.IsWeak {
+								mod = syntax.ImportWeak
+								lf.WeakIndices = append(lf.WeakIndices, int32(i))
+							}
+							lf.Dependencies = append(lf.Dependencies, imp.Path())
+							edge := ImportEdge{Path: imp.Path(), Modifier: mod}
+							lf.DirectImports = append(lf.DirectImports, edge)
+							depEdges = append(depEdges, edge)
+						}
+						optImps := prebuilt.OptionImports()
+						for i := range optImps.Len() {
+							oimp := optImps.Get(i)
+							lf.OptionDependencies = append(lf.OptionDependencies, oimp.Path())
+							edge := ImportEdge{Path: oimp.Path(), Modifier: syntax.ImportOption}
+							lf.DirectImports = append(lf.DirectImports, edge)
+							if !oimp.IsPlaceholder() || canResolve(oimp.Path()) {
+								optEdges = append(optEdges, edge)
+							}
+						}
+
+						state[filePath] = stateVisiting
+						activeFiles = append(activeFiles, filePath)
+						aborted := false
+						for _, edge := range depEdges {
+							activeSpans = append(activeSpans, edge.Span)
+							_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
+							activeSpans = activeSpans[:len(activeSpans)-1]
+							if !depOK && !opts.Resilient {
+								aborted = true
+							}
+						}
+						for _, edge := range optEdges {
+							activeSpans = append(activeSpans, edge.Span)
+							_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
+							activeSpans = activeSpans[:len(activeSpans)-1]
+							if !depOK && !opts.Resilient {
+								aborted = true
+							}
+						}
+						activeFiles = activeFiles[:len(activeFiles)-1]
+						state[filePath] = stateDone
+						if aborted && !opts.Resilient {
+							return nil, false
+						}
+						c.ByPath[filePath] = lf
+						c.Order = append(c.Order, lf)
+						return lf, true
+					}
+				}
 				target := callerFile
 				if target == "" {
 					target = filePath
 				}
 				msg := fmt.Sprintf("File not found: %s", filePath)
-				if !errors.Is(err, source.ErrNotFound) {
-					msg = fmt.Sprintf("Reading %s: %v", filePath, err)
+				if !errors.Is(openErr, source.ErrNotFound) {
+					msg = fmt.Sprintf("Reading %s: %v", filePath, openErr)
 				}
 				bag.Add(diag.Diagnostic{
 					Severity: diag.SeverityError,
@@ -270,11 +359,6 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 				})
 				return nil, false
 			}
-			src = data
-			tree = syntax.Parse(src, syntax.Options{
-				File:                    filePath,
-				RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
-			})
 		} else if !loadedCanonWKT {
 			src = tree.Green().Bytes()
 		}
@@ -458,4 +542,19 @@ func computeDependencyClosures(lf *LoadedFile, byPath map[string]*LoadedFile) {
 	for _, odepPath := range lf.OptionDependencies {
 		addOption(odepPath)
 	}
+}
+
+func lookupPrebuiltFile(set *descriptor.Set, path string) (*descriptor.File, bool) {
+	if set == nil {
+		return nil, false
+	}
+	if df, ok := set.FileByPath(path); ok && df != nil && !df.IsPlaceholder() {
+		return df, true
+	}
+	fd, err := set.FindFileByPath(path)
+	if err != nil || fd == nil || fd.IsPlaceholder() {
+		return nil, false
+	}
+	df, ok := fd.(*descriptor.File)
+	return df, ok
 }
