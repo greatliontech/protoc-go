@@ -477,6 +477,9 @@ func (l *sourceLocations) ByDescriptor(desc protoreflect.Descriptor) protoreflec
 	if desc == nil || desc.ParentFile() != l.file {
 		return protoreflect.SourceLocation{}
 	}
+	if xtd, ok := desc.(protoreflect.ExtensionTypeDescriptor); ok {
+		desc = xtd.Descriptor()
+	}
 	switch d := desc.(type) {
 	case *File:
 		return l.ByPath(nil)

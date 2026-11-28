@@ -54,6 +54,15 @@ func TestCollectionsLookupAndSourceLocations(t *testing.T) {
 				},
 			},
 		},
+		Extension: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:     proto.String("box_tag"),
+				Number:   proto.Int32(105),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				Extendee: proto.String(".acme.Box"),
+			},
+		},
 		SourceCodeInfo: &descriptorpb.SourceCodeInfo{
 			Location: []*descriptorpb.SourceCodeInfo_Location{
 				{
@@ -65,6 +74,11 @@ func TestCollectionsLookupAndSourceLocations(t *testing.T) {
 					Path:            []int32{4, 0},
 					Span:            []int32{15, 0, 20},
 					LeadingComments: proto.String(" Duplicate path next chain\n"),
+				},
+				{
+					Path:            []int32{7, 0},
+					Span:            []int32{20, 0, 20, 30},
+					LeadingComments: proto.String(" Extension docs\n"),
 				},
 			},
 		},
@@ -117,5 +131,16 @@ func TestCollectionsLookupAndSourceLocations(t *testing.T) {
 	}
 	if emptyLoc := f.SourceLocations().ByPath(protoreflect.SourcePath{99}); emptyLoc.StartLine != 0 || len(emptyLoc.Path) != 0 {
 		t.Fatalf("missing SourceLocation should be zero value, got %+v", emptyLoc)
+	}
+	types, err := NewTypes(f)
+	if err != nil {
+		t.Fatalf("NewTypes error: %v", err)
+	}
+	xt, err := types.FindExtensionByName("acme.box_tag")
+	if err != nil {
+		t.Fatalf("FindExtensionByName error: %v", err)
+	}
+	if extLoc := f.SourceLocations().ByDescriptor(xt.TypeDescriptor()); extLoc.LeadingComments != " Extension docs\n" {
+		t.Fatalf("SourceLocations.ByDescriptor(ExtensionTypeDescriptor) = %+v, want Extension docs", extLoc)
 	}
 }

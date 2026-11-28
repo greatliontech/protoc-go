@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-arch-dag"
-  content_hash: "3b694213b6a2a7e379557e9402594cc6a73125adbc71e6455ef747570e56d86d"
-  source_hash: "a92f988d944d794ebf35442e3d09a4191ef9b6d97d3f7f32e8f4b475f8f2c63a"
+  content_hash: "62c727515ab312e1e8dc4746ba39bb7e00eeb8ad8b2359480c9a38998408dba2"
+  source_hash: "d4fef6719230b69bf00673a83f862fd495f0f687f3c166ad5bfc068b9033532f"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/internal/arch.TestPackageDependencyGraph"
   role: BINDING_ROLE_PROVES
@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-arch-internal-confinement"
-  content_hash: "7c68394a7fc3585ab16e32fac771f83635fb629a8868bbc9c35b32b7bd7bb317"
-  source_hash: "c91d6c4e3d1f4d5348dab3fb3765f23eb038fe260f4034a2150e47fab0693d1c"
+  content_hash: "81d9bcf2e24f4f1bdf8d14cf862053ac04607c8a76db4a726519656801032c17"
+  source_hash: "9753e39220445fd3598f46dea15c5f28f87753793413645d0e777c06d52bfd64"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/internal/arch.TestInternalPackageConfinement"
   role: BINDING_ROLE_PROVES

@@ -45,7 +45,7 @@ var forbiddenAmbientIOPackages = []string{
 
 var (
 	docCPPFilenameRe = regexp.MustCompile(`\b[A-Za-z0-9_/-]+\.(?:cc|h|hpp)\b`)
-	goCPPFilenameRe  = regexp.MustCompile(`(?:[A-Za-z0-9_-]+/[A-Za-z0-9_/-]*|[A-Za-z0-9]+_[A-Za-z0-9_]*|\b(?:descriptor|parser|tokenizer|importer|text_format|feature_resolver|retention|wire_format|extension_set|message_lite|generated_message))\.(?:cc|h|hpp)\b`)
+	goCPPFilenameRe  = regexp.MustCompile(`(?:[A-Za-z0-9_-]+/[A-Za-z0-9_/-]*|[A-Za-z0-9]+_[A-Za-z0-9_]*|\b(?:descriptor|parser|tokenizer|importer|text_format|feature_resolver|retention|wire_format|extension_set|message_lite|generated_message|plugin|subprocess|versions))\.(?:cc|h|hpp)\b`)
 	protoFenceRe     = regexp.MustCompile("(?s)```proto(?:buf)?\\b.*?```")
 )
 
@@ -193,6 +193,24 @@ func TestPackageDependencyGraph(t *testing.T) {
 				"google.golang.org/protobuf/types/descriptorpb",
 			},
 		},
+		modulePrefix + "/plugin": {
+			Internal: []string{
+				modulePrefix + "/compile",
+				modulePrefix + "/descriptor",
+				modulePrefix + "/edition",
+				modulePrefix + "/source",
+				modulePrefix + "/span",
+				modulePrefix + "/wkt",
+			},
+			ThirdParty: []string{
+				"google.golang.org/protobuf/encoding/prototext",
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/reflect/protoreflect",
+				"google.golang.org/protobuf/reflect/protoregistry",
+				"google.golang.org/protobuf/types/descriptorpb",
+				"google.golang.org/protobuf/types/pluginpb",
+			},
+		},
 		modulePrefix + "/internal/testoracle": {
 			ThirdParty: []string{
 				"golang.org/x/sys/unix",
@@ -295,6 +313,9 @@ func TestZeroGlobalRegistryTouch(t *testing.T) {
 			return nil
 		}
 		protoregAliases := map[string]bool{"protoregistry": true}
+		protoAliases := map[string]bool{"proto": true}
+		prototextAliases := map[string]bool{"prototext": true}
+		protojsonAliases := map[string]bool{"protojson": true}
 		for _, imp := range fileAST.Imports {
 			impPath, unqErr := strconv.Unquote(imp.Path.Value)
 			if unqErr != nil {
@@ -304,27 +325,81 @@ func TestZeroGlobalRegistryTouch(t *testing.T) {
 			if impPath == "unsafe" {
 				t.Errorf("%s directly imports unsafe; protoc-go packages must remain 100%% safe pure Go", relSlash)
 			}
-			if impPath == "google.golang.org/protobuf/reflect/protoregistry" && imp.Name != nil {
-				if imp.Name.Name == "." {
-					t.Errorf("%s dot-imports protoregistry; dot imports are forbidden", relSlash)
-				} else if imp.Name.Name != "_" {
-					protoregAliases[imp.Name.Name] = true
+			recordAlias := func(dst map[string]bool) {
+				if imp.Name == nil {
+					return
 				}
+				if imp.Name.Name == "." {
+					t.Errorf("%s dot-imports %s; dot imports are forbidden", relSlash, impPath)
+				} else if imp.Name.Name != "_" {
+					dst[imp.Name.Name] = true
+				}
+			}
+			switch impPath {
+			case "google.golang.org/protobuf/reflect/protoregistry":
+				recordAlias(protoregAliases)
+			case "google.golang.org/protobuf/proto":
+				recordAlias(protoAliases)
+			case "google.golang.org/protobuf/encoding/prototext":
+				recordAlias(prototextAliases)
+			case "google.golang.org/protobuf/encoding/protojson":
+				recordAlias(protojsonAliases)
 			}
 		}
 		ast.Inspect(fileAST, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			pkgIdent, ok := sel.X.(*ast.Ident)
-			if !ok || !protoregAliases[pkgIdent.Name] {
-				return true
-			}
-			if sel.Sel.Name == "GlobalFiles" || sel.Sel.Name == "GlobalTypes" {
-				pos := fset.Position(sel.Pos())
-				t.Errorf("%s:%d:%d accesses %s.%s (forbidden by REQ-arch-registry-isolation)",
-					relSlash, pos.Line, pos.Column, pkgIdent.Name, sel.Sel.Name)
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				pkgIdent, ok := node.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				sel := node.Sel.Name
+				if protoregAliases[pkgIdent.Name] && (sel == "GlobalFiles" || sel == "GlobalTypes") {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d:%d accesses %s.%s (forbidden by REQ-arch-registry-isolation)",
+						relSlash, pos.Line, pos.Column, pkgIdent.Name, sel)
+				}
+				if protoAliases[pkgIdent.Name] && sel == "Unmarshal" {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d:%d references bare %s.Unmarshal which defaults to GlobalTypes; use UnmarshalOptions{Resolver: ...}",
+						relSlash, pos.Line, pos.Column, pkgIdent.Name)
+				}
+				if (prototextAliases[pkgIdent.Name] || protojsonAliases[pkgIdent.Name]) &&
+					(sel == "Marshal" || sel == "Unmarshal" || sel == "Format") {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d:%d references bare %s.%s which defaults to GlobalTypes; use MarshalOptions/UnmarshalOptions{Resolver: ...}",
+						relSlash, pos.Line, pos.Column, pkgIdent.Name, sel)
+				}
+			case *ast.CompositeLit:
+				selExpr, ok := node.Type.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkgIdent, ok := selExpr.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				typeName := selExpr.Sel.Name
+				needsResolver := (protoAliases[pkgIdent.Name] && typeName == "UnmarshalOptions") ||
+					((prototextAliases[pkgIdent.Name] || protojsonAliases[pkgIdent.Name]) &&
+						(typeName == "MarshalOptions" || typeName == "UnmarshalOptions"))
+				if !needsResolver {
+					return true
+				}
+				hasResolver := false
+				for _, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if kIdent, ok := kv.Key.(*ast.Ident); ok && kIdent.Name == "Resolver" {
+							hasResolver = true
+							break
+						}
+					}
+				}
+				if !hasResolver {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d:%d %s.%s literal omits explicit Resolver field (defaults to GlobalTypes; forbidden by REQ-arch-registry-isolation)",
+						relSlash, pos.Line, pos.Column, pkgIdent.Name, typeName)
+				}
 			}
 			return true
 		})

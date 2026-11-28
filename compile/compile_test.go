@@ -46,17 +46,20 @@ service BillingService {
 	opts.Resolver = srcMap
 	opts.IncludeImports = false
 
-	res, err := Compile([]string{"service/billing.proto"}, opts)
+	res, err := Compile([]string{"service/billing.proto", "common/types.proto"}, opts)
 	if err != nil {
-		t.Fatalf("Compile(service/billing.proto) error: %v", err)
+		t.Fatalf("Compile(service/billing.proto, common/types.proto) error: %v", err)
 	}
-	if res.HasErrors() || len(res.DirectFiles()) != 1 {
+	if res.HasErrors() || len(res.DirectFiles()) != 2 {
 		t.Fatalf("unexpected direct files or errors: %v", res.Diagnostics())
+	}
+	if got := res.Entries(); len(got) != 2 || got[0] != "service/billing.proto" || got[1] != "common/types.proto" {
+		t.Fatalf("Result.Entries() = %v, want exact caller entry order", got)
 	}
 
 	fds := res.DescriptorSet()
-	if len(fds.GetFile()) != 1 || fds.GetFile()[0].GetName() != "service/billing.proto" {
-		t.Fatalf("DescriptorSet(IncludeImports=false) = %d files, want 1", len(fds.GetFile()))
+	if len(fds.GetFile()) != 2 || fds.GetFile()[0].GetName() != "common/types.proto" || fds.GetFile()[1].GetName() != "service/billing.proto" {
+		t.Fatalf("DescriptorSet(IncludeImports=false) = %d files, want 2 topologically ordered", len(fds.GetFile()))
 	}
 
 	billingCF, ok := res.FileByPath("service/billing.proto")

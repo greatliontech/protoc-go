@@ -15,6 +15,7 @@ invocations {
     packages: "./descriptor"
     packages: "./wkt"
     packages: "./compile"
+    packages: "./plugin"
     race: true
     tags: "protocgo_oracle"
     args: "-test.timeout=5m"
@@ -26,6 +27,7 @@ invocations {
     bracket_paths: "diag"
     bracket_paths: "edition"
     bracket_paths: "format"
+    bracket_paths: "plugin"
     bracket_paths: "source"
     bracket_paths: "span"
     bracket_paths: "syntax"
@@ -70,6 +72,7 @@ invocations {
     bracket_paths: "edition"
     bracket_paths: "format"
     bracket_paths: "internal"
+    bracket_paths: "plugin"
     bracket_paths: "source"
     bracket_paths: "span"
     bracket_paths: "syntax"

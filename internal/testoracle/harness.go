@@ -428,6 +428,10 @@ func (o *Oracle) prepareIncludeArgs(
 }
 
 func (o *Oracle) execProtoc(ctx context.Context, workDir string, stdin []byte, args []string) ([]byte, string, error) {
+	return o.execProtocWithEnv(ctx, workDir, nil, stdin, args)
+}
+
+func (o *Oracle) execProtocWithEnv(ctx context.Context, workDir string, extraEnv []string, stdin []byte, args []string) ([]byte, string, error) {
 	var stdout, stderr bytes.Buffer
 	runErr := runRetryingTextFileBusy(ctx, func() error {
 		stdout.Reset()
@@ -435,7 +439,7 @@ func (o *Oracle) execProtoc(ctx context.Context, workDir string, stdin []byte, a
 		cmd := exec.CommandContext(ctx, o.admitted.Binary, args...)
 		cmd.Path = o.admitted.Binary
 		cmd.Dir = workDir
-		cmd.Env = closedOracleEnv(workDir)
+		cmd.Env = append(closedOracleEnv(workDir), extraEnv...)
 		if stdin != nil {
 			cmd.Stdin = bytes.NewReader(stdin)
 		}
@@ -604,6 +608,116 @@ func (o *Oracle) DecodeMessage(ctx context.Context, req CompileRequest, messageF
 	args = append(args, "--decode="+messageFullName)
 	args = append(args, req.Targets...)
 	return o.execProtoc(ctx, workDir, wire, args)
+}
+
+// PluginDirective configures one `--plugin=protoc-gen-<Name>=<PluginPath>` and
+// `--<Name>_out=<outDir>` directive for Oracle.RunPlugins.
+type PluginDirective struct {
+	// Name is the short plugin suffix (for example "probe", mapping to
+	// `protoc-gen-probe` and `--probe_out`).
+	Name string
+
+	// PluginPath is the absolute path to the plugin executable. When empty,
+	// RunPlugins uses os.Executable() (allowing a Go test binary to act as a
+	// hermetic plugin subprocess via TestMain).
+	PluginPath string
+
+	// Parameter is the optional `--<Name>_opt=<Parameter>` string.
+	Parameter string
+}
+
+// PluginRequest configures a closed-environment `protoc --plugin=...` run.
+type PluginRequest struct {
+	Files           map[string][]byte
+	IncludeDirs     []string
+	Targets         []string
+	StandardImports StandardImportsMode
+	Plugins         []PluginDirective
+	ExtraEnv        []string
+}
+
+// RunPlugins executes the admitted `protoc` binary with explicit `--plugin`
+// directives (never searching PATH) into an isolated temporary output directory
+// and returns all generated files keyed by canonical forward-slash relative path.
+func (o *Oracle) RunPlugins(ctx context.Context, req PluginRequest) (map[string][]byte, string, error) {
+	if len(req.Targets) == 0 {
+		return nil, "", errors.New("testoracle: PluginRequest.Targets must not be empty")
+	}
+	if len(req.Plugins) == 0 {
+		return nil, "", errors.New("testoracle: PluginRequest.Plugins must not be empty")
+	}
+
+	workDir, err := os.MkdirTemp("", "protocgo-oracle-plugin-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	outDir := filepath.Join(workDir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, "", err
+	}
+
+	args, err := o.prepareIncludeArgs(workDir, req.Files, req.IncludeDirs, req.StandardImports)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var selfExe string
+	for _, pd := range req.Plugins {
+		if pd.Name == "" {
+			return nil, "", errors.New("testoracle: PluginDirective.Name must not be empty")
+		}
+		exe := pd.PluginPath
+		if exe == "" {
+			if selfExe == "" {
+				resolved, exeErr := os.Executable()
+				if exeErr != nil {
+					return nil, "", exeErr
+				}
+				selfExe = resolved
+			}
+			exe = selfExe
+		}
+		if !filepath.IsAbs(exe) {
+			return nil, "", fmt.Errorf("testoracle: PluginPath %q must be absolute", exe)
+		}
+		args = append(args, fmt.Sprintf("--plugin=protoc-gen-%s=%s", pd.Name, exe))
+		args = append(args, fmt.Sprintf("--%s_out=%s", pd.Name, outDir))
+		if pd.Parameter != "" {
+			args = append(args, fmt.Sprintf("--%s_opt=%s", pd.Name, pd.Parameter))
+		}
+	}
+	args = append(args, req.Targets...)
+
+	_, stderr, err := o.execProtocWithEnv(ctx, workDir, req.ExtraEnv, nil, args)
+	if err != nil {
+		return nil, stderr, err
+	}
+
+	outputs := make(map[string][]byte)
+	walkErr := filepath.WalkDir(outDir, func(full string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(outDir, full)
+		if rErr != nil {
+			return rErr
+		}
+		data, rdErr := os.ReadFile(full)
+		if rdErr != nil {
+			return rdErr
+		}
+		outputs[filepath.ToSlash(rel)] = data
+		return nil
+	})
+	if walkErr != nil {
+		return nil, stderr, walkErr
+	}
+	return outputs, stderr, nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

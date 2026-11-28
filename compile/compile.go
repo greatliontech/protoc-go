@@ -160,6 +160,7 @@ func (f *CompiledFile) ReferencedSymbols() []protoreflect.FullName {
 // Result holds the complete output of a Compile invocation.
 type Result struct {
 	opts      Options
+	entries   []string
 	files     []*CompiledFile
 	direct    []*CompiledFile
 	byPath    map[string]*CompiledFile
@@ -167,6 +168,15 @@ type Result struct {
 	set       *descriptor.Set
 	diags     []diag.Diagnostic
 	hasErrors bool
+}
+
+// Entries returns a defensive copy of the caller-supplied entry paths in their
+// original invocation order.
+func (r *Result) Entries() []string {
+	if r == nil {
+		return nil
+	}
+	return slices.Clone(r.entries)
 }
 
 // Files returns a fresh slice of all compiled files in the reachable closure in
@@ -354,6 +364,7 @@ func Compile(entries []string, opts Options) (*Result, error) {
 
 	res := &Result{
 		opts:      opts,
+		entries:   slices.Clone(entries),
 		files:     make([]*CompiledFile, 0, len(cs.filesOrder)),
 		byPath:    make(map[string]*CompiledFile, len(cs.filesOrder)),
 		syms:      cs.syms,

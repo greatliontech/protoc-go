@@ -510,4 +510,40 @@ exit 1
 	if err != nil || string(dec) != "text-out" {
 		t.Fatalf("DecodeMessage = (%q, %v), want text-out", dec, err)
 	}
+
+	pluginBin := writeFakeOracleScript(t, installDir, `exit 0`)
+	pluginFake := writeFakeOracleScript(t, installDir, `
+if [ "${1:-}" = "--version" ]; then
+  echo "`+pin.VersionLine+`"
+  exit 0
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --probe_out=*)
+      outdir="${arg#--probe_out=}"
+      mkdir -p "$outdir/sub"
+      printf "generated" > "$outdir/sub/out.txt"
+      exit 0
+      ;;
+  esac
+done
+exit 1
+`)
+	admittedPlug, err := AdmitBinary(t.Context(), pluginFake, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oraclePlug := NewOracle(admittedPlug)
+	outs, _, err := oraclePlug.RunPlugins(t.Context(), PluginRequest{
+		StandardImports: StandardImportsBefore,
+		Targets:         []string{"google/protobuf/descriptor.proto"},
+		Plugins: []PluginDirective{{
+			Name:       "probe",
+			PluginPath: pluginBin,
+			Parameter:  "k=v",
+		}},
+	})
+	if err != nil || string(outs["sub/out.txt"]) != "generated" {
+		t.Fatalf("RunPlugins = (%v, %v), want sub/out.txt=generated", outs, err)
+	}
 }

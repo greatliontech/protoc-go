@@ -1,0 +1,182 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-plugin-request-projection"
+  content_hash: "0d981ce2c5caae5d62d67b263cda496bcf3aa43337e83ad158c56e74ecf04db8"
+  source_hash: "2de67bb4b0461483aa61786e18b910e99068186b367629200ef11a52ada35152"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.BuildRequest"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "00826c3541fd9e7dd9828668c19847bfa45590f26a5ea03e5414081196c116d7"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-request-projection"
+  content_hash: "0d981ce2c5caae5d62d67b263cda496bcf3aa43337e83ad158c56e74ecf04db8"
+  source_hash: "2de67bb4b0461483aa61786e18b910e99068186b367629200ef11a52ada35152"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.BuildRequestFromSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4b893cdf862d15d84cac37aa932dc0f742e9d4bdf7b5ffee3a9b7bc1eff15aab"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-request-projection"
+  content_hash: "0d981ce2c5caae5d62d67b263cda496bcf3aa43337e83ad158c56e74ecf04db8"
+  source_hash: "2de67bb4b0461483aa61786e18b910e99068186b367629200ef11a52ada35152"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestBuildRequestRetentionSplitOptionImportsAndHydration"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "09f8ef4ba8edc01e69708729f6649dd62a155f8e9afe8ba5d88953656dab9ef9"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-request-projection"
+  content_hash: "0d981ce2c5caae5d62d67b263cda496bcf3aa43337e83ad158c56e74ecf04db8"
+  source_hash: "2de67bb4b0461483aa61786e18b910e99068186b367629200ef11a52ada35152"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestParseParametersAndTopologicalOrderInvarianceRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "666df6d45808cdde98c2853fed7d0b917534bc359184fc8e0adbc83886fc7e7a"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-request-projection"
+  content_hash: "0d981ce2c5caae5d62d67b263cda496bcf3aa43337e83ad158c56e74ecf04db8"
+  source_hash: "2de67bb4b0461483aa61786e18b910e99068186b367629200ef11a52ada35152"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestCodeGeneratorRequestOracleParityAcrossEditionsAndRetention"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f3b20400925501ce6dd233a5d2c5edac52c38500a4af06df3875a45e1ca63957"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.NewRequest"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "df39fe00b45f8e5c37e6aed6dcdfd981cc73dbe322aea3b317f9711b206c43a5"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.ParseParameters"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a08fb945938ada4ba24a14ffe924dd5b368a390752851901d05de50b0f6faca5"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.Execute"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "168c6b10eb3c7b993a7f966b96657011b964775fd7d96e2943a9b173ac3f605a"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.Run"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d1b469aa2093da6607b3152c0065828eaa6c9358d42aeeb3e2fa6f97cc49026f"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestBuildRequestRetentionSplitOptionImportsAndHydration"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "09f8ef4ba8edc01e69708729f6649dd62a155f8e9afe8ba5d88953656dab9ef9"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestRunExecuteCapabilitiesContinuationsInsertionsAndAnnotations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c120f18e3a29c59c9bfa6af44744ce76fa6df2fe92a6e29f41f8af68c51caed6"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestErrorFormattingAndUnwrap"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ccda9e90cf5f6986467f9180daf7eca526f958dd87bb1878dab38d15bb1f3160"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-hydration-and-authoring"
+  content_hash: "5b111c2672c59b832e35f1fccea183ac648ce2f42383790dc3cbd4e746c70e2f"
+  source_hash: "2842ee3e36c1a0094b01ebe6d16b528b3ad7c927727af615af431abeb83b67c5"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestErrorRoundTripRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "faa35b96cbbb7531be1a1f913997b4d11c049332270b68580a2e3ac6f0cae176"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-response-and-insertions"
+  content_hash: "4f94228a42ce8781ef864052f95a80b4742556ecd7b0aa32683bf46858cef424"
+  source_hash: "a39d17970db3525842fffb0dde953b61b1ad302aa49e6d48ba1988dbb83a1d6d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.CheckCapabilities"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "88fe8a6f8f08bd7b7443ae02ef6a6530a9ffca5cffed8204f2881fd6ae99ddc7"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-response-and-insertions"
+  content_hash: "4f94228a42ce8781ef864052f95a80b4742556ecd7b0aa32683bf46858cef424"
+  source_hash: "a39d17970db3525842fffb0dde953b61b1ad302aa49e6d48ba1988dbb83a1d6d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.ApplyResponse"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "781df7a7132631947942aa26df77a5b41a87b461965d0405144288aa3e8564e3"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-response-and-insertions"
+  content_hash: "4f94228a42ce8781ef864052f95a80b4742556ecd7b0aa32683bf46858cef424"
+  source_hash: "a39d17970db3525842fffb0dde953b61b1ad302aa49e6d48ba1988dbb83a1d6d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestRunExecuteCapabilitiesContinuationsInsertionsAndAnnotations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c120f18e3a29c59c9bfa6af44744ce76fa6df2fe92a6e29f41f8af68c51caed6"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-response-and-insertions"
+  content_hash: "4f94228a42ce8781ef864052f95a80b4742556ecd7b0aa32683bf46858cef424"
+  source_hash: "a39d17970db3525842fffb0dde953b61b1ad302aa49e6d48ba1988dbb83a1d6d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "45769ca6270785ba1be4762a58a72b751dc42bc8a06f8feeecd03ffa145e6748"
+}
+
+bindings {
+  requirement_id: "REQ-plugin-response-and-insertions"
+  content_hash: "4f94228a42ce8781ef864052f95a80b4742556ecd7b0aa32683bf46858cef424"
+  source_hash: "a39d17970db3525842fffb0dde953b61b1ad302aa49e6d48ba1988dbb83a1d6d"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/plugin.TestInsertionPointsGeneratedCodeInfoAndCapabilitiesOracleParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3cee6a232d90d239f835cdcb5f1165d5a819ecc28aed7e25bbe70a197061b157"
+}
