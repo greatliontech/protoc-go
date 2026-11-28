@@ -28,6 +28,8 @@ const (
 	FeatureSupportsEditions uint64 = uint64(pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
 )
 
+const emptyGeneratorErrorReason = "code generator returned empty error"
+
 // Capabilities declares the feature bitmask and edition range supported by a
 // code-generator plugin. Use DefaultCapabilities() for full Proto2 through
 // Edition 2026 support.
@@ -287,18 +289,20 @@ func (r *Response) EmitMetadataSidecar(gf *GeneratedFile) (*GeneratedFile, error
 }
 
 // SetError records a semantic generator error message to be returned via
-// CodeGeneratorResponse.error.
+// CodeGeneratorResponse.error, substituting a non-empty fallback description
+// when msg is empty.
 func (r *Response) SetError(msg string) {
 	if r != nil {
+		if msg == "" {
+			msg = emptyGeneratorErrorReason
+		}
 		r.errMsg = msg
 	}
 }
 
 // Errorf formats and records a semantic generator error message on r.
 func (r *Response) Errorf(format string, args ...any) {
-	if r != nil {
-		r.errMsg = fmt.Sprintf(format, args...)
-	}
+	r.SetError(fmt.Sprintf(format, args...))
 }
 
 // ErrorText returns the generator error message currently recorded on r, if any.
@@ -673,10 +677,11 @@ func isEditionCheckExempt(path string) bool {
 	return strings.HasPrefix(path, "google/protobuf/")
 }
 
-// ApplyResponse applies resp's file chunks and insertion points onto a cloned
-// copy of base (creating a fresh OutputSet when base is nil), enforces
-// CheckCapabilities against filesToGenerate, and checks CodeGeneratorResponse.error.
-// On any error, base is never mutated.
+// ApplyResponse checks CodeGeneratorResponse.error first (returning
+// ErrGeneratorFailure immediately when set), enforces CheckCapabilities against
+// filesToGenerate, and applies resp's file chunks and insertion points onto a
+// cloned copy of base (creating a fresh OutputSet when base is nil). On any
+// error, base is never mutated.
 func ApplyResponse(
 	pluginName string,
 	filesToGenerate []*descriptor.File,
@@ -689,6 +694,20 @@ func ApplyResponse(
 			Reason: "nil CodeGeneratorResponse",
 			Err:    ErrInvalidResponse,
 		}
+	}
+	if resp.Error != nil {
+		reason := resp.GetError()
+		if reason == "" {
+			reason = emptyGeneratorErrorReason
+		}
+		return nil, &Error{
+			Plugin: pluginName,
+			Reason: reason,
+			Err:    ErrGeneratorFailure,
+		}
+	}
+	if err := CheckCapabilities(pluginName, filesToGenerate, resp); err != nil {
+		return nil, err
 	}
 
 	out := base.Clone()
@@ -811,21 +830,6 @@ func ApplyResponse(
 	}
 	if err := flushCurrent(); err != nil {
 		return nil, err
-	}
-
-	if err := CheckCapabilities(pluginName, filesToGenerate, resp); err != nil {
-		return nil, err
-	}
-	if resp.Error != nil {
-		reason := resp.GetError()
-		if reason == "" {
-			reason = "code generator returned empty error"
-		}
-		return nil, &Error{
-			Plugin: pluginName,
-			Reason: reason,
-			Err:    ErrGeneratorFailure,
-		}
 	}
 	return out, nil
 }

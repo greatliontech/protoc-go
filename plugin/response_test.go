@@ -292,6 +292,55 @@ extend google.protobuf.MessageOptions {
 	if _, err := ApplyResponse("gen-err", hydratedReq.FilesToGenerate(), nil, errResp); !errors.Is(err, ErrGeneratorFailure) {
 		t.Fatalf("expected ErrGeneratorFailure on non-empty CodeGeneratorResponse.error, got %v", err)
 	}
+	// Bare error response (`SupportedFeatures == 0`, no edition bounds, even with partial `File` chunks)
+	// against an Edition 2026 target MUST surface `ErrGeneratorFailure` without being masked by `ErrUnsupportedFeature`!
+	if _, err := ApplyResponse("gen-bare-err", hydratedReq.FilesToGenerate(), nil, &pluginpb.CodeGeneratorResponse{
+		Error: proto.String("invalid option foo=bar"),
+		File:  []*pluginpb.CodeGeneratorResponse_File{{Content: proto.String("partial")}},
+	}); !errors.Is(err, ErrGeneratorFailure) || !strings.Contains(err.Error(), "invalid option foo=bar") {
+		t.Fatalf("expected bare error response on editions target to report ErrGeneratorFailure with plugin message, got %v", err)
+	}
+	// When `resp.Error == nil`, `ApplyResponse` MUST enforce `CheckCapabilities` ahead of chunk/insertion
+	// processing and preserve `contSet` unmutated!
+	contBefore := contSet.Files()[0].String()
+	if _, err := ApplyResponse("gen-apply-no-editions", hydratedReq.FilesToGenerate(), contSet, &pluginpb.CodeGeneratorResponse{
+		SupportedFeatures: proto.Uint64(FeatureProto3Optional),
+		File:              []*pluginpb.CodeGeneratorResponse_File{{Content: proto.String("orphan")}},
+	}); !errors.Is(err, ErrUnsupportedFeature) {
+		t.Fatalf("expected ApplyResponse to enforce ErrUnsupportedFeature before chunk processing, got %v", err)
+	}
+	if _, err := ApplyResponse("gen-apply-max-2024", hydratedReq.FilesToGenerate(), contSet, &pluginpb.CodeGeneratorResponse{
+		SupportedFeatures: proto.Uint64(FeatureSupportsEditions),
+		MinimumEdition:    proto.Int32(int32(edition.Edition2023)),
+		MaximumEdition:    proto.Int32(int32(edition.Edition2024)),
+		File:              []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("a/chunked.txt"), Content: proto.String("dup")}},
+	}); !errors.Is(err, ErrUnsupportedEdition) {
+		t.Fatalf("expected ApplyResponse to enforce ErrUnsupportedEdition before duplicate-file processing, got %v", err)
+	}
+	if len(contSet.Files()) != 1 || contSet.Files()[0].String() != contBefore {
+		t.Fatalf("ApplyResponse capability failure mutated caller base OutputSet!")
+	}
+	// Handler returning a non-nil error with empty `.Error()` string MUST still populate `CodeGeneratorResponse.error`
+	// and fail closed in `ApplyResponse` with `ErrGeneratorFailure`!
+	emptyMsgResp, err := Execute(t.Context(), rawReq, DefaultRunOptions(), func(_ context.Context, _ *Request, resp *Response) error {
+		gf, _ := resp.NewGeneratedFile("partial.txt")
+		gf.P("incomplete")
+		return errors.New("")
+	})
+	if err != nil || emptyMsgResp.Error == nil || emptyMsgResp.GetError() == "" {
+		t.Fatalf("expected Execute with empty-message handler error to populate non-empty Error, got (%v, %v)", emptyMsgResp, err)
+	}
+	if _, err := ApplyResponse("gen-empty-handler-err", hydratedReq.FilesToGenerate(), nil, emptyMsgResp); !errors.Is(err, ErrGeneratorFailure) {
+		t.Fatalf("expected ErrGeneratorFailure from empty-message handler error, got %v", err)
+	}
+	// Explicit `resp.SetError` inside Handler takes precedence over a subsequent returned error!
+	explicitOverrideResp, err := Execute(t.Context(), rawReq, DefaultRunOptions(), func(_ context.Context, _ *Request, resp *Response) error {
+		resp.SetError("explicit plugin error")
+		return errors.New("returned fallback error")
+	})
+	if err != nil || explicitOverrideResp.GetError() != "explicit plugin error" {
+		t.Fatalf("expected explicit SetError to take precedence over returned error, got (%v, %v)", explicitOverrideResp, err)
+	}
 	// Explicitly present empty `error`, `name`, or `insertion_point` fields must fail closed!
 	if _, err := ApplyResponse("gen-empty-err", nil, nil, &pluginpb.CodeGeneratorResponse{
 		Error: proto.String(""),
@@ -611,6 +660,15 @@ func TestResponseGeneratedFileAndOutputFileAccessors(t *testing.T) {
 	errResp.Errorf("bad option %q: %d", "foo", 7)
 	if errResp.ErrorText() != `bad option "foo": 7` {
 		t.Fatalf("ErrorText() = %q", errResp.ErrorText())
+	}
+	emptyDirectResp := NewResponse(DefaultCapabilities())
+	emptyDirectResp.SetError("")
+	if emptyDirectResp.ErrorText() == "" {
+		t.Fatalf("SetError(\"\").ErrorText() = %q, want non-empty fallback", emptyDirectResp.ErrorText())
+	}
+	builtEmptyDirect, err := emptyDirectResp.Build()
+	if err != nil || builtEmptyDirect.Error == nil || builtEmptyDirect.GetError() != emptyDirectResp.ErrorText() {
+		t.Fatalf("SetError(\"\").Build() = (%v, %v), want Error %q", builtEmptyDirect, err, emptyDirectResp.ErrorText())
 	}
 
 	baseResp := NewResponse(DefaultCapabilities())
