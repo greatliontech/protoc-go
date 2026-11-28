@@ -236,3 +236,24 @@ message M {
 		})
 	}
 }
+
+func FuzzParseLosslessAndAggregateRecovery(f *testing.F) {
+	f.Add([]byte("edition = \"2026\";\npackage acme.v1;\nexport message M { string id = 1; }\n"))
+	f.Add([]byte("syntax = \"proto2\";\nmessage G { optional group Item = 1 { required int32 x = 2; } }\n"))
+	f.Add([]byte("\xef\xbb\xbfedition = \"2024\";\nimport option \"a.proto\";\nmessage A { option (x) = { [type.googleapis.com/p.T] { a: 1 } }; }\n"))
+	f.Add([]byte("message Unclosed { map<string, int32> m = 1; reserved 1 to max;"))
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 8192 {
+			return
+		}
+		tr := syntax.Parse(raw, syntax.Options{File: "fuzz.proto"})
+		if got := tr.Green().Bytes(); !bytes.Equal(got, raw) {
+			t.Fatalf("syntax.Parse failed verbatim lossless round-trip")
+		}
+		agg := syntax.ParseAggregate(raw, syntax.Options{File: "fuzz.textproto"})
+		if got := agg.Green().Bytes(); !bytes.Equal(got, raw) {
+			t.Fatalf("syntax.ParseAggregate failed verbatim lossless round-trip")
+		}
+	})
+}

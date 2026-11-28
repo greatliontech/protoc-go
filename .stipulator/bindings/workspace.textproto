@@ -330,3 +330,73 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "f92b56f757aca75df5846b2d04355f96ab46829470a67989c1208cb5bc86b043"
 }
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.Compile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "016dd69428ab15425439c82c43a38eb8122a693dab045715dd44420b939247aa"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.Parse"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "89056dece9c1f8686f529299a57bb1ec709c922b3827e0795895b3f8247c5db4"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.Format"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a764ea09362d28a6acc09d6f85811714443ece5ccc05b92963668d5d5392dca7"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.NewWorkspace"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "af085836c9a16ac67d6df196a88b741d986e872a2a221eba8fa13baa112eba6d"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/internal/arch.TestRootFacadeSurfaceAndPurity"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "f45310dc210aa55cdbf477a73c4e1b376e6a0b5ea4b39db3b4313a51e710d318"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.TestCompileParseFormatAndNewWorkspaceEntryPoints"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ced8ff229604ee205b83ac5a860c12cd183a3998fc232ec652c3b3b8d60e35df"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-root-facade"
+  content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
+  source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go.TestRootFacadeEquivalenceRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8ebf31721b7f1ee894e8eef90d6af51ffbc612608f6e911624ae44b3a2e7b0f9"
+}

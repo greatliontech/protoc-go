@@ -153,8 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-declarations-and-aggregates"
-  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
-  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  content_hash: "1f63698af65c228268f2c2396abca18eaf7fd6ea2c9d77689d7120226db63254"
+  source_hash: "b7d71f7a506740c32f6d4a072d58e9c82dd2b6284b489fc4d8c17bfa217fe9e0"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/format.FormatTree"
   role: BINDING_ROLE_IMPLEMENTS
@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-declarations-and-aggregates"
-  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
-  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  content_hash: "1f63698af65c228268f2c2396abca18eaf7fd6ea2c9d77689d7120226db63254"
+  source_hash: "b7d71f7a506740c32f6d4a072d58e9c82dd2b6284b489fc4d8c17bfa217fe9e0"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/format.TestGoldenCorpusAndDeclarations"
   role: BINDING_ROLE_TESTS
@@ -173,8 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-declarations-and-aggregates"
-  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
-  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  content_hash: "1f63698af65c228268f2c2396abca18eaf7fd6ea2c9d77689d7120226db63254"
+  source_hash: "b7d71f7a506740c32f6d4a072d58e9c82dd2b6284b489fc4d8c17bfa217fe9e0"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/format.TestCompactOptionsArraysAndMessageLiterals"
   role: BINDING_ROLE_TESTS
@@ -183,8 +183,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-declarations-and-aggregates"
-  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
-  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  content_hash: "1f63698af65c228268f2c2396abca18eaf7fd6ea2c9d77689d7120226db63254"
+  source_hash: "b7d71f7a506740c32f6d4a072d58e9c82dd2b6284b489fc4d8c17bfa217fe9e0"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/format.TestGeneratedProtoIdempotenceAndCommentConservation"
   role: BINDING_ROLE_TESTS
@@ -193,8 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-declarations-and-aggregates"
-  content_hash: "745d816dbaf4b5ecac99242a01228845cac131bd79ebd6a62aa98fc65ec58a7e"
-  source_hash: "d84b188d445786b69aec89e73034d80591eec300dc603052d5ff48605d6a6983"
+  content_hash: "1f63698af65c228268f2c2396abca18eaf7fd6ea2c9d77689d7120226db63254"
+  source_hash: "b7d71f7a506740c32f6d4a072d58e9c82dd2b6284b489fc4d8c17bfa217fe9e0"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/format.TestOracleStandardIncludeCorpusRoundtrip"
   role: BINDING_ROLE_TESTS

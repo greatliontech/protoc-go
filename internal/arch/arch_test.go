@@ -21,7 +21,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go"
+	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/internal/testoracle"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/workspace"
 	"github.com/greatliontech/stipulator/stipulate/structural"
 )
 
@@ -60,6 +65,7 @@ func TestPackageDependencyGraph(t *testing.T) {
 	t.Parallel()
 
 	structural.NoImport(t, modulePrefix+"/...", "C")
+	structural.NoImport(t, modulePrefix, modulePrefix+"/source/hostfs")
 	for _, noProtoPkg := range []string{
 		modulePrefix + "/span",
 		modulePrefix + "/diag",
@@ -68,10 +74,20 @@ func TestPackageDependencyGraph(t *testing.T) {
 		modulePrefix + "/syntax",
 		modulePrefix + "/format",
 		modulePrefix + "/source",
+		modulePrefix + "/source/hostfs",
 	} {
 		structural.NoImport(t, noProtoPkg, "google.golang.org/protobuf/...")
 	}
 	structural.ImportAllowlist(t, modulePrefix+"/...", map[string]structural.ImportRule{
+		modulePrefix: {
+			Internal: []string{
+				modulePrefix + "/compile",
+				modulePrefix + "/format",
+				modulePrefix + "/source",
+				modulePrefix + "/syntax",
+				modulePrefix + "/workspace",
+			},
+		},
 		modulePrefix + "/span": {},
 		modulePrefix + "/diag": {
 			Internal: []string{
@@ -108,6 +124,11 @@ func TestPackageDependencyGraph(t *testing.T) {
 			},
 		},
 		modulePrefix + "/source": {},
+		modulePrefix + "/source/hostfs": {
+			Internal: []string{
+				modulePrefix + "/source",
+			},
+		},
 		modulePrefix + "/edition": {
 			Internal: []string{
 				modulePrefix + "/syntax",
@@ -407,6 +428,159 @@ func TestZeroGlobalRegistryTouch(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("scanning production Go files for GlobalFiles/GlobalTypes: %v", err)
+	}
+}
+
+func TestRootFacadeSurfaceAndPurity(t *testing.T) {
+	t.Parallel()
+
+	structural.NoImport(t, modulePrefix, modulePrefix+"/source/hostfs")
+
+	structural.FunctionSignature[func(context.Context, []string, protoc.CompileOptions) (*compile.Result, error)](t, protoc.Compile)
+	structural.FunctionSignature[func([]byte, protoc.ParseOptions) *syntax.Tree](t, protoc.Parse)
+	structural.FunctionSignature[func([]byte) ([]byte, error)](t, protoc.Format)
+	structural.FunctionSignature[func(protoc.WorkspaceOptions) (*workspace.Workspace, error)](t, protoc.NewWorkspace)
+	structural.FunctionSignature[func() protoc.CompileOptions](t, protoc.DefaultCompileOptions)
+	structural.FunctionSignature[func() protoc.ParseOptions](t, protoc.DefaultParseOptions)
+	structural.FunctionSignature[func() protoc.WorkspaceOptions](t, protoc.DefaultWorkspaceOptions)
+
+	structural.ExportedData[protoc.CompileOptions](t,
+		structural.FieldOf[source.Resolver]("Resolver"),
+		structural.FieldOf[bool]("IncludeStandardImports"),
+		structural.FieldOf[bool]("IncludeImports"),
+		structural.FieldOf[bool]("IncludeSourceInfo"),
+		structural.FieldOf[bool]("RetainSourceOptions"),
+		structural.FieldOf[bool]("RequireSyntaxIdentifier"),
+		structural.FieldOf[bool]("AllowUnstable"),
+		structural.FieldOf[bool]("StrictUnusedImports"),
+		structural.FieldOf[bool]("Partial"),
+	)
+	structural.ExportedData[protoc.ParseOptions](t,
+		structural.FieldOf[string]("File"),
+		structural.FieldOf[bool]("RequireSyntaxIdentifier"),
+	)
+	structural.ExportedData[protoc.WorkspaceOptions](t,
+		structural.FieldOf[source.Resolver]("Resolver"),
+		structural.FieldOf[[]string]("Files"),
+		structural.FieldOf[[]string]("ReadOnlyFiles"),
+		structural.FieldOf[bool]("IncludeStandardImports"),
+		structural.FieldOf[bool]("RequireSyntaxIdentifier"),
+		structural.FieldOf[bool]("AllowUnstable"),
+		structural.FieldOf[bool]("StrictUnusedImports"),
+	)
+
+	allowedRootExports := map[string]bool{
+		"Compile":                 true,
+		"Parse":                   true,
+		"Format":                  true,
+		"NewWorkspace":            true,
+		"CompileOptions":          true,
+		"DefaultCompileOptions":   true,
+		"ParseOptions":            true,
+		"DefaultParseOptions":     true,
+		"WorkspaceOptions":        true,
+		"DefaultWorkspaceOptions": true,
+	}
+
+	root, err := testoracle.RepoRoot()
+	if err != nil {
+		t.Fatalf("RepoRoot() error: %v", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("ReadDir(root): %v", err)
+	}
+
+	fset := token.NewFileSet()
+	foundProdFiles := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		foundProdFiles++
+		full := filepath.Join(root, name)
+		fileAST, parseErr := parser.ParseFile(fset, full, nil, 0)
+		if parseErr != nil {
+			t.Fatalf("parsing %s: %v", name, parseErr)
+		}
+		if fileAST.Name.Name != "protoc" {
+			t.Errorf("%s declares package %q, want \"protoc\"", name, fileAST.Name.Name)
+		}
+		for _, decl := range fileAST.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.IsExported() && !allowedRootExports[d.Name.Name] {
+					t.Errorf("%s exports unapproved root function %q (violates REQ-workspace-root-facade)", name, d.Name.Name)
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if s.Assign.IsValid() {
+							t.Errorf("%s declares type alias %q; grab-bag type-alias re-exports are forbidden by REQ-workspace-root-facade", name, s.Name.Name)
+						}
+						if s.Name.IsExported() && !allowedRootExports[s.Name.Name] {
+							t.Errorf("%s exports unapproved root type %q (violates REQ-workspace-root-facade)", name, s.Name.Name)
+						}
+					case *ast.ValueSpec:
+						for _, id := range s.Names {
+							if id.IsExported() && !allowedRootExports[id.Name] {
+								t.Errorf("%s exports unapproved root var/const %q (violates REQ-workspace-root-facade)", name, id.Name)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if foundProdFiles == 0 {
+		t.Fatalf("found zero production Go files in module root")
+	}
+
+	// Verify 1:1 <unit>.go <-> <unit>_test.go pairing and zero grab-bag types.go / rapid_test.go across all public packages.
+	prodByDir := make(map[string]map[string]bool)
+	testByDir := make(map[string]map[string]bool)
+	if err := walkAllRepoFiles(root, func(relSlash, _ string) error {
+		if !strings.HasSuffix(relSlash, ".go") || strings.HasPrefix(relSlash, "internal/") {
+			return nil
+		}
+		dir := path.Dir(relSlash)
+		base := path.Base(relSlash)
+		if base == "types.go" || base == "rapid_test.go" {
+			t.Errorf("%s violates AGENTS.md file-organization law (no grab-bag %s)", relSlash, base)
+		}
+		if base == "oracle_test.go" {
+			return nil
+		}
+		if strings.HasSuffix(base, "_test.go") {
+			if testByDir[dir] == nil {
+				testByDir[dir] = make(map[string]bool)
+			}
+			testByDir[dir][strings.TrimSuffix(base, "_test.go")] = true
+		} else {
+			if prodByDir[dir] == nil {
+				prodByDir[dir] = make(map[string]bool)
+			}
+			prodByDir[dir][strings.TrimSuffix(base, ".go")] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walking repo for 1:1 test pairing: %v", err)
+	}
+	for dir, units := range prodByDir {
+		for unit := range units {
+			if !testByDir[dir][unit] {
+				t.Errorf("production file %s/%s.go is missing paired %s/%s_test.go", dir, unit, dir, unit)
+			}
+		}
+	}
+	for dir, units := range testByDir {
+		for unit := range units {
+			if !prodByDir[dir][unit] {
+				t.Errorf("test file %s/%s_test.go has no paired %s/%s.go", dir, unit, dir, unit)
+			}
+		}
 	}
 }
 

@@ -392,6 +392,66 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.New"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "eda25a45da20b7df812f5441f673b93fe123a20110114d3e53b875abb1ae8d10"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.NewMappings"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8ae977e3b671ec5247a4ed6cc5b631fe8b9f002ea40132b8c3e2d31153705c51"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.ParseFlag"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e94d7874c9ebea04f4bb34b6265d690697eb55ddc9915b82c2166e4b1953b675"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestPrecedenceMappingsShadowingTraversalAndSymlinks"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1585e70d3a69bd2917ca9c1a818e8a205679901b1ecc5e8f88c0ef8c52b88fa7"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestMultiRootPrecedenceAndRoundTripRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d56c345cf468ec788398f29e7fbc2449ff84bda4911dbb38d6b751c84ac7ca61"
+}
+
+bindings {
+  requirement_id: "REQ-compile-sources-and-closures"
+  content_hash: "b066e2f328d4e3498b8fdeb1ea0b9992a10ec0d6b49803d84b4d97c01a813633"
+  source_hash: "879f6336fe6c55d61ea983bd06a1735913000b202ac66703e30e7204eef679c4"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/source/hostfs.TestHostFSIncludeDirPrecedenceOracleParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "edc01d0ff6aa0e48f5d430e3d642fb09029ec5895aea645ce16e7a5ca73bc996"
+}
+
+bindings {
   requirement_id: "REQ-compile-scoping-and-validation"
   content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
   source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"

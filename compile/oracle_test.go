@@ -959,3 +959,53 @@ func TestOracleDifferentialRapidSchemas(t *testing.T) {
 		assertDescriptorSetsEqual(t, "rapid-schema", res.DescriptorSet(), oracleFDS, res.Set().Types())
 	})
 }
+
+func FuzzDifferentialCompileOracleParity(f *testing.F) {
+	oracle := testoracle.Require(f)
+
+	f.Add([]byte("edition = \"2026\";\npackage acme.v1;\nexport message Account {\n  string id = 1;\n}\n"))
+	f.Add([]byte("edition = \"2024\";\npackage p;\nexport enum Kind { KIND_UNSPECIFIED = 0; KIND_ACTIVE = 1; }\nexport message Box { Kind k = 1; }\n"))
+	f.Add([]byte("syntax = \"proto3\";\npackage p3;\nmessage Item { optional string tag = 1; map<string, int64> counts = 2; }\n"))
+	f.Add([]byte("syntax = \"proto2\";\npackage p2;\nmessage Envelope { optional group Payload = 1 { required int32 code = 2 [default = 42]; } }\n"))
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 4096 {
+			return
+		}
+		files := map[string][]byte{"fuzz.proto": raw}
+
+		// Resilient Partial mode must never panic on any byte sequence.
+		_, _ = compile.Compile([]string{"fuzz.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeImports:         false,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+			Partial:                true,
+		})
+
+		gotRes, gotErr := compile.Compile([]string{"fuzz.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeImports:         false,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+		})
+		oracleFDS, stderr, oracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+			Files:             files,
+			Targets:           []string{"fuzz.proto"},
+			StandardImports:   testoracle.StandardImportsBefore,
+			IncludeImports:    false,
+			IncludeSourceInfo: true,
+			RetainOptions:     true,
+		})
+
+		if (gotErr == nil) != (oracleErr == nil) {
+			t.Fatalf("validity mismatch on fuzzed schema:\n%q\nprotoc-go err: %v\noracle err: %v (stderr: %s)",
+				raw, gotErr, oracleErr, stderr)
+		}
+		if gotErr == nil {
+			assertDescriptorSetsEqual(t, "fuzz-schema", gotRes.DescriptorSet(), oracleFDS, gotRes.Set().Types())
+		}
+	})
+}

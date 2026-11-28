@@ -81,6 +81,11 @@ func TestEncodingBOMEmptyAndComments(t *testing.T) {
 			want: "syntax = \"proto3\";\n\n//\nmessage A /* */ {}\n",
 		},
 		{
+			name: "inline_line_comment_containing_block_open_breaks_line",
+			in:   "syntax = \"proto3\";\nmessage A ///* nested open\n{}\n",
+			want: "syntax = \"proto3\";\n\nmessage A ///* nested open\n{}\n",
+		},
+		{
 			name: "lone_cr_inside_comment_normalized",
 			in:   "syntax = \"proto3\";\n// foo\rbar\r\nmessage A {}\n",
 			want: "syntax = \"proto3\";\n\n// foo bar\nmessage A {}\n",
@@ -272,8 +277,11 @@ func extractComments(src []byte) []string {
 		text = strings.ReplaceAll(text, "\r\n", "\n")
 		text = strings.TrimRight(text, "\r")
 		text = strings.ReplaceAll(text, "\r", " ")
-		text = strings.TrimPrefix(text, "//")
-		text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+		if after, ok := strings.CutPrefix(text, "//"); ok {
+			text = after
+		} else {
+			text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+		}
 		lines := strings.Split(text, "\n")
 		for k := range lines {
 			lines[k] = strings.TrimSpace(lines[k])

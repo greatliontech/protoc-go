@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-workspace-root-facade"
-reason: "Design obligation scheduled for Chunk 9 (root package protoc facade)"
-content_hash: "37dfe0566f3054b2249d3b41831dfd2a16b69b0fedb6360589dd48ac7ea663d7"
-source_hash: "0011cf92e281d8b3960868d5661e3d6f9e4fd1322a2f5be393632fb0480926ef"
-lands { covered: "REQ-workspace-root-facade" }

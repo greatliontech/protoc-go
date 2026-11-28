@@ -951,13 +951,13 @@ func (p *printer) inlineComments(cs []comment) {
 		}
 		text := c.text
 		if strings.HasPrefix(text, "//") {
-			if strings.Contains(text, "*/") {
+			body := strings.TrimSpace(strings.TrimPrefix(text, "//"))
+			if strings.Contains(body, "*/") || strings.Contains(body, "/*") {
 				p.text(strings.TrimSpace(text))
 				p.line("")
 				p.indent(false)
 				continue
 			}
-			body := strings.TrimSpace(strings.TrimPrefix(text, "//"))
 			if body == "" {
 				text = "/* */"
 			} else {
