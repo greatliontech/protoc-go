@@ -8,6 +8,7 @@ import (
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -48,6 +49,14 @@ type Location struct {
 	File     string
 	Span     span.Span
 	NameSpan span.Span
+}
+
+// UnusedImport identifies an unreferenced import declaration in a single .proto
+// file. Span and PathSpan are byte offsets within the queried file.
+type UnusedImport struct {
+	ImportPath string
+	Span       span.Span
+	PathSpan   span.Span
 }
 
 // SymbolInfo describes a resolved Protocol Buffers declaration in a Snapshot.
@@ -434,6 +443,97 @@ func (s *Snapshot) References(path string, offset int, includeDeclaration bool) 
 	default:
 		return nil, nil
 	}
+}
+
+// UnusedImports returns the unreferenced import declarations in path (excluding
+// `import public` declarations and imports of files that themselves declare
+// `import public`). Span and PathSpan are byte offsets in path. If path or its
+// reachable import closure contains compilation errors (ignoring unused-import
+// diagnostics under StrictUnusedImports), UnusedImports returns (nil, nil) so
+// incomplete buffers never trigger false-positive removals.
+func (s *Snapshot) UnusedImports(path string) ([]UnusedImport, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	compRes, _, err := s.compileInternal([]string{path}, CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil || compRes == nil || compRes.Symbols() == nil {
+		return nil, nil
+	}
+	for _, d := range compRes.Diagnostics() {
+		if d.Severity == diag.SeverityError && d.Code != compile.CodeImportUnused {
+			return nil, nil
+		}
+	}
+	syms := compRes.Symbols()
+	var out []UnusedImport
+	for impDecl := range u.tree.View().Imports() {
+		if impDecl.Modifier() == syntax.ImportPublic {
+			continue
+		}
+		depPath, ok := impDecl.UnquotedPath()
+		if !ok || depPath == "" {
+			continue
+		}
+		if !s.Exists(depPath) {
+			if _, ok := s.prebuiltDescriptor(depPath); !ok {
+				continue
+			}
+		}
+		if s.fileDeclaresPublicImport(depPath, compRes) {
+			continue
+		}
+		if !syms.IsFileUsed(path, depPath) {
+			pathSpan := impDecl.Node().Span()
+			if pn, pOK := impDecl.Path(); pOK {
+				pathSpan = pn.Node().Span()
+			}
+			out = append(out, UnusedImport{
+				ImportPath: depPath,
+				Span:       impDecl.Node().Span(),
+				PathSpan:   pathSpan,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *Snapshot) fileDeclaresPublicImport(depPath string, compRes *compile.Result) bool {
+	if t, err := s.Tree(depPath); err == nil && t != nil {
+		for imp := range t.View().Imports() {
+			if imp.Modifier() == syntax.ImportPublic {
+				return true
+			}
+		}
+		return false
+	}
+	if df, ok := s.prebuiltDescriptor(depPath); ok {
+		imps := df.Imports()
+		for i := range imps.Len() {
+			if imps.Get(i).IsPublic {
+				return true
+			}
+		}
+		return false
+	}
+	if compRes != nil && compRes.Set() != nil {
+		if fd, err := compRes.Set().FindFileByPath(depPath); err == nil && fd != nil {
+			imps := fd.Imports()
+			for i := range imps.Len() {
+				if imps.Get(i).IsPublic {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *Snapshot) compileFilePartial(path string) (*compile.Result, map[string]*parsedUnit, error) {

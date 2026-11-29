@@ -90,10 +90,21 @@ func (k SemanticTokenKind) String() string {
 	}
 }
 
-// SemanticToken pairs a non-empty byte Span with its SemanticTokenKind.
+// SemanticTokenModifiers is a bitmask of semantic attributes on a SemanticToken.
+type SemanticTokenModifiers uint8
+
+const (
+	SemModDeclaration SemanticTokenModifiers = 1 << iota
+	SemModReadOnly
+	SemModDeprecated
+	SemModDefaultLibrary
+)
+
+// SemanticToken pairs a non-empty byte Span with its SemanticTokenKind and modifiers.
 type SemanticToken struct {
-	Span span.Span
-	Kind SemanticTokenKind
+	Span      span.Span
+	Kind      SemanticTokenKind
+	Modifiers SemanticTokenModifiers
 }
 
 // FoldingKind classifies a foldable source region.
@@ -531,40 +542,117 @@ func buildSemanticTokens(
 		return nil
 	}
 
-	// Pre-index declaration name spans and resolved reference spans for O(1) lookup!
-	bySpan := make(map[span.Span]SemanticTokenKind, len(decls))
-	for _, d := range decls {
-		bySpan[d.nameSpan] = symbolKindToSemantic(d.kind)
+	type classifiedSpan struct {
+		kind SemanticTokenKind
+		mods SemanticTokenModifiers
 	}
-	if compRes != nil {
+	var fileBaseMods SemanticTokenModifiers
+	if s != nil {
+		if s.IsReadOnly(filePath) {
+			fileBaseMods |= SemModReadOnly
+		}
+		if s.isUnshadowedCanonicalWKT(filePath) {
+			fileBaseMods |= SemModDefaultLibrary
+		}
+	}
+
+	// Pre-index declaration name spans and resolved reference spans for O(1) lookup!
+	bySpan := make(map[span.Span]classifiedSpan, len(decls))
+	for pkgDecl := range tree.View().Packages() {
+		if q, ok := pkgDecl.Name(); ok {
+			for tok := range q.Node().Tokens() {
+				if tok.Kind() == token.KindIdent {
+					bySpan[tok.Span()] = classifiedSpan{
+						kind: SemNamespace,
+						mods: SemModDeclaration | fileBaseMods,
+					}
+				}
+			}
+		}
+	}
+	for _, d := range decls {
+		mods := SemModDeclaration | fileBaseMods
+		if prev, exists := bySpan[d.nameSpan]; exists {
+			mods |= prev.mods
+		}
+		if s != nil && isDescriptorDeprecated(s.findReflectDescriptor(d.fullName, d.enumParent, d.kind, compRes)) {
+			mods |= SemModDeprecated
+		}
+		bySpan[d.nameSpan] = classifiedSpan{
+			kind: symbolKindToSemantic(d.kind),
+			mods: mods,
+		}
+	}
+	if compRes != nil && s != nil {
+		symbolMods := func(full protoreflect.FullName, kind compile.SymbolKind) SemanticTokenModifiers {
+			var mods SemanticTokenModifiers
+			var enumParent protoreflect.FullName
+			info := s.lookupSymbolInfo(full, kind, compRes)
+			if info != nil {
+				enumParent = info.EnumParent
+				if info.IsReadOnly {
+					mods |= SemModReadOnly
+				}
+				if info.IsWKT {
+					mods |= SemModDefaultLibrary
+				}
+			}
+			if s.isSymbolOrGroupDeprecated(info, full, enumParent, kind, compRes) {
+				mods |= SemModDeprecated
+			}
+			return mods
+		}
 		for _, r := range s.collectFileReferences(filePath, tree, compRes) {
 			if r.identSpan.Len() > 0 {
+				var kind SemanticTokenKind
 				if r.targetKind == compile.SymbolField && isOptionReferenceSpan(tree, r.identSpan) {
-					bySpan[r.identSpan] = SemDecorator
+					kind = SemDecorator
 				} else if r.targetKind == compile.SymbolExtension {
-					bySpan[r.identSpan] = SemDecorator
+					kind = SemDecorator
 				} else {
-					bySpan[r.identSpan] = symbolKindToSemantic(r.targetKind)
+					kind = symbolKindToSemantic(r.targetKind)
+				}
+				bySpan[r.identSpan] = classifiedSpan{
+					kind: kind,
+					mods: symbolMods(r.targetFullName, r.targetKind),
+				}
+			}
+			if !r.isBracketed && len(r.segs) > 1 {
+				pkgSegs := r.packageSegmentCount()
+				for segIdx := 0; segIdx < len(r.segs)-1; segIdx++ {
+					seg := r.segs[segIdx]
+					if seg.span.Len() <= 0 {
+						continue
+					}
+					if segIdx < pkgSegs {
+						bySpan[seg.span] = classifiedSpan{kind: SemNamespace}
+						continue
+					}
+					prefixFull := stripTrailingComponents(r.targetFullName, len(r.segs)-1-segIdx)
+					bySpan[seg.span] = classifiedSpan{
+						kind: SemType,
+						mods: symbolMods(prefixFull, compile.SymbolMessage),
+					}
 				}
 			}
 		}
 	}
 
 	out := make([]SemanticToken, 0, max(len(decls)*8, 32))
-	appendTok := func(sp span.Span, kind SemanticTokenKind) {
+	appendTok := func(sp span.Span, kind SemanticTokenKind, mods SemanticTokenModifiers) {
 		if sp.End <= sp.Start || kind == 0 {
 			return
 		}
 		if len(out) > 0 && sp.Start < out[len(out)-1].Span.End {
 			return
 		}
-		out = append(out, SemanticToken{Span: sp, Kind: kind})
+		out = append(out, SemanticToken{Span: sp, Kind: kind, Modifiers: mods})
 	}
 
 	appendTrivia := func(tr cst.Trivia) {
 		switch tr.Kind() {
 		case token.TriviaLineComment, token.TriviaBlockComment:
-			appendTok(tr.Span(), SemComment)
+			appendTok(tr.Span(), SemComment, 0)
 		}
 	}
 
@@ -573,10 +661,10 @@ func buildSemanticTokens(
 			appendTrivia(tr)
 		}
 		if tok.Kind() != token.KindEOF {
-			if kind, ok := bySpan[tok.Span()]; ok {
-				appendTok(tok.Span(), kind)
-			} else if kind := classifyContextualToken(tok, tree.Mode()); kind != 0 {
-				appendTok(tok.Span(), kind)
+			if cs, ok := bySpan[tok.Span()]; ok {
+				appendTok(tok.Span(), cs.kind, cs.mods)
+			} else if kind, mods := classifyContextualToken(tok, tree.Mode()); kind != 0 {
+				appendTok(tok.Span(), kind, mods)
 			}
 		}
 		for tr := range tok.Trailing() {
@@ -622,153 +710,164 @@ func isOptionReferenceSpan(tree *syntax.Tree, sp span.Span) bool {
 	return false
 }
 
-func classifyContextualToken(tok cst.Token, mode syntax.SyntaxMode) SemanticTokenKind {
+func classifyContextualToken(tok cst.Token, mode syntax.SyntaxMode) (SemanticTokenKind, SemanticTokenModifiers) {
 	switch tok.Kind() {
 	case token.KindString:
-		return SemString
+		return SemString, 0
 	case token.KindInt, token.KindFloat:
-		return SemNumber
+		return SemNumber, 0
 	case token.KindIdent:
 		parent, hasParent := tok.Parent()
 		if !hasParent {
-			return 0
+			return 0, 0
 		}
 		txt := tok.Text()
 		switch parent.Kind() {
 		case cst.KindSyntaxDecl:
 			if txt == "syntax" {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindEditionDecl:
 			if txt == "edition" {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindPackageDecl:
 			if txt == "package" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
-			return SemNamespace
+			return SemNamespace, 0
 		case cst.KindQualifiedIdent:
 			if gp, ok := parent.Parent(); ok {
 				switch gp.Kind() {
 				case cst.KindPackageDecl:
-					return SemNamespace
+					return SemNamespace, 0
 				case cst.KindOptionNamePart:
-					return SemDecorator
+					if !hasFollowingDotInNode(parent, tok) {
+						return SemDecorator, 0
+					}
+					return SemNamespace, 0
 				case cst.KindTypeRef:
-					return SemType
+					if !hasFollowingDotInNode(parent, tok) {
+						return SemType, 0
+					}
+					return SemNamespace, 0
 				}
 			}
-			return SemNamespace
+			return SemNamespace, 0
 		case cst.KindImportDecl:
 			switch txt {
 			case "import":
 				if isFirstIdentOfNode(parent, tok) {
-					return SemKeyword
+					return SemKeyword, 0
 				}
 			case "public", "weak", "option":
-				return SemModifier
+				return SemModifier, 0
 			}
 		case cst.KindOptionDecl:
 			if txt == "option" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 			if txt == "true" || txt == "false" {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindOptionAssign:
 			if txt == "true" || txt == "false" {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindOptionNamePart:
-			return SemDecorator
+			return SemDecorator, 0
 		case cst.KindMessageDecl:
 			switch txt {
 			case "export", "local":
 				if isVisibilityToken(parent, tok) {
-					return SemModifier
+					return SemModifier, 0
 				}
 			case "message":
 				if isDeclKeywordToken(parent, tok, "message") {
-					return SemKeyword
+					return SemKeyword, 0
 				}
 			}
 		case cst.KindEnumDecl:
 			switch txt {
 			case "export", "local":
 				if isVisibilityToken(parent, tok) {
-					return SemModifier
+					return SemModifier, 0
 				}
 			case "enum":
 				if isDeclKeywordToken(parent, tok, "enum") {
-					return SemKeyword
+					return SemKeyword, 0
 				}
 			}
 		case cst.KindServiceDecl:
 			if txt == "service" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindExtendDecl:
 			if txt == "extend" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindOneofDecl:
 			if txt == "oneof" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindMethodDecl:
 			switch txt {
 			case "rpc":
 				if isFirstIdentOfNode(parent, tok) {
-					return SemKeyword
+					return SemKeyword, 0
 				}
 			case "returns":
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindMethodType:
 			if txt == "stream" && isFirstIdentOfNode(parent, tok) {
-				return SemModifier
+				return SemModifier, 0
 			}
 		case cst.KindFieldDecl:
 			switch txt {
 			case "optional", "repeated", "required":
 				if isFirstIdentOfNode(parent, tok) && (txt != "required" || !mode.IsEdition()) {
-					return SemModifier
+					return SemModifier, 0
 				}
 			}
 		case cst.KindGroupDecl:
 			switch txt {
 			case "optional", "repeated", "required":
 				if isFirstIdentOfNode(parent, tok) {
-					return SemModifier
+					return SemModifier, 0
 				}
 			case "group":
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindMapType:
 			if txt == "map" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindTypeRef:
-			return SemType
+			if tr, ok := syntax.CastTypeRef(parent); ok {
+				if _, isScalar := tr.Scalar(mode); isScalar {
+					return SemType, SemModDefaultLibrary
+				}
+			}
+			return SemType, 0
 		case cst.KindReservedDecl:
 			if txt == "reserved" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
-			return SemProperty
+			return SemProperty, 0
 		case cst.KindExtensionsDecl:
 			if txt == "extensions" && isFirstIdentOfNode(parent, tok) {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindReservedRange, cst.KindExtensionRange:
 			if txt == "to" || txt == "max" {
-				return SemKeyword
+				return SemKeyword, 0
 			}
 		case cst.KindMessageFieldName:
-			return SemProperty
+			return SemProperty, 0
 		}
 	}
-	return 0
+	return 0, 0
 }
 
 func isFirstIdentOfNode(parent cst.Node, target cst.Token) bool {
@@ -776,6 +875,23 @@ func isFirstIdentOfNode(parent cst.Node, target cst.Token) bool {
 		if tok.Kind() == token.KindIdent {
 			return tok.Span() == target.Span()
 		}
+	}
+	return false
+}
+
+func hasFollowingDotInNode(parent cst.Node, target cst.Token) bool {
+	seenTarget := false
+	for tok := range parent.ChildTokens() {
+		if !seenTarget {
+			if tok.Span() == target.Span() {
+				seenTarget = true
+			}
+			continue
+		}
+		if tok.Kind() == token.KindSymbol && tok.Text() == "." {
+			return true
+		}
+		return false
 	}
 	return false
 }

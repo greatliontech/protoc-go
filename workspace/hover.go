@@ -22,9 +22,11 @@ type HoverInfo struct {
 	FullName      protoreflect.FullName
 	Kind          compile.SymbolKind
 	Signature     string
+	Deprecated    bool
 	WireInfo      string
 	Features      *descriptorpb.FeatureSet
 	Documentation string
+	Descriptor    protoreflect.Descriptor
 }
 
 // Markdown renders h as clean GitHub-flavored Markdown suitable for hover popups.
@@ -37,6 +39,12 @@ func (h *HoverInfo) Markdown() string {
 		b.WriteString("```protobuf\n")
 		b.WriteString(h.Signature)
 		b.WriteString("\n```")
+	}
+	if h.Deprecated {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("*Deprecated*")
 	}
 	if h.WireInfo != "" {
 		if b.Len() > 0 {
@@ -79,12 +87,14 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 		sig := fmt.Sprintf("import %q;", loc.ImportPath)
 		var doc string
 		var feats *descriptorpb.FeatureSet
+		var targetFD protoreflect.FileDescriptor
 		if targetTree, tErr := s.Tree(loc.ImportPath); tErr == nil {
 			if pkg := filePackage(targetTree); pkg != "" {
 				sig = fmt.Sprintf("import %q; // package %s", loc.ImportPath, pkg)
 			}
 			doc = extractLeadingDocForNode(targetTree, targetTree.Root())
 		} else if preDF, ok := s.prebuiltDescriptor(loc.ImportPath); ok {
+			targetFD = preDF
 			if pkg := preDF.Package(); pkg != "" {
 				sig = fmt.Sprintf("import %q; // package %s", loc.ImportPath, pkg)
 			}
@@ -101,22 +111,30 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 				}
 			}
 		}
-		if feats == nil {
+		if feats == nil || targetFD == nil {
 			if s.isUnshadowedCanonicalWKT(loc.ImportPath) {
 				if wf, ok := wkt.Lookup(loc.ImportPath); ok {
-					feats = wf.ResolvedFeatures()
+					targetFD = wf
+					if feats == nil {
+						feats = wf.ResolvedFeatures()
+					}
 				}
 			} else if compRes, _, cErr := s.compileFilePartial(loc.ImportPath); cErr == nil && compRes != nil && compRes.Set() != nil {
 				if df, ok := compRes.Set().FileByPath(loc.ImportPath); ok {
-					feats = df.ResolvedFeatures()
+					targetFD = df
+					if feats == nil {
+						feats = df.ResolvedFeatures()
+					}
 				}
 			}
 		}
 		return &HoverInfo{
 			Span:          loc.RefSpan,
 			Signature:     sig,
+			Deprecated:    isDescriptorDeprecated(targetFD),
 			Features:      feats,
 			Documentation: doc,
+			Descriptor:    targetFD,
 		}, nil
 
 	case TargetPackage:
@@ -161,6 +179,8 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 
 		// Populate rich protoreflect signature, wire info, and resolved FeatureSet when materialized!
 		if desc := s.findReflectDescriptor(sym.FullName, sym.EnumParent, sym.Kind, compRes); desc != nil {
+			info.Descriptor = desc
+			info.Deprecated = s.isSymbolOrGroupDeprecated(sym, sym.FullName, sym.EnumParent, sym.Kind, compRes)
 			sig, wire, feats := describeReflectSymbol(desc)
 			if sig != "" {
 				info.Signature = sig
@@ -185,6 +205,56 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 
 	default:
 		return nil, nil
+	}
+}
+
+func (s *Snapshot) isSymbolOrGroupDeprecated(
+	sym *SymbolInfo,
+	fullName protoreflect.FullName,
+	enumParent protoreflect.FullName,
+	kind compile.SymbolKind,
+	compRes *compile.Result,
+) bool {
+	if isDescriptorDeprecated(s.findReflectDescriptor(fullName, enumParent, kind, compRes)) {
+		return true
+	}
+	if sym != nil {
+		if msgFull, fldFull, isGroup := s.resolveGroupDualNames(sym); isGroup {
+			if msgFull != fullName && isDescriptorDeprecated(s.findReflectDescriptor(msgFull, "", compile.SymbolMessage, compRes)) {
+				return true
+			}
+			if fldFull != fullName {
+				if isDescriptorDeprecated(s.findReflectDescriptor(fldFull, "", compile.SymbolField, compRes)) ||
+					isDescriptorDeprecated(s.findReflectDescriptor(fldFull, "", compile.SymbolExtension, compRes)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isDescriptorDeprecated(d protoreflect.Descriptor) bool {
+	if d == nil {
+		return false
+	}
+	switch opts := d.Options().(type) {
+	case *descriptorpb.FileOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.MessageOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.FieldOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.EnumOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.EnumValueOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.ServiceOptions:
+		return opts.GetDeprecated()
+	case *descriptorpb.MethodOptions:
+		return opts.GetDeprecated()
+	default:
+		return false
 	}
 }
 

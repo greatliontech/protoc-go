@@ -90,6 +90,9 @@ service OrderService {
 	sawMsgKeyword := false
 	sawMsgProperty := false
 	sawExportModifier := false
+	sawDeprecatedDecl := false
+	sawScalarDefaultLib := false
+	sawWKTRefDefaultLib := false
 	for _, st := range semToks {
 		txt := string(src[st.Span.Start:st.Span.End])
 		if txt == "export" && st.Kind == SemModifier {
@@ -100,11 +103,94 @@ service OrderService {
 		}
 		if txt == "message" && st.Kind == SemProperty {
 			sawMsgProperty = true
+			if st.Modifiers&(SemModDeclaration|SemModDeprecated) == (SemModDeclaration | SemModDeprecated) {
+				sawDeprecatedDecl = true
+			}
+		}
+		if txt == "string" && st.Kind == SemType && st.Modifiers&SemModDefaultLibrary != 0 {
+			sawScalarDefaultLib = true
 		}
 	}
-	if !sawExportModifier || !sawMsgKeyword || !sawMsgProperty {
-		t.Fatalf("contextual SemanticTokens classification failed: exportMod=%v msgKw=%v msgProp=%v",
-			sawExportModifier, sawMsgKeyword, sawMsgProperty)
+	wktUser := []byte(`syntax = "proto2";
+package acme.sym;
+import "google/protobuf/timestamp.proto";
+
+message OuterDep {
+  option deprecated = true;
+  message InnerMsg {}
+  optional group CompactGrp = 1 [deprecated = true] {
+    optional int32 x = 1;
+  }
+  optional group BodyGrp = 2 {
+    option deprecated = true;
+    optional int32 y = 1;
+  }
+}
+
+message T {
+  optional google.protobuf.Timestamp ts = 1;
+  optional acme.sym.OuterDep.InnerMsg nested = 2;
+}
+`)
+	snapWKT, _ := snap.Create("acme/wkt_tok.proto", wktUser)
+	wktToks, err := snapWKT.SemanticTokens("acme/wkt_tok.proto")
+	if err != nil {
+		t.Fatalf("SemanticTokens(wkt_tok): %v", err)
+	}
+	sawGoogleNs := false
+	sawProtobufNs := false
+	sawOuterDepRefMod := false
+	sawCompactGrpDep := false
+	sawBodyGrpDep := false
+	for _, st := range wktToks {
+		txt := string(wktUser[st.Span.Start:st.Span.End])
+		switch txt {
+		case "Timestamp":
+			if st.Kind == SemType && st.Modifiers&(SemModReadOnly|SemModDefaultLibrary) == (SemModReadOnly|SemModDefaultLibrary) {
+				sawWKTRefDefaultLib = true
+			}
+		case "google":
+			if st.Kind == SemNamespace {
+				sawGoogleNs = true
+			}
+		case "protobuf":
+			if st.Kind == SemNamespace {
+				sawProtobufNs = true
+			}
+		case "OuterDep":
+			if st.Modifiers&SemModDeclaration == 0 && st.Kind == SemType && st.Modifiers&SemModDeprecated != 0 {
+				sawOuterDepRefMod = true
+			}
+		case "CompactGrp":
+			if st.Modifiers&(SemModDeclaration|SemModDeprecated) == (SemModDeclaration | SemModDeprecated) {
+				sawCompactGrpDep = true
+			}
+		case "BodyGrp":
+			if st.Modifiers&(SemModDeclaration|SemModDeprecated) == (SemModDeclaration | SemModDeprecated) {
+				sawBodyGrpDep = true
+			}
+		}
+	}
+	// Incomplete qualified reference `acme.common.` must classify prefix segments before `.` as SemNamespace!
+	incompleteQual := []byte("syntax = \"proto3\";\npackage acme.sym;\nmessage U {\n  acme.common.\n}\n")
+	snapIncomp, _ := snap.Create("acme/incomp_qual.proto", incompleteQual)
+	incompToks, err := snapIncomp.SemanticTokens("acme/incomp_qual.proto")
+	if err != nil {
+		t.Fatalf("SemanticTokens(incomp_qual): %v", err)
+	}
+	sawCommonIncompNs := false
+	for _, st := range incompToks {
+		if string(incompleteQual[st.Span.Start:st.Span.End]) == "common" && st.Kind == SemNamespace {
+			sawCommonIncompNs = true
+		}
+	}
+	if !sawExportModifier || !sawMsgKeyword || !sawMsgProperty || !sawDeprecatedDecl ||
+		!sawScalarDefaultLib || !sawWKTRefDefaultLib || !sawGoogleNs || !sawProtobufNs ||
+		!sawOuterDepRefMod || !sawCompactGrpDep || !sawBodyGrpDep || !sawCommonIncompNs {
+		t.Fatalf("contextual SemanticTokens/Modifiers failed: exportMod=%v msgKw=%v msgProp=%v depDecl=%v scalarDefLib=%v wktDefLib=%v googleNs=%v pbNs=%v outerDepRef=%v compactGrp=%v bodyGrp=%v incompNs=%v",
+			sawExportModifier, sawMsgKeyword, sawMsgProperty, sawDeprecatedDecl,
+			sawScalarDefaultLib, sawWKTRefDefaultLib, sawGoogleNs, sawProtobufNs,
+			sawOuterDepRefMod, sawCompactGrpDep, sawBodyGrpDep, sawCommonIncompNs)
 	}
 
 	// 4. FoldingRanges: imports group, multi-line `//` comment run, `/* ... */` block comment, and AST regions!

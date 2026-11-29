@@ -341,6 +341,89 @@ export message Call {
 	if err != nil || goExtLoc.Symbol == nil || goExtLoc.Symbol.FullName != "pb.go" {
 		t.Fatalf("Locate(pb.go feature extension) = %+v (sym=%+v, err=%v)", goExtLoc, goExtLoc.Symbol, err)
 	}
+
+	// 9. UnusedImports: detects unused runtime & `import option` imports while preserving
+	// used imports, `import public`, imports of files with `import public`, and suppressing on compile errors!
+	pubTarget := []byte("edition = \"2024\";\npackage acme.pub;\nexport message Leaf {}\n")
+	pubFacade := []byte("edition = \"2024\";\npackage acme.pub;\nimport public \"acme/leaf.proto\";\n")
+	optUsed := []byte("edition = \"2024\";\npackage acme.opt;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.FieldOptions { string tag = 50091; }\n")
+	optUnused := []byte("edition = \"2024\";\npackage acme.opt;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.FieldOptions { string unused_tag = 50092; }\n")
+	consumer := []byte(`edition = "2024";
+package acme.use;
+
+import "acme/facade.proto";
+import "google/protobuf/duration.proto";
+import public "google/protobuf/timestamp.proto";
+import option "acme/opt_used.proto";
+import option "acme/opt_unused.proto";
+
+export message Item {
+  string id = 1 [(acme.opt.tag) = "x"];
+}
+`)
+	snapU := snap
+	for p, b := range map[string][]byte{
+		"acme/leaf.proto":       pubTarget,
+		"acme/facade.proto":     pubFacade,
+		"acme/opt_used.proto":   optUsed,
+		"acme/opt_unused.proto": optUnused,
+		"acme/consumer.proto":   consumer,
+	} {
+		var cErr error
+		snapU, cErr = snapU.Create(p, b)
+		if cErr != nil {
+			t.Fatalf("Create(%s): %v", p, cErr)
+		}
+	}
+	unused, err := snapU.UnusedImports("acme/consumer.proto")
+	if err != nil {
+		t.Fatalf("UnusedImports: %v", err)
+	}
+	var unusedFiles []string
+	for _, u := range unused {
+		unusedFiles = append(unusedFiles, u.ImportPath)
+		if u.Span.Start < 0 || u.PathSpan.Start < u.Span.Start || u.PathSpan.End > u.Span.End || u.Span.End > len(consumer) {
+			t.Fatalf("UnusedImport %+v spans out of bounds in consumer.proto", u)
+		}
+		stmtTxt := string(consumer[u.Span.Start:u.Span.End])
+		litTxt := string(consumer[u.PathSpan.Start:u.PathSpan.End])
+		if !strings.HasPrefix(stmtTxt, "import ") || !strings.HasSuffix(stmtTxt, ";") || litTxt != `"`+u.ImportPath+`"` {
+			t.Fatalf("UnusedImport %+v sliced stmt=%q lit=%q in consumer.proto", u, stmtTxt, litTxt)
+		}
+	}
+	if len(unusedFiles) != 2 || unusedFiles[0] != "google/protobuf/duration.proto" || unusedFiles[1] != "acme/opt_unused.proto" {
+		t.Fatalf("UnusedImports = %v, want [google/protobuf/duration.proto acme/opt_unused.proto]", unusedFiles)
+	}
+
+	// Unrelated broken sibling file in s.files MUST NOT suppress UnusedImports on healthy acme/consumer.proto!
+	snapUnrelatedBroken, err := snapU.Create("acme/unrelated_broken.proto", []byte("syntax = \"proto3\";\nmessage Broken { MissingType x = 1; }\n"))
+	if err != nil {
+		t.Fatalf("Create(unrelated_broken): %v", err)
+	}
+	if sibUnused, err := snapUnrelatedBroken.UnusedImports("acme/consumer.proto"); err != nil || len(sibUnused) != 2 {
+		t.Fatalf("UnusedImports with broken unrelated sibling = %v (err=%v), want 2", sibUnused, err)
+	}
+
+	// StrictUnusedImports: true MUST NOT self-suppress UnusedImports via CodeImportUnused!
+	strictWS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/strict.proto": []byte("syntax = \"proto3\";\npackage acme.s;\nimport \"google/protobuf/duration.proto\";\nmessage S {}\n"),
+		}),
+		Files:                  []string{"acme/strict.proto"},
+		IncludeStandardImports: true,
+		StrictUnusedImports:    true,
+	})
+	if err != nil {
+		t.Fatalf("New(StrictUnusedImports): %v", err)
+	}
+	if strictUnused, err := strictWS.Snapshot().UnusedImports("acme/strict.proto"); err != nil || len(strictUnused) != 1 || strictUnused[0].ImportPath != "google/protobuf/duration.proto" {
+		t.Fatalf("UnusedImports under StrictUnusedImports = %v (err=%v), want [google/protobuf/duration.proto]", strictUnused, err)
+	}
+
+	snapBrokenConsumer, _ := snapU.Update("acme/consumer.proto", append(consumer, []byte("export message Bad { Missing m = 1; }\n")...))
+	if brokenUnused, err := snapBrokenConsumer.UnusedImports("acme/consumer.proto"); err != nil || len(brokenUnused) != 0 {
+		t.Fatalf("UnusedImports on broken file = %v (err=%v), want empty", brokenUnused, err)
+	}
 }
 
 func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
@@ -388,6 +471,15 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 		for i := 1; i < len(refs); i++ {
 			if refs[i-1].File == refs[i].File && refs[i].Span.Start < refs[i-1].Span.Start {
 				rt.Fatalf("References not sorted: %v before %v", refs[i-1], refs[i])
+			}
+		}
+		unusedImps, err := snap.UnusedImports("f.proto")
+		if err != nil {
+			rt.Fatalf("UnusedImports error: %v", err)
+		}
+		for _, ui := range unusedImps {
+			if ui.Span.Start < 0 || ui.PathSpan.Start < ui.Span.Start || ui.PathSpan.End > ui.Span.End || ui.Span.End > len(body) {
+				rt.Fatalf("UnusedImport %+v out of bounds for len %d", ui, len(body))
 			}
 		}
 	})

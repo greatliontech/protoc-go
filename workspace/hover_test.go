@@ -161,6 +161,59 @@ service Directory {
 	if err != nil || hUnlinked == nil || !strings.Contains(hUnlinked.Signature, "message") {
 		t.Fatalf("Hover(unlinked message fallback) = %+v, err=%v", hUnlinked, err)
 	}
+
+	// 9. Deprecated declarations and imports populate HoverInfo.Deprecated, HoverInfo.Descriptor, and *Deprecated* Markdown.
+	depSrc := []byte("syntax = \"proto3\";\npackage acme.dep;\noption deprecated = true;\nmessage LegacyMsg {\n  option deprecated = true;\n  string old_id = 1 [deprecated = true];\n}\n")
+	depImporter := []byte("syntax = \"proto3\";\npackage acme.dep;\nimport \"acme/legacy.proto\";\nmessage UseLegacy {\n  LegacyMsg m = 1;\n}\n")
+	snapDep1, err := snap.Create("acme/legacy.proto", depSrc)
+	if err != nil {
+		t.Fatalf("Create(legacy): %v", err)
+	}
+	snapDep2, err := snapDep1.Create("acme/use_legacy.proto", depImporter)
+	if err != nil {
+		t.Fatalf("Create(use_legacy): %v", err)
+	}
+	legImpOff := bytes.Index(depImporter, []byte("acme/legacy.proto")) + 4
+	hLegImp, err := snapDep2.Hover("acme/use_legacy.proto", legImpOff)
+	if err != nil || hLegImp == nil || !hLegImp.Deprecated || hLegImp.Descriptor == nil || !strings.Contains(hLegImp.Markdown(), "*Deprecated*") {
+		t.Fatalf("Hover(deprecated import) = %+v, err=%v", hLegImp, err)
+	}
+	legRefOff := bytes.Index(depImporter, []byte("LegacyMsg")) + 2
+	hLegRef, err := snapDep2.Hover("acme/use_legacy.proto", legRefOff)
+	if err != nil || hLegRef == nil || !hLegRef.Deprecated || hLegRef.Descriptor == nil || !strings.Contains(hLegRef.Markdown(), "*Deprecated*") {
+		t.Fatalf("Hover(deprecated message ref) = %+v, err=%v", hLegRef, err)
+	}
+	oldFldOff := bytes.Index(depSrc, []byte("old_id")) + 2
+	hOldFld, err := snapDep2.Hover("acme/legacy.proto", oldFldOff)
+	if err != nil || hOldFld == nil || !hOldFld.Deprecated || hOldFld.Descriptor == nil || !strings.Contains(hOldFld.Markdown(), "*Deprecated*") {
+		t.Fatalf("Hover(deprecated field) = %+v, err=%v", hOldFld, err)
+	}
+
+	// 10. proto2 group deprecation via compact `[deprecated = true]` AND body `option deprecated = true;`.
+	grpSrc := []byte(`syntax = "proto2";
+package acme.grp;
+
+message Holder {
+  optional group CompactDep = 1 [deprecated = true] {
+    optional int32 a = 1;
+  }
+  optional group BodyDep = 2 {
+    option deprecated = true;
+    optional int32 b = 1;
+  }
+}
+`)
+	snapGrp, err := snap.Create("acme/grp_dep.proto", grpSrc)
+	if err != nil {
+		t.Fatalf("Create(grp_dep): %v", err)
+	}
+	for _, grpName := range []string{"CompactDep", "BodyDep"} {
+		off := bytes.Index(grpSrc, []byte(grpName)) + 2
+		hg, gErr := snapGrp.Hover("acme/grp_dep.proto", off)
+		if gErr != nil || hg == nil || !hg.Deprecated || !strings.Contains(hg.Markdown(), "*Deprecated*") {
+			t.Fatalf("Hover(proto2 group %s) = %+v, err=%v (want Deprecated=true)", grpName, hg, gErr)
+		}
+	}
 }
 
 func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
