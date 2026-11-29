@@ -3,6 +3,7 @@ package descriptor
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -55,8 +56,6 @@ const (
 	PathOneofName    int32 = 1
 	PathOneofOptions int32 = 2
 
-	PathExtensionRangeStart   int32 = 1
-	PathExtensionRangeEnd     int32 = 2
 	PathExtensionRangeOptions int32 = 3
 
 	PathEnumName          int32 = 1
@@ -103,27 +102,39 @@ func (fn FallbackFunc) FindFileByPath(path string) (protoreflect.FileDescriptor,
 // produced by .proto source compilation for attachment onto a *File.
 type SourceAnnotations struct {
 	FileMeta          SourceMeta
-	BySourcePath      map[string]SourceMeta
+	bySourcePath      map[string]SourceMeta
 	ReferencedSymbols []protoreflect.FullName
+}
+
+// Clone returns a defensive copy of a.
+func (a *SourceAnnotations) Clone() *SourceAnnotations {
+	if a == nil {
+		return nil
+	}
+	return &SourceAnnotations{
+		FileMeta:          a.FileMeta,
+		bySourcePath:      maps.Clone(a.bySourcePath),
+		ReferencedSymbols: slices.Clone(a.ReferencedSymbols),
+	}
 }
 
 // MetaForPath returns the SourceMeta recorded for a FileDescriptorProto path.
 func (a *SourceAnnotations) MetaForPath(path []int32) SourceMeta {
-	if a == nil || len(a.BySourcePath) == 0 {
+	if a == nil || len(a.bySourcePath) == 0 {
 		return SourceMeta{}
 	}
-	return a.BySourcePath[pathKey(path)]
+	return a.bySourcePath[SourcePathKey(path)]
 }
 
-// RecordMeta records meta at path in a.BySourcePath.
+// RecordMeta records meta at path in a.
 func (a *SourceAnnotations) RecordMeta(path []int32, meta SourceMeta) {
 	if a == nil {
 		return
 	}
-	if a.BySourcePath == nil {
-		a.BySourcePath = make(map[string]SourceMeta)
+	if a.bySourcePath == nil {
+		a.bySourcePath = make(map[string]SourceMeta)
 	}
-	a.BySourcePath[pathKey(path)] = meta
+	a.bySourcePath[SourcePathKey(path)] = meta
 }
 
 // BuildOptions configures descriptor graph materialization.

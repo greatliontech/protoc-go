@@ -727,13 +727,11 @@ func (s *Snapshot) completeCustomOptionExtensions(
 			collectFileExtensions(fd, addExt)
 		}
 	}
-	if s.ws != nil && s.ws.includeStd {
-		for _, fd := range wkt.DescriptorSet().Files() {
-			if !isAllowed(fd.Path()) {
-				continue
-			}
-			collectFileExtensions(fd, addExt)
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		if !isAllowed(fd.Path()) {
+			continue
 		}
+		collectFileExtensions(fd, addExt)
 	}
 	return out
 }
@@ -1399,10 +1397,8 @@ func (s *Snapshot) visibleTypeCompletions(
 			walkFile(fd)
 		}
 	}
-	if s.ws != nil && s.ws.includeStd {
-		for _, fd := range wkt.DescriptorSet().Files() {
-			walkFile(fd)
-		}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		walkFile(fd)
 	}
 
 	// Fallback to CST declarations in filePath and runtime-imported files when broken

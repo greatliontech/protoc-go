@@ -553,3 +553,217 @@ func mustValueNode(t *testing.T, mf syntax.MessageField) (cst.Node, bool) {
 	}
 	return el.AsNode()
 }
+
+func TestAllCastConstructorsPositiveAndNegative(t *testing.T) {
+	t.Parallel()
+
+	srcEdition := []byte(`edition = "2024";
+package acme.v1;
+import "dep.proto";
+;
+option (acme.v1.opt) = { field_a: -1 list_b: [1, 2] str_c: "a" "b" };
+enum En {
+  EN_ZERO = 0;
+}
+message Box {
+  extensions 10 to 20 [verification = UNVERIFIED];
+  reserved 30 to 40;
+  oneof pick { int32 choice = 3; }
+  map<string, .acme.v1.Box> items = 1 [deprecated = true];
+  @@@
+}
+extend Box {
+  int32 ext_field = 10;
+}
+service Svc {
+  rpc Call(stream Box) returns (Box);
+}
+`)
+	srcProto2 := []byte(`syntax = "proto2";
+message Outer {
+  optional group Inner = 1 { optional int32 x = 1; }
+}
+`)
+	treeEd := syntax.Parse(srcEdition, syntax.Options{File: "cast_ed.proto"})
+	treeP2 := syntax.Parse(srcProto2, syntax.Options{File: "cast_p2.proto"})
+	root := treeEd.Root()
+
+	byKind := make(map[cst.NodeKind]cst.Node)
+	var walk func(n cst.Node)
+	walk = func(n cst.Node) {
+		if _, seen := byKind[n.Kind()]; !seen {
+			byKind[n.Kind()] = n
+		}
+		for ch := range n.ChildNodes() {
+			walk(ch)
+		}
+	}
+	walk(root)
+	walk(treeP2.Root())
+
+	nonFileNode := byKind[cst.KindPackageDecl]
+	checkCast := func(name string, kind cst.NodeKind, castFn func(cst.Node) (cst.Node, bool, bool)) {
+		t.Helper()
+		nd, has := byKind[kind]
+		if !has {
+			t.Fatalf("fixture missing CST node kind %v for %s", kind, name)
+		}
+		gotNode, isZero, ok := castFn(nd)
+		if !ok || isZero || gotNode != nd {
+			t.Fatalf("%s(%v) = (zero=%v, ok=%v), want (false, true)", name, kind, isZero, ok)
+		}
+		mismatchInput := root
+		if kind == cst.KindFile {
+			mismatchInput = nonFileNode
+		}
+		_, mismatchZero, mismatchOK := castFn(mismatchInput)
+		if mismatchOK || !mismatchZero {
+			t.Fatalf("%s(mismatch) = (zero=%v, ok=%v), want (true, false)", name, mismatchZero, mismatchOK)
+		}
+		_, zeroIsZero, zeroOK := castFn(cst.Node{})
+		if zeroOK || !zeroIsZero {
+			t.Fatalf("%s(zero) = (zero=%v, ok=%v), want (true, false)", name, zeroIsZero, zeroOK)
+		}
+	}
+
+	checkCast("CastFile", cst.KindFile, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastFile(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastEmptyDecl", cst.KindEmptyDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastEmptyDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastSyntaxDecl", cst.KindSyntaxDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastSyntaxDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastEditionDecl", cst.KindEditionDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastEditionDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastPackageDecl", cst.KindPackageDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastPackageDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastImportDecl", cst.KindImportDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastImportDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastOptionDecl", cst.KindOptionDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastOptionDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastCompactOptions", cst.KindCompactOptions, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastCompactOptions(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastOptionAssign", cst.KindOptionAssign, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastOptionAssign(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastOptionName", cst.KindOptionName, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastOptionName(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastOptionNamePart", cst.KindOptionNamePart, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastOptionNamePart(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastQualifiedIdent", cst.KindQualifiedIdent, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastQualifiedIdent(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastStringLiteral", cst.KindStringLiteral, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastStringLiteral(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastSignedNumber", cst.KindSignedNumber, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastSignedNumber(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMessageDecl", cst.KindMessageDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMessageDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastFieldDecl", cst.KindFieldDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastFieldDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastGroupDecl", cst.KindGroupDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastGroupDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMapType", cst.KindMapType, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMapType(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastTypeRef", cst.KindTypeRef, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastTypeRef(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastOneofDecl", cst.KindOneofDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastOneofDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastExtensionsDecl", cst.KindExtensionsDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastExtensionsDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastExtensionRange", cst.KindExtensionRange, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastExtensionRange(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastReservedDecl", cst.KindReservedDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastReservedDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastReservedRange", cst.KindReservedRange, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastReservedRange(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastExtendDecl", cst.KindExtendDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastExtendDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastEnumDecl", cst.KindEnumDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastEnumDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastEnumValueDecl", cst.KindEnumValueDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastEnumValueDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastServiceDecl", cst.KindServiceDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastServiceDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMethodDecl", cst.KindMethodDecl, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMethodDecl(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMethodType", cst.KindMethodType, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMethodType(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMessageLiteral", cst.KindMessageLiteral, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMessageLiteral(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMessageField", cst.KindMessageField, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMessageField(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastMessageFieldName", cst.KindMessageFieldName, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastMessageFieldName(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastArrayLiteral", cst.KindArrayLiteral, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastArrayLiteral(n)
+		return v.Node(), v.IsZero(), ok
+	})
+	checkCast("CastErrorNode", cst.KindError, func(n cst.Node) (cst.Node, bool, bool) {
+		v, ok := syntax.CastErrorNode(n)
+		return v.Node(), v.IsZero(), ok
+	})
+}

@@ -52,24 +52,24 @@ func CanonicalWKT(path string) (*syntax.Tree, *FileSummary, bool) {
 	return cw.tree, cw.summary, true
 }
 
-// ImportEdge records a validated direct import statement in a LoadedFile along
+// importEdge records a validated direct import statement in a loadedFile along
 // with its source span for cycle and unused-import diagnostics.
-type ImportEdge struct {
+type importEdge struct {
 	Path     string
 	Modifier syntax.ImportModifier
 	Span     span.Span
 	PathSpan span.Span
 }
 
-// LoadedFile holds a parsed .proto file, its structural FileSummary, its direct
+// loadedFile holds a parsed .proto file, its structural FileSummary, its direct
 // dependency lists, and its transitive RuntimeDeps / OptionDeps closures.
-type LoadedFile struct {
+type loadedFile struct {
 	Path               string
 	IsDirectInput      bool
 	Src                []byte
 	Tree               *syntax.Tree
 	Summary            *FileSummary
-	DirectImports      []ImportEdge
+	DirectImports      []importEdge
 	Dependencies       []string
 	PublicIndices      []int32
 	WeakIndices        []int32
@@ -78,15 +78,14 @@ type LoadedFile struct {
 	OptionDeps         map[string]bool
 
 	// Prebuilt holds a pre-materialized *descriptor.File when Path was resolved
-	// from ClosureOptions.Descriptors without .proto source text.
+	// from closureOptions.Descriptors without .proto source text.
 	Prebuilt *descriptor.File
 
 	loadedFromCanonicalWKT bool
 	fromCanonicalWKT       bool
 }
 
-// PublicDependencies returns the subset of f.Dependencies declared with `import public`.
-func (f *LoadedFile) PublicDependencies() []string {
+func (f *loadedFile) publicDependencies() []string {
 	if f == nil || len(f.PublicIndices) == 0 {
 		return nil
 	}
@@ -99,46 +98,22 @@ func (f *LoadedFile) PublicDependencies() []string {
 	return out
 }
 
-// Closure holds the reachable import graph loaded for a set of entry .proto
-// files in deterministic post-order topological dependency order.
-type Closure struct {
+type closure struct {
 	Entries []string
-	Order   []*LoadedFile
-	ByPath  map[string]*LoadedFile
+	Order   []*loadedFile
+	ByPath  map[string]*loadedFile
 }
 
-// ClosureOptions configures LoadClosure.
-type ClosureOptions struct {
-	// IncludeStandardImports appends the canonical 20-file embedded
-	// google/protobuf/*.proto bundle as a fallback source.Resolver.
-	IncludeStandardImports bool
-
-	// RequireSyntaxIdentifier requires an explicit `syntax` or `edition` header.
+type closureOptions struct {
+	IncludeStandardImports  bool
 	RequireSyntaxIdentifier bool
-
-	// Trees optionally supplies pre-parsed *syntax.Tree instances keyed by
-	// canonical virtual path (used by incremental workspace snapshots to avoid
-	// re-parsing unchanged files).
-	Trees map[string]*syntax.Tree
-
-	// Summaries optionally supplies pre-extracted *FileSummary instances keyed by
-	// canonical virtual path.
-	Summaries map[string]*FileSummary
-
-	// Descriptors optionally supplies pre-materialized *descriptor.File entries
-	// resolved when source text is absent from resolver and standard imports.
-	Descriptors *descriptor.Set
-
-	// Resilient continues loading sibling imports and entry files when an import
-	// is missing or cyclic instead of aborting the importing file immediately.
-	Resilient bool
+	Trees                   map[string]*syntax.Tree
+	Summaries               map[string]*FileSummary
+	Descriptors             *descriptor.Set
+	Resilient               bool
 }
 
-// LoadClosure parses and loads only the reachable transitive dependency closure
-// of entries from resolver, detecting duplicate direct imports and import
-// cycles deterministically, ordering files in post-order topological dependency
-// order, and computing separate RuntimeDeps and OptionDeps closures.
-func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions) (*Closure, []diag.Diagnostic) {
+func loadClosure(entries []string, resolver source.Resolver, opts closureOptions) (*closure, []diag.Diagnostic) {
 	effResolver := resolver
 	if opts.IncludeStandardImports {
 		if effResolver == nil {
@@ -149,8 +124,8 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 	}
 
 	bag := &diag.Bag{}
-	c := &Closure{
-		ByPath: make(map[string]*LoadedFile, len(entries)*2),
+	c := &closure{
+		ByPath: make(map[string]*loadedFile, len(entries)*2),
 	}
 
 	const (
@@ -162,8 +137,8 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 	var activeFiles []string
 	var activeSpans []span.Span
 
-	var loadOne func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*LoadedFile, bool)
-	loadOne = func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*LoadedFile, bool) {
+	var loadOne func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*loadedFile, bool)
+	loadOne = func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*loadedFile, bool) {
 		if strings.IndexByte(filePath, 0) >= 0 {
 			target := callerFile
 			if target == "" {
@@ -276,7 +251,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 			if openErr != nil {
 				if errors.Is(openErr, source.ErrNotFound) {
 					if prebuilt, ok := lookupPrebuiltFile(opts.Descriptors, filePath); ok {
-						lf := &LoadedFile{
+						lf := &loadedFile{
 							Path:             filePath,
 							IsDirectInput:    isDirect,
 							RuntimeDeps:      make(map[string]bool),
@@ -284,8 +259,8 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 							Prebuilt:         prebuilt,
 							fromCanonicalWKT: true,
 						}
-						var depEdges []ImportEdge
-						var optEdges []ImportEdge
+						var depEdges []importEdge
+						var optEdges []importEdge
 						imps := prebuilt.Imports()
 						for i := range imps.Len() {
 							imp := imps.Get(i)
@@ -298,7 +273,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 								lf.WeakIndices = append(lf.WeakIndices, int32(i))
 							}
 							lf.Dependencies = append(lf.Dependencies, imp.Path())
-							edge := ImportEdge{Path: imp.Path(), Modifier: mod}
+							edge := importEdge{Path: imp.Path(), Modifier: mod}
 							lf.DirectImports = append(lf.DirectImports, edge)
 							depEdges = append(depEdges, edge)
 						}
@@ -306,7 +281,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 						for i := range optImps.Len() {
 							oimp := optImps.Get(i)
 							lf.OptionDependencies = append(lf.OptionDependencies, oimp.Path())
-							edge := ImportEdge{Path: oimp.Path(), Modifier: syntax.ImportOption}
+							edge := importEdge{Path: oimp.Path(), Modifier: syntax.ImportOption}
 							lf.DirectImports = append(lf.DirectImports, edge)
 							if !oimp.IsPlaceholder() || canResolve(oimp.Path()) {
 								optEdges = append(optEdges, edge)
@@ -379,7 +354,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 			summary = ExtractSummary(tree)
 		}
 
-		lf := &LoadedFile{
+		lf := &loadedFile{
 			Path:                   filePath,
 			IsDirectInput:          isDirect,
 			Src:                    src,
@@ -391,8 +366,8 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 		}
 
 		seenDirect := make(map[string]bool)
-		var depEdges []ImportEdge
-		var optEdges []ImportEdge
+		var depEdges []importEdge
+		var optEdges []importEdge
 		for impDecl := range tree.View().Imports() {
 			impPath, ok := impDecl.UnquotedPath()
 			if !ok {
@@ -416,7 +391,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 			}
 			seenDirect[impPath] = true
 
-			edge := ImportEdge{
+			edge := importEdge{
 				Path:     impPath,
 				Modifier: mod,
 				Span:     impSpan,
@@ -506,7 +481,7 @@ func LoadClosure(entries []string, resolver source.Resolver, opts ClosureOptions
 	return c, bag.Sorted()
 }
 
-func computeDependencyClosures(lf *LoadedFile, byPath map[string]*LoadedFile) {
+func computeDependencyClosures(lf *loadedFile, byPath map[string]*loadedFile) {
 	var addRuntime func(p string)
 	addRuntime = func(p string) {
 		if lf.RuntimeDeps[p] {
@@ -517,7 +492,7 @@ func computeDependencyClosures(lf *LoadedFile, byPath map[string]*LoadedFile) {
 			return
 		}
 		lf.RuntimeDeps[p] = true
-		for _, pub := range dep.PublicDependencies() {
+		for _, pub := range dep.publicDependencies() {
 			addRuntime(pub)
 		}
 	}
@@ -535,7 +510,7 @@ func computeDependencyClosures(lf *LoadedFile, byPath map[string]*LoadedFile) {
 			return
 		}
 		lf.OptionDeps[p] = true
-		for _, pub := range dep.PublicDependencies() {
+		for _, pub := range dep.publicDependencies() {
 			addOption(pub)
 		}
 	}

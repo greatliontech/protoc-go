@@ -11,10 +11,18 @@ import (
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/span"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
+
+func cloneFeatureSet(fs *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
+	if fs == nil {
+		return nil
+	}
+	return proto.Clone(fs).(*descriptorpb.FeatureSet)
+}
 
 // SourceMeta records optional CST span and green-node metadata attached to a
 // materialized descriptor when compiled from .proto source.
@@ -54,6 +62,16 @@ func (s *Set) Files() []*File {
 		return nil
 	}
 	return slices.Clone(s.files)
+}
+
+// AllFiles returns a fresh slice of every non-placeholder FileDescriptor
+// registered in s, including transitive and fallback dependency files resolved
+// while constructing s, in deterministic registration order.
+func (s *Set) AllFiles() []protoreflect.FileDescriptor {
+	if s == nil || len(s.allDescFiles) == 0 {
+		return nil
+	}
+	return slices.Clone(s.allDescFiles)
 }
 
 // FileByPath looks up a materialized *File in s by canonical virtual path.
@@ -161,9 +179,13 @@ func (f *File) EditionValue() edition.Edition { return f.ed }
 // satisfying google.golang.org/protobuf's duck-typed FileDescriptor contract.
 func (f *File) OptionImports() protoreflect.FileImports { return &f.optionImports }
 
-// ResolvedFeatures returns the effective merged FeatureSet for f.
-// The caller must not modify the returned message.
-func (f *File) ResolvedFeatures() *descriptorpb.FeatureSet { return f.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for f.
+func (f *File) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if f == nil {
+		return nil
+	}
+	return cloneFeatureSet(f.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for f (zero value when built from .binpb).
 func (f *File) Meta() SourceMeta { return f.meta }
@@ -259,19 +281,26 @@ func (m *Message) EffectiveVisibility() descriptorpb.SymbolVisibility { return m
 // google.golang.org/protobuf's duck-typed MessageDescriptor contract.
 func (m *Message) IsMessageSet() bool { return m.isMessageSet }
 
-// ResolvedFeatures returns the effective merged FeatureSet for m.
-// The caller must not modify the returned message.
-func (m *Message) ResolvedFeatures() *descriptorpb.FeatureSet { return m.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for m.
+func (m *Message) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if m == nil {
+		return nil
+	}
+	return cloneFeatureSet(m.resolvedFeatures)
+}
 
-// ExtensionRangeResolvedFeatures returns the effective merged FeatureSet for the
-// ith ExtensionRange on m.
+// ExtensionRangeResolvedFeatures returns a defensive copy of the effective merged
+// FeatureSet for the ith ExtensionRange on m, or nil if i is out of bounds.
 func (m *Message) ExtensionRangeResolvedFeatures(i int) *descriptorpb.FeatureSet {
-	return m.extRangeFeats[i]
+	if m == nil || i < 0 || i >= len(m.extRangeFeats) {
+		return nil
+	}
+	return cloneFeatureSet(m.extRangeFeats[i])
 }
 
 // ExtensionRangeMeta returns the CST span metadata for the ith ExtensionRange on m.
 func (m *Message) ExtensionRangeMeta(i int) SourceMeta {
-	if i < 0 || i >= len(m.extRangeMetas) {
+	if m == nil || i < 0 || i >= len(m.extRangeMetas) {
 		return SourceMeta{}
 	}
 	return m.extRangeMetas[i]
@@ -416,9 +445,13 @@ func (f *Field) RawDefaultValue() string {
 	return FormatDefaultValue(f.Default(), f.defaultEnumVal, f.kind)
 }
 
-// ResolvedFeatures returns the effective merged FeatureSet for f.
-// The caller must not modify the returned message.
-func (f *Field) ResolvedFeatures() *descriptorpb.FeatureSet { return f.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for f.
+func (f *Field) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if f == nil {
+		return nil
+	}
+	return cloneFeatureSet(f.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for f.
 func (f *Field) Meta() SourceMeta { return f.meta }
@@ -453,9 +486,13 @@ func (o *Oneof) Fields() protoreflect.FieldDescriptors   { return &o.fields }
 func (o *Oneof) ProtoType(protoreflect.OneofDescriptor)  {}
 func (o *Oneof) String() string                          { return fmt.Sprintf("OneofDescriptor(%s)", o.fullName) }
 
-// ResolvedFeatures returns the effective merged FeatureSet for o.
-// The caller must not modify the returned message.
-func (o *Oneof) ResolvedFeatures() *descriptorpb.FeatureSet { return o.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for o.
+func (o *Oneof) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if o == nil {
+		return nil
+	}
+	return cloneFeatureSet(o.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for o.
 func (o *Oneof) Meta() SourceMeta { return o.meta }
@@ -507,9 +544,13 @@ func (e *Enum) SymbolVisibility() descriptorpb.SymbolVisibility { return e.visib
 // default_symbol_visibility.
 func (e *Enum) EffectiveVisibility() descriptorpb.SymbolVisibility { return e.effectiveVis }
 
-// ResolvedFeatures returns the effective merged FeatureSet for e.
-// The caller must not modify the returned message.
-func (e *Enum) ResolvedFeatures() *descriptorpb.FeatureSet { return e.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for e.
+func (e *Enum) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if e == nil {
+		return nil
+	}
+	return cloneFeatureSet(e.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for e.
 func (e *Enum) Meta() SourceMeta { return e.meta }
@@ -542,9 +583,13 @@ func (v *EnumValue) Number() protoreflect.EnumNumber            { return v.numbe
 func (v *EnumValue) ProtoType(protoreflect.EnumValueDescriptor) {}
 func (v *EnumValue) String() string                             { return fmt.Sprintf("EnumValueDescriptor(%s)", v.fullName) }
 
-// ResolvedFeatures returns the effective merged FeatureSet for v.
-// The caller must not modify the returned message.
-func (v *EnumValue) ResolvedFeatures() *descriptorpb.FeatureSet { return v.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for v.
+func (v *EnumValue) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if v == nil {
+		return nil
+	}
+	return cloneFeatureSet(v.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for v.
 func (v *EnumValue) Meta() SourceMeta { return v.meta }
@@ -576,9 +621,13 @@ func (s *Service) Methods() protoreflect.MethodDescriptors  { return &s.methods 
 func (s *Service) ProtoType(protoreflect.ServiceDescriptor) {}
 func (s *Service) String() string                           { return fmt.Sprintf("ServiceDescriptor(%s)", s.fullName) }
 
-// ResolvedFeatures returns the effective merged FeatureSet for s.
-// The caller must not modify the returned message.
-func (s *Service) ResolvedFeatures() *descriptorpb.FeatureSet { return s.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for s.
+func (s *Service) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if s == nil {
+		return nil
+	}
+	return cloneFeatureSet(s.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for s.
 func (s *Service) Meta() SourceMeta { return s.meta }
@@ -617,9 +666,13 @@ func (m *Method) IsStreamingServer() bool                 { return m.isStreaming
 func (m *Method) ProtoType(protoreflect.MethodDescriptor) {}
 func (m *Method) String() string                          { return fmt.Sprintf("MethodDescriptor(%s)", m.fullName) }
 
-// ResolvedFeatures returns the effective merged FeatureSet for m.
-// The caller must not modify the returned message.
-func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet { return m.resolvedFeatures }
+// ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for m.
+func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet {
+	if m == nil {
+		return nil
+	}
+	return cloneFeatureSet(m.resolvedFeatures)
+}
 
 // Meta returns the CST span metadata recorded for m.
 func (m *Method) Meta() SourceMeta { return m.meta }

@@ -47,23 +47,32 @@ service OrderService {
 		t.Fatalf("unexpected parse errors: %v", tree.Diagnostics())
 	}
 	s := ExtractSummary(tree)
-	if s.Edition != edition.Edition2026 || !s.HasExplicitHeader || s.Package != "acme.v1" {
+	if s.Path() != "acme/order.proto" || s.Mode() != syntax.ModeEdition2026 || s.Edition() != edition.Edition2026 || !s.HasExplicitHeader() || s.HeaderValue() != "2026" || s.Package() != "acme.v1" {
 		t.Fatalf("header summary mismatch: %+v", s)
 	}
-	if len(s.Imports) != 2 || s.Imports[0].Modifier != syntax.ImportPublic || s.Imports[1].Modifier != syntax.ImportOption {
-		t.Fatalf("imports summary mismatch: %+v", s.Imports)
+	imps := s.Imports()
+	if len(imps) != 2 || imps[0].Modifier != syntax.ImportPublic || imps[1].Modifier != syntax.ImportOption {
+		t.Fatalf("imports summary mismatch: %+v", imps)
 	}
-	if len(s.Enums) != 1 || s.Enums[0].Visibility != syntax.VisibilityExport || len(s.Enums[0].ReservedRanges) != 1 || !s.Enums[0].ReservedRanges[0].ToMax {
-		t.Fatalf("enum summary mismatch: %+v", s.Enums)
+	imps[0].Path = "mutated.proto"
+	if s.Imports()[0].Path != "acme/common.proto" {
+		t.Fatalf("mutating FileSummary.Imports() slice mutated internal FileSummary")
 	}
-	if len(s.Messages) != 1 || len(s.Messages[0].Fields) != 3 || len(s.Messages[0].Oneofs) != 1 || len(s.Services) != 1 {
+	var nilSummary *FileSummary
+	if nilSummary.Path() != "" || nilSummary.Mode() != 0 || nilSummary.Edition() != edition.Unknown || nilSummary.HasExplicitHeader() || nilSummary.HeaderValue() != "" || nilSummary.Package() != "" || nilSummary.Imports() != nil {
+		t.Fatalf("nil FileSummary accessors returned non-zero values")
+	}
+	if len(s.enums) != 1 || s.enums[0].Visibility != syntax.VisibilityExport || len(s.enums[0].ReservedRanges) != 1 || !s.enums[0].ReservedRanges[0].ToMax {
+		t.Fatalf("enum summary mismatch: %+v", s.enums)
+	}
+	if len(s.messages) != 1 || len(s.messages[0].Fields) != 3 || len(s.messages[0].Oneofs) != 1 || len(s.services) != 1 {
 		t.Fatalf("message/service summary mismatch: %+v", s)
 	}
 
 	// Broken in-editor buffer still yields intact outer summary!
 	broken := syntax.Parse([]byte(`syntax = "proto3"; package p; message M { int32 ok = 1; my_pkg. }`), syntax.Options{File: "broken.proto"})
 	bs := ExtractSummary(broken)
-	if bs.Package != "p" || len(bs.Messages) != 1 || bs.Messages[0].Name != "M" || len(bs.Messages[0].Fields) == 0 {
+	if bs.Package() != "p" || len(bs.messages) != 1 || bs.messages[0].Name != "M" || len(bs.messages[0].Fields) == 0 {
 		t.Fatalf("broken buffer summary lost declarations: %+v", bs)
 	}
 

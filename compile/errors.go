@@ -33,7 +33,6 @@ const (
 	CodeSymbolNotImported        diag.Code = "compile.symbol_not_imported"
 	CodeSymbolNotType            diag.Code = "compile.symbol_not_type"
 	CodeSymbolNotMessage         diag.Code = "compile.symbol_not_message"
-	CodeSymbolNotEnum            diag.Code = "compile.symbol_not_enum"
 	CodeSymbolVisibility         diag.Code = "compile.symbol_visibility"
 	CodeGroupUnsupported         diag.Code = "compile.group_unsupported"
 	CodeMapKeyInvalid            diag.Code = "compile.map_key_invalid"

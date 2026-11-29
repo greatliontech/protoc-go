@@ -19,6 +19,7 @@ import (
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/token"
 	"github.com/greatliontech/protoc-go/wkt"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -36,6 +37,12 @@ type Options struct {
 	// dependencies (available for import completion, definition, hover, and
 	// find-references, and refused by mutating overlays and Rename).
 	ReadOnlyFiles []string
+
+	// Descriptors optionally supplies pre-materialized read-only dependency
+	// descriptors for imports absent from Resolver (and standard well-known types
+	// when IncludeStandardImports is enabled). Source files in Resolver take
+	// precedence over Descriptors.
+	Descriptors *descriptor.Set
 
 	// IncludeStandardImports exposes the canonical 20-file embedded
 	// google/protobuf/*.proto bundle as read-only standard imports when true.
@@ -155,6 +162,7 @@ type Workspace struct {
 	baseResolver        source.Resolver
 	baseFiles           []string
 	readOnlyFiles       []string
+	descriptors         *descriptor.Set
 	includeStd          bool
 	requireSyntax       bool
 	allowUnstable       bool
@@ -197,6 +205,7 @@ func New(opts Options) (*Workspace, error) {
 		baseResolver:        opts.Resolver,
 		baseFiles:           baseFiles,
 		readOnlyFiles:       roFiles,
+		descriptors:         opts.Descriptors,
 		includeStd:          opts.IncludeStandardImports,
 		requireSyntax:       opts.RequireSyntaxIdentifier,
 		allowUnstable:       opts.AllowUnstable,
@@ -348,12 +357,14 @@ func (s *Snapshot) Files() []string {
 }
 
 // VisibleFiles returns the sorted union of editable workspace files, configured
-// read-only dependency files, and (when enabled) the 20 canonical well-known types.
+// read-only dependency files, active pre-materialized dependency descriptors,
+// and (when enabled) the 20 canonical well-known types.
 func (s *Snapshot) VisibleFiles() []string {
 	if s == nil || s.ws == nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(s.files)+len(s.ws.readOnlyFiles)+20)
+	descFiles := s.activePrebuiltDescriptors()
+	seen := make(map[string]struct{}, len(s.files)+len(s.ws.readOnlyFiles)+len(descFiles)+20)
 	var out []string
 	add := func(p string) {
 		if _, dup := seen[p]; !dup {
@@ -372,12 +383,95 @@ func (s *Snapshot) VisibleFiles() []string {
 			add(p)
 		}
 	}
+	for _, df := range descFiles {
+		add(df.Path())
+	}
 	slices.Sort(out)
 	return out
 }
 
-// IsReadOnly reports whether path is a read-only dependency or standard
-// well-known type in s.
+func (s *Snapshot) prebuiltDescriptor(path string) (*descriptor.File, bool) {
+	if s == nil || s.ws == nil || s.ws.descriptors == nil {
+		return nil, false
+	}
+	if err := source.ValidatePath(path); err != nil {
+		return nil, false
+	}
+	if s.Exists(path) {
+		return nil, false
+	}
+	if df, ok := s.ws.descriptors.FileByPath(path); ok && df != nil && !df.IsPlaceholder() {
+		return df, true
+	}
+	fd, err := s.ws.descriptors.FindFileByPath(path)
+	if err != nil || fd == nil || fd.IsPlaceholder() {
+		return nil, false
+	}
+	df, ok := fd.(*descriptor.File)
+	return df, ok
+}
+
+func (s *Snapshot) isUnshadowedCanonicalWKT(path string) bool {
+	if s == nil || s.ws == nil || !s.ws.includeStd || !wkt.Contains(path) {
+		return false
+	}
+	_, err := s.overlay.Open(path)
+	return errors.Is(err, source.ErrNotFound)
+}
+
+func (s *Snapshot) activePrebuiltDescriptors() []*descriptor.File {
+	if s == nil || s.ws == nil || s.ws.descriptors == nil {
+		return nil
+	}
+	all := s.ws.descriptors.AllFiles()
+	out := make([]*descriptor.File, 0, len(all))
+	seen := make(map[string]struct{}, len(all))
+	for _, fd := range all {
+		df, ok := fd.(*descriptor.File)
+		if !ok || df == nil || df.IsPlaceholder() {
+			continue
+		}
+		p := df.Path()
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		if source.ValidatePath(p) != nil || s.Exists(p) {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, df)
+	}
+	return out
+}
+
+func (s *Snapshot) activeFallbackFileDescriptors() []protoreflect.FileDescriptor {
+	if s == nil || s.ws == nil {
+		return nil
+	}
+	pre := s.activePrebuiltDescriptors()
+	out := make([]protoreflect.FileDescriptor, 0, len(pre)+20)
+	seen := make(map[string]struct{}, len(pre)+20)
+	for _, df := range pre {
+		seen[df.Path()] = struct{}{}
+		out = append(out, df)
+	}
+	if s.ws.includeStd {
+		for _, wf := range wkt.DescriptorSet().AllFiles() {
+			if wf == nil || wf.IsPlaceholder() {
+				continue
+			}
+			p := wf.Path()
+			if _, dup := seen[p]; !dup && s.isUnshadowedCanonicalWKT(p) {
+				seen[p] = struct{}{}
+				out = append(out, wf)
+			}
+		}
+	}
+	return out
+}
+
+// IsReadOnly reports whether path is a read-only dependency, pre-materialized
+// descriptor dependency, or standard well-known type in s.
 func (s *Snapshot) IsReadOnly(path string) bool {
 	if s == nil || s.ws == nil {
 		return false
@@ -394,6 +488,9 @@ func (s *Snapshot) IsReadOnly(path string) bool {
 		if _, err := s.overlay.Open(path); err == nil {
 			return true
 		}
+	}
+	if _, ok := s.prebuiltDescriptor(path); ok {
+		return true
 	}
 	return false
 }
@@ -727,6 +824,7 @@ func (r *CompileResult) effectiveRaw() *compile.Result {
 		}
 		fresh, _ := compile.Compile(r.entries, compile.Options{
 			Resolver:                r.snap.overlay,
+			Descriptors:             r.snap.ws.descriptors,
 			IncludeStandardImports:  r.snap.ws.includeStd,
 			IncludeImports:          r.opts.IncludeImports,
 			IncludeSourceInfo:       true,
@@ -978,6 +1076,21 @@ func (s *Snapshot) compileInternal(
 		}
 		u, err := s.parsedUnit(p)
 		if err != nil {
+			if errors.Is(err, source.ErrNotFound) {
+				if df, ok := s.prebuiltDescriptor(p); ok {
+					_, _ = h.Write([]byte{0x03})
+					writeStr(p)
+					imps := df.Imports()
+					for i := range imps.Len() {
+						visit(imps.Get(i).Path())
+					}
+					optImps := df.OptionImports()
+					for i := range optImps.Len() {
+						visit(optImps.Get(i).Path())
+					}
+					return
+				}
+			}
 			_, _ = h.Write([]byte{0xFF})
 			writeStr(p)
 			writeStr(err.Error())
@@ -1000,7 +1113,7 @@ func (s *Snapshot) compileInternal(
 			_, _ = h.Write([]byte{0x00})
 		}
 
-		for _, imp := range u.summary.Imports {
+		for _, imp := range u.summary.Imports() {
 			visit(imp.Path)
 		}
 	}
@@ -1041,6 +1154,7 @@ func (s *Snapshot) compileInternal(
 
 	res, err := compile.Compile(entries, compile.Options{
 		Resolver:                s.overlay,
+		Descriptors:             s.ws.descriptors,
 		IncludeStandardImports:  s.ws.includeStd,
 		IncludeImports:          opts.IncludeImports,
 		IncludeSourceInfo:       opts.IncludeSourceInfo,

@@ -226,7 +226,7 @@ func stripMessageSourceRetention(
 				return true
 			})
 			slices.SortFunc(keys, func(a, b protoreflect.MapKey) int {
-				return compareMapKeys(fd.MapKey().Kind(), a, b)
+				return CompareMapKeys(fd.MapKey().Kind(), a, b)
 			})
 			for i, k := range keys {
 				valMsg := mv.Get(k).Message()
@@ -291,7 +291,10 @@ func hasAnyPrefix(locPath []int32, prefixes [][]int32) bool {
 	return false
 }
 
-func compareMapKeys(kind protoreflect.Kind, a, b protoreflect.MapKey) int {
+// CompareMapKeys orders two Protocol Buffers map keys deterministically by
+// scalar kind (`false < true`, signed numeric `<`, unsigned numeric `<`,
+// lexicographic UTF-8 `<`).
+func CompareMapKeys(kind protoreflect.Kind, a, b protoreflect.MapKey) int {
 	switch kind {
 	case protoreflect.BoolKind:
 		ab, bb := a.Bool(), b.Bool()

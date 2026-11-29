@@ -291,7 +291,7 @@ func (r *Result) HasErrors() bool {
 // any error-severity diagnostic occurs; in Partial mode (`opts.Partial == true`),
 // Compile returns (*Result, nil) alongside r.Diagnostics() for live editor use.
 func Compile(entries []string, opts Options) (*Result, error) {
-	closure, loadDiags := LoadClosure(entries, opts.Resolver, ClosureOptions{
+	closure, loadDiags := loadClosure(entries, opts.Resolver, closureOptions{
 		IncludeStandardImports:  opts.IncludeStandardImports,
 		RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
 		Trees:                   opts.Trees,
@@ -476,7 +476,7 @@ func buildCanonicalWKTBundle(includeSCI bool) *canonicalWKTBundle {
 		trees[p] = cw.tree
 		summaries[p] = cw.summary
 	}
-	closure, loadDiags := LoadClosure(paths, wkt.Resolver(), ClosureOptions{
+	closure, loadDiags := loadClosure(paths, wkt.Resolver(), closureOptions{
 		Trees:     trees,
 		Summaries: summaries,
 	})
@@ -502,7 +502,7 @@ func buildCanonicalWKTBundle(includeSCI bool) *canonicalWKTBundle {
 		for _, lf := range low.extensions {
 			num := lf.proto.GetNumber()
 			if lf.hasValidTag && num > 0 && lf.extendeeMsg != nil {
-				if extSym := cs.syms.LookupByFullName(lf.fullName); extSym != nil {
+				if extSym := cs.syms.lookupByFullNamePtr(lf.fullName); extSym != nil {
 					entry.extNums = append(entry.extNums, wktExtNumEntry{
 						extendee: lf.extendeeMsg.fullName,
 						num:      num,
@@ -529,17 +529,17 @@ func (cs *compilerState) canonicalWKTBundle() *canonicalWKTBundle {
 	return getCanonicalWKTNoSCI()
 }
 
-func (cs *compilerState) adoptCanonicalWKTFile(lf *LoadedFile) *loweredFile {
+func (cs *compilerState) adoptCanonicalWKTFile(lf *loadedFile) *loweredFile {
 	entry := cs.canonicalWKTBundle().byPath[lf.Path]
 	if entry == nil {
 		return cs.lowerOneFile(lf)
 	}
 	wktLow := entry.low
 	if wktLow.pkg != "" {
-		cs.syms.RegisterPackage(lf.Path, string(wktLow.pkg), wktLow.pkgSpan, cs.bag)
+		cs.syms.registerPackage(lf.Path, string(wktLow.pkg), wktLow.pkgSpan, cs.bag)
 	}
 	for _, sym := range entry.symbols {
-		cs.syms.Register(sym, cs.bag)
+		cs.syms.register(sym, cs.bag)
 	}
 	for _, lm := range wktLow.allMessages {
 		cs.msgsByFull[lm.fullName] = lm
@@ -551,11 +551,7 @@ func (cs *compilerState) adoptCanonicalWKTFile(lf *LoadedFile) *loweredFile {
 	_ = cs.schemaProtoReg.RegisterFile(entry.df)
 	cs.builtFiles[lf.Path] = entry.df
 
-	annCopy := &descriptor.SourceAnnotations{
-		FileMeta:          wktLow.ann.FileMeta,
-		BySourcePath:      wktLow.ann.BySourcePath,
-		ReferencedSymbols: wktLow.ann.ReferencedSymbols,
-	}
+	annCopy := wktLow.ann.Clone()
 	return &loweredFile{
 		lf:               lf,
 		ed:               wktLow.ed,
@@ -577,7 +573,7 @@ func (cs *compilerState) adoptCanonicalWKTFile(lf *LoadedFile) *loweredFile {
 	}
 }
 
-func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFile {
+func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *loadedFile) *loweredFile {
 	df := lf.Prebuilt
 	fdp := df.ToSourceProto()
 	hadSCI := fdp != nil && fdp.SourceCodeInfo != nil
@@ -601,7 +597,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 		}
 	}
 	if low.pkg != "" {
-		if !cs.syms.RegisterPackage(lf.Path, string(low.pkg), span.Span{}, cs.bag) {
+		if !cs.syms.registerPackage(lf.Path, string(low.pkg), span.Span{}, cs.bag) {
 			low.hadError = true
 		}
 	}
@@ -617,7 +613,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 
 	adoptEnum := func(ed protoreflect.EnumDescriptor, enumProto *descriptorpb.EnumDescriptorProto, containingMsg *loweredMessage) *loweredEnum {
 		scope := parentScope(ed)
-		enumRegOK := cs.syms.Register(&Symbol{
+		enumRegOK := cs.syms.register(&Symbol{
 			FullName: ed.FullName(),
 			Name:     string(ed.Name()),
 			Parent:   scope,
@@ -654,7 +650,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 				proto:    vp,
 				fullName: ev.FullName(),
 			})
-			if !cs.syms.Register(&Symbol{
+			if !cs.syms.register(&Symbol{
 				FullName:   ev.FullName(),
 				Name:       string(ev.Name()),
 				Parent:     scope,
@@ -674,7 +670,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 
 	adoptExtension := func(xd protoreflect.ExtensionDescriptor, extProto *descriptorpb.FieldDescriptorProto, containingMsg *loweredMessage) *loweredField {
 		scope := parentScope(xd)
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: xd.FullName(),
 			Name:     string(xd.Name()),
 			Parent:   scope,
@@ -704,7 +700,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 	var adoptMsg func(md protoreflect.MessageDescriptor, msgProto *descriptorpb.DescriptorProto, parentMsg *loweredMessage) *loweredMessage
 	adoptMsg = func(md protoreflect.MessageDescriptor, msgProto *descriptorpb.DescriptorProto, parentMsg *loweredMessage) *loweredMessage {
 		scope := parentScope(md)
-		msgRegOK := cs.syms.Register(&Symbol{
+		msgRegOK := cs.syms.register(&Symbol{
 			FullName:   md.FullName(),
 			Name:       string(md.Name()),
 			Parent:     scope,
@@ -751,7 +747,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 			if !oo.IsSynthetic() {
 				lm.realOneofCount++
 			}
-			if !cs.syms.Register(&Symbol{
+			if !cs.syms.register(&Symbol{
 				FullName: oo.FullName(),
 				Name:     string(oo.Name()),
 				Parent:   md.FullName(),
@@ -790,7 +786,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 			if i < len(fieldProtos) {
 				fp = fieldProtos[i]
 			}
-			if !cs.syms.Register(&Symbol{
+			if !cs.syms.register(&Symbol{
 				FullName: fd.FullName(),
 				Name:     string(fd.Name()),
 				Parent:   md.FullName(),
@@ -867,7 +863,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 		if i < len(svcProtos) {
 			sp = svcProtos[i]
 		}
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: sd.FullName(),
 			Name:     string(sd.Name()),
 			Parent:   low.pkg,
@@ -889,7 +885,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 			if j < len(methProtos) {
 				mp = methProtos[j]
 			}
-			if !cs.syms.Register(&Symbol{
+			if !cs.syms.register(&Symbol{
 				FullName: mtd.FullName(),
 				Name:     string(mtd.Name()),
 				Parent:   sd.FullName(),
@@ -917,7 +913,7 @@ func (cs *compilerState) adoptPrebuiltDescriptorFile(lf *LoadedFile) *loweredFil
 				extFN := protoreflect.FullName(extName)
 				fld.extendeeMsg = cs.msgsByFull[extFN]
 				if fld.hasValidTag {
-					if sym := cs.syms.LookupByFullName(fld.fullName); sym != nil && sym.File == lf.Path {
+					if sym := cs.syms.lookupByFullNamePtr(fld.fullName); sym != nil && sym.File == lf.Path {
 						low.wktExtNums = append(low.wktExtNums, wktExtNumEntry{
 							extendee: extFN,
 							num:      fld.proto.GetNumber(),

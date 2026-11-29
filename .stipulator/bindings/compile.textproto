@@ -192,6 +192,16 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.TestResolvedFeaturesDefensiveCloneAndBoundsSafety"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2cc598f2d80db92d7ae0619ac4be28f8d7fa72126b30b074ac49c8a6456f2708"
+}
+
+bindings {
   requirement_id: "REQ-compile-sources-and-closures"
   content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
   source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
@@ -266,9 +276,9 @@ bindings {
   content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
   source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
   backend: "go"
-  symbol: "github.com/greatliontech/protoc-go/compile.LoadClosure"
+  symbol: "github.com/greatliontech/protoc-go/compile.CanonicalWKT"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5b3aaf2ffaefd2a4a4493481b51440e5b09de993dfadb3f822ee063b7e2e2337"
+  shape_hash: "64db824cd98b5a6f07f82aa9660c68bfa9ab260a12524bc80a28afec3b667446"
 }
 
 bindings {
@@ -466,9 +476,9 @@ bindings {
   content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
   source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
   backend: "go"
-  symbol: "github.com/greatliontech/protoc-go/compile.NewSymbolTable"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.Resolve"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "71bb5e2eb302797b06afe53f5260dfc819a5066f2b3c1a6359a0462a3320a514"
+  shape_hash: "58bd6d2a0bcfe11fc19b26fa108bcb44255ee611a7772d8a460d060c37f3e860"
 }
 
 bindings {
@@ -476,9 +486,9 @@ bindings {
   content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
   source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
   backend: "go"
-  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.Register"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.LookupByFullName"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a1df6b96198eb65e6f7fd9f87538be82e807e9acb93b7171488b1ef76003cce7"
+  shape_hash: "a680e2101a04bf456dfbf5606604b47bbb278e630808bb8d95be6b5ac1075509"
 }
 
 bindings {
@@ -486,9 +496,9 @@ bindings {
   content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
   source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
   backend: "go"
-  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.Lookup"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.IsFileUsed"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "4f74c34f27ddb19413abd915cafc3f5b4eaae72146b600349f9b827190a4bcab"
+  shape_hash: "18d3ee8c04fb095b4645157178c0aeaf6423667afe6cfb7e834a9fc835b91a09"
 }
 
 bindings {

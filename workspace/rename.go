@@ -8,6 +8,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -139,6 +140,17 @@ func (s *Snapshot) planPackageRename(originPath string, oldPkg protoreflect.Full
 
 	sawPkgDecl := false
 	for _, fp := range scanFiles {
+		if preDF, ok := s.prebuiltDescriptor(fp); ok {
+			if preDF.Package() == oldPkg || s.prebuiltDescriptorReferencesPackage(preDF, oldPkg, allRes) {
+				return nil, &RenameError{
+					Path:   fp,
+					Target: string(oldPkg),
+					Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+					Err:    ErrReadOnly,
+				}
+			}
+			continue
+		}
 		t, err := s.Tree(fp)
 		if err != nil {
 			continue
@@ -179,7 +191,7 @@ func (s *Snapshot) planPackageRename(originPath string, oldPkg protoreflect.Full
 			} else {
 				prefix += "." + seg
 			}
-			if existing := allRes.Symbols().LookupByFullName(protoreflect.FullName(prefix)); existing != nil && !existing.Kind.IsPackage() {
+			if existing, ok := allRes.Symbols().LookupByFullName(protoreflect.FullName(prefix)); ok && !existing.Kind.IsPackage() {
 				return nil, &RenameError{
 					Path:   originPath,
 					Target: string(oldPkg),
@@ -365,7 +377,7 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 	if allRes != nil && allRes.Symbols() != nil {
 		if isGroupDecl {
 			for _, checkFull := range []protoreflect.FullName{newGroupMsgFull, newGroupFldFull} {
-				if existing := allRes.Symbols().LookupByFullName(checkFull); existing != nil && existing.NameSpan != sym.NameSpan {
+				if existing, ok := allRes.Symbols().LookupByFullName(checkFull); ok && existing.NameSpan != sym.NameSpan {
 					return nil, &RenameError{
 						Path:   sym.File,
 						Target: string(sym.FullName),
@@ -374,7 +386,7 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 					}
 				}
 			}
-		} else if existing := allRes.Symbols().LookupByFullName(newFullName); existing != nil && existing.FullName != sym.FullName {
+		} else if existing, ok := allRes.Symbols().LookupByFullName(newFullName); ok && existing.FullName != sym.FullName {
 			return nil, &RenameError{
 				Path:   sym.File,
 				Target: string(sym.FullName),
@@ -415,6 +427,17 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 	}
 
 	for _, fp := range scanFiles {
+		if preDF, ok := s.prebuiltDescriptor(fp); ok {
+			if s.prebuiltDescriptorReferencesSymbol(preDF, sym.FullName, msgFull, fldFull, isGroupDecl) {
+				return nil, &RenameError{
+					Path:   fp,
+					Target: string(sym.FullName),
+					Reason: fmt.Sprintf("reference in read-only file %s cannot be modified", fp),
+					Err:    ErrReadOnly,
+				}
+			}
+			continue
+		}
 		t, tErr := s.Tree(fp)
 		if tErr != nil {
 			continue
@@ -717,4 +740,259 @@ func adjustOffsetAfterEdits(origOffset int, edits []TextEdit) int {
 		}
 	}
 	return origOffset + delta
+}
+
+func (s *Snapshot) prebuiltDescriptorReferencesPackage(
+	df *descriptor.File,
+	oldPkg protoreflect.FullName,
+	allRes *compile.Result,
+) bool {
+	if df == nil || oldPkg == "" {
+		return false
+	}
+	matched := false
+	s.walkPrebuiltDescriptorReferences(df, allRes, func(_ protoreflect.FullName, refPkg protoreflect.FullName) bool {
+		if refPkg == oldPkg {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+func (s *Snapshot) prebuiltDescriptorReferencesSymbol(
+	df *descriptor.File,
+	symFull protoreflect.FullName,
+	msgFull protoreflect.FullName,
+	fldFull protoreflect.FullName,
+	isGroupDecl bool,
+) bool {
+	if df == nil {
+		return false
+	}
+	matched := false
+	s.walkPrebuiltDescriptorReferences(df, nil, func(refFull protoreflect.FullName, _ protoreflect.FullName) bool {
+		if isGroupDecl {
+			if refFull == msgFull || refFull == fldFull || strings.HasPrefix(string(refFull), string(msgFull)+".") {
+				matched = true
+				return false
+			}
+			return true
+		}
+		if refFull == symFull || strings.HasPrefix(string(refFull), string(symFull)+".") {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+func (s *Snapshot) walkPrebuiltDescriptorReferences(
+	df *descriptor.File,
+	allRes *compile.Result,
+	visit func(refFull protoreflect.FullName, refPkg protoreflect.FullName) bool,
+) {
+	stopped := false
+	emitDesc := func(d protoreflect.Descriptor) {
+		if stopped || d == nil {
+			return
+		}
+		var pkg protoreflect.FullName
+		if pf := d.ParentFile(); pf != nil {
+			if _, isMaterialized := pf.(*descriptor.File); !isMaterialized {
+				p := pf.Path()
+				if _, ok := s.prebuiltDescriptor(p); !ok && !s.Exists(p) {
+					return
+				}
+			}
+			pkg = pf.Package()
+		}
+		if !visit(d.FullName(), pkg) {
+			stopped = true
+		}
+	}
+	emitFullName := func(fn protoreflect.FullName) {
+		if stopped || fn == "" {
+			return
+		}
+		var pkg protoreflect.FullName
+		if allRes != nil && allRes.Symbols() != nil {
+			if sym, ok := allRes.Symbols().LookupByFullName(fn); ok && sym.File != "" {
+				pkg = s.definingPackageOfFile(sym.File, allRes)
+			}
+		}
+		if pkg == "" {
+			if d, ok := s.findFallbackDescriptorByName(fn); ok && d.ParentFile() != nil {
+				pkg = d.ParentFile().Package()
+			}
+		}
+		if !visit(fn, pkg) {
+			stopped = true
+		}
+	}
+
+	for _, fn := range df.ReferencedSymbols() {
+		emitFullName(fn)
+		if stopped {
+			return
+		}
+	}
+
+	var walkOptionsMsg func(m protoreflect.Message)
+	walkOptionsMsg = func(m protoreflect.Message) {
+		if stopped || m == nil || !m.IsValid() {
+			return
+		}
+		if m.Descriptor().FullName() == "google.protobuf.Any" {
+			if urlFD := m.Descriptor().Fields().ByNumber(1); urlFD != nil && urlFD.Kind() == protoreflect.StringKind && m.Has(urlFD) {
+				rawURL := m.Get(urlFD).String()
+				if slash := strings.LastIndexByte(rawURL, '/'); slash >= 0 && slash+1 < len(rawURL) {
+					emitFullName(protoreflect.FullName(strings.TrimPrefix(rawURL[slash+1:], ".")))
+				}
+			}
+		}
+		m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+			if stopped {
+				return false
+			}
+			emitDesc(fd)
+			if stopped {
+				return false
+			}
+			if fd.IsMap() {
+				valFD := fd.MapValue()
+				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+					if stopped {
+						return false
+					}
+					if valFD.Kind() == protoreflect.EnumKind && valFD.Enum() != nil {
+						emitDesc(valFD.Enum())
+						if ev := valFD.Enum().Values().ByNumber(mv.Enum()); ev != nil {
+							emitDesc(ev)
+						}
+					} else if valFD.Message() != nil {
+						emitDesc(valFD.Message())
+						walkOptionsMsg(mv.Message())
+					}
+					return !stopped
+				})
+				return !stopped
+			}
+			if fd.IsList() {
+				lst := v.List()
+				for i := 0; i < lst.Len() && !stopped; i++ {
+					elem := lst.Get(i)
+					if fd.Kind() == protoreflect.EnumKind && fd.Enum() != nil {
+						emitDesc(fd.Enum())
+						if ev := fd.Enum().Values().ByNumber(elem.Enum()); ev != nil {
+							emitDesc(ev)
+						}
+					} else if fd.Message() != nil {
+						emitDesc(fd.Message())
+						walkOptionsMsg(elem.Message())
+					}
+				}
+				return !stopped
+			}
+			if fd.Kind() == protoreflect.EnumKind && fd.Enum() != nil {
+				emitDesc(fd.Enum())
+				if ev := fd.Enum().Values().ByNumber(v.Enum()); ev != nil {
+					emitDesc(ev)
+				}
+			} else if fd.Message() != nil {
+				emitDesc(fd.Message())
+				walkOptionsMsg(v.Message())
+			}
+			return !stopped
+		})
+	}
+	inspectOpts := func(opts protoreflect.ProtoMessage) {
+		if stopped || opts == nil {
+			return
+		}
+		walkOptionsMsg(opts.ProtoReflect())
+	}
+
+	inspectOpts(df.Options())
+	inspectField := func(fld protoreflect.FieldDescriptor) {
+		if stopped {
+			return
+		}
+		if fld.IsExtension() {
+			emitDesc(fld.ContainingMessage())
+		}
+		emitDesc(fld.Message())
+		emitDesc(fld.Enum())
+		if fld.HasDefault() && fld.Kind() == protoreflect.EnumKind {
+			emitDesc(fld.DefaultEnumValue())
+		}
+		inspectOpts(fld.Options())
+	}
+	inspectEnum := func(ed protoreflect.EnumDescriptor) {
+		if stopped {
+			return
+		}
+		inspectOpts(ed.Options())
+		vals := ed.Values()
+		for i := 0; i < vals.Len() && !stopped; i++ {
+			inspectOpts(vals.Get(i).Options())
+		}
+	}
+	var inspectMsg func(md protoreflect.MessageDescriptor)
+	inspectMsg = func(md protoreflect.MessageDescriptor) {
+		if stopped {
+			return
+		}
+		inspectOpts(md.Options())
+		for i := 0; i < md.ExtensionRanges().Len() && !stopped; i++ {
+			inspectOpts(md.ExtensionRangeOptions(i))
+		}
+		oneofs := md.Oneofs()
+		for i := 0; i < oneofs.Len() && !stopped; i++ {
+			inspectOpts(oneofs.Get(i).Options())
+		}
+		flds := md.Fields()
+		for i := 0; i < flds.Len() && !stopped; i++ {
+			inspectField(flds.Get(i))
+		}
+		exts := md.Extensions()
+		for i := 0; i < exts.Len() && !stopped; i++ {
+			inspectField(exts.Get(i))
+		}
+		enums := md.Enums()
+		for i := 0; i < enums.Len() && !stopped; i++ {
+			inspectEnum(enums.Get(i))
+		}
+		nested := md.Messages()
+		for i := 0; i < nested.Len() && !stopped; i++ {
+			inspectMsg(nested.Get(i))
+		}
+	}
+
+	enums := df.Enums()
+	for i := 0; i < enums.Len() && !stopped; i++ {
+		inspectEnum(enums.Get(i))
+	}
+	msgs := df.Messages()
+	for i := 0; i < msgs.Len() && !stopped; i++ {
+		inspectMsg(msgs.Get(i))
+	}
+	exts := df.Extensions()
+	for i := 0; i < exts.Len() && !stopped; i++ {
+		inspectField(exts.Get(i))
+	}
+	svcs := df.Services()
+	for i := 0; i < svcs.Len() && !stopped; i++ {
+		sd := svcs.Get(i)
+		inspectOpts(sd.Options())
+		meths := sd.Methods()
+		for j := 0; j < meths.Len() && !stopped; j++ {
+			m := meths.Get(j)
+			emitDesc(m.Input())
+			emitDesc(m.Output())
+			inspectOpts(m.Options())
+		}
+	}
 }

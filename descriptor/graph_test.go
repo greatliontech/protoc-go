@@ -151,3 +151,118 @@ func TestCanonicalPointerIdentityAndDuckTypedMethods(t *testing.T) {
 		t.Fatalf("ReferencedSymbols = %v, want [acme.Item]", refs)
 	}
 }
+
+func TestResolvedFeaturesDefensiveCloneAndBoundsSafety(t *testing.T) {
+	t.Parallel()
+
+	fdp := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/features.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("editions"),
+		Edition: edition.Edition2024.ToProto().Enum(),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Envelope"),
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{
+					{Start: proto.Int32(100), End: proto.Int32(200)},
+				},
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("choice")},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:       proto.String("id"),
+						Number:     proto.Int32(1),
+						Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						OneofIndex: proto.Int32(0),
+					},
+				},
+			},
+		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: proto.String("State"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("STATE_UNSPECIFIED"), Number: proto.Int32(0)},
+				},
+			},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name: proto.String("Api"),
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("Call"),
+						InputType:  proto.String(".acme.Envelope"),
+						OutputType: proto.String(".acme.Envelope"),
+					},
+				},
+			},
+		},
+	}
+
+	set, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{fdp},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet error: %v", err)
+	}
+	f, _ := set.FileByPath("acme/features.proto")
+	msg := f.Messages().Get(0).(*Message)
+	fld := msg.Fields().Get(0).(*Field)
+	oo := msg.Oneofs().Get(0).(*Oneof)
+	en := f.Enums().Get(0).(*Enum)
+	ev := en.Values().Get(0).(*EnumValue)
+	svc := f.Services().Get(0).(*Service)
+	meth := svc.Methods().Get(0).(*Method)
+
+	// Mutating any returned *descriptorpb.FeatureSet must never mutate descriptor state.
+	accessors := []func() *descriptorpb.FeatureSet{
+		f.ResolvedFeatures,
+		msg.ResolvedFeatures,
+		func() *descriptorpb.FeatureSet { return msg.ExtensionRangeResolvedFeatures(0) },
+		fld.ResolvedFeatures,
+		oo.ResolvedFeatures,
+		en.ResolvedFeatures,
+		ev.ResolvedFeatures,
+		svc.ResolvedFeatures,
+		meth.ResolvedFeatures,
+	}
+	for idx, get := range accessors {
+		first := get()
+		if first == nil {
+			t.Fatalf("accessor[%d] returned nil FeatureSet", idx)
+		}
+		origPresence := first.GetFieldPresence()
+		first.FieldPresence = descriptorpb.FeatureSet_LEGACY_REQUIRED.Enum()
+		second := get()
+		if second.GetFieldPresence() != origPresence {
+			t.Fatalf("accessor[%d] leaked mutable FeatureSet pointer: got %v, want %v", idx, second.GetFieldPresence(), origPresence)
+		}
+	}
+
+	// Out-of-bounds and nil-receiver checks must return nil / zero values without panicking.
+	if got := msg.ExtensionRangeResolvedFeatures(-1); got != nil {
+		t.Fatalf("ExtensionRangeResolvedFeatures(-1) = %v, want nil", got)
+	}
+	if got := msg.ExtensionRangeResolvedFeatures(1); got != nil {
+		t.Fatalf("ExtensionRangeResolvedFeatures(1) = %v, want nil", got)
+	}
+	var nilMsg *Message
+	if nilMsg.ResolvedFeatures() != nil || nilMsg.ExtensionRangeResolvedFeatures(0) != nil || (nilMsg.ExtensionRangeMeta(0) != SourceMeta{}) {
+		t.Fatalf("nil Message feature/meta accessors returned non-zero values")
+	}
+	if (*File)(nil).ResolvedFeatures() != nil ||
+		(*Field)(nil).ResolvedFeatures() != nil ||
+		(*Oneof)(nil).ResolvedFeatures() != nil ||
+		(*Enum)(nil).ResolvedFeatures() != nil ||
+		(*EnumValue)(nil).ResolvedFeatures() != nil ||
+		(*Service)(nil).ResolvedFeatures() != nil ||
+		(*Method)(nil).ResolvedFeatures() != nil {
+		t.Fatalf("nil descriptor ResolvedFeatures returned non-nil")
+	}
+	if (*Set)(nil).AllFiles() != nil || len(set.AllFiles()) != 1 {
+		t.Fatalf("Set.AllFiles() mismatch: nil=%v, len=%d", (*Set)(nil).AllFiles(), len(set.AllFiles()))
+	}
+}

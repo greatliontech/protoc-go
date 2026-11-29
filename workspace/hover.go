@@ -11,7 +11,6 @@ import (
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/token"
 	"github.com/greatliontech/protoc-go/wkt"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
@@ -85,14 +84,32 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 				sig = fmt.Sprintf("import %q; // package %s", loc.ImportPath, pkg)
 			}
 			doc = extractLeadingDocForNode(targetTree, targetTree.Root())
-		}
-		if s.ws != nil && s.ws.includeStd && wkt.Contains(loc.ImportPath) {
-			if wf, ok := wkt.Lookup(loc.ImportPath); ok && wf.ResolvedFeatures() != nil {
-				feats = proto.Clone(wf.ResolvedFeatures()).(*descriptorpb.FeatureSet)
+		} else if preDF, ok := s.prebuiltDescriptor(loc.ImportPath); ok {
+			if pkg := preDF.Package(); pkg != "" {
+				sig = fmt.Sprintf("import %q; // package %s", loc.ImportPath, pkg)
 			}
-		} else if compRes, _, cErr := s.compileFilePartial(loc.ImportPath); cErr == nil && compRes != nil && compRes.Set() != nil {
-			if df, ok := compRes.Set().FileByPath(loc.ImportPath); ok && df.ResolvedFeatures() != nil {
-				feats = proto.Clone(df.ResolvedFeatures()).(*descriptorpb.FeatureSet)
+			feats = preDF.ResolvedFeatures()
+			for _, p := range []protoreflect.SourcePath{{descriptor.PathFileSyntax}, {descriptor.PathFilePackage}, nil} {
+				sl := preDF.SourceLocations().ByPath(p)
+				if sl.LeadingComments != "" {
+					doc = normalizeDocLines(sl.LeadingComments)
+					break
+				}
+				if len(sl.LeadingDetachedComments) > 0 {
+					doc = normalizeDocLines(sl.LeadingDetachedComments[0])
+					break
+				}
+			}
+		}
+		if feats == nil {
+			if s.isUnshadowedCanonicalWKT(loc.ImportPath) {
+				if wf, ok := wkt.Lookup(loc.ImportPath); ok {
+					feats = wf.ResolvedFeatures()
+				}
+			} else if compRes, _, cErr := s.compileFilePartial(loc.ImportPath); cErr == nil && compRes != nil && compRes.Set() != nil {
+				if df, ok := compRes.Set().FileByPath(loc.ImportPath); ok {
+					feats = df.ResolvedFeatures()
+				}
 			}
 		}
 		return &HoverInfo{
@@ -116,7 +133,7 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 		}
 		sym := loc.Symbol
 		compRes, _, _ := s.compileFilePartial(path)
-		if sym.File != "" && sym.File != path && !sym.IsWKT {
+		if sym.File != "" && sym.File != path && !sym.IsWKT && s.Exists(sym.File) {
 			// Ensure the target symbol's file is also linked if unimported/partial.
 			if compRes == nil || compRes.Set() == nil {
 				compRes, _, _ = s.compileFilePartial(sym.File)
@@ -150,6 +167,16 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 			}
 			info.WireInfo = wire
 			info.Features = feats
+			if info.Documentation == "" && desc.ParentFile() != nil {
+				srcLoc := desc.ParentFile().SourceLocations().ByDescriptor(desc)
+				info.Documentation = extractSourceLocationDoc(srcLoc)
+			}
+			if info.Documentation == "" {
+				if fbDesc := s.findReflectDescriptor(sym.FullName, sym.EnumParent, sym.Kind, nil); fbDesc != nil && fbDesc.ParentFile() != nil {
+					srcLoc := fbDesc.ParentFile().SourceLocations().ByDescriptor(fbDesc)
+					info.Documentation = extractSourceLocationDoc(srcLoc)
+				}
+			}
 		}
 		if info.Signature == "" {
 			info.Signature = fmt.Sprintf("%s %s", symbolKindLabel(sym.Kind), sym.FullName)
@@ -161,23 +188,31 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 	}
 }
 
+func extractSourceLocationDoc(sl protoreflect.SourceLocation) string {
+	if sl.LeadingComments != "" {
+		return normalizeDocLines(sl.LeadingComments)
+	}
+	if sl.TrailingComments != "" {
+		return normalizeDocLines(sl.TrailingComments)
+	}
+	return ""
+}
+
 func (s *Snapshot) findReflectDescriptor(
 	fullName protoreflect.FullName,
 	enumParent protoreflect.FullName,
 	kind compile.SymbolKind,
 	compRes *compile.Result,
 ) protoreflect.Descriptor {
-	lookupInSet := func(files interface {
-		FindDescriptorByName(protoreflect.FullName) (protoreflect.Descriptor, error)
-	}) protoreflect.Descriptor {
-		if d, err := files.FindDescriptorByName(fullName); err == nil && d != nil {
+	lookupByFn := func(find func(protoreflect.FullName) (protoreflect.Descriptor, bool)) protoreflect.Descriptor {
+		if d, ok := find(fullName); ok && d != nil {
 			return d
 		}
 		// Oneofs are not top-level entries in protoregistry.Files.FindDescriptorByName
 		// in all cases — check parent MessageDescriptor.Oneofs() when kind == SymbolOneof!
 		if kind == compile.SymbolOneof && fullName.Parent() != "" {
-			if pd, err := files.FindDescriptorByName(fullName.Parent()); err == nil {
-				if md, ok := pd.(protoreflect.MessageDescriptor); ok {
+			if pd, ok := find(fullName.Parent()); ok {
+				if md, isMsg := pd.(protoreflect.MessageDescriptor); isMsg {
 					if od := md.Oneofs().ByName(fullName.Name()); od != nil {
 						return od
 					}
@@ -185,8 +220,8 @@ func (s *Snapshot) findReflectDescriptor(
 			}
 		}
 		if kind == compile.SymbolEnumValue && enumParent != "" {
-			if edDesc, err := files.FindDescriptorByName(enumParent); err == nil {
-				if ed, ok := edDesc.(protoreflect.EnumDescriptor); ok {
+			if edDesc, ok := find(enumParent); ok {
+				if ed, isEnum := edDesc.(protoreflect.EnumDescriptor); isEnum {
 					if ev := ed.Values().ByName(fullName.Name()); ev != nil {
 						return ev
 					}
@@ -197,31 +232,22 @@ func (s *Snapshot) findReflectDescriptor(
 	}
 
 	if compRes != nil && compRes.Set() != nil {
-		if d := lookupInSet(compRes.Set()); d != nil {
+		if d := lookupByFn(func(fn protoreflect.FullName) (protoreflect.Descriptor, bool) {
+			desc, err := compRes.Set().FindDescriptorByName(fn)
+			return desc, err == nil && desc != nil
+		}); d != nil {
 			return d
 		}
 	}
-	if s.ws != nil && s.ws.includeStd {
-		if d := lookupInSet(wkt.DescriptorSet()); d != nil {
-			return d
-		}
-	}
-	return nil
+	return lookupByFn(s.findFallbackDescriptorByName)
 }
 
 func describeReflectSymbol(d protoreflect.Descriptor) (sig string, wire string, feats *descriptorpb.FeatureSet) {
-	cloneFeats := func(fs *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
-		if fs == nil {
-			return nil
-		}
-		return proto.Clone(fs).(*descriptorpb.FeatureSet)
-	}
-
 	switch x := d.(type) {
 	case protoreflect.MessageDescriptor:
 		prefix := "message"
 		if dm, ok := x.(*descriptor.Message); ok {
-			feats = cloneFeats(dm.ResolvedFeatures())
+			feats = dm.ResolvedFeatures()
 			switch dm.SymbolVisibility() {
 			case descriptorpb.SymbolVisibility_VISIBILITY_EXPORT:
 				prefix = "export message"
@@ -233,7 +259,7 @@ func describeReflectSymbol(d protoreflect.Descriptor) (sig string, wire string, 
 
 	case protoreflect.FieldDescriptor:
 		if df, ok := x.(*descriptor.Field); ok {
-			feats = cloneFeats(df.ResolvedFeatures())
+			feats = df.ResolvedFeatures()
 		}
 		typeLabel := formatFieldTypeSignature(x)
 		if x.IsMap() {
@@ -265,14 +291,14 @@ func describeReflectSymbol(d protoreflect.Descriptor) (sig string, wire string, 
 
 	case protoreflect.OneofDescriptor:
 		if do, ok := x.(*descriptor.Oneof); ok {
-			feats = cloneFeats(do.ResolvedFeatures())
+			feats = do.ResolvedFeatures()
 		}
 		sig = fmt.Sprintf("oneof %s", x.FullName())
 
 	case protoreflect.EnumDescriptor:
 		prefix := "enum"
 		if de, ok := x.(*descriptor.Enum); ok {
-			feats = cloneFeats(de.ResolvedFeatures())
+			feats = de.ResolvedFeatures()
 			switch de.SymbolVisibility() {
 			case descriptorpb.SymbolVisibility_VISIBILITY_EXPORT:
 				prefix = "export enum"
@@ -284,20 +310,20 @@ func describeReflectSymbol(d protoreflect.Descriptor) (sig string, wire string, 
 
 	case protoreflect.EnumValueDescriptor:
 		if dev, ok := x.(*descriptor.EnumValue); ok {
-			feats = cloneFeats(dev.ResolvedFeatures())
+			feats = dev.ResolvedFeatures()
 		}
 		sig = fmt.Sprintf("%s = %d; // in %s", x.Name(), x.Number(), x.Parent().FullName())
 		wire = fmt.Sprintf("value=%d", x.Number())
 
 	case protoreflect.ServiceDescriptor:
 		if ds, ok := x.(*descriptor.Service); ok {
-			feats = cloneFeats(ds.ResolvedFeatures())
+			feats = ds.ResolvedFeatures()
 		}
 		sig = fmt.Sprintf("service %s", x.FullName())
 
 	case protoreflect.MethodDescriptor:
 		if dm, ok := x.(*descriptor.Method); ok {
-			feats = cloneFeats(dm.ResolvedFeatures())
+			feats = dm.ResolvedFeatures()
 		}
 		inStream, outStream := "", ""
 		if x.IsStreamingClient() {

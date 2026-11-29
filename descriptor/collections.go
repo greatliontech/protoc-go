@@ -502,7 +502,9 @@ func (l *sourceLocations) ByDescriptor(desc protoreflect.Descriptor) protoreflec
 	}
 }
 
-func pathKey(p []int32) string {
+// SourcePathKey encodes a SourceCodeInfo / FileDescriptorProto path slice as a
+// collision-free 4-byte big-endian binary map key.
+func SourcePathKey(p []int32) string {
 	if len(p) == 0 {
 		return ""
 	}
@@ -515,4 +517,8 @@ func pathKey(p []int32) string {
 		buf[i*4+3] = byte(u)
 	}
 	return string(buf)
+}
+
+func pathKey(p []int32) string {
+	return SourcePathKey(p)
 }

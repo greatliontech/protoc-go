@@ -288,7 +288,7 @@ func (s *Snapshot) Definition(path string, offset int) ([]Location, error) {
 		return out, nil
 
 	case TargetSymbolDecl, TargetSymbolRef:
-		if loc.Symbol == nil || loc.Symbol.File == "" {
+		if loc.Symbol == nil || loc.Symbol.File == "" || !s.Exists(loc.Symbol.File) {
 			return nil, nil
 		}
 		return []Location{{
@@ -381,7 +381,7 @@ func (s *Snapshot) References(path string, offset int, includeDeclaration bool) 
 		wantFull := loc.Symbol.FullName
 		msgFull, fldFull, isGroup := s.resolveGroupDualNames(loc.Symbol)
 		var out []Location
-		if includeDeclaration && loc.Symbol.File != "" {
+		if includeDeclaration && loc.Symbol.File != "" && s.Exists(loc.Symbol.File) {
 			out = append(out, Location{
 				File:     loc.Symbol.File,
 				Span:     loc.Symbol.Span,
@@ -492,14 +492,22 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 	for _, p := range s.ws.readOnlyFiles {
 		entries = insertSortedUnique(entries, p)
 	}
+	for _, df := range s.activePrebuiltDescriptors() {
+		entries = insertSortedUnique(entries, df.Path())
+	}
 	if s.ws.includeStd && includeWKTs {
 		for _, wp := range wkt.Paths() {
 			entries = insertSortedUnique(entries, wp)
 		}
 	}
 	for _, ep := range extraPaths {
-		if ep == "" || !s.Exists(ep) {
+		if ep == "" {
 			continue
+		}
+		if !s.Exists(ep) {
+			if _, ok := s.prebuiltDescriptor(ep); !ok {
+				continue
+			}
 		}
 		if s.ws.includeStd && !includeWKTs && wkt.Contains(ep) {
 			continue
@@ -576,7 +584,7 @@ func (s *Snapshot) lookupSymbolInfo(
 		return nil
 	}
 	if compRes != nil && compRes.Symbols() != nil {
-		if sym := compRes.Symbols().LookupByFullName(fullName); sym != nil && !sym.Kind.IsPackage() {
+		if sym, ok := compRes.Symbols().LookupByFullName(fullName); ok && !sym.Kind.IsPackage() {
 			declSpan, nameSpan := sym.Span, sym.NameSpan
 			if curDecl, curName, ok := s.currentDeclSpans(sym.File, sym.FullName); ok {
 				declSpan, nameSpan = curDecl, curName
@@ -584,25 +592,70 @@ func (s *Snapshot) lookupSymbolInfo(
 			return s.buildSymbolInfo(sym.FullName, sym.Name, sym.Parent, sym.EnumParent, sym.Kind, sym.File, declSpan, nameSpan)
 		}
 	}
-	// Fallback: search WKT DescriptorSet (e.g. descriptor.proto built-in options
-	// or unimported WKT types when referenced via options).
-	if s.ws != nil && s.ws.includeStd {
-		if desc, err := wkt.DescriptorSet().FindDescriptorByName(fullName); err == nil && desc != nil {
-			wktFile := desc.ParentFile().Path()
-			kind := descriptorToSymbolKind(desc, fallbackKind)
-			var enumParent protoreflect.FullName
-			parent := fullName.Parent()
-			if ev, ok := desc.(protoreflect.EnumValueDescriptor); ok {
-				enumParent = ev.Parent().FullName()
-			}
-			var declSpan, nameSpan span.Span
-			if curDecl, curName, ok := s.currentDeclSpans(wktFile, fullName); ok {
-				declSpan, nameSpan = curDecl, curName
-			}
-			return s.buildSymbolInfo(fullName, string(desc.Name()), parent, enumParent, kind, wktFile, declSpan, nameSpan)
+	// Fallback: search active (non-shadowed) pre-materialized Descriptors and WKT
+	// DescriptorSet (e.g. descriptor.proto built-in options or prebuilt .binpb types
+	// on broken buffers).
+	if desc, ok := s.findFallbackDescriptorByName(fullName); ok {
+		depFile := desc.ParentFile().Path()
+		kind := descriptorToSymbolKind(desc, fallbackKind)
+		var enumParent protoreflect.FullName
+		parent := fullName.Parent()
+		if ev, ok := desc.(protoreflect.EnumValueDescriptor); ok {
+			enumParent = ev.Parent().FullName()
 		}
+		var declSpan, nameSpan span.Span
+		if curDecl, curName, ok := s.currentDeclSpans(depFile, fullName); ok {
+			declSpan, nameSpan = curDecl, curName
+		}
+		return s.buildSymbolInfo(fullName, string(desc.Name()), parent, enumParent, kind, depFile, declSpan, nameSpan)
 	}
 	return nil
+}
+
+func (s *Snapshot) findFallbackDescriptorByName(fullName protoreflect.FullName) (protoreflect.Descriptor, bool) {
+	if s == nil || s.ws == nil {
+		return nil, false
+	}
+	if s.ws.descriptors != nil {
+		if d, err := s.ws.descriptors.FindDescriptorByName(fullName); err == nil && d != nil && d.ParentFile() != nil {
+			if _, ok := s.prebuiltDescriptor(d.ParentFile().Path()); ok {
+				return d, true
+			}
+		}
+	}
+	if s.ws.includeStd {
+		if d, err := wkt.DescriptorSet().FindDescriptorByName(fullName); err == nil && d != nil && d.ParentFile() != nil {
+			if s.isUnshadowedCanonicalWKT(d.ParentFile().Path()) {
+				return d, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *Snapshot) findFallbackExtensionByName(fullName protoreflect.FullName) (protoreflect.FieldDescriptor, bool) {
+	if s == nil || s.ws == nil {
+		return nil, false
+	}
+	if s.ws.descriptors != nil {
+		if xt, err := s.ws.descriptors.Types().FindExtensionByName(fullName); err == nil && xt != nil {
+			fd := xt.TypeDescriptor()
+			if fd != nil && fd.ParentFile() != nil {
+				if _, ok := s.prebuiltDescriptor(fd.ParentFile().Path()); ok {
+					return fd, true
+				}
+			}
+		}
+	}
+	if s.ws.includeStd {
+		if xt, err := wkt.DescriptorSet().Types().FindExtensionByName(fullName); err == nil && xt != nil {
+			fd := xt.TypeDescriptor()
+			if fd != nil && fd.ParentFile() != nil && s.isUnshadowedCanonicalWKT(fd.ParentFile().Path()) {
+				return fd, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func (s *Snapshot) currentDeclSpans(file string, fullName protoreflect.FullName) (span.Span, span.Span, bool) {
@@ -1113,19 +1166,16 @@ func (s *Snapshot) collectFileReferences(
 		}
 		res := syms.Resolve(filePath, rtDeps, optDeps, raw, anchor, lookupMode, false)
 		if res.Status != compile.LookupOK || res.Symbol == nil {
-			// Fallback to WKT registry when browsing WKT files whose dependencies are in rtDeps.
-			if s.ws != nil && s.ws.includeStd {
-				if d := resolveWKTTypeFallback(raw, anchor, rtDeps, lookupMode); d != nil {
-					out = append(out, newNodeRefOccurrence(
-						tr.Node(),
-						d.FullName(),
-						descriptorToSymbolKind(d, compile.SymbolMessage),
-						d.ParentFile().Package(),
-						pkg,
-						false,
-						true,
-					))
-				}
+			if d := resolvePrebuiltTypeFallback(s, raw, anchor, rtDeps, lookupMode); d != nil {
+				out = append(out, newNodeRefOccurrence(
+					tr.Node(),
+					d.FullName(),
+					descriptorToSymbolKind(d, compile.SymbolMessage),
+					d.ParentFile().Package(),
+					pkg,
+					false,
+					true,
+				))
 			}
 			return
 		}
@@ -1156,7 +1206,7 @@ func (s *Snapshot) collectFileReferences(
 						fAnchor := scopeAnchorFor(anchor, "")
 						tRes := syms.Resolve(filePath, rtDeps, optDeps, tr.Text(), fAnchor, compile.LookupTypes, false)
 						if tRes.Status == compile.LookupOK && tRes.Symbol != nil && tRes.Symbol.Kind == compile.SymbolEnum {
-							if evSym := syms.LookupEnumValue(tRes.Symbol.FullName, tok.Text()); evSym != nil {
+							if evSym, ok := syms.LookupEnumValue(tRes.Symbol.FullName, tok.Text()); ok {
 								out = append(out, newTokenRefOccurrence(
 									tok,
 									evSym.FullName,
@@ -1606,21 +1656,19 @@ func (s *Snapshot) collectAggregateRefs(
 						if hasVal {
 							walkMsgValue(valEl, s.findMessageDescriptor(res.Symbol.FullName, compRes))
 						}
-					} else if s.ws != nil && s.ws.includeStd {
-						if d := resolveWKTTypeFallback("."+cleanType, "", rtDeps, compile.LookupTypes); d != nil {
-							if subMD, mOK := d.(protoreflect.MessageDescriptor); mOK {
-								*out = append(*out, newNodeRefOccurrence(
-									fname.Node(),
-									subMD.FullName(),
-									compile.SymbolMessage,
-									subMD.ParentFile().Package(),
-									"",
-									true,
-									false,
-								))
-								if hasVal {
-									walkMsgValue(valEl, subMD)
-								}
+					} else if d := resolvePrebuiltTypeFallback(s, "."+cleanType, "", rtDeps, compile.LookupTypes); d != nil {
+						if subMD, mOK := d.(protoreflect.MessageDescriptor); mOK {
+							*out = append(*out, newNodeRefOccurrence(
+								fname.Node(),
+								subMD.FullName(),
+								compile.SymbolMessage,
+								subMD.ParentFile().Package(),
+								"",
+								true,
+								false,
+							))
+							if hasVal {
+								walkMsgValue(valEl, subMD)
 							}
 						}
 					}
@@ -1700,6 +1748,9 @@ func (s *Snapshot) definingPackageOfFile(file string, compRes *compile.Result) p
 	if t, err := s.Tree(file); err == nil {
 		return filePackage(t)
 	}
+	if df, ok := s.prebuiltDescriptor(file); ok {
+		return df.Package()
+	}
 	if s.ws != nil && s.ws.includeStd {
 		if wf, ok := wkt.Lookup(file); ok {
 			return wf.Package()
@@ -1708,19 +1759,19 @@ func (s *Snapshot) definingPackageOfFile(file string, compRes *compile.Result) p
 	return ""
 }
 
-func resolveWKTTypeFallback(
+func resolvePrebuiltTypeFallback(
+	s *Snapshot,
 	raw string,
 	anchor protoreflect.FullName,
 	rtDeps map[string]bool,
 	mode compile.ResolveMode,
 ) protoreflect.Descriptor {
-	wktSet := wkt.DescriptorSet()
+	if s == nil || s.ws == nil || (s.ws.descriptors == nil && !s.ws.includeStd) {
+		return nil
+	}
 	checkCand := func(fn protoreflect.FullName) protoreflect.Descriptor {
-		d, err := wktSet.FindDescriptorByName(fn)
-		if err != nil || d == nil {
-			return nil
-		}
-		if !rtDeps[d.ParentFile().Path()] {
+		d, ok := s.findFallbackDescriptorByName(fn)
+		if !ok || !rtDeps[d.ParentFile().Path()] {
 			return nil
 		}
 		switch d.(type) {
@@ -1757,15 +1808,14 @@ func resolveWKTExtensionFallback(
 	optDeps map[string]bool,
 	s *Snapshot,
 ) protoreflect.FieldDescriptor {
-	if s.ws == nil || !s.ws.includeStd {
+	if s == nil || s.ws == nil || (s.ws.descriptors == nil && !s.ws.includeStd) {
 		return nil
 	}
 	checkExt := func(fn protoreflect.FullName) protoreflect.FieldDescriptor {
-		xt, err := wkt.Types().FindExtensionByName(fn)
-		if err != nil || xt == nil {
+		fd, ok := s.findFallbackExtensionByName(fn)
+		if !ok {
 			return nil
 		}
-		fd := xt.TypeDescriptor()
 		p := fd.ParentFile().Path()
 		if !rtDeps[p] && !optDeps[p] {
 			return nil
@@ -1796,11 +1846,9 @@ func (s *Snapshot) findMessageDescriptor(fullName protoreflect.FullName, compRes
 			}
 		}
 	}
-	if s.ws != nil && s.ws.includeStd {
-		if d, err := wkt.DescriptorSet().FindDescriptorByName(fullName); err == nil {
-			if md, ok := d.(protoreflect.MessageDescriptor); ok {
-				return md
-			}
+	if d, ok := s.findFallbackDescriptorByName(fullName); ok {
+		if md, isMsg := d.(protoreflect.MessageDescriptor); isMsg {
+			return md
 		}
 	}
 	return nil
@@ -1812,10 +1860,8 @@ func (s *Snapshot) findExtensionFieldDescriptor(fullName protoreflect.FullName, 
 			return xt.TypeDescriptor()
 		}
 	}
-	if s.ws != nil && s.ws.includeStd {
-		if xt, err := wkt.Types().FindExtensionByName(fullName); err == nil && xt != nil {
-			return xt.TypeDescriptor()
-		}
+	if fd, ok := s.findFallbackExtensionByName(fullName); ok {
+		return fd
 	}
 	return nil
 }
@@ -1835,15 +1881,24 @@ func computeCSTImportClosures(filePath string, tree *syntax.Tree, s *Snapshot) (
 		if p == "" || rtDeps[p] {
 			return
 		}
-		t, err := s.Tree(p)
-		if err != nil {
+		if t, err := s.Tree(p); err == nil {
+			rtDeps[p] = true
+			for imp := range t.View().Imports() {
+				if imp.Modifier() == syntax.ImportPublic {
+					if pub, ok := imp.UnquotedPath(); ok {
+						addRuntime(pub)
+					}
+				}
+			}
 			return
 		}
-		rtDeps[p] = true
-		for imp := range t.View().Imports() {
-			if imp.Modifier() == syntax.ImportPublic {
-				if pub, ok := imp.UnquotedPath(); ok {
-					addRuntime(pub)
+		if df, ok := s.prebuiltDescriptor(p); ok {
+			rtDeps[p] = true
+			imps := df.Imports()
+			for i := range imps.Len() {
+				imp := imps.Get(i)
+				if imp.IsPublic {
+					addRuntime(imp.Path())
 				}
 			}
 		}
@@ -1854,15 +1909,24 @@ func computeCSTImportClosures(filePath string, tree *syntax.Tree, s *Snapshot) (
 		if p == "" || optDeps[p] {
 			return
 		}
-		t, err := s.Tree(p)
-		if err != nil {
+		if t, err := s.Tree(p); err == nil {
+			optDeps[p] = true
+			for imp := range t.View().Imports() {
+				if imp.Modifier() == syntax.ImportPublic {
+					if pub, ok := imp.UnquotedPath(); ok {
+						addOption(pub)
+					}
+				}
+			}
 			return
 		}
-		optDeps[p] = true
-		for imp := range t.View().Imports() {
-			if imp.Modifier() == syntax.ImportPublic {
-				if pub, ok := imp.UnquotedPath(); ok {
-					addOption(pub)
+		if df, ok := s.prebuiltDescriptor(p); ok {
+			optDeps[p] = true
+			imps := df.Imports()
+			for i := range imps.Len() {
+				imp := imps.Get(i)
+				if imp.IsPublic {
+					addOption(imp.Path())
 				}
 			}
 		}

@@ -2,8 +2,6 @@ package compile
 
 import (
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/descriptor"
@@ -1089,21 +1087,6 @@ func (b *sourceInfoBuilder) emitExtendDecl(
 	}
 }
 
-func pathKey(path []int32) string {
-	if len(path) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(len(path) * 3)
-	for i, v := range path {
-		if i > 0 {
-			sb.WriteByte('.')
-		}
-		sb.WriteString(strconv.FormatInt(int64(v), 10))
-	}
-	return sb.String()
-}
-
 // rewriteInterpretedOptionPaths performs the Stage-2 single-pass in-place
 // rewrite of SourceCodeInfo.Location paths: each `[..., 999, u]` root present
 // in interpretedPaths has its path replaced by `dest_path` (preserving its span
@@ -1131,7 +1114,7 @@ func rewriteInterpretedOptionPaths(
 			matched = false
 		}
 
-		dest, ok := interpretedPaths[pathKey(loc.GetPath())]
+		dest, ok := interpretedPaths[descriptor.SourcePathKey(loc.GetPath())]
 		if !ok {
 			if copying {
 				out = append(out, loc)

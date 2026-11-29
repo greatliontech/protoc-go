@@ -366,6 +366,16 @@ bindings {
   content_hash: "48ae1a7c7d756b0b41e82c18ddb785d8607932766340fe1674b674dd3ccf44ff"
   source_hash: "fab8c792899a5a6fdbc237276699573e2cf7db13e81702adbf1e62da8304c110"
   backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestAllCastConstructorsPositiveAndNegative"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "28fbc3d257fcad4f06aa16e2910b8775c3c1c56825216bb75af7b6217e9d4401"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lossless-cst"
+  content_hash: "48ae1a7c7d756b0b41e82c18ddb785d8607932766340fe1674b674dd3ccf44ff"
+  source_hash: "fab8c792899a5a6fdbc237276699573e2cf7db13e81702adbf1e62da8304c110"
+  backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestRapidParseUniversalLosslessAndPanicFree"
   role: BINDING_ROLE_TESTS
   shape_hash: "da26274a863f3d902b1afaa4423cceac7ffc01bf54fb743c0712f8c0628032fd"

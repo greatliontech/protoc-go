@@ -18,25 +18,21 @@ type ImportSpec struct {
 	Modifier syntax.ImportModifier
 }
 
-// DeclKindTag records the declaration kind at a source-order slot inside a file
-// or message so cross-kind declaration swaps alter FileSummary.Fingerprint().
-type DeclKindTag uint8
+type declKindTag uint8
 
 const (
-	DeclTagEnum DeclKindTag = iota + 1
-	DeclTagMessage
-	DeclTagField
-	DeclTagOneof
-	DeclTagExtend
-	DeclTagExtensions
-	DeclTagReserved
-	DeclTagService
-	DeclTagOption
+	declTagEnum declKindTag = iota + 1
+	declTagMessage
+	declTagField
+	declTagOneof
+	declTagExtend
+	declTagExtensions
+	declTagReserved
+	declTagService
+	declTagOption
 )
 
-// FieldStub summarizes a regular, oneof, map, group, or extension field
-// declaration independent of trivia and byte offsets.
-type FieldStub struct {
+type fieldStub struct {
 	Name          string
 	Number        int32
 	HasNumber     bool
@@ -57,24 +53,19 @@ type FieldStub struct {
 	OptionsDigest [32]byte
 }
 
-// OneofStub summarizes a `oneof` declaration inside a message.
-type OneofStub struct {
+type oneofStub struct {
 	Name          string
 	HasOptions    bool
 	OptionsDigest [32]byte
 }
 
-// ReservedRangeStub summarizes a numeric `reserved` range (`[Start, End]` as
-// written in source, or `ToMax` when ending in `max`).
-type ReservedRangeStub struct {
+type reservedRangeStub struct {
 	Start int32
 	End   int32
 	ToMax bool
 }
 
-// ExtensionRangeStub summarizes an `extensions` range (`[Start, End]` as
-// written in source, or `ToMax` when ending in `max`).
-type ExtensionRangeStub struct {
+type extensionRangeStub struct {
 	Start         int32
 	End           int32
 	ToMax         bool
@@ -82,8 +73,7 @@ type ExtensionRangeStub struct {
 	OptionsDigest [32]byte
 }
 
-// EnumValueStub summarizes an enum value declaration.
-type EnumValueStub struct {
+type enumValueStub struct {
 	Name          string
 	Number        int32
 	HasNumber     bool
@@ -91,37 +81,34 @@ type EnumValueStub struct {
 	OptionsDigest [32]byte
 }
 
-// EnumStub summarizes an `enum` declaration.
-type EnumStub struct {
+type enumStub struct {
 	Name           string
 	Visibility     syntax.VisibilityKind
-	Values         []EnumValueStub
-	ReservedRanges []ReservedRangeStub
+	Values         []enumValueStub
+	ReservedRanges []reservedRangeStub
 	ReservedNames  []string
 	HasOptions     bool
 	OptionsDigest  [32]byte
 }
 
-// MessageStub summarizes a `message` (or `Proto2` `group` body) declaration.
-type MessageStub struct {
+type messageStub struct {
 	Name            string
 	Visibility      syntax.VisibilityKind
 	IsGroup         bool
-	Fields          []FieldStub
-	Oneofs          []OneofStub
-	NestedMessages  []MessageStub
-	NestedEnums     []EnumStub
-	NestedExtends   []FieldStub
-	ExtensionRanges []ExtensionRangeStub
-	ReservedRanges  []ReservedRangeStub
+	Fields          []fieldStub
+	Oneofs          []oneofStub
+	NestedMessages  []messageStub
+	NestedEnums     []enumStub
+	NestedExtends   []fieldStub
+	ExtensionRanges []extensionRangeStub
+	ReservedRanges  []reservedRangeStub
 	ReservedNames   []string
-	DeclOrder       []DeclKindTag
+	DeclOrder       []declKindTag
 	HasOptions      bool
 	OptionsDigest   [32]byte
 }
 
-// MethodStub summarizes an `rpc` method declaration inside a `service`.
-type MethodStub struct {
+type methodStub struct {
 	Name            string
 	InputType       string
 	OutputType      string
@@ -131,10 +118,9 @@ type MethodStub struct {
 	OptionsDigest   [32]byte
 }
 
-// ServiceStub summarizes a `service` declaration.
-type ServiceStub struct {
+type serviceStub struct {
 	Name          string
-	Methods       []MethodStub
+	Methods       []methodStub
 	HasOptions    bool
 	OptionsDigest [32]byte
 }
@@ -144,21 +130,77 @@ type ServiceStub struct {
 // blank lines, or statement-local syntax errors without changing declarations
 // or options preserve FileSummary.Fingerprint() identically.
 type FileSummary struct {
-	Path              string
-	Mode              syntax.SyntaxMode
-	Edition           edition.Edition
-	HasExplicitHeader bool
-	HeaderValue       string
-	Package           string
-	Imports           []ImportSpec
-	Messages          []MessageStub
-	Enums             []EnumStub
-	Extensions        []FieldStub
-	Services          []ServiceStub
-	DeclOrder         []DeclKindTag
-	HasFileOptions    bool
-	FileOptionsDigest [32]byte
+	path              string
+	mode              syntax.SyntaxMode
+	edition           edition.Edition
+	hasExplicitHeader bool
+	headerValue       string
+	pkg               string
+	imports           []ImportSpec
+	messages          []messageStub
+	enums             []enumStub
+	extensions        []fieldStub
+	services          []serviceStub
+	declOrder         []declKindTag
+	hasFileOptions    bool
+	fileOptionsDigest [32]byte
 	fingerprint       [32]byte
+}
+
+// Path returns the canonical virtual file path recorded on s.
+func (s *FileSummary) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+// Mode returns the parsed syntax mode of s.
+func (s *FileSummary) Mode() syntax.SyntaxMode {
+	if s == nil {
+		return 0
+	}
+	return s.mode
+}
+
+// Edition returns the effective file edition header of s.
+func (s *FileSummary) Edition() edition.Edition {
+	if s == nil {
+		return edition.Unknown
+	}
+	return s.edition
+}
+
+// HasExplicitHeader reports whether the file declared an explicit `syntax` or
+// `edition` header.
+func (s *FileSummary) HasExplicitHeader() bool {
+	return s != nil && s.hasExplicitHeader
+}
+
+// HeaderValue returns the unquoted `syntax` or `edition` header string when
+// HasExplicitHeader is true.
+func (s *FileSummary) HeaderValue() string {
+	if s == nil {
+		return ""
+	}
+	return s.headerValue
+}
+
+// Package returns the first declared `package` name in s, or "" if absent.
+func (s *FileSummary) Package() string {
+	if s == nil {
+		return ""
+	}
+	return s.pkg
+}
+
+// Imports returns a defensive copy of all syntactically valid `import`
+// declarations in s in source order.
+func (s *FileSummary) Imports() []ImportSpec {
+	if s == nil || len(s.imports) == 0 {
+		return nil
+	}
+	return slices.Clone(s.imports)
 }
 
 // Fingerprint returns the deterministic SHA-256 digest of s's structural
@@ -179,23 +221,23 @@ func (s *FileSummary) Equal(other *FileSummary) bool {
 		return false
 	}
 	return s.fingerprint == other.fingerprint &&
-		s.Path == other.Path &&
-		s.Mode == other.Mode &&
-		s.Edition == other.Edition &&
-		s.HasExplicitHeader == other.HasExplicitHeader &&
-		s.HeaderValue == other.HeaderValue &&
-		s.Package == other.Package &&
-		s.HasFileOptions == other.HasFileOptions &&
-		s.FileOptionsDigest == other.FileOptionsDigest &&
-		slices.Equal(s.Imports, other.Imports) &&
-		slices.Equal(s.DeclOrder, other.DeclOrder) &&
-		slices.EqualFunc(s.Enums, other.Enums, equalEnumStub) &&
-		slices.EqualFunc(s.Messages, other.Messages, equalMessageStub) &&
-		slices.Equal(s.Extensions, other.Extensions) &&
-		slices.EqualFunc(s.Services, other.Services, equalServiceStub)
+		s.path == other.path &&
+		s.mode == other.mode &&
+		s.edition == other.edition &&
+		s.hasExplicitHeader == other.hasExplicitHeader &&
+		s.headerValue == other.headerValue &&
+		s.pkg == other.pkg &&
+		s.hasFileOptions == other.hasFileOptions &&
+		s.fileOptionsDigest == other.fileOptionsDigest &&
+		slices.Equal(s.imports, other.imports) &&
+		slices.Equal(s.declOrder, other.declOrder) &&
+		slices.EqualFunc(s.enums, other.enums, equalEnumStub) &&
+		slices.EqualFunc(s.messages, other.messages, equalMessageStub) &&
+		slices.Equal(s.extensions, other.extensions) &&
+		slices.EqualFunc(s.services, other.services, equalServiceStub)
 }
 
-func equalEnumStub(a, b EnumStub) bool {
+func equalEnumStub(a, b enumStub) bool {
 	return a.Name == b.Name &&
 		a.Visibility == b.Visibility &&
 		a.HasOptions == b.HasOptions &&
@@ -205,7 +247,7 @@ func equalEnumStub(a, b EnumStub) bool {
 		slices.Equal(a.ReservedNames, b.ReservedNames)
 }
 
-func equalMessageStub(a, b MessageStub) bool {
+func equalMessageStub(a, b messageStub) bool {
 	return a.Name == b.Name &&
 		a.Visibility == b.Visibility &&
 		a.IsGroup == b.IsGroup &&
@@ -222,7 +264,7 @@ func equalMessageStub(a, b MessageStub) bool {
 		slices.Equal(a.ReservedNames, b.ReservedNames)
 }
 
-func equalServiceStub(a, b ServiceStub) bool {
+func equalServiceStub(a, b serviceStub) bool {
 	return a.Name == b.Name &&
 		a.HasOptions == b.HasOptions &&
 		a.OptionsDigest == b.OptionsDigest &&
@@ -240,30 +282,30 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 	ed := edition.FromSyntaxMode(mode)
 
 	s := &FileSummary{
-		Path:    tree.File(),
-		Mode:    mode,
-		Edition: ed,
+		path:    tree.File(),
+		mode:    mode,
+		edition: ed,
 	}
 
 	if synDecl, ok := fv.Syntax(); ok {
-		s.HasExplicitHeader = true
+		s.hasExplicitHeader = true
 		if val, vOK := synDecl.Unquoted(); vOK {
-			s.HeaderValue = val
+			s.headerValue = val
 		}
 	} else if edDecl, ok := fv.Edition(); ok {
-		s.HasExplicitHeader = true
+		s.hasExplicitHeader = true
 		if val, vOK := edDecl.Unquoted(); vOK {
-			s.HeaderValue = val
+			s.headerValue = val
 			if parsedEd, err := edition.ParseEditionHeader(val); err == nil {
-				s.Edition = parsedEd
+				s.edition = parsedEd
 			}
 		}
 	}
 
 	for pkgDecl := range fv.Packages() {
-		if s.Package == "" {
+		if s.pkg == "" {
 			if q, ok := pkgDecl.Name(); ok {
-				s.Package = q.Text()
+				s.pkg = q.Text()
 			}
 		}
 	}
@@ -273,7 +315,7 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 		if !ok {
 			continue
 		}
-		s.Imports = append(s.Imports, ImportSpec{
+		s.imports = append(s.imports, ImportSpec{
 			Path:     p,
 			Modifier: impDecl.Modifier(),
 		})
@@ -283,38 +325,38 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 	for ch := range fv.Node().ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
-			s.HasFileOptions = true
-			s.DeclOrder = append(s.DeclOrder, DeclTagOption)
+			s.hasFileOptions = true
+			s.declOrder = append(s.declOrder, declTagOption)
 			hashNodeTokens(fileOptHash, ch)
 		case cst.KindEnumDecl:
-			s.DeclOrder = append(s.DeclOrder, DeclTagEnum)
+			s.declOrder = append(s.declOrder, declTagEnum)
 			en, _ := syntax.CastEnumDecl(ch)
-			s.Enums = append(s.Enums, extractEnumStub(en))
+			s.enums = append(s.enums, extractEnumStub(en))
 		case cst.KindMessageDecl:
-			s.DeclOrder = append(s.DeclOrder, DeclTagMessage)
+			s.declOrder = append(s.declOrder, declTagMessage)
 			md, _ := syntax.CastMessageDecl(ch)
-			s.Messages = append(s.Messages, extractMessageStub(md))
+			s.messages = append(s.messages, extractMessageStub(md))
 		case cst.KindExtendDecl:
-			s.DeclOrder = append(s.DeclOrder, DeclTagExtend)
+			s.declOrder = append(s.declOrder, declTagExtend)
 			xd, _ := syntax.CastExtendDecl(ch)
 			exts, groups := extractExtendStubs(xd)
-			s.Extensions = append(s.Extensions, exts...)
-			s.Messages = append(s.Messages, groups...)
+			s.extensions = append(s.extensions, exts...)
+			s.messages = append(s.messages, groups...)
 		case cst.KindServiceDecl:
-			s.DeclOrder = append(s.DeclOrder, DeclTagService)
+			s.declOrder = append(s.declOrder, declTagService)
 			sd, _ := syntax.CastServiceDecl(ch)
-			s.Services = append(s.Services, extractServiceStub(sd))
+			s.services = append(s.services, extractServiceStub(sd))
 		}
 	}
-	if s.HasFileOptions {
-		copy(s.FileOptionsDigest[:], fileOptHash.Sum(nil))
+	if s.hasFileOptions {
+		copy(s.fileOptionsDigest[:], fileOptHash.Sum(nil))
 	}
 	s.fingerprint = computeSummaryFingerprint(s)
 	return s
 }
 
-func extractEnumStub(ed syntax.EnumDecl) EnumStub {
-	var st EnumStub
+func extractEnumStub(ed syntax.EnumDecl) enumStub {
+	var st enumStub
 	if nm, ok := ed.NameToken(); ok {
 		st.Name = nm.Text()
 	}
@@ -327,7 +369,7 @@ func extractEnumStub(ed syntax.EnumDecl) EnumStub {
 			hashNodeTokens(enumOptHash, ch)
 		case cst.KindEnumValueDecl:
 			ev, _ := syntax.CastEnumValueDecl(ch)
-			var vst EnumValueStub
+			var vst enumValueStub
 			if nm, ok := ev.NameToken(); ok {
 				vst.Name = nm.Text()
 			}
@@ -357,8 +399,8 @@ func extractEnumStub(ed syntax.EnumDecl) EnumStub {
 	return st
 }
 
-func extractMessageStub(md syntax.MessageDecl) MessageStub {
-	var st MessageStub
+func extractMessageStub(md syntax.MessageDecl) messageStub {
+	var st messageStub
 	if nm, ok := md.NameToken(); ok {
 		st.Name = nm.Text()
 	}
@@ -367,14 +409,14 @@ func extractMessageStub(md syntax.MessageDecl) MessageStub {
 	return st
 }
 
-func extractGroupMessageStub(gd syntax.GroupDecl, oneofIdx int32, oneofName string) (FieldStub, MessageStub) {
-	fst := FieldStub{
+func extractGroupMessageStub(gd syntax.GroupDecl, oneofIdx int32, oneofName string) (fieldStub, messageStub) {
+	fst := fieldStub{
 		IsGroup:    true,
 		Label:      gd.Label(),
 		OneofIndex: oneofIdx,
 		OneofName:  oneofName,
 	}
-	mst := MessageStub{
+	mst := messageStub{
 		IsGroup: true,
 	}
 	if nm, ok := gd.NameToken(); ok {
@@ -396,29 +438,29 @@ func extractGroupMessageStub(gd syntax.GroupDecl, oneofIdx int32, oneofName stri
 	return fst, mst
 }
 
-func extractMessageBodyStubs(bodyNode cst.Node, st *MessageStub) {
+func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 	msgOptHash := sha256.New()
 	for ch := range bodyNode.ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
 			st.HasOptions = true
-			st.DeclOrder = append(st.DeclOrder, DeclTagOption)
+			st.DeclOrder = append(st.DeclOrder, declTagOption)
 			hashNodeTokens(msgOptHash, ch)
 		case cst.KindFieldDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagField)
+			st.DeclOrder = append(st.DeclOrder, declTagField)
 			fd, _ := syntax.CastFieldDecl(ch)
 			st.Fields = append(st.Fields, extractFieldStub(fd, -1, "", ""))
 		case cst.KindGroupDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagField)
+			st.DeclOrder = append(st.DeclOrder, declTagField)
 			gd, _ := syntax.CastGroupDecl(ch)
 			fst, mst := extractGroupMessageStub(gd, -1, "")
 			st.Fields = append(st.Fields, fst)
 			st.NestedMessages = append(st.NestedMessages, mst)
 		case cst.KindOneofDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagOneof)
+			st.DeclOrder = append(st.DeclOrder, declTagOneof)
 			od, _ := syntax.CastOneofDecl(ch)
 			oneofIdx := int32(len(st.Oneofs))
-			var ost OneofStub
+			var ost oneofStub
 			if nm, ok := od.NameToken(); ok {
 				ost.Name = nm.Text()
 			}
@@ -446,21 +488,21 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *MessageStub) {
 			}
 			st.Oneofs = append(st.Oneofs, ost)
 		case cst.KindMessageDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagMessage)
+			st.DeclOrder = append(st.DeclOrder, declTagMessage)
 			nmd, _ := syntax.CastMessageDecl(ch)
 			st.NestedMessages = append(st.NestedMessages, extractMessageStub(nmd))
 		case cst.KindEnumDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagEnum)
+			st.DeclOrder = append(st.DeclOrder, declTagEnum)
 			ned, _ := syntax.CastEnumDecl(ch)
 			st.NestedEnums = append(st.NestedEnums, extractEnumStub(ned))
 		case cst.KindExtendDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagExtend)
+			st.DeclOrder = append(st.DeclOrder, declTagExtend)
 			xd, _ := syntax.CastExtendDecl(ch)
 			exts, groups := extractExtendStubs(xd)
 			st.NestedExtends = append(st.NestedExtends, exts...)
 			st.NestedMessages = append(st.NestedMessages, groups...)
 		case cst.KindExtensionsDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagExtensions)
+			st.DeclOrder = append(st.DeclOrder, declTagExtensions)
 			xd, _ := syntax.CastExtensionsDecl(ch)
 			var rangeDigest [32]byte
 			opts, hasOpts := xd.Options()
@@ -470,7 +512,7 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *MessageStub) {
 				copy(rangeDigest[:], xh.Sum(nil))
 			}
 			for rng := range xd.Ranges() {
-				var xst ExtensionRangeStub
+				var xst extensionRangeStub
 				xst.HasOptions = hasOpts
 				xst.OptionsDigest = rangeDigest
 				if startTok, ok := rng.StartToken(); ok {
@@ -489,7 +531,7 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *MessageStub) {
 				st.ExtensionRanges = append(st.ExtensionRanges, xst)
 			}
 		case cst.KindReservedDecl:
-			st.DeclOrder = append(st.DeclOrder, DeclTagReserved)
+			st.DeclOrder = append(st.DeclOrder, declTagReserved)
 			rd, _ := syntax.CastReservedDecl(ch)
 			rrs, rns := extractReservedStubs(rd, false)
 			st.ReservedRanges = append(st.ReservedRanges, rrs...)
@@ -501,13 +543,13 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *MessageStub) {
 	}
 }
 
-func extractExtendStubs(xd syntax.ExtendDecl) ([]FieldStub, []MessageStub) {
+func extractExtendStubs(xd syntax.ExtendDecl) ([]fieldStub, []messageStub) {
 	var extendee string
 	if tr, ok := xd.Extendee(); ok {
 		extendee = tr.Text()
 	}
-	var exts []FieldStub
-	var groups []MessageStub
+	var exts []fieldStub
+	var groups []messageStub
 	for ch := range xd.Node().ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindFieldDecl:
@@ -524,8 +566,8 @@ func extractExtendStubs(xd syntax.ExtendDecl) ([]FieldStub, []MessageStub) {
 	return exts, groups
 }
 
-func extractFieldStub(fd syntax.FieldDecl, oneofIdx int32, oneofName, extendee string) FieldStub {
-	st := FieldStub{
+func extractFieldStub(fd syntax.FieldDecl, oneofIdx int32, oneofName, extendee string) fieldStub {
+	st := fieldStub{
 		OneofIndex: oneofIdx,
 		OneofName:  oneofName,
 		Extendee:   extendee,
@@ -557,7 +599,7 @@ func extractFieldStub(fd syntax.FieldDecl, oneofIdx int32, oneofName, extendee s
 	return st
 }
 
-func extractFieldCompactOptions(opts syntax.CompactOptions, st *FieldStub) {
+func extractFieldCompactOptions(opts syntax.CompactOptions, st *fieldStub) {
 	fh := sha256.New()
 	for entry := range opts.Entries() {
 		oname, ok := entry.Name()
@@ -592,10 +634,10 @@ func extractFieldCompactOptions(opts syntax.CompactOptions, st *FieldStub) {
 	}
 }
 
-func extractReservedStubs(rd syntax.ReservedDecl, allowSigned bool) ([]ReservedRangeStub, []string) {
-	var ranges []ReservedRangeStub
+func extractReservedStubs(rd syntax.ReservedDecl, allowSigned bool) ([]reservedRangeStub, []string) {
+	var ranges []reservedRangeStub
 	for rng := range rd.Ranges() {
-		var rst ReservedRangeStub
+		var rst reservedRangeStub
 		if startEl, ok := rng.StartElement(); ok {
 			if allowSigned {
 				if n, nOK := parseSignedInt32Element(startEl); nOK {
@@ -636,8 +678,8 @@ func extractReservedStubs(rd syntax.ReservedDecl, allowSigned bool) ([]ReservedR
 	return ranges, names
 }
 
-func extractServiceStub(sd syntax.ServiceDecl) ServiceStub {
-	var st ServiceStub
+func extractServiceStub(sd syntax.ServiceDecl) serviceStub {
+	var st serviceStub
 	if nm, ok := sd.NameToken(); ok {
 		st.Name = nm.Text()
 	}
@@ -649,7 +691,7 @@ func extractServiceStub(sd syntax.ServiceDecl) ServiceStub {
 			hashNodeTokens(sh, ch)
 		case cst.KindMethodDecl:
 			md, _ := syntax.CastMethodDecl(ch)
-			var mst MethodStub
+			var mst methodStub
 			if nm, ok := md.NameToken(); ok {
 				mst.Name = nm.Text()
 			}
@@ -707,7 +749,7 @@ func hashBool(w hashWriter, v bool) {
 	}
 }
 
-func hashDeclOrder(w hashWriter, order []DeclKindTag) {
+func hashDeclOrder(w hashWriter, order []declKindTag) {
 	hashU32(w, uint32(len(order)))
 	for _, k := range order {
 		hashU32(w, uint32(k))
@@ -753,35 +795,35 @@ func elementTokenString(el cst.Element) string {
 
 func computeSummaryFingerprint(s *FileSummary) [32]byte {
 	h := sha256.New()
-	hashStr(h, s.Path)
-	hashU32(h, uint32(s.Mode))
-	hashU32(h, uint32(s.Edition))
-	hashBool(h, s.HasExplicitHeader)
-	hashStr(h, s.HeaderValue)
-	hashStr(h, s.Package)
-	hashU32(h, uint32(len(s.Imports)))
-	for _, imp := range s.Imports {
+	hashStr(h, s.path)
+	hashU32(h, uint32(s.mode))
+	hashU32(h, uint32(s.edition))
+	hashBool(h, s.hasExplicitHeader)
+	hashStr(h, s.headerValue)
+	hashStr(h, s.pkg)
+	hashU32(h, uint32(len(s.imports)))
+	for _, imp := range s.imports {
 		hashStr(h, imp.Path)
 		hashU32(h, uint32(imp.Modifier))
 	}
-	hashDeclOrder(h, s.DeclOrder)
-	hashBool(h, s.HasFileOptions)
-	_, _ = h.Write(s.FileOptionsDigest[:])
+	hashDeclOrder(h, s.declOrder)
+	hashBool(h, s.hasFileOptions)
+	_, _ = h.Write(s.fileOptionsDigest[:])
 
-	hashU32(h, uint32(len(s.Enums)))
-	for _, e := range s.Enums {
+	hashU32(h, uint32(len(s.enums)))
+	for _, e := range s.enums {
 		hashEnumStub(h, e)
 	}
-	hashU32(h, uint32(len(s.Messages)))
-	for _, m := range s.Messages {
+	hashU32(h, uint32(len(s.messages)))
+	for _, m := range s.messages {
 		hashMessageStub(h, m)
 	}
-	hashU32(h, uint32(len(s.Extensions)))
-	for _, x := range s.Extensions {
+	hashU32(h, uint32(len(s.extensions)))
+	for _, x := range s.extensions {
 		hashFieldStub(h, x)
 	}
-	hashU32(h, uint32(len(s.Services)))
-	for _, svc := range s.Services {
+	hashU32(h, uint32(len(s.services)))
+	for _, svc := range s.services {
 		hashServiceStub(h, svc)
 	}
 	var sum [32]byte
@@ -789,7 +831,7 @@ func computeSummaryFingerprint(s *FileSummary) [32]byte {
 	return sum
 }
 
-func hashEnumStub(h hashWriter, e EnumStub) {
+func hashEnumStub(h hashWriter, e enumStub) {
 	hashStr(h, e.Name)
 	hashU32(h, uint32(e.Visibility))
 	hashBool(h, e.HasOptions)
@@ -814,7 +856,7 @@ func hashEnumStub(h hashWriter, e EnumStub) {
 	}
 }
 
-func hashMessageStub(h hashWriter, m MessageStub) {
+func hashMessageStub(h hashWriter, m messageStub) {
 	hashStr(h, m.Name)
 	hashU32(h, uint32(m.Visibility))
 	hashBool(h, m.IsGroup)
@@ -863,7 +905,7 @@ func hashMessageStub(h hashWriter, m MessageStub) {
 	}
 }
 
-func hashFieldStub(h hashWriter, f FieldStub) {
+func hashFieldStub(h hashWriter, f fieldStub) {
 	hashStr(h, f.Name)
 	hashU32(h, uint32(f.Number))
 	hashBool(h, f.HasNumber)
@@ -888,7 +930,7 @@ func hashFieldStub(h hashWriter, f FieldStub) {
 	_, _ = h.Write(f.OptionsDigest[:])
 }
 
-func hashServiceStub(h hashWriter, svc ServiceStub) {
+func hashServiceStub(h hashWriter, svc serviceStub) {
 	hashStr(h, svc.Name)
 	hashBool(h, svc.HasOptions)
 	_, _ = h.Write(svc.OptionsDigest[:])

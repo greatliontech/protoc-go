@@ -465,7 +465,7 @@ func (cs *compilerState) interpretSingleOption(
 			debugName.WriteString(rawPart)
 			debugName.WriteByte(')')
 
-			res := cs.syms.Lookup(
+			res := cs.syms.lookup(
 				low.lf.Path,
 				low.lf.RuntimeDeps,
 				low.lf.OptionDeps,
@@ -594,12 +594,12 @@ func (cs *compilerState) interpretSingleOption(
 	if !site.isMapEntry {
 		srcPath := append(slices.Clone(site.optionsPath), pathUninterpretedOption, int32(entry.uninterpIndex))
 		if leafFD.Cardinality() == protoreflect.Repeated {
-			rk := pathKey(destPath)
+			rk := descriptor.SourcePathKey(destPath)
 			idx := repeatedCounts[rk]
 			repeatedCounts[rk] = idx + 1
 			destPath = append(destPath, idx)
 		}
-		low.interpretedPaths[pathKey(srcPath)] = destPath
+		low.interpretedPaths[descriptor.SourcePathKey(srcPath)] = destPath
 	}
 }
 
@@ -870,7 +870,7 @@ func (cs *compilerState) encodeOptionLeafValue(
 		ev := ed.Values().ByName(protoreflect.Name(valName))
 		if ev == nil {
 			siblingFull := joinFullName(ed.FullName().Parent(), valName)
-			if sibSym := cs.syms.LookupByFullName(siblingFull); sibSym != nil &&
+			if sibSym := cs.syms.lookupByFullNamePtr(siblingFull); sibSym != nil &&
 				sibSym.Kind == SymbolEnumValue &&
 				sibSym.EnumParent != ed.FullName() {
 				cs.addError(low, valSpan, CodeOptionType, fmt.Sprintf(
@@ -885,9 +885,9 @@ func (cs *compilerState) encodeOptionLeafValue(
 			))
 			return nil, false
 		}
-		if evSym := cs.syms.LookupEnumValue(ed.FullName(), valName); evSym != nil {
+		if evSym := cs.syms.lookupEnumValuePtr(ed.FullName(), valName); evSym != nil {
 			if evSym.File == low.lf.Path || low.lf.RuntimeDeps[evSym.File] || low.lf.OptionDeps[evSym.File] {
-				cs.syms.RecordReference(low.lf.Path, evSym)
+				cs.syms.recordReference(low.lf.Path, evSym)
 			}
 		}
 		out = protowire.AppendTag(out, num, protowire.VarintType)

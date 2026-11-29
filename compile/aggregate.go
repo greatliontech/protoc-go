@@ -215,7 +215,7 @@ func (cs *compilerState) resolveAggregateExtension(
 	enclosingMD protoreflect.MessageDescriptor,
 	rawName string,
 ) protoreflect.FieldDescriptor {
-	res := cs.syms.Lookup(
+	res := cs.syms.lookup(
 		low.lf.Path,
 		low.lf.RuntimeDeps,
 		low.lf.OptionDeps,
@@ -233,7 +233,7 @@ func (cs *compilerState) resolveAggregateExtension(
 			}
 		} else if res.Symbol.Kind == SymbolMessage && descriptor.IsMessageSetDescriptor(enclosingMD) {
 			// MessageSet `[pkg.ExtMsg]` type-name syntax (Note: SymbolMessage
-			// requires RuntimeDeps; OptionDeps-only messages are rejected by Lookup!).
+			// requires RuntimeDeps; OptionDeps-only messages are rejected by lookup!).
 			if foreignMD := cs.lookupMessageDescriptor(res.Symbol.FullName); foreignMD != nil {
 				exts := foreignMD.Extensions()
 				for i := range exts.Len() {
@@ -244,8 +244,8 @@ func (cs *compilerState) resolveAggregateExtension(
 						xd.Cardinality() == protoreflect.Optional &&
 						xd.Message() != nil &&
 						xd.Message().FullName() == foreignMD.FullName() {
-						if extSym := cs.syms.LookupByFullName(xd.FullName()); extSym != nil {
-							cs.syms.RecordReference(low.lf.Path, extSym)
+						if extSym := cs.syms.lookupByFullNamePtr(xd.FullName()); extSym != nil {
+							cs.syms.recordReference(low.lf.Path, extSym)
 						}
 						return descriptor.NewExtensionType(xd).TypeDescriptor()
 					}
@@ -305,7 +305,7 @@ func (cs *compilerState) evalAnyExpansion(
 
 	// Enforce RuntimeDeps strictly (`allowOptionExt = false`: types in
 	// `option_dependency`-only imports are invisible to google.protobuf.Any!).
-	res := cs.syms.Lookup(
+	res := cs.syms.lookup(
 		low.lf.Path,
 		low.lf.RuntimeDeps,
 		low.lf.OptionDeps,

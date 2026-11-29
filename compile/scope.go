@@ -2,7 +2,6 @@ package compile
 
 import (
 	"fmt"
-	"maps"
 	"strings"
 
 	"github.com/greatliontech/protoc-go/diag"
@@ -20,7 +19,7 @@ const (
 type SymbolKind uint8
 
 const (
-	SymbolNone SymbolKind = iota
+	symbolNone SymbolKind = iota
 	SymbolPackage
 	SymbolSubpackage
 	SymbolMessage
@@ -82,7 +81,7 @@ const (
 	LookupNotImported
 )
 
-// LookupResult describes the outcome of SymbolTable.Lookup.
+// LookupResult describes the outcome of SymbolTable.Resolve.
 type LookupResult struct {
 	Status       LookupStatus
 	Symbol       *Symbol
@@ -101,8 +100,9 @@ type fileRefTracker struct {
 	seenSymbols map[protoreflect.FullName]bool
 }
 
-// SymbolTable maintains the compilation-local full-name and C++ sibling-injected
-// scope tables, package file sets, and per-file symbol reference tracking.
+// SymbolTable is an immutable post-compilation view of full-name and C++
+// sibling-injected scope tables, package file sets, and per-file symbol
+// reference tracking.
 type SymbolTable struct {
 	byFull       map[protoreflect.FullName]*Symbol
 	regOrder     []*Symbol
@@ -112,8 +112,7 @@ type SymbolTable struct {
 	extTagsByMsg map[protoreflect.FullName]map[int32]*Symbol
 }
 
-// NewSymbolTable allocates an empty compilation-local SymbolTable.
-func NewSymbolTable() *SymbolTable {
+func newSymbolTable() *SymbolTable {
 	return &SymbolTable{
 		byFull:       make(map[protoreflect.FullName]*Symbol),
 		pkgFiles:     make(map[protoreflect.FullName]map[string]bool),
@@ -123,35 +122,61 @@ func NewSymbolTable() *SymbolTable {
 	}
 }
 
-// LookupByFullName returns the Symbol registered at fullName (without import
-// filtering), or nil if absent.
-func (t *SymbolTable) LookupByFullName(fullName protoreflect.FullName) *Symbol {
+// LookupByFullName returns a value copy of the Symbol registered at fullName
+// (without import filtering).
+func (t *SymbolTable) LookupByFullName(fullName protoreflect.FullName) (Symbol, bool) {
+	if t == nil {
+		return Symbol{}, false
+	}
+	sym := t.byFull[fullName]
+	if sym == nil {
+		return Symbol{}, false
+	}
+	return *sym, true
+}
+
+func (t *SymbolTable) lookupByFullNamePtr(fullName protoreflect.FullName) *Symbol {
 	if t == nil {
 		return nil
 	}
 	return t.byFull[fullName]
 }
 
-// LookupEnumValue returns the SymbolEnumValue named valueName declared inside
-// enumFullName, or nil if absent.
-func (t *SymbolTable) LookupEnumValue(enumFullName protoreflect.FullName, valueName string) *Symbol {
+// LookupEnumValue returns a value copy of the SymbolEnumValue named valueName
+// declared inside enumFullName.
+func (t *SymbolTable) LookupEnumValue(enumFullName protoreflect.FullName, valueName string) (Symbol, bool) {
+	if t == nil {
+		return Symbol{}, false
+	}
+	sym := t.enumValues[enumValKey{enumFullName: enumFullName, valueName: valueName}]
+	if sym == nil {
+		return Symbol{}, false
+	}
+	return *sym, true
+}
+
+func (t *SymbolTable) lookupEnumValuePtr(enumFullName protoreflect.FullName, valueName string) *Symbol {
 	if t == nil {
 		return nil
 	}
 	return t.enumValues[enumValKey{enumFullName: enumFullName, valueName: valueName}]
 }
 
-// AllSymbols returns a defensive clone of the full-name symbol map.
-func (t *SymbolTable) AllSymbols() map[protoreflect.FullName]*Symbol {
+// AllSymbols returns a fresh map of all registered symbols by value.
+func (t *SymbolTable) AllSymbols() map[protoreflect.FullName]Symbol {
 	if t == nil {
 		return nil
 	}
-	return maps.Clone(t.byFull)
+	out := make(map[protoreflect.FullName]Symbol, len(t.byFull))
+	for fn, sym := range t.byFull {
+		if sym != nil {
+			out[fn] = *sym
+		}
+	}
+	return out
 }
 
-// RegisterPackage validates and registers a file's `package` declaration and
-// all ancestor subpackage prefixes into t.
-func (t *SymbolTable) RegisterPackage(file string, pkg string, sp span.Span, bag *diag.Bag) bool {
+func (t *SymbolTable) registerPackage(file string, pkg string, sp span.Span, bag *diag.Bag) bool {
 	if t == nil {
 		return false
 	}
@@ -245,9 +270,7 @@ func (t *SymbolTable) RegisterPackage(file string, pkg string, sp span.Span, bag
 	return ok
 }
 
-// Register adds sym to t, reporting C++ lexical scope and sibling-injected
-// enum-value collisions into bag.
-func (t *SymbolTable) Register(sym *Symbol, bag *diag.Bag) bool {
+func (t *SymbolTable) register(sym *Symbol, bag *diag.Bag) bool {
 	if t == nil || sym == nil || sym.Name == "" {
 		return false
 	}
@@ -304,9 +327,7 @@ func (t *SymbolTable) Register(sym *Symbol, bag *diag.Bag) bool {
 	return true
 }
 
-// RegisterExtensionNumber records an extension tag on extendeeFullName,
-// returning any previously registered extension sharing that tag.
-func (t *SymbolTable) RegisterExtensionNumber(extendeeFullName protoreflect.FullName, num int32, sym *Symbol) *Symbol {
+func (t *SymbolTable) registerExtensionNumber(extendeeFullName protoreflect.FullName, num int32, sym *Symbol) *Symbol {
 	if t == nil {
 		return nil
 	}
@@ -322,9 +343,7 @@ func (t *SymbolTable) RegisterExtensionNumber(extendeeFullName protoreflect.Full
 	return nil
 }
 
-// RecordReference marks sym (and its defining file) as referenced by fromFile
-// when sym is a non-package symbol.
-func (t *SymbolTable) RecordReference(fromFile string, sym *Symbol) {
+func (t *SymbolTable) recordReference(fromFile string, sym *Symbol) {
 	if t == nil || sym == nil || sym.Kind.IsPackage() || fromFile == "" {
 		return
 	}
@@ -338,9 +357,7 @@ func (t *SymbolTable) RecordReference(fromFile string, sym *Symbol) {
 	}
 }
 
-// RecordFileUsed explicitly marks depFile as used by fromFile (for example when
-// an option enum literal value from an option_dependency is referenced).
-func (t *SymbolTable) RecordFileUsed(fromFile, depFile string) {
+func (t *SymbolTable) recordFileUsed(fromFile, depFile string) {
 	if t == nil || fromFile == "" || depFile == "" {
 		return
 	}
@@ -383,13 +400,7 @@ func (t *SymbolTable) trackerFor(file string) *fileRefTracker {
 	return tr
 }
 
-// Lookup resolves name relative to relativeTo from fromFile under C++
-// non-backtracking lexical scoping and import-closure gating:
-//   - Symbols in fromFile or rtDeps are always accessible.
-//   - Symbols in optDeps (and not rtDeps) are accessible iff allowOptionExt is
-//     true and the symbol is a field/extension declaration (or is a package
-//     namespace defined by fromFile, rtDeps, or optDeps).
-func (t *SymbolTable) Lookup(
+func (t *SymbolTable) lookup(
 	fromFile string,
 	rtDeps map[string]bool,
 	optDeps map[string]bool,
@@ -401,9 +412,14 @@ func (t *SymbolTable) Lookup(
 	return t.lookupInternal(fromFile, rtDeps, optDeps, name, relativeTo, mode, allowOptionExt, true)
 }
 
-// Resolve performs non-backtracking C++ lexical scope resolution identically
-// to Lookup without recording file/symbol references on t, making it safe for
-// concurrent read-only queries over shared compilation results.
+// Resolve performs non-backtracking C++ lexical scope resolution and
+// import-closure gating without recording file or symbol references on t,
+// returning defensive copies of matched Symbol records so concurrent read-only
+// queries over shared compilation results are race- and mutation-safe:
+//   - Symbols in fromFile or rtDeps are always accessible.
+//   - Symbols in optDeps (and not rtDeps) are accessible iff allowOptionExt is
+//     true and the symbol is a field/extension declaration (or is a package
+//     namespace defined by fromFile, rtDeps, or optDeps).
 func (t *SymbolTable) Resolve(
 	fromFile string,
 	rtDeps map[string]bool,
@@ -413,7 +429,16 @@ func (t *SymbolTable) Resolve(
 	mode ResolveMode,
 	allowOptionExt bool,
 ) LookupResult {
-	return t.lookupInternal(fromFile, rtDeps, optDeps, name, relativeTo, mode, allowOptionExt, false)
+	res := t.lookupInternal(fromFile, rtDeps, optDeps, name, relativeTo, mode, allowOptionExt, false)
+	if res.Symbol != nil {
+		cp := *res.Symbol
+		res.Symbol = &cp
+	}
+	if res.Unimported != nil {
+		cp := *res.Unimported
+		res.Unimported = &cp
+	}
+	return res
 }
 
 func (t *SymbolTable) lookupInternal(
@@ -466,7 +491,7 @@ func (t *SymbolTable) lookupInternal(
 	finishRoot := func(fn protoreflect.FullName) LookupResult {
 		if sym, unimp := probe(fn); sym != nil {
 			if record {
-				t.RecordReference(fromFile, sym)
+				t.recordReference(fromFile, sym)
 			}
 			return LookupResult{
 				Status:       LookupOK,
@@ -519,7 +544,7 @@ func (t *SymbolTable) lookupInternal(
 			fullCand := protoreflect.FullName(scope + "." + name)
 			if fullSym, fullUnimp := probe(fullCand); fullSym != nil {
 				if record {
-					t.RecordReference(fromFile, fullSym)
+					t.recordReference(fromFile, fullSym)
 				}
 				return LookupResult{
 					Status:       LookupOK,
@@ -542,7 +567,7 @@ func (t *SymbolTable) lookupInternal(
 			continue
 		}
 		if record {
-			t.RecordReference(fromFile, firstSym)
+			t.recordReference(fromFile, firstSym)
 		}
 		return LookupResult{
 			Status:       LookupOK,

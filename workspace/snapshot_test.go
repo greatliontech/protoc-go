@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
 
@@ -336,7 +338,7 @@ export message Island {
 	if s0.Workspace() != ws {
 		t.Fatalf("s0.Workspace() != ws")
 	}
-	if sum, sErr := s0.Summary("app/service.proto"); sErr != nil || sum == nil || sum.Package != "acme.app" {
+	if sum, sErr := s0.Summary("app/service.proto"); sErr != nil || sum == nil || sum.Package() != "acme.app" {
 		t.Fatalf("s0.Summary(app/service.proto) = (%v, %v)", sum, sErr)
 	}
 	if li, lErr := s0.LineIndex("app/service.proto"); lErr != nil || li == nil || li.LineCount() == 0 {
@@ -802,5 +804,317 @@ func TestSnapshotCanonicalWKTNoFalseShiftedSCIAndTreeIdentity(t *testing.T) {
 	wktDF2, ok := res2.FileDescriptor(wktPath)
 	if !ok || wktDF2 == nil || wktDF2.Meta().Node == nil || *wktDF2.Meta().Node != wktTree.Root() {
 		t.Fatalf("shifted CompileResult lost canonical WKT Meta().Node identity")
+	}
+}
+
+func TestWorkspacePrebuiltDescriptorsSupportAndPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// Build a pre-materialized .binpb descriptor.Set (with multi-line SourceCodeInfo,
+	// public import, custom option, and a downstream prebuilt consumer) whose .proto
+	// source text is intentionally NOT passed to Workspace.Resolver!
+	extCompiled, err := compile.Compile([]string{"ext/public_api.proto", "ext/opts.proto", "ext/consumer.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"ext/leaf.proto": []byte(`edition = "2024";
+package ext.v1;
+
+// Line 1 of LeafPayload documentation.
+// Line 2 of LeafPayload documentation.
+export message LeafPayload {
+  string token = 1;
+}
+
+export message RemovedMsg {
+  int32 old = 1;
+}
+`),
+			"ext/public_api.proto": []byte(`edition = "2024";
+package ext.v1;
+import public "ext/leaf.proto";
+`),
+			"ext/opts.proto": []byte(`edition = "2024";
+package ext.v1;
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  string audit_tag = 51001;
+}
+`),
+			"ext/consumer.proto": []byte(`edition = "2024";
+package ext.consumer;
+import "ext/leaf.proto";
+
+export message ConsumerBox {
+  ext.v1.LeafPayload item = 1;
+}
+`),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		t.Fatalf("compiling external .binpb fixture: %v", err)
+	}
+	fullBuiltSet, err := descriptor.BuildFileDescriptorSet(extCompiled.DescriptorSet(), descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet: %v", err)
+	}
+	// Construct prebuiltSet via descriptor.NewSet with ONLY direct roots (so ext/leaf.proto
+	// is registered strictly as a transitive dependency in AllFiles(), not in Files()!).
+	pubAPIFile, _ := fullBuiltSet.FileByPath("ext/public_api.proto")
+	optsFile, _ := fullBuiltSet.FileByPath("ext/opts.proto")
+	consumerFile, _ := fullBuiltSet.FileByPath("ext/consumer.proto")
+	prebuiltSet, err := descriptor.NewSet(pubAPIFile, optsFile, consumerFile)
+	if err != nil {
+		t.Fatalf("descriptor.NewSet: %v", err)
+	}
+
+	appSrc := []byte(`edition = "2024";
+package acme.app;
+
+import "ext/public_api.proto";
+import option "ext/opts.proto";
+
+export message Envelope {
+  option (ext.v1.audit_tag) = "v1";
+  ext.v1.LeafPayload payload = 1;
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/app.proto": appSrc,
+		}),
+		Files:                  []string{"acme/app.proto"},
+		Descriptors:            prebuiltSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(Descriptors): %v", err)
+	}
+
+	snap := ws.Snapshot()
+	if !snap.IsReadOnly("ext/leaf.proto") || !snap.IsReadOnly("ext/public_api.proto") {
+		t.Fatalf("expected prebuilt descriptor paths to report IsReadOnly == true")
+	}
+	if !slices.Contains(snap.VisibleFiles(), "ext/public_api.proto") || !slices.Contains(snap.VisibleFiles(), "ext/leaf.proto") {
+		t.Fatalf("VisibleFiles() missing direct or transitive prebuilt descriptor paths: %v", snap.VisibleFiles())
+	}
+
+	// Non-canonical paths inside a raw FileDescriptorSet must be rejected by VisibleFiles & IsReadOnly.
+	badRawSet := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{Name: proto.String("../escape.proto"), Syntax: proto.String("proto3"), Package: proto.String("bad")},
+		},
+	}
+	badDescSet, err := descriptor.BuildFileDescriptorSet(badRawSet, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(badRawSet): %v", err)
+	}
+	badWS, err := New(Options{Descriptors: badDescSet})
+	if err != nil {
+		t.Fatalf("New(badDescSet): %v", err)
+	}
+	badSnap := badWS.Snapshot()
+	if slices.Contains(badSnap.VisibleFiles(), "../escape.proto") || badSnap.IsReadOnly("../escape.proto") {
+		t.Fatalf("non-canonical .binpb path leaked into VisibleFiles/IsReadOnly: %v", badSnap.VisibleFiles())
+	}
+
+	// 1. Snapshot.Compile succeeds against prebuilt .binpb descriptors without .proto text.
+	compRes, err := snap.Compile([]string{"acme/app.proto"}, DefaultCompileOptions())
+	if err != nil || compRes.HasErrors() {
+		t.Fatalf("snap.Compile with Descriptors failed: err=%v diags=%v", err, compRes.Diagnostics())
+	}
+
+	// 2. Locate, Hover (including normalized multi-line SourceCodeInfo comment!),
+	// Definition (nil for source-less .binpb), References, and Rename (ErrReadOnly refusal).
+	leafIdx := bytes.Index(appSrc, []byte("LeafPayload"))
+	loc, err := snap.Locate("acme/app.proto", leafIdx+2)
+	if err != nil || loc.Symbol == nil || loc.Symbol.FullName != "ext.v1.LeafPayload" || !loc.Symbol.IsReadOnly {
+		t.Fatalf("Locate(LeafPayload) = (%+v, %v), want read-only ext.v1.LeafPayload", loc, err)
+	}
+	defs, err := snap.Definition("acme/app.proto", leafIdx+2)
+	if err != nil || len(defs) != 0 {
+		t.Fatalf("Definition on source-less .binpb symbol = (%v, %v), want empty", defs, err)
+	}
+	refs, err := snap.References("acme/app.proto", leafIdx+2, true)
+	if err != nil || len(refs) != 1 || refs[0].File != "acme/app.proto" {
+		t.Fatalf("References on .binpb symbol = (%v, %v), want [acme/app.proto]", refs, err)
+	}
+	hov, err := snap.Hover("acme/app.proto", leafIdx+2)
+	wantDoc := "Line 1 of LeafPayload documentation.\nLine 2 of LeafPayload documentation."
+	if err != nil || hov == nil || !strings.Contains(hov.Signature, "ext.v1.LeafPayload") || hov.Documentation != wantDoc {
+		t.Fatalf("Hover on .binpb symbol = (%+v, %v), want doc %q", hov, err, wantDoc)
+	}
+	impIdx := bytes.Index(appSrc, []byte("ext/public_api.proto"))
+	impHov, err := snap.Hover("acme/app.proto", impIdx+4)
+	if err != nil || impHov == nil || !strings.Contains(impHov.Signature, "package ext.v1") || impHov.Features == nil {
+		t.Fatalf("Hover on .binpb import = (%+v, %v)", impHov, err)
+	}
+	if _, rErr := snap.Rename("acme/app.proto", leafIdx+2, "RenamedLeaf"); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("Rename on .binpb symbol = %v, want ErrReadOnly", rErr)
+	}
+	// Package rename on a prebuilt descriptor's package must return ErrReadOnly (not ErrRenameTarget).
+	extPkgIdx := bytes.Index(appSrc, []byte("ext.v1.LeafPayload"))
+	if _, rErr := snap.Rename("acme/app.proto", extPkgIdx+1, "ext.v2"); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("Rename on .binpb package = %v, want ErrReadOnly", rErr)
+	}
+	// Editable file in the same package as an active prebuilt descriptor must also refuse package rename with ErrReadOnly,
+	// and unimported collision with prebuilt symbol must return ErrRenameConflict.
+	colSrc := []byte("edition = \"2024\";\npackage ext.v1;\nexport message LocalCandidate {}\n")
+	colSnap, err := snap.Create("acme/local_ext.proto", colSrc)
+	if err != nil {
+		t.Fatalf("Create(acme/local_ext.proto): %v", err)
+	}
+	colPkgIdx := bytes.Index(colSrc, []byte("ext.v1"))
+	if _, rErr := colSnap.Rename("acme/local_ext.proto", colPkgIdx+1, "ext.v2"); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("Rename shared package with active prebuilt descriptor = %v, want ErrReadOnly", rErr)
+	}
+	colMsgIdx := bytes.Index(colSrc, []byte("LocalCandidate"))
+	if _, rErr := colSnap.Rename("acme/local_ext.proto", colMsgIdx+2, "LeafPayload"); !errors.Is(rErr, ErrRenameConflict) {
+		t.Fatalf("Rename colliding with unimported prebuilt symbol = %v, want ErrRenameConflict", rErr)
+	}
+
+	// 3. Completions over broken buffers still resolve custom options & transitive types via NewSet AllFiles()!
+	brokenOptSrc := []byte(`edition = "2024";
+package acme.app;
+import "ext/public_api.proto";
+import option "ext/opts.proto";
+export message Broken {
+  option (ext.v1.
+`)
+	brokenOptSnap, err := snap.Update("acme/app.proto", brokenOptSrc)
+	if err != nil {
+		t.Fatalf("Update(brokenOpt): %v", err)
+	}
+	optOffset := bytes.Index(brokenOptSrc, []byte("(ext.v1.")) + len("(ext.v1.")
+	optItems, err := brokenOptSnap.Completions("acme/app.proto", optOffset)
+	if err != nil || !slices.ContainsFunc(optItems, func(it CompletionItem) bool { return strings.Contains(it.Label, "audit_tag") }) {
+		t.Fatalf("Completions missing custom option from prebuilt Descriptors: %+v (err=%v)", optItems, err)
+	}
+
+	brokenTypeSrc := []byte(`edition = "2024";
+package acme.app;
+import "ext/public_api.proto";
+export message Broken {
+  ext.v1.Leaf
+`)
+	brokenTypeSnap, err := snap.Update("acme/app.proto", brokenTypeSrc)
+	if err != nil {
+		t.Fatalf("Update(brokenType): %v", err)
+	}
+	typeOffset := bytes.Index(brokenTypeSrc, []byte("ext.v1.Leaf")) + len("ext.v1.Leaf")
+	typeItems, err := brokenTypeSnap.Completions("acme/app.proto", typeOffset)
+	if err != nil || !slices.ContainsFunc(typeItems, func(it CompletionItem) bool { return strings.Contains(it.Label, "LeafPayload") }) {
+		t.Fatalf("Completions missing transitive public type from prebuilt Descriptors: %+v (err=%v)", typeItems, err)
+	}
+
+	// 4. Source files opened/created in overlay take precedence over Descriptors WITHOUT leaking stale .binpb state,
+	// while downstream prebuilt consumers (ext/consumer.proto) still guard Rename with ErrReadOnly!
+	shadowLeafSrc := []byte(`edition = "2024";
+package ext.v1;
+export message LeafPayload {
+  string token = 1;
+  int32 extra = 2;
+}
+`)
+	shadowSnap, err := snap.Open("ext/leaf.proto", shadowLeafSrc)
+	if err != nil {
+		t.Fatalf("Open(shadow ext/leaf.proto): %v", err)
+	}
+	if shadowSnap.IsReadOnly("ext/leaf.proto") {
+		t.Fatalf("opened source file shadowing Descriptors must be editable")
+	}
+	shadowDefs, err := shadowSnap.Definition("acme/app.proto", leafIdx+2)
+	if err != nil || len(shadowDefs) != 1 || shadowDefs[0].File != "ext/leaf.proto" {
+		t.Fatalf("Definition after shadowing ext/leaf.proto = (%v, %v), want ext/leaf.proto", shadowDefs, err)
+	}
+	// Shadowed LeafPayload has no comment in shadowLeafSrc — Hover must NOT leak stale .binpb doc!
+	shadowHov, err := shadowSnap.Hover("acme/app.proto", leafIdx+2)
+	if err != nil || shadowHov == nil || shadowHov.Documentation != "" {
+		t.Fatalf("Hover after shadowing ext/leaf.proto leaked stale .binpb doc: (%+v, %v)", shadowHov, err)
+	}
+	// Shadowed ext/leaf.proto deleted RemovedMsg — Completions must NOT suggest RemovedMsg and
+	// Definition on a broken reference to RemovedMsg must NOT jump to {0, 0} of ext/leaf.proto!
+	staleRefSrc := []byte(`edition = "2024";
+package acme.app;
+import "ext/public_api.proto";
+export message Broken {
+  ext.v1.RemovedMsg gone = 1;
+  ext.v1.
+`)
+	staleSnap, err := shadowSnap.Update("acme/app.proto", staleRefSrc)
+	if err != nil {
+		t.Fatalf("Update(staleRefSrc): %v", err)
+	}
+	staleCompOff := bytes.Index(staleRefSrc, []byte("  ext.v1.")) + len("  ext.v1.")
+	staleItems, err := staleSnap.Completions("acme/app.proto", staleCompOff)
+	if err != nil || slices.ContainsFunc(staleItems, func(it CompletionItem) bool { return strings.Contains(it.Label, "RemovedMsg") }) {
+		t.Fatalf("Completions leaked deleted symbol RemovedMsg from shadowed .binpb: %+v (err=%v)", staleItems, err)
+	}
+	staleDefOff := bytes.Index(staleRefSrc, []byte("RemovedMsg")) + 2
+	staleDefs, err := staleSnap.Definition("acme/app.proto", staleDefOff)
+	if err != nil || len(staleDefs) != 0 {
+		t.Fatalf("Definition on deleted symbol in shadowed .binpb = (%v, %v), want empty", staleDefs, err)
+	}
+	// Renaming editable LeafPayload (or package ext.v1) while active prebuilt ext/consumer.proto references it must return ErrReadOnly!
+	shadowDeclOff := bytes.Index(shadowLeafSrc, []byte("LeafPayload")) + 2
+	if _, rErr := shadowSnap.Rename("ext/leaf.proto", shadowDeclOff, "RenamedLeaf"); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("Rename editable symbol referenced by active prebuilt consumer = %v, want ErrReadOnly", rErr)
+	}
+	shadowPkgOff := bytes.Index(shadowLeafSrc, []byte("ext.v1")) + 1
+	if _, rErr := shadowSnap.Rename("ext/leaf.proto", shadowPkgOff, "ext.v2"); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("Rename editable package referenced by active prebuilt consumer = %v, want ErrReadOnly", rErr)
+	}
+
+	// 5. Built-in descriptorpb options on prebuilt descriptors must not block renaming
+	// an editable `package google.protobuf` when IncludeStandardImports is false.
+	noStdRaw := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("ext/nostd.proto"),
+			Syntax:  proto.String("proto3"),
+			Package: proto.String("ext.nostd"),
+			Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/nostd")},
+		}},
+	}
+	noStdSet, err := descriptor.BuildFileDescriptorSet(noStdRaw, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(noStdRaw): %v", err)
+	}
+	gpSrc := []byte("syntax = \"proto3\";\npackage google.protobuf;\nmessage Custom {}\n")
+	noStdWS, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"gp.proto": gpSrc}),
+		Files:                  []string{"gp.proto"},
+		Descriptors:            noStdSet,
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatalf("New(noStdWS): %v", err)
+	}
+	gpPkgOff := bytes.Index(gpSrc, []byte("google.protobuf")) + 2
+	if _, rErr := noStdWS.Snapshot().Rename("gp.proto", gpPkgOff, "custom.pkg"); rErr != nil {
+		t.Fatalf("Rename editable package google.protobuf with IncludeStandardImports=false failed: %v", rErr)
+	}
+
+	// 6. Shadowed WKT in Resolver returns shadowed file's FeatureSet on import Hover (not canonical Proto3 WKT).
+	shadowWKTSrc := []byte("edition = \"2024\";\npackage google.protobuf;\nexport message Timestamp { int64 seconds = 1; }\n")
+	useShadowSrc := []byte("edition = \"2024\";\npackage acme.ts;\nimport \"google/protobuf/timestamp.proto\";\n")
+	shadowWKTWS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"google/protobuf/timestamp.proto": shadowWKTSrc,
+			"acme/ts.proto":                   useShadowSrc,
+		}),
+		Files:                  []string{"acme/ts.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(shadowWKTWS): %v", err)
+	}
+	tsImpOff := bytes.Index(useShadowSrc, []byte("google/protobuf/timestamp.proto")) + 5
+	tsImpHov, err := shadowWKTWS.Snapshot().Hover("acme/ts.proto", tsImpOff)
+	if err != nil || tsImpHov == nil || tsImpHov.Features == nil ||
+		tsImpHov.Features.GetFieldPresence() != descriptorpb.FeatureSet_EXPLICIT {
+		t.Fatalf("Hover on shadowed WKT import returned wrong FeatureSet: (%+v, %v)", tsImpHov, err)
 	}
 }

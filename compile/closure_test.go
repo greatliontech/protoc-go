@@ -22,7 +22,7 @@ func TestLoadClosureReachabilityTopologicalOrderAndPublicVsOptionDeps(t *testing
 		"unimported_broken.proto": []byte(`@@@ NOT VALID PROTO @@@`),
 	})
 
-	closure, diags := LoadClosure([]string{"a.proto"}, files, ClosureOptions{
+	closure, diags := loadClosure([]string{"a.proto"}, files, closureOptions{
 		IncludeStandardImports: true,
 	})
 	if len(diags) != 0 {
@@ -79,7 +79,7 @@ func TestLoadClosureReachabilityTopologicalOrderAndPublicVsOptionDeps(t *testing
 		"top.proto":      []byte(`edition = "2024"; import public "reexport.proto";`),
 		"consumer.proto": []byte(`edition = "2024"; import "top.proto";`),
 	})
-	c2, d2 := LoadClosure([]string{"consumer.proto"}, pubOptFiles, ClosureOptions{})
+	c2, d2 := loadClosure([]string{"consumer.proto"}, pubOptFiles, closureOptions{})
 	if len(d2) != 0 {
 		t.Fatalf("unexpected diagnostics: %v", d2)
 	}
@@ -98,7 +98,7 @@ func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
 		"b.proto": []byte(`edition = "2024"; import option "c.proto";`),
 		"c.proto": []byte(`edition = "2024"; import "a.proto";`),
 	})
-	_, diags := LoadClosure([]string{"a.proto"}, cycFiles, ClosureOptions{})
+	_, diags := loadClosure([]string{"a.proto"}, cycFiles, closureOptions{})
 	if len(diags) == 0 {
 		t.Fatalf("expected cycle diagnostic")
 	}
@@ -117,7 +117,7 @@ func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
 		"dep.proto": []byte(`edition = "2024";`),
 		"dup.proto": []byte(`edition = "2024"; import "dep.proto"; import option "dep.proto";`),
 	})
-	_, dupDiags := LoadClosure([]string{"dup.proto"}, dupFiles, ClosureOptions{})
+	_, dupDiags := loadClosure([]string{"dup.proto"}, dupFiles, closureOptions{})
 	if len(dupDiags) != 1 || dupDiags[0].Code != CodeImportDuplicate {
 		t.Fatalf("expected CodeImportDuplicate, got %v", dupDiags)
 	}
@@ -126,19 +126,28 @@ func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
 	badPathFiles := source.MustNewMap(map[string][]byte{
 		"main.proto": []byte(`syntax = "proto3"; import "../escape.proto";`),
 	})
-	_, pathDiags := LoadClosure([]string{"main.proto"}, badPathFiles, ClosureOptions{})
+	_, pathDiags := loadClosure([]string{"main.proto"}, badPathFiles, closureOptions{})
 	if len(pathDiags) != 1 || pathDiags[0].Code != CodeImportPath {
 		t.Fatalf("expected CodeImportPath, got %v", pathDiags)
 	}
 
 	// 4. CanonicalWKT returns shared immutable AST and FileSummary for embedded WKTs.
-	tr1, sum1, ok := CanonicalWKT("google/protobuf/timestamp.proto")
+	tr1, sum1, ok := CanonicalWKT("google/protobuf/api.proto")
 	if !ok || tr1 == nil || sum1 == nil {
-		t.Fatalf("CanonicalWKT(timestamp) = (%v, %v, %v), want non-nil true", tr1, sum1, ok)
+		t.Fatalf("CanonicalWKT(api) = (%v, %v, %v), want non-nil true", tr1, sum1, ok)
 	}
-	tr2, sum2, ok2 := CanonicalWKT("google/protobuf/timestamp.proto")
+	tr2, sum2, ok2 := CanonicalWKT("google/protobuf/api.proto")
 	if !ok2 || tr1 != tr2 || sum1 != sum2 {
 		t.Fatalf("CanonicalWKT did not return singleton pointers")
+	}
+	origFP := sum1.Fingerprint()
+	apiImps := sum1.Imports()
+	if len(apiImps) == 0 {
+		t.Fatalf("expected google/protobuf/api.proto to have imports")
+	}
+	apiImps[0].Path = "corrupted.proto"
+	if sum2.Imports()[0].Path == "corrupted.proto" || sum2.Fingerprint() != origFP {
+		t.Fatalf("mutating CanonicalWKT Imports() slice corrupted shared FileSummary")
 	}
 	if trMiss, sumMiss, okMiss := CanonicalWKT("nonexistent.proto"); okMiss || trMiss != nil || sumMiss != nil {
 		t.Fatalf("CanonicalWKT(nonexistent) = (%v, %v, %v), want nil, nil, false", trMiss, sumMiss, okMiss)

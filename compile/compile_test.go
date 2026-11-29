@@ -157,7 +157,9 @@ message Outer {
 	if appCF, ok := partRes2.FileByPath("app.proto"); !ok || appCF.Descriptor() == nil {
 		t.Fatalf("Partial mode Case 2 failed to materialize partial app.proto Descriptor()")
 	}
-	if partRes2.Symbols().LookupByFullName("app..Outer") != nil || partRes2.Symbols().LookupByFullName("app.Outer") == nil {
+	_, badOuterOK := partRes2.Symbols().LookupByFullName("app..Outer")
+	_, goodOuterOK := partRes2.Symbols().LookupByFullName("app.Outer")
+	if badOuterOK || !goodOuterOK {
 		t.Fatalf("trailing dot on `package app.` produced corrupt symbol names: %+v", partRes2.Symbols().AllSymbols())
 	}
 	// Verify unnamed field `Inner ` inside `Outer` resolved `app.Outer.Inner` rather than dropping `Outer` scope!

@@ -1009,40 +1009,16 @@ func sortedPopulatedFields(m protoreflect.Message) []protoreflect.FieldDescripto
 	return fields
 }
 
-func sortedMapKeys(mv protoreflect.Map) []protoreflect.MapKey {
+func sortedMapKeys(keyKind protoreflect.Kind, mv protoreflect.Map) []protoreflect.MapKey {
 	keys := make([]protoreflect.MapKey, 0, mv.Len())
 	mv.Range(func(k protoreflect.MapKey, _ protoreflect.Value) bool {
 		keys = append(keys, k)
 		return true
 	})
-	slices.SortFunc(keys, compareMapKeys)
+	slices.SortFunc(keys, func(a, b protoreflect.MapKey) int {
+		return descriptor.CompareMapKeys(keyKind, a, b)
+	})
 	return keys
-}
-
-func compareMapKeys(a, b protoreflect.MapKey) int {
-	switch ka := a.Interface().(type) {
-	case bool:
-		kb := b.Bool()
-		if ka == kb {
-			return 0
-		}
-		if !ka {
-			return -1
-		}
-		return 1
-	case int32:
-		return cmp.Compare(ka, int32(b.Int()))
-	case int64:
-		return cmp.Compare(ka, b.Int())
-	case uint32:
-		return cmp.Compare(ka, uint32(b.Uint()))
-	case uint64:
-		return cmp.Compare(ka, b.Uint())
-	case string:
-		return cmp.Compare(ka, b.String())
-	default:
-		return 0
-	}
 }
 
 func (cs *compilerState) validateTargetConstraintsRecursive(
@@ -1065,7 +1041,7 @@ func (cs *compilerState) validateTargetConstraintsRecursive(
 		if fd.IsMap() {
 			if fd.MapValue().Kind() == protoreflect.MessageKind {
 				mv := m.Get(fd).Map()
-				for _, k := range sortedMapKeys(mv) {
+				for _, k := range sortedMapKeys(fd.MapKey().Kind(), mv) {
 					cs.validateTargetConstraintsRecursive(low, sp, mv.Get(k).Message(), targetType)
 				}
 			}
@@ -1090,14 +1066,15 @@ func (cs *compilerState) validateOptionLifetimesRecursive(
 			if fd.IsMap() {
 				mv := m.Get(fd).Map()
 				valFD := fd.MapValue()
+				keyKind := fd.MapKey().Kind()
 				switch valFD.Kind() {
 				case protoreflect.MessageKind:
-					for _, k := range sortedMapKeys(mv) {
+					for _, k := range sortedMapKeys(keyKind, mv) {
 						cs.validateOptionLifetimesRecursive(low, sp, mv.Get(k).Message())
 					}
 				case protoreflect.EnumKind:
 					if ed := valFD.Enum(); ed != nil {
-						for _, k := range sortedMapKeys(mv) {
+						for _, k := range sortedMapKeys(keyKind, mv) {
 							if ev := ed.Values().ByNumber(mv.Get(k).Enum()); ev != nil {
 								vopts, _ := ev.Options().(*descriptorpb.EnumValueOptions)
 								cs.checkSingleLifetime(low, sp, string(ev.FullName()), vopts.GetFeatureSupport())

@@ -194,7 +194,7 @@ type loweredService struct {
 }
 
 type loweredFile struct {
-	lf               *LoadedFile
+	lf               *loadedFile
 	ed               edition.Edition
 	pkg              protoreflect.FullName
 	pkgSpan          span.Span
@@ -229,7 +229,7 @@ type lowerConfig struct {
 }
 
 type compilerState struct {
-	closure           *Closure
+	closure           *closure
 	syms              *SymbolTable
 	bag               *diag.Bag
 	cfg               lowerConfig
@@ -248,7 +248,7 @@ type compilerState struct {
 	customFeatureExts []protoreflect.ExtensionDescriptor
 }
 
-func newCompilerState(closure *Closure, cfg lowerConfig, initDiags []diag.Diagnostic) *compilerState {
+func newCompilerState(closure *closure, cfg lowerConfig, initDiags []diag.Diagnostic) *compilerState {
 	bag := &diag.Bag{}
 	bag.AddAll(initDiags...)
 	loadErrs := make(map[string]bool)
@@ -259,7 +259,7 @@ func newCompilerState(closure *Closure, cfg lowerConfig, initDiags []diag.Diagno
 	}
 	return &compilerState{
 		closure:          closure,
-		syms:             NewSymbolTable(),
+		syms:             newSymbolTable(),
 		bag:              bag,
 		cfg:              cfg,
 		fileHadLoadError: loadErrs,
@@ -308,7 +308,7 @@ func (cs *compilerState) lowerAndLinkAll() {
 
 func (cs *compilerState) registerCanonicalWKTExtensions(low *loweredFile) {
 	for _, en := range low.wktExtNums {
-		if prev := cs.syms.RegisterExtensionNumber(en.extendee, en.num, en.sym); prev != nil && en.sym != nil {
+		if prev := cs.syms.registerExtensionNumber(en.extendee, en.num, en.sym); prev != nil && en.sym != nil {
 			msg := fmt.Sprintf(
 				"Extension number %d has already been used in %q by extension %q defined in %s.",
 				en.num, en.extendee, prev.FullName, prev.File,
@@ -367,7 +367,7 @@ func (cs *compilerState) addWarning(low *loweredFile, sp span.Span, code diag.Co
 	})
 }
 
-func (cs *compilerState) lowerOneFile(lf *LoadedFile) *loweredFile {
+func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 	fv := lf.Tree.View()
 	ed := edition.FromSyntaxMode(lf.Tree.Mode())
 	var headerSpan span.Span
@@ -444,7 +444,7 @@ func (cs *compilerState) lowerOneFile(lf *LoadedFile) *loweredFile {
 					regTarget = cleanPkg
 				}
 				if regTarget != "" {
-					if !cs.syms.RegisterPackage(lf.Path, regTarget, q.Node().Span(), cs.bag) {
+					if !cs.syms.registerPackage(lf.Path, regTarget, q.Node().Span(), cs.bag) {
 						low.hadError = true
 					}
 				}
@@ -581,7 +581,7 @@ func (cs *compilerState) lowerEnum(
 	})
 
 	if name != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: fullName,
 			Name:     name,
 			Parent:   scope,
@@ -684,7 +684,7 @@ func (cs *compilerState) lowerEnumValue(
 	})
 
 	if vName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName:   vFullName,
 			Name:       vName,
 			Parent:     siblingScope,
@@ -760,7 +760,7 @@ func (cs *compilerState) lowerMessage(
 	withinDepth := cs.checkMessageDepth(low, nameSpan, depth)
 
 	if name != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: fullName,
 			Name:     name,
 			Parent:   scope,
@@ -920,7 +920,7 @@ func (cs *compilerState) lowerMessageBody(
 			p3.fld.proto.OneofIndex = proto.Int32(synIdx)
 
 			synFull := joinFullName(lm.fullName, synName)
-			if !cs.syms.Register(&Symbol{
+			if !cs.syms.register(&Symbol{
 				FullName: synFull,
 				Name:     synName,
 				Parent:   lm.fullName,
@@ -1035,7 +1035,7 @@ func (cs *compilerState) lowerOneof(
 	})
 
 	if oName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: oFull,
 			Name:     oName,
 			Parent:   lm.fullName,
@@ -1174,7 +1174,7 @@ func (cs *compilerState) lowerRegularOrMapField(
 	}
 
 	if fName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: fullName,
 			Name:     fName,
 			Parent:   lm.fullName,
@@ -1340,7 +1340,7 @@ func (cs *compilerState) populateMapEntry(
 	low.allMessages = append(low.allMessages, entryLM)
 	low.allFields = append(low.allFields, keyLF, valLF)
 
-	if !cs.syms.Register(&Symbol{
+	if !cs.syms.register(&Symbol{
 		FullName:   entryFullName,
 		Name:       entryName,
 		Parent:     lm.fullName,
@@ -1353,7 +1353,7 @@ func (cs *compilerState) populateMapEntry(
 		low.hadError = true
 	} else {
 		cs.msgsByFull[entryFullName] = entryLM
-		cs.syms.Register(&Symbol{
+		cs.syms.register(&Symbol{
 			FullName: keyLF.fullName,
 			Name:     "key",
 			Parent:   entryFullName,
@@ -1362,7 +1362,7 @@ func (cs *compilerState) populateMapEntry(
 			Span:     keySpan,
 			NameSpan: keySpan,
 		}, cs.bag)
-		cs.syms.Register(&Symbol{
+		cs.syms.register(&Symbol{
 			FullName: valLF.fullName,
 			Name:     "value",
 			Parent:   entryFullName,
@@ -1475,7 +1475,7 @@ func (cs *compilerState) lowerGroup(
 	withinDepth := cs.checkMessageDepth(low, groupNameSpan, depth)
 
 	if groupName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: msgFullName,
 			Name:     groupName,
 			Parent:   lexicalScope,
@@ -1494,7 +1494,7 @@ func (cs *compilerState) lowerGroup(
 		if isExtension {
 			symKind = SymbolExtension
 		}
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: fldFullName,
 			Name:     fieldName,
 			Parent:   lexicalScope,
@@ -1633,7 +1633,7 @@ func (cs *compilerState) lowerExtensionField(
 	cs.applyFieldCompactOptions(low, lf, fdView, srcPath)
 
 	if fName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: fullName,
 			Name:     fName,
 			Parent:   lexicalScope,
@@ -1851,7 +1851,7 @@ func (cs *compilerState) lowerService(
 	})
 
 	if sName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: sFull,
 			Name:     sName,
 			Parent:   low.pkg,
@@ -1942,7 +1942,7 @@ func (cs *compilerState) lowerMethod(
 	})
 
 	if mName != "" {
-		if !cs.syms.Register(&Symbol{
+		if !cs.syms.register(&Symbol{
 			FullName: mFull,
 			Name:     mName,
 			Parent:   ls.fullName,
@@ -2611,7 +2611,7 @@ func (cs *compilerState) crossLinkField(low *loweredFile, lf *loweredField) {
 	// 1. Resolve extension `extendee` (`LookupAll` — unrestricted mode!).
 	if lf.isExtension {
 		rawExt := fdp.GetExtendee()
-		res := cs.syms.Lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawExt, lf.lookupAnchor, LookupAll, false)
+		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawExt, lf.lookupAnchor, LookupAll, false)
 		switch res.Status {
 		case LookupOK:
 			if res.Symbol.Kind != SymbolMessage {
@@ -2629,7 +2629,7 @@ func (cs *compilerState) crossLinkField(low *loweredFile, lf *loweredField) {
 
 	// 2. Resolve field/map-key/map-value `type_name` (`LookupTypes` — type-only mode!).
 	if lf.isMapEntryPart && fdp.GetNumber() == 1 && fdp.Type == nil && fdp.GetTypeName() != "" {
-		res := cs.syms.Lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, fdp.GetTypeName(), lf.lookupAnchor, LookupTypes, false)
+		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, fdp.GetTypeName(), lf.lookupAnchor, LookupTypes, false)
 		if res.Status == LookupOK && res.Symbol.Kind == SymbolEnum {
 			cs.addError(low, lf.typeRefSpan, CodeMapKeyInvalid, "Key in map fields cannot be enum types.")
 		} else {
@@ -2641,7 +2641,7 @@ func (cs *compilerState) crossLinkField(low *loweredFile, lf *loweredField) {
 		if lf.isMap {
 			lf.resolvedMsg = cs.msgsByFull[protoreflect.FullName(strings.TrimPrefix(fdp.GetTypeName(), "."))]
 		} else if rawType := fdp.GetTypeName(); rawType != "" {
-			res := cs.syms.Lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawType, lf.lookupAnchor, LookupTypes, false)
+			res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawType, lf.lookupAnchor, LookupTypes, false)
 			switch res.Status {
 			case LookupOK:
 				switch res.Symbol.Kind {
@@ -2742,8 +2742,8 @@ func (cs *compilerState) validateExtensionAgainstExtendee(
 	}
 
 	if lf.hasValidTag && num > 0 {
-		extSym := cs.syms.LookupByFullName(lf.fullName)
-		if prev := cs.syms.RegisterExtensionNumber(extendeeFullName, num, extSym); prev != nil && extSym != nil {
+		extSym := cs.syms.lookupByFullNamePtr(lf.fullName)
+		if prev := cs.syms.registerExtensionNumber(extendeeFullName, num, extSym); prev != nil && extSym != nil {
 			msg := fmt.Sprintf(
 				"Extension number %d has already been used in %q by extension %q defined in %s.",
 				num, extendeeFullName, prev.FullName, prev.File,
@@ -2761,7 +2761,7 @@ func (cs *compilerState) validateExtensionAgainstExtendee(
 func (cs *compilerState) reportDirectMapEntryUse(low *loweredFile, lf *loweredField, mapSym *Symbol) {
 	msg := fmt.Sprintf("%s is a synthetic MapEntry message type, which is not allowed to be used as a field type.", mapSym.FullName)
 	if mapSym.Parent != "" {
-		alt := cs.syms.Lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, mapSym.Name, mapSym.Parent, LookupTypes, false)
+		alt := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, mapSym.Name, mapSym.Parent, LookupTypes, false)
 		if alt.Status == LookupOK && alt.Symbol != nil && alt.Symbol.FullName != mapSym.FullName && alt.Symbol.Kind == SymbolMessage {
 			msg += fmt.Sprintf(" Maybe you meant \".%s\"?", alt.Symbol.FullName)
 		}
@@ -2774,7 +2774,7 @@ func (cs *compilerState) crossLinkMethod(low *loweredFile, lm *loweredMethod) {
 		if raw == "" {
 			return nil
 		}
-		res := cs.syms.Lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, raw, lm.lookupAnchor, LookupAll, false)
+		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, raw, lm.lookupAnchor, LookupAll, false)
 		switch res.Status {
 		case LookupOK:
 			if res.Symbol.Kind != SymbolMessage {
@@ -2944,7 +2944,7 @@ func (cs *compilerState) evaluateFieldDefault(low *loweredFile, lf *loweredField
 		}
 		id := tok.Text()
 		if lf.resolvedEnum != nil {
-			evSym := cs.syms.LookupEnumValue(lf.resolvedEnum.fullName, id)
+			evSym := cs.syms.lookupEnumValuePtr(lf.resolvedEnum.fullName, id)
 			if evSym == nil {
 				cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, fmt.Sprintf(
 					"Enum type %q has no value named %q.",
@@ -2952,7 +2952,7 @@ func (cs *compilerState) evaluateFieldDefault(low *loweredFile, lf *loweredField
 				))
 				return
 			}
-			cs.syms.RecordReference(low.lf.Path, evSym)
+			cs.syms.recordReference(low.lf.Path, evSym)
 		}
 		fdp.DefaultValue = proto.String(id)
 	}
