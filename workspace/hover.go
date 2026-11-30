@@ -536,7 +536,7 @@ func fallbackCSTSignature(d cstDeclEntry) string {
 }
 
 func extractDeclarationDoc(_ *syntax.Tree, declNode cst.Node) string {
-	firstTok, ok := firstNodeToken(declNode)
+	firstTok, ok := declNode.FirstToken()
 	if !ok {
 		return ""
 	}
@@ -561,7 +561,7 @@ func extractDeclarationDoc(_ *syntax.Tree, declNode cst.Node) string {
 }
 
 func extractLeadingDocForNode(_ *syntax.Tree, n cst.Node) string {
-	firstTok, ok := firstNodeToken(n)
+	firstTok, ok := n.FirstToken()
 	if !ok {
 		return ""
 	}
@@ -579,15 +579,6 @@ func normalizeDocLines(raw string) string {
 		lines[i] = strings.TrimRight(strings.TrimPrefix(line, " "), "\r\t ")
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
-}
-
-func firstNodeToken(n cst.Node) (cst.Token, bool) {
-	for tok := range n.Tokens() {
-		if tok.Kind() != token.KindEOF {
-			return tok, true
-		}
-	}
-	return cst.Token{}, false
 }
 
 func elementText(el cst.Element) string {

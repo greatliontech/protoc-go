@@ -218,7 +218,7 @@ func (p *printer) endElement(el cst.Element) {
 			p.endScalarToken(minus)
 		}
 	case cst.KindArrayLiteral, cst.KindMessageLiteral:
-		last, ok := lastTokenOfNode(nd)
+		last, ok := nd.LastToken()
 		if !ok {
 			return
 		}
@@ -227,7 +227,7 @@ func (p *printer) endElement(el cst.Element) {
 		p.withinElement(el)
 		p.endComments(cs)
 	default:
-		if last, ok := lastTokenOfNode(nd); ok {
+		if last, ok := nd.LastToken(); ok {
 			p.endScalarToken(last)
 		}
 	}

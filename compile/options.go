@@ -285,11 +285,7 @@ func (cs *compilerState) currentFeatureDefaults() *descriptorpb.FeatureSetDefaul
 
 func (cs *compilerState) registerFileCustomFeatureExtensions(low *loweredFile) {
 	// Skip built-in WKT feature files already included in DefaultCompileOptions.
-	switch low.lf.Path {
-	case "google/protobuf/cpp_features.proto",
-		"google/protobuf/java_features.proto",
-		"google/protobuf/go_features.proto",
-		"google/protobuf/c_sharp_features.proto":
+	if edition.IsBuiltInFeatureSchemaFile(low.lf.Path) {
 		return
 	}
 	for _, lf := range low.extensions {

@@ -74,7 +74,7 @@ func TestOracleCanonicalIncludeBundleByteAndDescriptorParity(t *testing.T) {
 		Targets:           oraclePaths,
 		StandardImports:   testoracle.StandardImportsBefore,
 		IncludeImports:    true,
-		IncludeSourceInfo: false,
+		IncludeSourceInfo: true,
 		RetainOptions:     true,
 	})
 	if err != nil {

@@ -146,7 +146,13 @@ func (s *Snapshot) DocumentSymbols(path string) ([]DocumentSymbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildDocumentSymbols(tree), nil
+	return DocumentSymbolsFromTree(tree), nil
+}
+
+// DocumentSymbolsFromTree extracts the hierarchical declaration outline directly
+// from a parsed *syntax.Tree without allocating a Workspace or Snapshot.
+func DocumentSymbolsFromTree(tree *syntax.Tree) []DocumentSymbol {
+	return buildDocumentSymbols(tree)
 }
 
 func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
@@ -529,6 +535,16 @@ func (s *Snapshot) SemanticTokens(path string) ([]SemanticToken, error) {
 	}
 	compRes, _, _ := s.compileFilePartial(path)
 	return buildSemanticTokens(path, u.tree, u.declarations(), s, compRes), nil
+}
+
+// SemanticTokensFromTree classifies comments, contextual keywords, modifiers,
+// declarations, options, strings, and numbers directly from a parsed *syntax.Tree
+// without allocating a Workspace or Snapshot.
+func SemanticTokensFromTree(tree *syntax.Tree) []SemanticToken {
+	if tree == nil {
+		return nil
+	}
+	return buildSemanticTokens(tree.File(), tree, indexCSTDeclarations(tree), nil, nil)
 }
 
 func buildSemanticTokens(
@@ -932,7 +948,13 @@ func (s *Snapshot) FoldingRanges(path string) ([]FoldingRange, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildFoldingRanges(tree), nil
+	return FoldingRangesFromTree(tree), nil
+}
+
+// FoldingRangesFromTree computes multi-line foldable byte Spans directly from a
+// parsed *syntax.Tree without allocating a Workspace or Snapshot.
+func FoldingRangesFromTree(tree *syntax.Tree) []FoldingRange {
+	return buildFoldingRanges(tree)
 }
 
 func buildFoldingRanges(tree *syntax.Tree) []FoldingRange {

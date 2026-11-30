@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -57,12 +58,27 @@ type Options struct {
 	// StrictUnusedImports upgrades unused-import warnings on direct entry files
 	// to errors when true.
 	StrictUnusedImports bool
+
+	// MaxParseCacheEntries bounds the number of parsed syntax trees retained in
+	// the Workspace's LRU parse cache (defaults to 4096 when <= 0).
+	MaxParseCacheEntries int
+
+	// MaxLinkCacheEntries bounds the number of structural closure digests retained
+	// in the Workspace's LRU link-firewall cache (defaults to 512 when <= 0).
+	MaxLinkCacheEntries int
 }
+
+const (
+	defaultMaxParseCacheEntries = 4096
+	defaultMaxLinkCacheEntries  = 512
+)
 
 // DefaultOptions returns standard Workspace Options (`IncludeStandardImports: true`).
 func DefaultOptions() Options {
 	return Options{
 		IncludeStandardImports: true,
+		MaxParseCacheEntries:   defaultMaxParseCacheEntries,
+		MaxLinkCacheEntries:    defaultMaxLinkCacheEntries,
 	}
 }
 
@@ -156,6 +172,16 @@ type linkedCacheEntry struct {
 	contentSensitiveFiles map[string][32]byte
 }
 
+type parseLRUItem struct {
+	key  parseCacheKey
+	unit *parsedUnit
+}
+
+type linkLRUItem struct {
+	digest [32]byte
+	bucket []*linkedCacheEntry
+}
+
 // Workspace owns immutable base configuration and concurrency-safe memoization
 // caches shared across all derived immutable Snapshots.
 type Workspace struct {
@@ -168,11 +194,15 @@ type Workspace struct {
 	allowUnstable       bool
 	strictUnusedImports bool
 
-	parseMu    sync.RWMutex
-	parseCache map[parseCacheKey]*parsedUnit
+	maxParseEntries int
+	parseMu         sync.Mutex
+	parseCache      map[parseCacheKey]*list.Element
+	parseLRU        *list.List
 
-	linkMu    sync.RWMutex
-	linkCache map[[32]byte][]*linkedCacheEntry
+	maxLinkEntries int
+	linkMu         sync.Mutex
+	linkCache      map[[32]byte]*list.Element
+	linkLRU        *list.List
 
 	parseHits   atomic.Uint64
 	parseMisses atomic.Uint64
@@ -201,6 +231,15 @@ func New(opts Options) (*Workspace, error) {
 		}
 	}
 
+	maxParse := opts.MaxParseCacheEntries
+	if maxParse <= 0 {
+		maxParse = defaultMaxParseCacheEntries
+	}
+	maxLink := opts.MaxLinkCacheEntries
+	if maxLink <= 0 {
+		maxLink = defaultMaxLinkCacheEntries
+	}
+
 	ws := &Workspace{
 		baseResolver:        opts.Resolver,
 		baseFiles:           baseFiles,
@@ -210,8 +249,12 @@ func New(opts Options) (*Workspace, error) {
 		requireSyntax:       opts.RequireSyntaxIdentifier,
 		allowUnstable:       opts.AllowUnstable,
 		strictUnusedImports: opts.StrictUnusedImports,
-		parseCache:          make(map[parseCacheKey]*parsedUnit),
-		linkCache:           make(map[[32]byte][]*linkedCacheEntry),
+		maxParseEntries:     maxParse,
+		parseCache:          make(map[parseCacheKey]*list.Element),
+		parseLRU:            list.New(),
+		maxLinkEntries:      maxLink,
+		linkCache:           make(map[[32]byte]*list.Element),
+		linkLRU:             list.New(),
 	}
 	ws.initial = &Snapshot{
 		ws:      ws,
@@ -261,13 +304,15 @@ func (w *Workspace) getOrParse(path string, src []byte) *parsedUnit {
 		requireSyntax: w.requireSyntax,
 	}
 
-	w.parseMu.RLock()
-	if existing, ok := w.parseCache[key]; ok {
-		w.parseMu.RUnlock()
+	w.parseMu.Lock()
+	if elem, ok := w.parseCache[key]; ok {
+		w.parseLRU.MoveToFront(elem)
+		unit := elem.Value.(*parseLRUItem).unit
+		w.parseMu.Unlock()
 		w.parseHits.Add(1)
-		return existing
+		return unit
 	}
-	w.parseMu.RUnlock()
+	w.parseMu.Unlock()
 
 	cloned := bytes.Clone(src)
 	tree := syntax.Parse(cloned, syntax.Options{
@@ -286,12 +331,20 @@ func (w *Workspace) getOrParse(path string, src []byte) *parsedUnit {
 	}
 
 	w.parseMu.Lock()
-	if existing, ok := w.parseCache[key]; ok {
+	if elem, ok := w.parseCache[key]; ok {
+		w.parseLRU.MoveToFront(elem)
+		existing := elem.Value.(*parseLRUItem).unit
 		w.parseMu.Unlock()
 		w.parseHits.Add(1)
 		return existing
 	}
-	w.parseCache[key] = unit
+	if w.parseLRU.Len() >= w.maxParseEntries {
+		if tail := w.parseLRU.Back(); tail != nil {
+			evicted := w.parseLRU.Remove(tail).(*parseLRUItem)
+			delete(w.parseCache, evicted.key)
+		}
+	}
+	w.parseCache[key] = w.parseLRU.PushFront(&parseLRUItem{key: key, unit: unit})
 	w.parseMu.Unlock()
 	w.parseMisses.Add(1)
 	return unit
@@ -1141,16 +1194,19 @@ func (s *Snapshot) compileInternal(
 		return true
 	}
 
-	s.ws.linkMu.RLock()
-	bucket := s.ws.linkCache[closureDigest]
-	for _, cand := range bucket {
+	s.ws.linkMu.Lock()
+	var bucketSnapshot []*linkedCacheEntry
+	if elem, ok := s.ws.linkCache[closureDigest]; ok {
+		s.ws.linkLRU.MoveToFront(elem)
+		bucketSnapshot = elem.Value.(*linkLRUItem).bucket
+	}
+	s.ws.linkMu.Unlock()
+	for _, cand := range bucketSnapshot {
 		if matchesContentSensitive(cand) {
-			s.ws.linkMu.RUnlock()
 			s.ws.linkHits.Add(1)
 			return cand.res, units, cand.err
 		}
 	}
-	s.ws.linkMu.RUnlock()
 
 	res, err := compile.Compile(entries, compile.Options{
 		Resolver:                s.overlay,
@@ -1215,12 +1271,27 @@ func (s *Snapshot) compileInternal(
 	}
 
 	s.ws.linkMu.Lock()
-	curBucket := s.ws.linkCache[closureDigest]
-	// Cap bucket size to 8 recent content-shifted variants per structural digest.
-	if len(curBucket) >= 8 {
-		curBucket = slices.Clone(curBucket[len(curBucket)-7:])
+	if elem, ok := s.ws.linkCache[closureDigest]; ok {
+		s.ws.linkLRU.MoveToFront(elem)
+		item := elem.Value.(*linkLRUItem)
+		curBucket := item.bucket
+		// Cap bucket size to 8 recent content-shifted variants per structural digest.
+		if len(curBucket) >= 8 {
+			curBucket = slices.Clone(curBucket[len(curBucket)-7:])
+		}
+		item.bucket = append(curBucket, entry)
+	} else {
+		if s.ws.linkLRU.Len() >= s.ws.maxLinkEntries {
+			if tail := s.ws.linkLRU.Back(); tail != nil {
+				evicted := s.ws.linkLRU.Remove(tail).(*linkLRUItem)
+				delete(s.ws.linkCache, evicted.digest)
+			}
+		}
+		s.ws.linkCache[closureDigest] = s.ws.linkLRU.PushFront(&linkLRUItem{
+			digest: closureDigest,
+			bucket: []*linkedCacheEntry{entry},
+		})
 	}
-	s.ws.linkCache[closureDigest] = append(curBucket, entry)
 	s.ws.linkMu.Unlock()
 	s.ws.linkMisses.Add(1)
 

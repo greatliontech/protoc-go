@@ -25,9 +25,16 @@ func ToFileDescriptorProto(file protoreflect.FileDescriptor) *descriptorpb.FileD
 		desc = fi.FileDescriptor
 	}
 
+	fConcrete, isOurFile := desc.(*File)
+	var fopts *descriptorpb.FileOptions
+	if isOurFile {
+		fopts = cloneOptions(fConcrete.opts)
+	} else {
+		fopts = proto.Clone(desc.Options()).(*descriptorpb.FileOptions)
+	}
 	p := &descriptorpb.FileDescriptorProto{
 		Name:    proto.String(desc.Path()),
-		Options: proto.Clone(desc.Options()).(*descriptorpb.FileOptions),
+		Options: fopts,
 	}
 	if desc.Package() != "" {
 		p.Package = proto.String(string(desc.Package()))
@@ -45,17 +52,11 @@ func ToFileDescriptorProto(file protoreflect.FileDescriptor) *descriptorpb.FileD
 		}
 	}
 
-	if hasOpt, ok := desc.(interface {
-		OptionImports() protoreflect.FileImports
-	}); ok {
-		optImps := hasOpt.OptionImports()
-		for i := range optImps.Len() {
-			p.OptionDependency = append(p.OptionDependency, optImps.Get(i).Path())
-		}
+	for i, optImps := 0, OptionImports(desc); i < optImps.Len(); i++ {
+		p.OptionDependency = append(p.OptionDependency, optImps.Get(i).Path())
 	}
 
 	locs := desc.SourceLocations()
-	fConcrete, isOurFile := desc.(*File)
 	if locs.Len() > 0 || (isOurFile && fConcrete.hasSourceCodeInfo) {
 		p.SourceCodeInfo = &descriptorpb.SourceCodeInfo{
 			Location: make([]*descriptorpb.SourceCodeInfo_Location, 0, locs.Len()),
@@ -121,9 +122,16 @@ func ToDescriptorProto(message protoreflect.MessageDescriptor) *descriptorpb.Des
 	if message == nil {
 		return nil
 	}
+	mConcrete, isOurMsg := message.(*Message)
+	var mopts *descriptorpb.MessageOptions
+	if isOurMsg {
+		mopts = cloneOptions(mConcrete.opts)
+	} else {
+		mopts = proto.Clone(message.Options()).(*descriptorpb.MessageOptions)
+	}
 	p := &descriptorpb.DescriptorProto{
 		Name:    proto.String(string(message.Name())),
-		Options: proto.Clone(message.Options()).(*descriptorpb.MessageOptions),
+		Options: mopts,
 	}
 	for i, fields := 0, message.Fields(); i < fields.Len(); i++ {
 		p.Field = append(p.Field, ToFieldDescriptorProto(fields.Get(i)))
@@ -139,10 +147,18 @@ func ToDescriptorProto(message protoreflect.MessageDescriptor) *descriptorpb.Des
 	}
 	for i, xranges := 0, message.ExtensionRanges(); i < xranges.Len(); i++ {
 		xr := xranges.Get(i)
+		var xopts *descriptorpb.ExtensionRangeOptions
+		if isOurMsg {
+			if i < len(mConcrete.extRangeOpts) {
+				xopts = cloneOptions(mConcrete.extRangeOpts[i])
+			}
+		} else {
+			xopts = proto.Clone(message.ExtensionRangeOptions(i)).(*descriptorpb.ExtensionRangeOptions)
+		}
 		p.ExtensionRange = append(p.ExtensionRange, &descriptorpb.DescriptorProto_ExtensionRange{
 			Start:   proto.Int32(int32(xr[0])),
 			End:     proto.Int32(int32(xr[1])),
-			Options: proto.Clone(message.ExtensionRangeOptions(i)).(*descriptorpb.ExtensionRangeOptions),
+			Options: xopts,
 		})
 	}
 	for i, oneofs := 0, message.Oneofs(); i < oneofs.Len(); i++ {
@@ -171,11 +187,17 @@ func ToFieldDescriptorProto(field protoreflect.FieldDescriptor) *descriptorpb.Fi
 	if field == nil {
 		return nil
 	}
+	var fopts *descriptorpb.FieldOptions
+	if fc, ok := field.(*Field); ok {
+		fopts = cloneOptions(fc.opts)
+	} else {
+		fopts = proto.Clone(field.Options()).(*descriptorpb.FieldOptions)
+	}
 	p := &descriptorpb.FieldDescriptorProto{
 		Name:    proto.String(string(field.Name())),
 		Number:  proto.Int32(int32(field.Number())),
 		Label:   descriptorpb.FieldDescriptorProto_Label(field.Cardinality()).Enum(),
-		Options: proto.Clone(field.Options()).(*descriptorpb.FieldOptions),
+		Options: fopts,
 	}
 	if field.IsExtension() {
 		p.Extendee = descriptorFullNamePtr(field.ContainingMessage())
@@ -225,9 +247,15 @@ func ToOneofDescriptorProto(oneof protoreflect.OneofDescriptor) *descriptorpb.On
 	if oneof == nil {
 		return nil
 	}
+	var oopts *descriptorpb.OneofOptions
+	if oc, ok := oneof.(*Oneof); ok {
+		oopts = cloneOptions(oc.opts)
+	} else {
+		oopts = proto.Clone(oneof.Options()).(*descriptorpb.OneofOptions)
+	}
 	return &descriptorpb.OneofDescriptorProto{
 		Name:    proto.String(string(oneof.Name())),
-		Options: proto.Clone(oneof.Options()).(*descriptorpb.OneofOptions),
+		Options: oopts,
 	}
 }
 
@@ -236,9 +264,15 @@ func ToEnumDescriptorProto(enum protoreflect.EnumDescriptor) *descriptorpb.EnumD
 	if enum == nil {
 		return nil
 	}
+	var eopts *descriptorpb.EnumOptions
+	if ec, ok := enum.(*Enum); ok {
+		eopts = cloneOptions(ec.opts)
+	} else {
+		eopts = proto.Clone(enum.Options()).(*descriptorpb.EnumOptions)
+	}
 	p := &descriptorpb.EnumDescriptorProto{
 		Name:    proto.String(string(enum.Name())),
-		Options: proto.Clone(enum.Options()).(*descriptorpb.EnumOptions),
+		Options: eopts,
 	}
 	for i, vals := 0, enum.Values(); i < vals.Len(); i++ {
 		p.Value = append(p.Value, ToEnumValueDescriptorProto(vals.Get(i)))
@@ -266,10 +300,16 @@ func ToEnumValueDescriptorProto(value protoreflect.EnumValueDescriptor) *descrip
 	if value == nil {
 		return nil
 	}
+	var vopts *descriptorpb.EnumValueOptions
+	if vc, ok := value.(*EnumValue); ok {
+		vopts = cloneOptions(vc.opts)
+	} else {
+		vopts = proto.Clone(value.Options()).(*descriptorpb.EnumValueOptions)
+	}
 	return &descriptorpb.EnumValueDescriptorProto{
 		Name:    proto.String(string(value.Name())),
 		Number:  proto.Int32(int32(value.Number())),
-		Options: proto.Clone(value.Options()).(*descriptorpb.EnumValueOptions),
+		Options: vopts,
 	}
 }
 
@@ -278,9 +318,15 @@ func ToServiceDescriptorProto(service protoreflect.ServiceDescriptor) *descripto
 	if service == nil {
 		return nil
 	}
+	var sopts *descriptorpb.ServiceOptions
+	if sc, ok := service.(*Service); ok {
+		sopts = cloneOptions(sc.opts)
+	} else {
+		sopts = proto.Clone(service.Options()).(*descriptorpb.ServiceOptions)
+	}
 	p := &descriptorpb.ServiceDescriptorProto{
 		Name:    proto.String(string(service.Name())),
-		Options: proto.Clone(service.Options()).(*descriptorpb.ServiceOptions),
+		Options: sopts,
 	}
 	for i, methods := 0, service.Methods(); i < methods.Len(); i++ {
 		p.Method = append(p.Method, ToMethodDescriptorProto(methods.Get(i)))
@@ -293,11 +339,17 @@ func ToMethodDescriptorProto(method protoreflect.MethodDescriptor) *descriptorpb
 	if method == nil {
 		return nil
 	}
+	var mopts *descriptorpb.MethodOptions
+	if mc, ok := method.(*Method); ok {
+		mopts = cloneOptions(mc.opts)
+	} else {
+		mopts = proto.Clone(method.Options()).(*descriptorpb.MethodOptions)
+	}
 	p := &descriptorpb.MethodDescriptorProto{
 		Name:       proto.String(string(method.Name())),
 		InputType:  descriptorFullNamePtr(method.Input()),
 		OutputType: descriptorFullNamePtr(method.Output()),
-		Options:    proto.Clone(method.Options()).(*descriptorpb.MethodOptions),
+		Options:    mopts,
 	}
 	if method.IsStreamingClient() {
 		p.ClientStreaming = proto.Bool(true)

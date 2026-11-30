@@ -6,7 +6,10 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/source"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
 
@@ -483,4 +486,237 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestTargetKeyedReferencesAndFallbackAggregateShadowing(t *testing.T) {
+	t.Parallel()
+
+	// Prebuilt descriptor in package `rootsub` defining `rootsub.Target`, while
+	// broken CST file in `package acme;` declares local `message rootsub {}`
+	// (without `Target`). Non-backtracking first-segment lookup must commit to
+	// `acme.rootsub` and MUST NOT falsely resolve `rootsub.Target` from `.binpb`!
+	prebuiltSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("ext/root.proto"),
+			Syntax:  proto.String("proto3"),
+			Package: proto.String("rootsub"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("Target"),
+			}},
+		}},
+	}, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet: %v", err)
+	}
+
+	depSrc := []byte("syntax = \"proto3\";\npackage acme;\nmessage Shared { string id = 1; }\n")
+	useSrc := []byte(`syntax = "proto3";
+package acme;
+import "acme/dep.proto";
+import "ext/root.proto";
+
+message rootsub {}
+
+message Holder {
+  acme.Shared ok_ref = 1;
+  root.sub_syntax_err = ;
+  rootsub.Target shadowed_ref = 2;
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": depSrc,
+			"acme/use.proto": useSrc,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/use.proto"},
+		Descriptors:            prebuiltSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	// 1. Target-keyed ReferencesToFile, ReferencesToPackage, ReferencesToSymbol!
+	fileRefs, err := snap.ReferencesToFile("acme/dep.proto", true)
+	if err != nil || len(fileRefs) != 2 {
+		t.Fatalf("ReferencesToFile = (%v, %v), want 2 locations (header + import)", fileRefs, err)
+	}
+	pkgRefs, err := snap.ReferencesToPackage("acme", true)
+	if err != nil || len(pkgRefs) != 3 {
+		t.Fatalf("ReferencesToPackage(acme) = (%v, %v), want 3 locations (2 package decls + acme.Shared)", pkgRefs, err)
+	}
+	symRefs, err := snap.ReferencesToSymbol("acme.Shared", true)
+	if err != nil || len(symRefs) != 2 {
+		t.Fatalf("ReferencesToSymbol(acme.Shared) = (%v, %v), want 2 locations (decl + ref)", symRefs, err)
+	}
+
+	// 2. Shadowed `rootsub.Target` inside `acme` (where `acme.rootsub` is a local message)
+	// must NOT resolve to `ext/root.proto`'s `rootsub.Target`!
+	shadowOff := bytes.Index(useSrc, []byte("Target shadowed_ref")) + 2
+	defs, err := snap.Definition("acme/use.proto", shadowOff)
+	if err != nil {
+		t.Fatalf("Definition(shadowed_ref): %v", err)
+	}
+	if len(defs) != 0 {
+		t.Fatalf("shadowed first-segment aggregate falsely backtracked to prebuilt root descriptor: %v", defs)
+	}
+	prebuiltRefs, err := snap.ReferencesToSymbol("rootsub.Target", false)
+	if err != nil || len(prebuiltRefs) != 0 {
+		t.Fatalf("ReferencesToSymbol(rootsub.Target) matched shadowed reference: (%v, %v)", prebuiltRefs, err)
+	}
+
+	// 3. Edition 2024 `import option`-only messages MUST NOT act as aggregate shadowers
+	// on broken buffers! `acme/opt_msg.proto` (imported via `import option`) declares
+	// `export message pb {}` alongside syntax errors while `acme/ed_use.proto` references
+	// `features.(pb.go).api_level`. `syms.Resolve` skips `acme.pb` and resolves root `pb.go`.
+	validSrc := []byte("edition = \"2024\";\npackage acme;\nmessage Valid {}\n")
+	optMsgSrc := []byte("edition = \"2024\";\npackage acme;\nexport message pb {}\nbroken_syntax = ;\n")
+	edUseSrc := []byte("edition = \"2024\";\npackage acme;\nimport \"google/protobuf/go_features.proto\";\nimport option \"acme/opt_msg.proto\";\nmessage Item {\n  option features.(pb.go).api_level = API_OPAQUE;\n  broken_syntax = ;\n}\n")
+	edWS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/valid.proto":   validSrc,
+			"acme/opt_msg.proto": optMsgSrc,
+			"acme/ed_use.proto":  edUseSrc,
+		}),
+		Files:                  []string{"acme/valid.proto", "acme/opt_msg.proto", "acme/ed_use.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(edWS): %v", err)
+	}
+	edSnap := edWS.Snapshot()
+	pbPkgRefs, err := edSnap.ReferencesToPackage("pb", false)
+	if err != nil || len(pbPkgRefs) != 1 || pbPkgRefs[0].File != "acme/ed_use.proto" {
+		t.Fatalf("ReferencesToPackage(pb with import-option message) = (%v, %v), want 1 ref in acme/ed_use.proto", pbPkgRefs, err)
+	}
+
+	// 4. Prebuilt `.binpb` Proto2 `group` dual names unify both capitalized type references
+	// and lowercase option-literal field keys in `ReferencesToSymbol`!
+	grpSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("prebuilt/grp.proto"),
+			Syntax:  proto.String("proto2"),
+			Package: proto.String("prebuilt"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("Container"),
+				Field: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("mygroup"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".prebuilt.Container.MyGroup"),
+				}},
+				NestedType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("MyGroup"),
+					Field: []*descriptorpb.FieldDescriptorProto{{
+						Name:   proto.String("val"),
+						Number: proto.Int32(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+					}},
+				}},
+			}},
+		}},
+	}, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(grpSet): %v", err)
+	}
+	grpUseSrc := []byte(`syntax = "proto2";
+package caller;
+import "google/protobuf/descriptor.proto";
+import "prebuilt/grp.proto";
+
+extend google.protobuf.MessageOptions {
+  optional prebuilt.Container holder = 50077;
+}
+
+message Consumer {
+  option (caller.holder) = { mygroup: { val: 7 } };
+  optional prebuilt.Container.MyGroup direct = 1;
+}
+`)
+	grpWS, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"caller/use.proto": grpUseSrc}),
+		Files:                  []string{"caller/use.proto"},
+		Descriptors:            grpSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(grpWS): %v", err)
+	}
+	grpSnap := grpWS.Snapshot()
+	grpRefs, err := grpSnap.ReferencesToSymbol("prebuilt.Container.MyGroup", false)
+	if err != nil || len(grpRefs) != 2 {
+		t.Fatalf("ReferencesToSymbol(prebuilt group MyGroup) = (%v, %v), want 2 unified refs (mygroup key + MyGroup type)", grpRefs, err)
+	}
+
+	// 5. Edition 2023 prebuilt `.binpb` `DELIMITED` message fields (`TYPE_GROUP` on wire, `Syntax() == Editions`)
+	// MUST NOT be conflated with Proto2 `group` dual names!
+	edDelimOpts := &descriptorpb.FieldOptions{
+		Features: &descriptorpb.FeatureSet{
+			MessageEncoding: descriptorpb.FeatureSet_DELIMITED.Enum(),
+		},
+	}
+	edDelimSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("prebuilt/delim.proto"),
+			Syntax:  proto.String("editions"),
+			Edition: descriptorpb.Edition_EDITION_2023.Enum(),
+			Package: proto.String("prebuilt"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("Holder"),
+				Field: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("item"),
+					Number:   proto.Int32(1),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".prebuilt.Holder.Item"),
+					Options:  edDelimOpts,
+				}},
+				NestedType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Item"),
+					Field: []*descriptorpb.FieldDescriptorProto{{
+						Name:   proto.String("id"),
+						Number: proto.Int32(1),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+					}},
+				}},
+			}},
+		}},
+	}, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(edDelimSet): %v", err)
+	}
+	delimUseSrc := []byte(`edition = "2023";
+package caller;
+import "google/protobuf/descriptor.proto";
+import "prebuilt/delim.proto";
+
+extend google.protobuf.MessageOptions {
+  prebuilt.Holder holder = 50078;
+}
+
+message Consumer {
+  option (caller.holder) = { item: { id: 9 } };
+  prebuilt.Holder.Item direct = 1;
+}
+`)
+	delimWS, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"caller/delim_use.proto": delimUseSrc}),
+		Files:                  []string{"caller/delim_use.proto"},
+		Descriptors:            edDelimSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(delimWS): %v", err)
+	}
+	delimSnap := delimWS.Snapshot()
+	itemFldRefs, err := delimSnap.ReferencesToSymbol("prebuilt.Holder.item", false)
+	if err != nil || len(itemFldRefs) != 1 {
+		t.Fatalf("ReferencesToSymbol(Edition 2023 DELIMITED field item) = (%v, %v), want 1 ref (field key only, not Item type)", itemFldRefs, err)
+	}
+	itemMsgRefs, err := delimSnap.ReferencesToSymbol("prebuilt.Holder.Item", false)
+	if err != nil || len(itemMsgRefs) != 1 {
+		t.Fatalf("ReferencesToSymbol(Edition 2023 nested message Item) = (%v, %v), want 1 ref (Item type only, not item field)", itemMsgRefs, err)
+	}
 }

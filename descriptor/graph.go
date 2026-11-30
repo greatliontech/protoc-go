@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/edition"
@@ -24,12 +25,22 @@ func cloneFeatureSet(fs *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
 	return proto.Clone(fs).(*descriptorpb.FeatureSet)
 }
 
-// SourceMeta records optional CST span and green-node metadata attached to a
+func cloneOptions[T interface {
+	*M
+	proto.Message
+}, M any](opts T) T {
+	if opts == nil {
+		return nil
+	}
+	return proto.Clone(opts).(T)
+}
+
+// SourceMeta records optional CST span and node metadata attached to a
 // materialized descriptor when compiled from .proto source.
 type SourceMeta struct {
 	Span     span.Span
 	NameSpan span.Span
-	Node     *cst.Node
+	Node     cst.Node
 }
 
 type (
@@ -156,7 +167,7 @@ func (f *File) Syntax() protoreflect.Syntax                   { return f.syntax 
 func (f *File) Name() protoreflect.Name                       { return f.pkg.Name() }
 func (f *File) FullName() protoreflect.FullName               { return f.pkg }
 func (f *File) IsPlaceholder() bool                           { return f.isPlaceholder }
-func (f *File) Options() protoreflect.ProtoMessage            { return f.opts }
+func (f *File) Options() protoreflect.ProtoMessage            { return cloneOptions(f.opts) }
 func (f *File) Path() string                                  { return f.path }
 func (f *File) Package() protoreflect.FullName                { return f.pkg }
 func (f *File) Imports() protoreflect.FileImports             { return &f.imports }
@@ -248,7 +259,7 @@ func (m *Message) Syntax() protoreflect.Syntax                   { return m.file
 func (m *Message) Name() protoreflect.Name                       { return m.name }
 func (m *Message) FullName() protoreflect.FullName               { return m.fullName }
 func (m *Message) IsPlaceholder() bool                           { return false }
-func (m *Message) Options() protoreflect.ProtoMessage            { return m.opts }
+func (m *Message) Options() protoreflect.ProtoMessage            { return cloneOptions(m.opts) }
 func (m *Message) IsMapEntry() bool                              { return m.isMapEntry }
 func (m *Message) Fields() protoreflect.FieldDescriptors         { return &m.fields }
 func (m *Message) Oneofs() protoreflect.OneofDescriptors         { return &m.oneofs }
@@ -263,7 +274,10 @@ func (m *Message) ProtoType(protoreflect.MessageDescriptor)      {}
 func (m *Message) String() string                                { return fmt.Sprintf("MessageDescriptor(%s)", m.fullName) }
 
 func (m *Message) ExtensionRangeOptions(i int) protoreflect.ProtoMessage {
-	return m.extRangeOpts[i]
+	if m == nil || i < 0 || i >= len(m.extRangeOpts) {
+		return (*descriptorpb.ExtensionRangeOptions)(nil)
+	}
+	return cloneOptions(m.extRangeOpts[i])
 }
 
 // Visibility returns the explicit SymbolVisibility wire int32 value (0 when unset),
@@ -355,7 +369,7 @@ func (f *Field) Syntax() protoreflect.Syntax             { return f.file.syntax 
 func (f *Field) Name() protoreflect.Name                 { return f.name }
 func (f *Field) FullName() protoreflect.FullName         { return f.fullName }
 func (f *Field) IsPlaceholder() bool                     { return false }
-func (f *Field) Options() protoreflect.ProtoMessage      { return f.opts }
+func (f *Field) Options() protoreflect.ProtoMessage      { return cloneOptions(f.opts) }
 func (f *Field) Number() protoreflect.FieldNumber        { return f.number }
 func (f *Field) Cardinality() protoreflect.Cardinality   { return f.cardinality }
 func (f *Field) Kind() protoreflect.Kind                 { return f.kind }
@@ -480,7 +494,7 @@ func (o *Oneof) Syntax() protoreflect.Syntax             { return o.file.syntax 
 func (o *Oneof) Name() protoreflect.Name                 { return o.name }
 func (o *Oneof) FullName() protoreflect.FullName         { return o.fullName }
 func (o *Oneof) IsPlaceholder() bool                     { return false }
-func (o *Oneof) Options() protoreflect.ProtoMessage      { return o.opts }
+func (o *Oneof) Options() protoreflect.ProtoMessage      { return cloneOptions(o.opts) }
 func (o *Oneof) IsSynthetic() bool                       { return o.isSynthetic }
 func (o *Oneof) Fields() protoreflect.FieldDescriptors   { return &o.fields }
 func (o *Oneof) ProtoType(protoreflect.OneofDescriptor)  {}
@@ -525,7 +539,7 @@ func (e *Enum) Syntax() protoreflect.Syntax               { return e.file.syntax
 func (e *Enum) Name() protoreflect.Name                   { return e.name }
 func (e *Enum) FullName() protoreflect.FullName           { return e.fullName }
 func (e *Enum) IsPlaceholder() bool                       { return false }
-func (e *Enum) Options() protoreflect.ProtoMessage        { return e.opts }
+func (e *Enum) Options() protoreflect.ProtoMessage        { return cloneOptions(e.opts) }
 func (e *Enum) Values() protoreflect.EnumValueDescriptors { return &e.values }
 func (e *Enum) ReservedNames() protoreflect.Names         { return &e.reservedNames }
 func (e *Enum) ReservedRanges() protoreflect.EnumRanges   { return &e.reservedRanges }
@@ -578,7 +592,7 @@ func (v *EnumValue) Syntax() protoreflect.Syntax                { return v.file.
 func (v *EnumValue) Name() protoreflect.Name                    { return v.name }
 func (v *EnumValue) FullName() protoreflect.FullName            { return v.fullName }
 func (v *EnumValue) IsPlaceholder() bool                        { return false }
-func (v *EnumValue) Options() protoreflect.ProtoMessage         { return v.opts }
+func (v *EnumValue) Options() protoreflect.ProtoMessage         { return cloneOptions(v.opts) }
 func (v *EnumValue) Number() protoreflect.EnumNumber            { return v.number }
 func (v *EnumValue) ProtoType(protoreflect.EnumValueDescriptor) {}
 func (v *EnumValue) String() string                             { return fmt.Sprintf("EnumValueDescriptor(%s)", v.fullName) }
@@ -616,7 +630,7 @@ func (s *Service) Syntax() protoreflect.Syntax              { return s.file.synt
 func (s *Service) Name() protoreflect.Name                  { return s.name }
 func (s *Service) FullName() protoreflect.FullName          { return s.fullName }
 func (s *Service) IsPlaceholder() bool                      { return false }
-func (s *Service) Options() protoreflect.ProtoMessage       { return s.opts }
+func (s *Service) Options() protoreflect.ProtoMessage       { return cloneOptions(s.opts) }
 func (s *Service) Methods() protoreflect.MethodDescriptors  { return &s.methods }
 func (s *Service) ProtoType(protoreflect.ServiceDescriptor) {}
 func (s *Service) String() string                           { return fmt.Sprintf("ServiceDescriptor(%s)", s.fullName) }
@@ -658,7 +672,7 @@ func (m *Method) Syntax() protoreflect.Syntax             { return m.file.syntax
 func (m *Method) Name() protoreflect.Name                 { return m.name }
 func (m *Method) FullName() protoreflect.FullName         { return m.fullName }
 func (m *Method) IsPlaceholder() bool                     { return false }
-func (m *Method) Options() protoreflect.ProtoMessage      { return m.opts }
+func (m *Method) Options() protoreflect.ProtoMessage      { return cloneOptions(m.opts) }
 func (m *Method) Input() protoreflect.MessageDescriptor   { return m.input }
 func (m *Method) Output() protoreflect.MessageDescriptor  { return m.output }
 func (m *Method) IsStreamingClient() bool                 { return m.isStreamingClient }
@@ -676,3 +690,262 @@ func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet {
 
 // Meta returns the CST span metadata recorded for m.
 func (m *Method) Meta() SourceMeta { return m.meta }
+
+var emptyFileImports fileImports
+
+// OptionImports returns the Edition 2024+ `import option` FileImports declared
+// on fd (supporting both *File and external duck-typed FileDescriptors), or an
+// empty FileImports list when fd is nil or declares none.
+func OptionImports(fd protoreflect.FileDescriptor) protoreflect.FileImports {
+	if fd == nil {
+		return &emptyFileImports
+	}
+	if fi, ok := fd.(protoreflect.FileImport); ok {
+		fd = fi.FileDescriptor
+	}
+	if f, ok := fd.(*File); ok && f != nil {
+		return &f.optionImports
+	}
+	if hasOpt, ok := fd.(interface {
+		OptionImports() protoreflect.FileImports
+	}); ok {
+		if imps := hasOpt.OptionImports(); imps != nil {
+			return imps
+		}
+	}
+	return &emptyFileImports
+}
+
+// TopologicalClosure traverses entries in deterministic post-order across both
+// regular Imports() and Edition 2024+ OptionImports(), resolving placeholder
+// imports via lookup when non-nil and returning each non-placeholder
+// FileDescriptor once with dependencies strictly preceding importers.
+func TopologicalClosure(
+	entries []protoreflect.FileDescriptor,
+	lookup func(path string) (protoreflect.FileDescriptor, bool),
+) []protoreflect.FileDescriptor {
+	if len(entries) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(entries)*2)
+	out := make([]protoreflect.FileDescriptor, 0, len(entries)*2)
+	var visit func(fd protoreflect.FileDescriptor)
+	visit = func(fd protoreflect.FileDescriptor) {
+		if fd == nil {
+			return
+		}
+		if fi, ok := fd.(protoreflect.FileImport); ok {
+			fd = fi.FileDescriptor
+			if fd == nil {
+				return
+			}
+		}
+		if fd.IsPlaceholder() {
+			if lookup == nil {
+				return
+			}
+			resolved, ok := lookup(fd.Path())
+			if !ok || resolved == nil || resolved.IsPlaceholder() {
+				return
+			}
+			fd = resolved
+		}
+		p := fd.Path()
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+			visit(imps.Get(i).FileDescriptor)
+		}
+		for i, oimps := 0, OptionImports(fd); i < oimps.Len(); i++ {
+			visit(oimps.Get(i).FileDescriptor)
+		}
+		out = append(out, fd)
+	}
+	for _, entry := range entries {
+		visit(entry)
+	}
+	return out
+}
+
+// EditionOf returns the effective edition.Edition of elem's enclosing file
+// (handling Proto2, Proto3, and Editions FileDescriptors).
+func EditionOf(elem protoreflect.Descriptor) edition.Edition {
+	if elem == nil {
+		return edition.Unknown
+	}
+	pf := elem.ParentFile()
+	if pf == nil {
+		return edition.Unknown
+	}
+	if f, ok := pf.(*File); ok && f != nil {
+		return f.EditionValue()
+	}
+	switch pf.Syntax() {
+	case protoreflect.Proto2:
+		return edition.Proto2
+	case protoreflect.Proto3:
+		return edition.Proto3
+	case protoreflect.Editions:
+		if edIface, ok := pf.(interface{ Edition() int32 }); ok {
+			return edition.FromProto(descriptorpb.Edition(edIface.Edition()))
+		}
+	}
+	return edition.Unknown
+}
+
+// ResolveStandardFeatureSet returns a fresh *descriptorpb.FeatureSet populated
+// with all standard google.protobuf.FeatureSet fields resolved for elem, along
+// with elem's effective file edition.
+func ResolveStandardFeatureSet(elem protoreflect.Descriptor) (*descriptorpb.FeatureSet, edition.Edition, error) {
+	ed := EditionOf(elem)
+	if hasRF, ok := elem.(interface {
+		ResolvedFeatures() *descriptorpb.FeatureSet
+	}); ok {
+		if rf := hasRF.ResolvedFeatures(); rf != nil {
+			return rf, ed, nil
+		}
+	}
+	fs := &descriptorpb.FeatureSet{}
+	res, resErr := edition.NewDefaultResolver(ed)
+	if resErr == nil && res != nil {
+		fs = res.Baseline()
+	}
+	stdMsg := fs.ProtoReflect()
+	fields := stdMsg.Descriptor().Fields()
+	isEditions := elem != nil && elem.ParentFile() != nil && elem.ParentFile().Syntax() == protoreflect.Editions
+	for i := range fields.Len() {
+		f := fields.Get(i)
+		resolved := false
+		if isEditions {
+			for cur := elem; cur != nil; cur = edition.FeatureParent(cur) {
+				opts := cur.Options()
+				if opts == nil {
+					continue
+				}
+				om := opts.ProtoReflect()
+				featField := om.Descriptor().Fields().ByName("features")
+				if featField == nil || !om.Has(featField) {
+					continue
+				}
+				fm := om.Get(featField).Message()
+				if fm.Has(f) {
+					stdMsg.Set(f, fm.Get(f))
+					resolved = true
+					break
+				}
+			}
+		}
+		if resolved || stdMsg.Has(f) {
+			continue
+		}
+		val, hasDef, err := edition.ResolveFieldEditionDefault(f, ed)
+		if err != nil {
+			return nil, ed, err
+		}
+		if hasDef {
+			stdMsg.Set(f, val)
+		}
+	}
+	if isEditions {
+		for cur := elem; cur != nil; cur = edition.FeatureParent(cur) {
+			hasFeat, ok := cur.Options().(interface {
+				GetFeatures() *descriptorpb.FeatureSet
+			})
+			if !ok {
+				continue
+			}
+			if lim, hasLim := edition.GetEnforceProtoLimits(hasFeat.GetFeatures()); hasLim {
+				edition.SetEnforceProtoLimits(fs, lim)
+				break
+			}
+		}
+	} else if fld, isField := elem.(protoreflect.FieldDescriptor); isField && ed < edition.Edition2023 {
+		if fld.Cardinality() == protoreflect.Required {
+			fs.FieldPresence = descriptorpb.FeatureSet_LEGACY_REQUIRED.Enum()
+		}
+		if fld.Kind() == protoreflect.GroupKind {
+			fs.MessageEncoding = descriptorpb.FeatureSet_DELIMITED.Enum()
+		}
+		if fopts, ok := fld.Options().(*descriptorpb.FieldOptions); ok && fopts != nil && fopts.Packed != nil {
+			if fopts.GetPacked() {
+				fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_PACKED.Enum()
+			} else if ed == edition.Proto3 {
+				fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_EXPANDED.Enum()
+			}
+		}
+	}
+	return fs, ed, nil
+}
+
+// ScopeSymbolClass classifies a candidate symbol FullName during
+// innermost-to-outermost lexical scope lookup.
+type ScopeSymbolClass uint8
+
+const (
+	// ScopeSymbolNone indicates no visible symbol exists at the candidate FullName.
+	ScopeSymbolNone ScopeSymbolClass = iota
+	// ScopeSymbolType indicates a message or enum type (both a type and an aggregate).
+	ScopeSymbolType
+	// ScopeSymbolAggregate indicates a non-type aggregate container (package, subpackage, or service).
+	ScopeSymbolAggregate
+	// ScopeSymbolValue indicates a non-aggregate non-type declaration (field, extension, enum value, oneof, or method).
+	ScopeSymbolValue
+)
+
+// IsAggregate reports whether c can qualify nested declarations in a dotted
+// relative name (`A.B`).
+func (c ScopeSymbolClass) IsAggregate() bool {
+	return c == ScopeSymbolType || c == ScopeSymbolAggregate
+}
+
+// ResolveScopedName resolves raw relative to the enclosing anchor FullName
+// (whose trailing leaf component is stripped before probing the innermost scope)
+// using innermost-to-outermost lexical scope lookup with non-backtracking
+// first-segment aggregate shadowing.
+func ResolveScopedName(
+	raw string,
+	relativeTo protoreflect.FullName,
+	typeOnly bool,
+	classify func(protoreflect.FullName) ScopeSymbolClass,
+) (cand protoreflect.FullName, matchedInScope bool, committedAggregate bool) {
+	if raw == "" {
+		return "", false, false
+	}
+	if raw[0] == '.' {
+		return protoreflect.FullName(raw[1:]), false, false
+	}
+
+	firstPart := raw
+	hasRest := false
+	if dot := strings.IndexByte(raw, '.'); dot >= 0 {
+		firstPart = raw[:dot]
+		hasRest = true
+	}
+
+	scope := string(relativeTo)
+	for {
+		lastDot := strings.LastIndexByte(scope, '.')
+		if lastDot < 0 {
+			return protoreflect.FullName(raw), false, false
+		}
+		scope = scope[:lastDot]
+
+		candFirst := protoreflect.FullName(scope + "." + firstPart)
+		cls := classify(candFirst)
+		if cls == ScopeSymbolNone {
+			continue
+		}
+		if hasRest {
+			if !cls.IsAggregate() {
+				continue
+			}
+			return protoreflect.FullName(scope + "." + raw), true, true
+		}
+		if typeOnly && cls != ScopeSymbolType {
+			continue
+		}
+		return candFirst, true, false
+	}
+}

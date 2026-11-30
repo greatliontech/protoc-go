@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -434,31 +436,286 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 				return protoreflect.ValueOfEnum(ev.Number()), nil
 			}
 		}
-		neg := strings.HasPrefix(s, "-")
-		digits := s
-		if neg {
-			digits = s[1:]
-		}
-		var maxMag uint64 = math.MaxInt32
-		if neg {
-			maxMag = -math.MinInt32
-		}
-		if digits != "" && digits != "0x" && digits != "0X" {
-			if mag, ok := token.ParseUintLiteral(digits, maxMag); ok {
-				var signed int64
-				if neg {
-					signed = -int64(mag)
-				} else {
-					signed = int64(mag)
-				}
-				num := protoreflect.EnumNumber(signed)
-				if !ed.IsClosed() || ed.Values().ByNumber(num) != nil {
-					return protoreflect.ValueOfEnum(num), nil
-				}
+		if n, err := parseProtoSignedInt(s, 32); err == nil {
+			num := protoreflect.EnumNumber(n)
+			if !ed.IsClosed() || ed.Values().ByNumber(num) != nil {
+				return protoreflect.ValueOfEnum(num), nil
 			}
 		}
 		return protoreflect.Value{}, fmt.Errorf("invalid enum %q", raw)
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		n, err := parseProtoSignedInt(s, 32)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfInt32(int32(n)), nil
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		n, err := parseProtoSignedInt(s, 64)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfInt64(n), nil
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		n, err := parseProtoUnsignedInt(s, math.MaxUint32)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfUint32(uint32(n)), nil
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		n, err := parseProtoUnsignedInt(s, math.MaxUint64)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfUint64(n), nil
+	case protoreflect.FloatKind:
+		switch strings.ToLower(s) {
+		case "inf", "+inf", "infinity", "+infinity":
+			return protoreflect.ValueOfFloat32(float32(math.Inf(1))), nil
+		case "-inf", "-infinity":
+			return protoreflect.ValueOfFloat32(float32(math.Inf(-1))), nil
+		case "nan":
+			return protoreflect.ValueOfFloat32(float32(math.NaN())), nil
+		}
+		if strings.ContainsAny(s, "_pP") {
+			return protoreflect.Value{}, fmt.Errorf("invalid float %q", raw)
+		}
+		n, err := strconv.ParseFloat(s, 32)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfFloat32(float32(n)), nil
+	case protoreflect.DoubleKind:
+		switch strings.ToLower(s) {
+		case "inf", "+inf", "infinity", "+infinity":
+			return protoreflect.ValueOfFloat64(math.Inf(1)), nil
+		case "-inf", "-infinity":
+			return protoreflect.ValueOfFloat64(math.Inf(-1)), nil
+		case "nan":
+			return protoreflect.ValueOfFloat64(math.NaN()), nil
+		}
+		if strings.ContainsAny(s, "_pP") {
+			return protoreflect.Value{}, fmt.Errorf("invalid double %q", raw)
+		}
+		n, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return protoreflect.Value{}, err
+		}
+		return protoreflect.ValueOfFloat64(n), nil
+	case protoreflect.StringKind:
+		return protoreflect.ValueOfString(raw), nil
+	case protoreflect.BytesKind:
+		return protoreflect.ValueOfBytes([]byte(raw)), nil
 	default:
 		return protoreflect.Value{}, fmt.Errorf("unsupported kind %v", fd.Kind())
 	}
+}
+
+func parseProtoSignedInt(s string, bits int) (int64, error) {
+	neg := strings.HasPrefix(s, "-")
+	digits := s
+	if neg {
+		digits = s[1:]
+	}
+	var maxMag uint64
+	if bits == 32 {
+		if neg {
+			maxMag = -math.MinInt32
+		} else {
+			maxMag = math.MaxInt32
+		}
+	} else {
+		if neg {
+			maxMag = 1 << 63
+		} else {
+			maxMag = math.MaxInt64
+		}
+	}
+	if digits == "" || digits == "0x" || digits == "0X" {
+		return 0, fmt.Errorf("invalid integer %q", s)
+	}
+	mag, ok := token.ParseUintLiteral(digits, maxMag)
+	if !ok {
+		return 0, fmt.Errorf("invalid integer %q", s)
+	}
+	if neg {
+		if mag == 1<<63 {
+			return math.MinInt64, nil
+		}
+		return -int64(mag), nil
+	}
+	return int64(mag), nil
+}
+
+func parseProtoUnsignedInt(s string, maxVal uint64) (uint64, error) {
+	if s == "" || s == "0x" || s == "0X" {
+		return 0, fmt.Errorf("invalid unsigned integer %q", s)
+	}
+	v, ok := token.ParseUintLiteral(s, maxVal)
+	if !ok {
+		return 0, fmt.Errorf("invalid unsigned integer %q", s)
+	}
+	return v, nil
+}
+
+// FeatureParent returns the immediate lexical feature-inheritance parent of d:
+// for a non-extension FieldDescriptor belonging to a non-synthetic oneof, its
+// ContainingOneof(); otherwise d.Parent().
+func FeatureParent(d protoreflect.Descriptor) protoreflect.Descriptor {
+	if d == nil {
+		return nil
+	}
+	if fld, ok := d.(protoreflect.FieldDescriptor); ok && !fld.IsExtension() {
+		if oo := fld.ContainingOneof(); oo != nil && !oo.IsSynthetic() {
+			return oo
+		}
+	}
+	return d.Parent()
+}
+
+// ResolveFieldEditionDefault selects the highest FieldOptions.edition_defaults
+// entry on fd with edition <= ed and parses its scalar/enum default value.
+// When fd declares no edition_defaults entry <= ed, ResolveFieldEditionDefault
+// returns (protoreflect.Value{}, false, nil).
+func ResolveFieldEditionDefault(fd protoreflect.FieldDescriptor, ed Edition) (protoreflect.Value, bool, error) {
+	if fd == nil {
+		return protoreflect.Value{}, false, nil
+	}
+	fo, ok := fd.Options().(*descriptorpb.FieldOptions)
+	if !ok || fo == nil {
+		return protoreflect.Value{}, false, nil
+	}
+	edProto := ed.ToProto()
+	var best *descriptorpb.FieldOptions_EditionDefault
+	for _, def := range fo.GetEditionDefaults() {
+		if def.GetEdition() <= edProto && (best == nil || def.GetEdition() >= best.GetEdition()) {
+			best = def
+		}
+	}
+	if best == nil {
+		return protoreflect.Value{}, false, nil
+	}
+	v, err := parseFeatureDefaultScalar(fd, best.GetValue())
+	if err != nil {
+		return protoreflect.Value{}, true, fmt.Errorf("edition_defaults for %s: %w", fd.FullName(), err)
+	}
+	return v, true, nil
+}
+
+// ResolveCustomFeatureValue resolves the effective value of subfield sf on
+// FeatureSet extension extDesc for descriptor elem at file edition ed:
+//  1. Explicit `features.(ext)` override on elem (in Editions files, across
+//     typed extensions, dynamic extensions, and unknown wire fields).
+//  2. Legacy `[ctype = CORD]` -> `(pb.cpp).string_type = CORD` synthesis on
+//     fields in Proto2, Proto3, and Edition 2023.
+//  3. Outward lexical parent chain (`FeatureParent`) in Editions files.
+//  4. Highest `edition_defaults` entry `<= ed` on sf (`hasValue == false` when
+//     neither an explicit override nor an `edition_defaults <= ed` entry exists).
+func ResolveCustomFeatureValue(
+	elem protoreflect.Descriptor,
+	ed Edition,
+	extDesc protoreflect.ExtensionDescriptor,
+	sf protoreflect.FieldDescriptor,
+) (protoreflect.Value, bool, error) {
+	if extDesc == nil || sf == nil {
+		return protoreflect.Value{}, false, nil
+	}
+	isEditions := elem != nil && elem.ParentFile() != nil && elem.ParentFile().Syntax() == protoreflect.Editions
+	if isEditions {
+		if expVal, ok := extractExplicitCustomFeatureOn(elem, extDesc, sf); ok {
+			return expVal, true, nil
+		}
+	}
+	if fld, isField := elem.(protoreflect.FieldDescriptor); isField &&
+		ed <= Edition2023 &&
+		extDesc.FullName() == "pb.cpp" &&
+		sf.Name() == "string_type" &&
+		sf.Kind() == protoreflect.EnumKind {
+		if fopts, ok := fld.Options().(*descriptorpb.FieldOptions); ok &&
+			fopts != nil && fopts.Ctype != nil && fopts.GetCtype() == descriptorpb.FieldOptions_CORD {
+			if ev := sf.Enum().Values().ByName("CORD"); ev != nil {
+				return protoreflect.ValueOfEnum(ev.Number()), true, nil
+			}
+		}
+	}
+	if isEditions && elem != nil {
+		for cur := FeatureParent(elem); cur != nil; cur = FeatureParent(cur) {
+			if expVal, ok := extractExplicitCustomFeatureOn(cur, extDesc, sf); ok {
+				return expVal, true, nil
+			}
+		}
+	}
+	defVal, hasDef, err := ResolveFieldEditionDefault(sf, ed)
+	if err != nil {
+		return protoreflect.Value{}, false, err
+	}
+	if hasDef {
+		return defVal, true, nil
+	}
+	return protoreflect.Value{}, false, nil
+}
+
+func extractExplicitCustomFeatureOn(
+	cur protoreflect.Descriptor,
+	extDesc protoreflect.ExtensionDescriptor,
+	sf protoreflect.FieldDescriptor,
+) (protoreflect.Value, bool) {
+	if cur == nil {
+		return protoreflect.Value{}, false
+	}
+	opts := cur.Options()
+	if opts == nil {
+		return protoreflect.Value{}, false
+	}
+	om := opts.ProtoReflect()
+	featField := om.Descriptor().Fields().ByName("features")
+	if featField == nil || !om.Has(featField) {
+		return protoreflect.Value{}, false
+	}
+	fm := om.Get(featField).Message()
+	var matchedMsg protoreflect.Message
+	fm.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.IsExtension() && fd.Number() == extDesc.Number() && fd.Kind() == protoreflect.MessageKind && !fd.IsList() {
+			matchedMsg = v.Message()
+			return false
+		}
+		return true
+	})
+	if matchedMsg != nil {
+		if tf := matchedMsg.Descriptor().Fields().ByNumber(sf.Number()); tf != nil && matchedMsg.Has(tf) {
+			return matchedMsg.Get(tf), true
+		}
+		return protoreflect.Value{}, false
+	}
+	raw := fm.GetUnknown()
+	var mergedSub []byte
+	for len(raw) > 0 {
+		num, wtyp, tagLen := protowire.ConsumeTag(raw)
+		if tagLen < 0 {
+			break
+		}
+		raw = raw[tagLen:]
+		if num == extDesc.Number() && wtyp == protowire.BytesType {
+			sub, n := protowire.ConsumeBytes(raw)
+			if n < 0 {
+				break
+			}
+			mergedSub = append(mergedSub, sub...)
+			raw = raw[n:]
+			continue
+		}
+		valLen := protowire.ConsumeFieldValue(num, wtyp, raw)
+		if valLen < 0 {
+			break
+		}
+		raw = raw[valLen:]
+	}
+	if len(mergedSub) > 0 {
+		dynExt := dynamicpb.NewMessage(extDesc.Message())
+		if err := (proto.UnmarshalOptions{AllowPartial: true, Resolver: new(protoregistry.Types)}).Unmarshal(mergedSub, dynExt); err == nil {
+			if tf := dynExt.Descriptor().Fields().ByNumber(sf.Number()); tf != nil && dynExt.Has(tf) {
+				return dynExt.Get(tf), true
+			}
+		}
+	}
+	return protoreflect.Value{}, false
 }

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 func TestDefaultFeatureSetDefaultsMatrix(t *testing.T) {
@@ -273,6 +274,217 @@ func TestCustomFeatureSetExtensionAndValidationErrors(t *testing.T) {
 		})
 		if _, err := CompileDefaults(DefaultCompileOptions(), badHexExt); err == nil {
 			t.Errorf("CompileDefaults(enum default %q) succeeded, want error", badHex)
+		}
+	}
+}
+
+func TestResolveFieldEditionDefaultAllScalarKindsAndCustomFeatureValue(t *testing.T) {
+	t.Parallel()
+
+	descFD, err := protodesc.NewFile(protodesc.ToFileDescriptorProto((*descriptorpb.FileDescriptorProto)(nil).ProtoReflect().Descriptor().ParentFile()), nil)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile(descriptor.proto): %v", err)
+	}
+	var reg protoregistry.Files
+	if err := reg.RegisterFile(descFD); err != nil {
+		t.Fatalf("RegisterFile: %v", err)
+	}
+
+	customFDP := &descriptorpb.FileDescriptorProto{
+		Name:       proto.String("acme/scalar_features.proto"),
+		Package:    proto.String("acme"),
+		Syntax:     proto.String("editions"),
+		Edition:    Edition2024.ToProto().Enum(),
+		Dependency: []string{"google/protobuf/descriptor.proto"},
+		Extension: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:     proto.String("sf"),
+				Number:   proto.Int32(9998),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+				TypeName: proto.String(".acme.ScalarFeatures"),
+				Extendee: proto.String(".google.protobuf.FeatureSet"),
+			},
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("ScalarFeatures"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("label"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						Options: &descriptorpb.FieldOptions{
+							EditionDefaults: []*descriptorpb.FieldOptions_EditionDefault{
+								{Edition: Legacy.ToProto().Enum(), Value: proto.String("legacy")},
+								{Edition: Edition2024.ToProto().Enum(), Value: proto.String(`"quoted\nval"`)},
+							},
+						},
+					},
+					{
+						Name:   proto.String("raw_bytes"),
+						Number: proto.Int32(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
+						Options: &descriptorpb.FieldOptions{
+							EditionDefaults: []*descriptorpb.FieldOptions_EditionDefault{
+								{Edition: Legacy.ToProto().Enum(), Value: proto.String(`\001\002`)},
+							},
+						},
+					},
+					{
+						Name:   proto.String("ratio"),
+						Number: proto.Int32(3),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_DOUBLE.Enum(),
+						Options: &descriptorpb.FieldOptions{
+							EditionDefaults: []*descriptorpb.FieldOptions_EditionDefault{
+								{Edition: Legacy.ToProto().Enum(), Value: proto.String("-2.5")},
+							},
+						},
+					},
+					{
+						Name:   proto.String("limit_u64"),
+						Number: proto.Int32(4),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_UINT64.Enum(),
+						Options: &descriptorpb.FieldOptions{
+							EditionDefaults: []*descriptorpb.FieldOptions_EditionDefault{
+								{Edition: Legacy.ToProto().Enum(), Value: proto.String("0x10")},
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: proto.String("Carrier"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("x"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+				},
+			},
+		},
+	}
+	customFD, err := protodesc.NewFile(customFDP, &reg)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile(custom): %v", err)
+	}
+	extDesc := customFD.Extensions().ByName("sf")
+	sfMsg := customFD.Messages().ByName("ScalarFeatures")
+
+	strVal, ok, err := ResolveFieldEditionDefault(sfMsg.Fields().ByName("label"), Edition2024)
+	if err != nil || !ok || strVal.String() != `"quoted\nval"` {
+		t.Fatalf("ResolveFieldEditionDefault(string) = (%v, %v, %v)", strVal, ok, err)
+	}
+	bVal, ok, err := ResolveFieldEditionDefault(sfMsg.Fields().ByName("raw_bytes"), Edition2024)
+	if err != nil || !ok || !slices.Equal(bVal.Bytes(), []byte(`\001\002`)) {
+		t.Fatalf("ResolveFieldEditionDefault(bytes) = (%v, %v, %v)", bVal, ok, err)
+	}
+	dVal, ok, err := ResolveFieldEditionDefault(sfMsg.Fields().ByName("ratio"), Edition2024)
+	if err != nil || !ok || dVal.Float() != -2.5 {
+		t.Fatalf("ResolveFieldEditionDefault(double) = (%v, %v, %v)", dVal, ok, err)
+	}
+	uVal, ok, err := ResolveFieldEditionDefault(sfMsg.Fields().ByName("limit_u64"), Edition2024)
+	if err != nil || !ok || uVal.Uint() != 16 {
+		t.Fatalf("ResolveFieldEditionDefault(uint64) = (%v, %v, %v)", uVal, ok, err)
+	}
+
+	carrierField := customFD.Messages().ByName("Carrier").Fields().ByName("x")
+	resolvedLabel, hasVal, err := ResolveCustomFeatureValue(carrierField, Edition2024, extDesc, sfMsg.Fields().ByName("label"))
+	if err != nil || !hasVal || resolvedLabel.String() != `"quoted\nval"` {
+		t.Fatalf("ResolveCustomFeatureValue = (%v, %v, %v)", resolvedLabel, hasVal, err)
+	}
+
+	// Verify:
+	// 1. Non-synthetic `oneof` feature overrides inherit onto member fields (`FeatureParent`).
+	// 2. Passing an `extDesc` from an independent descriptor registry does NOT panic when
+	//    `Options.Features` holds a distinct `dynamicpb` `ExtensionType` for the same tag.
+	// 3. Go-syntax integer/float literals (`1_000`, `0b10`, `0x1p2`) are rejected in `edition_defaults`.
+	extTypeA := dynamicpb.NewExtensionType(extDesc)
+	oneofFS := &descriptorpb.FeatureSet{}
+	subA := dynamicpb.NewMessage(extDesc.Message())
+	subA.Set(sfMsg.Fields().ByName("label"), protoreflect.ValueOfString("from-oneof"))
+	oneofFS.ProtoReflect().Set(extTypeA.TypeDescriptor(), protoreflect.ValueOfMessage(subA))
+
+	oneofInhFDP := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("test/oneof_inh.proto"),
+		Syntax:  proto.String("editions"),
+		Edition: Edition2024.ToProto().Enum(),
+		Package: proto.String("test"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Box"),
+			OneofDecl: []*descriptorpb.OneofDescriptorProto{{
+				Name:    proto.String("choice"),
+				Options: &descriptorpb.OneofOptions{Features: oneofFS},
+			}},
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:       proto.String("branch"),
+				Number:     proto.Int32(1),
+				Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				OneofIndex: proto.Int32(0),
+			}},
+		}},
+	}
+	oneofInhFD, err := protodesc.NewFile(oneofInhFDP, &reg)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile(oneof_inh): %v", err)
+	}
+	var regB protoregistry.Files
+	_ = regB.RegisterFile(descriptorpb.File_google_protobuf_descriptor_proto)
+	customFDB, err := protodesc.NewFile(customFDP, &regB)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile(customFDB): %v", err)
+	}
+	extDescB := dynamicpb.NewExtensionType(customFDB.Extensions().ByName("sf")).TypeDescriptor()
+	sfLabelB := customFDB.Messages().ByName("ScalarFeatures").Fields().ByName("label")
+
+	branchFld := oneofInhFD.Messages().ByName("Box").Fields().ByName("branch")
+	inhVal, inhOK, err := ResolveCustomFeatureValue(branchFld, Edition2024, extDescB, sfLabelB)
+	if err != nil || !inhOK || inhVal.String() != "from-oneof" {
+		t.Fatalf("ResolveCustomFeatureValue(oneof inheritance + cross-registry ext) = (%v, %v, %v), want from-oneof", inhVal, inhOK, err)
+	}
+
+	for _, bad := range []struct {
+		typ descriptorpb.FieldDescriptorProto_Type
+		val string
+	}{
+		{descriptorpb.FieldDescriptorProto_TYPE_INT32, "1_000"},
+		{descriptorpb.FieldDescriptorProto_TYPE_INT64, "0b1010"},
+		{descriptorpb.FieldDescriptorProto_TYPE_UINT32, "0o77"},
+		{descriptorpb.FieldDescriptorProto_TYPE_FLOAT, "1_0.5"},
+		{descriptorpb.FieldDescriptorProto_TYPE_DOUBLE, "0x1p2"},
+	} {
+		badFDP := &descriptorpb.FileDescriptorProto{
+			Name:    proto.String("test/bad_def.proto"),
+			Syntax:  proto.String("proto2"),
+			Package: proto.String("test"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("BadDef"),
+				Field: []*descriptorpb.FieldDescriptorProto{{
+					Name:   proto.String("f"),
+					Number: proto.Int32(1),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   bad.typ.Enum(),
+					Options: &descriptorpb.FieldOptions{
+						EditionDefaults: []*descriptorpb.FieldOptions_EditionDefault{
+							{Edition: Legacy.ToProto().Enum(), Value: proto.String(bad.val)},
+						},
+					},
+				}},
+			}},
+		}
+		badFD, bErr := protodesc.NewFile(badFDP, &reg)
+		if bErr != nil {
+			t.Fatalf("protodesc.NewFile(bad %q): %v", bad.val, bErr)
+		}
+		if _, _, dErr := ResolveFieldEditionDefault(badFD.Messages().Get(0).Fields().Get(0), Edition2024); dErr == nil {
+			t.Fatalf("expected error for Go-syntax literal %q (%v), got nil", bad.val, bad.typ)
 		}
 	}
 }

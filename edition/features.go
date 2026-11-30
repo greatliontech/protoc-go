@@ -36,6 +36,22 @@ const (
 	ExtNumberCSharp protowire.Number = 1004
 )
 
+// IsBuiltInFeatureSchemaFile reports whether path is one of the five standard
+// google/protobuf/*.proto files whose FeatureSet definitions are compiled into
+// DefaultFeatureSetDefaults().
+func IsBuiltInFeatureSchemaFile(path string) bool {
+	switch path {
+	case "google/protobuf/descriptor.proto",
+		"google/protobuf/cpp_features.proto",
+		"google/protobuf/java_features.proto",
+		"google/protobuf/go_features.proto",
+		"google/protobuf/c_sharp_features.proto":
+		return true
+	default:
+		return false
+	}
+}
+
 // CppStringType mirrors pb.CppFeatures.StringType (field 2 on extension 1000).
 type CppStringType int32
 

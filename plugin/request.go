@@ -199,19 +199,15 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 				return err
 			}
 		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			for i, oimps := 0, hasOpt.OptionImports(); i < oimps.Len(); i++ {
-				odep := oimps.Get(i).FileDescriptor
-				if odep != nil && odep.IsPlaceholder() {
-					if resolved, err := set.FindFileByPath(odep.Path()); err == nil {
-						odep = resolved
-					}
+		for i, oimps := 0, descriptor.OptionImports(fd); i < oimps.Len(); i++ {
+			odep := oimps.Get(i).FileDescriptor
+			if odep != nil && odep.IsPlaceholder() {
+				if resolved, err := set.FindFileByPath(odep.Path()); err == nil {
+					odep = resolved
 				}
-				if err := visit(odep); err != nil {
-					return err
-				}
+			}
+			if err := visit(odep); err != nil {
+				return err
 			}
 		}
 

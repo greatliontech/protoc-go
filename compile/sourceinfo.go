@@ -426,11 +426,11 @@ func optionValueSpanTokens(assignOrDecl cst.Node, valEl cst.Element) (firstTok c
 	if !hasFirst {
 		return cst.Token{}, cst.Token{}, false
 	}
-	firstTok, ok = firstTokenInElement(firstElem)
+	firstTok, ok = firstElem.FirstToken()
 	if !ok {
 		return cst.Token{}, cst.Token{}, false
 	}
-	lastTok, ok = lastTokenInElement(valEl)
+	lastTok, ok = valEl.LastToken()
 	if !ok {
 		return cst.Token{}, cst.Token{}, false
 	}
@@ -447,49 +447,6 @@ func classifyOptionValueTokens(assignOrDecl cst.Node, valEl cst.Element) (firstT
 		return cst.Token{}, cst.Token{}, 0, false
 	}
 	return firstTok, lastTok, valTag, true
-}
-
-func firstTokenInElement(el cst.Element) (cst.Token, bool) {
-	if tok, ok := el.AsToken(); ok {
-		return tok, true
-	}
-	nd, ok := el.AsNode()
-	if !ok {
-		return cst.Token{}, false
-	}
-	return firstTokenInNode(nd)
-}
-
-func firstTokenInNode(n cst.Node) (cst.Token, bool) {
-	for el := range n.Children() {
-		if tok, ok := firstTokenInElement(el); ok {
-			return tok, true
-		}
-	}
-	return cst.Token{}, false
-}
-
-func lastTokenInElement(el cst.Element) (cst.Token, bool) {
-	if tok, ok := el.AsToken(); ok {
-		return tok, true
-	}
-	nd, ok := el.AsNode()
-	if !ok {
-		return cst.Token{}, false
-	}
-	return lastTokenInNode(nd)
-}
-
-func lastTokenInNode(n cst.Node) (cst.Token, bool) {
-	var last cst.Token
-	found := false
-	for el := range n.Children() {
-		if tok, ok := lastTokenInElement(el); ok {
-			last = tok
-			found = true
-		}
-	}
-	return last, found
 }
 
 func (b *sourceInfoBuilder) emitMessageDecl(msgPath []int32, md syntax.MessageDecl) {
@@ -856,7 +813,7 @@ func (b *sourceInfoBuilder) emitEnumReservedDecl(
 				// Single negative enum reserved quirk (`reserved -5;`): `end`
 				// spans only the initial `-` token because the saved start
 				// token was captured before `-` was consumed!
-				if firstTok, ok := firstTokenInElement(stEl); ok {
+				if firstTok, ok := stEl.FirstToken(); ok {
 					b.allocLoc(append(slices.Clone(rPath), 2), b.spanOfToken(firstTok))
 				}
 			}

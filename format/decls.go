@@ -27,7 +27,7 @@ func (p *printer) writeFile() {
 			cst.KindEmptyDecl:
 			continue
 		}
-		if firstTok, ok := firstTokenOfNode(d); ok {
+		if firstTok, ok := d.FirstToken(); ok {
 			if p.hasWritten && (afterHeader || p.hasLeadingOrPending(firstTok)) && !p.blankLineOpens(firstTok) {
 				p.line("")
 			}

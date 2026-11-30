@@ -409,9 +409,10 @@ func (s *Snapshot) completeOptionContext(
 		}
 	}
 	if hasOpenParen {
+		openTok := optToks[openParenIdx]
 		afterParen := optToks[openParenIdx+1:]
-		prefix, repSpan := typedQualifiedPrefix(afterParen, offset)
-		return s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, false, compRes)
+		prefix, repSpan := parenthesizedOptionReplaceSpan(tree, openTok, afterParen, offset)
+		return s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, true, compRes)
 	}
 
 	prefix, repSpan := typedQualifiedPrefix(optToks, offset)
@@ -506,8 +507,8 @@ func (s *Snapshot) completeFeaturesPath(
 		}
 		if closeIdx < 0 {
 			// Inside unclosed `features.(<cursor>`!
-			prefix, repSpan := typedQualifiedPrefix(afterDot[1:], offset)
-			return s.completeCustomOptionExtensions(filePath, tree, "google.protobuf.FeatureSet", prefix, repSpan, false, compRes)
+			prefix, repSpan := parenthesizedOptionReplaceSpan(tree, afterDot[0], afterDot[1:], offset)
+			return s.completeCustomOptionExtensions(filePath, tree, "google.protobuf.FeatureSet", prefix, repSpan, true, compRes)
 		}
 	}
 
@@ -846,6 +847,45 @@ type int64Range struct {
 	end   int64
 }
 
+const (
+	firstImplReservedFieldTag int64 = 19000
+	lastImplReservedFieldTag  int64 = 19999
+	maxMessageFieldTag        int64 = 536870911
+)
+
+// FieldNumberSuggestion describes an allocated message field number and the
+// byte TextEdit for an incomplete, invalid, duplicate, or existing field/group
+// declaration on the line containing a cursor offset.
+type FieldNumberSuggestion struct {
+	Number        int32
+	Edit          TextEdit
+	NeedsQuickFix bool
+}
+
+// SuggestFieldNumber inspects the message or group enclosing offset in path and
+// suggests the next available field number (`maxUsed + 1`, skipping reserved
+// and extension ranges and 19000..19999) for an untagged, invalid/duplicate, or
+// existing field or group declaration on that line.
+func (s *Snapshot) SuggestFieldNumber(path string, offset int) (FieldNumberSuggestion, bool, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return FieldNumberSuggestion{}, false, err
+	}
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return FieldNumberSuggestion{}, false, err
+	}
+	sug, ok := suggestFieldNumber(path, u.src, u.tree, offset)
+	return sug, ok, nil
+}
+
+// SuggestFieldNumberInSource inspects src at byte offset without requiring a
+// Workspace or Snapshot, returning a FieldNumberSuggestion when offset lies on
+// a field or group declaration line inside a message or group body.
+func SuggestFieldNumberInSource(file string, src []byte, offset int) (FieldNumberSuggestion, bool) {
+	tree := syntax.Parse(src, syntax.Options{File: file})
+	return suggestFieldNumber(file, src, tree, offset)
+}
+
 func findNextUnblockedInt64(start, limit int64, used map[int64]bool, blocked []int64Range) (int32, bool) {
 	cand := start
 	for cand <= limit {
@@ -875,44 +915,13 @@ func findNextUnblockedInt64(start, limit int64, used map[int64]bool, blocked []i
 	return 0, false
 }
 
-func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
-	const maxFieldTag = int64(536870911)
-	used := make(map[int64]bool)
-	blocked := []int64Range{{start: 19000, end: 19999}}
+func collectMessageFieldNumberState(msgNode cst.Node) (used map[int64]bool, tagCounts map[uint64]int, blocked []int64Range, maxValidUsed int64) {
+	used = make(map[int64]bool)
+	tagCounts = make(map[uint64]int)
+	blocked = []int64Range{{start: firstImplReservedFieldTag, end: lastImplReservedFieldTag}}
 
-	recordField := func(fd syntax.FieldDecl) {
-		if tag, ok := fd.TagToken(); ok {
-			if v, err := strconv.ParseInt(tag.Text(), 0, 32); err == nil && v > 0 {
-				used[v] = true
-			}
-		}
-	}
-	recordGroup := func(gd syntax.GroupDecl) {
-		if tag, ok := gd.TagToken(); ok {
-			if v, err := strconv.ParseInt(tag.Text(), 0, 32); err == nil && v > 0 {
-				used[v] = true
-			}
-		}
-	}
 	for ch := range msgNode.ChildNodes() {
 		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			recordField(fd)
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			recordGroup(gd)
-		case cst.KindOneofDecl:
-			for och := range ch.ChildNodes() {
-				switch och.Kind() {
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					recordField(fd)
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					recordGroup(gd)
-				}
-			}
 		case cst.KindReservedDecl:
 			rd, _ := syntax.CastReservedDecl(ch)
 			for rng := range rd.Ranges() {
@@ -922,7 +931,7 @@ func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
 				}
 				e := int64(s)
 				if rng.IsMax() {
-					e = maxFieldTag
+					e = maxMessageFieldTag
 				} else if parsedEnd, eOK := parseElemInt32(rng.EndElement); eOK {
 					e = int64(parsedEnd)
 				}
@@ -934,17 +943,17 @@ func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
 			xd, _ := syntax.CastExtensionsDecl(ch)
 			for rng := range xd.Ranges() {
 				if st, ok := rng.StartToken(); ok {
-					if sv, err := strconv.ParseInt(st.Text(), 0, 32); err == nil {
-						ev := sv
+					if sv, sOK := parseProtoPositiveInt32Token(st); sOK {
+						ev := int64(sv)
 						if rng.IsMax() {
-							ev = maxFieldTag
+							ev = maxMessageFieldTag
 						} else if et, eOK := rng.EndToken(); eOK {
-							if parsedE, eErr := strconv.ParseInt(et.Text(), 0, 32); eErr == nil {
-								ev = parsedE
+							if parsedE, peOK := parseProtoPositiveInt32Token(et); peOK {
+								ev = int64(parsedE)
 							}
 						}
-						if ev >= sv {
-							blocked = append(blocked, int64Range{start: sv, end: ev})
+						if ev >= int64(sv) {
+							blocked = append(blocked, int64Range{start: int64(sv), end: ev})
 						}
 					}
 				}
@@ -952,7 +961,436 @@ func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
 		}
 	}
 	slices.SortFunc(blocked, func(a, b int64Range) int { return cmp.Compare(a.start, b.start) })
-	return findNextUnblockedInt64(1, maxFieldTag, used, blocked)
+
+	isBlocked := func(v int64) bool {
+		for _, br := range blocked {
+			if v >= br.start && v <= br.end {
+				return true
+			}
+		}
+		return false
+	}
+
+	recordTok := func(tok cst.Token, ok bool) {
+		if !ok || tok.Kind() != token.KindInt {
+			return
+		}
+		u, uOK := token.ParseUintLiteral(tok.Text(), math.MaxUint64)
+		if !uOK {
+			return
+		}
+		tagCounts[u]++
+		if u > 0 && u <= uint64(maxMessageFieldTag) {
+			v := int64(u)
+			used[v] = true
+			if !isBlocked(v) && v > maxValidUsed {
+				maxValidUsed = v
+			}
+		}
+	}
+
+	for ch := range msgNode.ChildNodes() {
+		switch ch.Kind() {
+		case cst.KindFieldDecl:
+			fd, _ := syntax.CastFieldDecl(ch)
+			tok, ok := fd.TagToken()
+			recordTok(tok, ok)
+		case cst.KindGroupDecl:
+			gd, _ := syntax.CastGroupDecl(ch)
+			tok, ok := gd.TagToken()
+			recordTok(tok, ok)
+		case cst.KindOneofDecl:
+			for och := range ch.ChildNodes() {
+				switch och.Kind() {
+				case cst.KindFieldDecl:
+					fd, _ := syntax.CastFieldDecl(och)
+					tok, ok := fd.TagToken()
+					recordTok(tok, ok)
+				case cst.KindGroupDecl:
+					gd, _ := syntax.CastGroupDecl(och)
+					tok, ok := gd.TagToken()
+					recordTok(tok, ok)
+				}
+			}
+		}
+	}
+	return used, tagCounts, blocked, maxValidUsed
+}
+
+func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
+	used, _, blocked, _ := collectMessageFieldNumberState(msgNode)
+	return findNextUnblockedInt64(1, maxMessageFieldTag, used, blocked)
+}
+
+func suggestFieldNumber(file string, src []byte, tree *syntax.Tree, offset int) (FieldNumberSuggestion, bool) {
+	if tree == nil {
+		return FieldNumberSuggestion{}, false
+	}
+	offset = min(max(0, offset), len(src))
+	li := tree.LineIndex()
+	pos, ok := li.OffsetToPos(offset)
+	if !ok {
+		return FieldNumberSuggestion{}, false
+	}
+	line0 := pos.Line
+	lineSpan, ok := li.LineSpan(line0)
+	if !ok {
+		return FieldNumberSuggestion{}, false
+	}
+	lineEnd := lineSpan.End
+	if lineEnd > lineSpan.Start && src[lineEnd-1] == '\r' {
+		lineEnd--
+	}
+
+	targetMsg := innermostMessageBodyContaining(tree.Root(), offset)
+	if targetMsg.IsZero() {
+		blanked := slices.Clone(src)
+		for i := lineSpan.Start; i < lineEnd; i++ {
+			blanked[i] = ' '
+		}
+		altTree := syntax.Parse(blanked, syntax.Options{File: file})
+		targetMsg = innermostMessageBodyContaining(altTree.Root(), offset)
+	}
+	if targetMsg.IsZero() {
+		return FieldNumberSuggestion{}, false
+	}
+
+	used, tagCounts, blocked, maxValidUsed := collectMessageFieldNumberState(targetMsg)
+	var nextNum int32
+	foundNext := false
+	if maxValidUsed < maxMessageFieldTag {
+		nextNum, foundNext = findNextUnblockedInt64(maxValidUsed+1, maxMessageFieldTag, used, blocked)
+	}
+	if !foundNext {
+		nextNum, foundNext = findNextUnblockedInt64(1, maxMessageFieldTag, used, blocked)
+	}
+	if !foundNext {
+		return FieldNumberSuggestion{}, false
+	}
+
+	isBlocked := func(v int64) bool {
+		for _, br := range blocked {
+			if v >= br.start && v <= br.end {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Check existing tagged field/group declarations on `line0` inside `targetMsg`.
+	if curTargetMsg := innermostMessageBodyContaining(tree.Root(), offset); !curTargetMsg.IsZero() {
+		type taggedCand struct {
+			tok      cst.Token
+			declSpan span.Span
+		}
+		var cands []taggedCand
+		groupHdrSpan := func(n cst.Node, gd syntax.GroupDecl) span.Span {
+			sp := n.Span()
+			if lb, hasLB := gd.LBrace(); hasLB {
+				sp.End = lb.Span().Start
+			}
+			return sp
+		}
+		for ch := range curTargetMsg.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindFieldDecl:
+				fd, _ := syntax.CastFieldDecl(ch)
+				if tok, tOK := fd.TagToken(); tOK {
+					cands = append(cands, taggedCand{tok: tok, declSpan: ch.Span()})
+				}
+			case cst.KindGroupDecl:
+				gd, _ := syntax.CastGroupDecl(ch)
+				if tok, tOK := gd.TagToken(); tOK {
+					cands = append(cands, taggedCand{tok: tok, declSpan: groupHdrSpan(ch, gd)})
+				}
+			case cst.KindOneofDecl:
+				for och := range ch.ChildNodes() {
+					switch och.Kind() {
+					case cst.KindFieldDecl:
+						fd, _ := syntax.CastFieldDecl(och)
+						if tok, tOK := fd.TagToken(); tOK {
+							cands = append(cands, taggedCand{tok: tok, declSpan: och.Span()})
+						}
+					case cst.KindGroupDecl:
+						gd, _ := syntax.CastGroupDecl(och)
+						if tok, tOK := gd.TagToken(); tOK {
+							cands = append(cands, taggedCand{tok: tok, declSpan: groupHdrSpan(och, gd)})
+						}
+					}
+				}
+			}
+		}
+
+		var chosenTok cst.Token
+		foundTagged := false
+		matchedCursor := false
+		for _, c := range cands {
+			tPos, pOK := li.OffsetToPos(c.tok.Span().Start)
+			if !pOK || tPos.Line != line0 {
+				continue
+			}
+			inDecl := c.declSpan.Start <= offset && offset <= c.declSpan.End
+			if !foundTagged || (inDecl && !matchedCursor) {
+				chosenTok = c.tok
+				foundTagged = true
+				matchedCursor = inDecl
+			}
+		}
+		if foundTagged {
+			u, uOK := token.ParseUintLiteral(chosenTok.Text(), math.MaxUint64)
+			needsQF := !uOK ||
+				u == 0 ||
+				u > uint64(maxMessageFieldTag) ||
+				tagCounts[u] > 1 ||
+				isBlocked(int64(u))
+			return FieldNumberSuggestion{
+				Number: nextNum,
+				Edit: TextEdit{
+					Span:    chosenTok.Span(),
+					NewText: strconv.Itoa(int(nextNum)),
+				},
+				NeedsQuickFix: needsQF,
+			}, true
+		}
+	}
+
+	// 2. Check incomplete untagged field declaration on `line0` via lexical tokens.
+	if editSpan, okUntagged := matchUntaggedFieldLineSpan(src[lineSpan.Start:lineEnd], lineSpan.Start); okUntagged {
+		return FieldNumberSuggestion{
+			Number: nextNum,
+			Edit: TextEdit{
+				Span:    editSpan,
+				NewText: fmt.Sprintf(" = %d;", nextNum),
+			},
+			NeedsQuickFix: true,
+		}, true
+	}
+	return FieldNumberSuggestion{}, false
+}
+
+func innermostMessageBodyContaining(root cst.Node, offset int) cst.Node {
+	var best cst.Node
+	var walk func(parent cst.Node)
+	walk = func(parent cst.Node) {
+		for ch := range parent.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindMessageDecl, cst.KindGroupDecl:
+				if ch.Kind() == cst.KindGroupDecl {
+					for sub := range ch.ChildNodes() {
+						if sub.Kind() != cst.KindCompactOptions {
+							continue
+						}
+						sp := sub.Span()
+						if nodeHasUnclosedDelimiter(sub) {
+							sp.End = sub.FullSpan().End
+						}
+						if sp.Start <= offset && offset <= sp.End {
+							best = cst.Node{}
+							return
+						}
+					}
+				}
+				lb, hasLB := findChildSymbol(ch, "{")
+				if !hasLB {
+					continue
+				}
+				bodyStart := lb.Span().End
+				bodyEnd := ch.FullSpan().End
+				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
+					bodyEnd = rb.Span().Start
+				}
+				if bodyStart <= offset && offset <= bodyEnd {
+					best = ch
+					walk(ch)
+					return
+				}
+			case cst.KindExtendDecl:
+				lb, hasLB := findChildSymbol(ch, "{")
+				if !hasLB {
+					sp := ch.FullSpan()
+					if sp.Start <= offset && offset <= sp.End {
+						best = cst.Node{}
+						return
+					}
+					continue
+				}
+				bodyStart := lb.Span().End
+				bodyEnd := ch.FullSpan().End
+				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
+					bodyEnd = rb.Span().Start
+				}
+				if ch.Span().Start <= offset && offset < bodyStart {
+					best = cst.Node{}
+					return
+				}
+				if bodyStart <= offset && offset <= bodyEnd {
+					best = cst.Node{}
+					walk(ch)
+					return
+				}
+			case cst.KindOneofDecl:
+				lb, hasLB := findChildSymbol(ch, "{")
+				if !hasLB {
+					continue
+				}
+				bodyStart := lb.Span().End
+				bodyEnd := ch.FullSpan().End
+				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
+					bodyEnd = rb.Span().Start
+				}
+				if bodyStart <= offset && offset <= bodyEnd {
+					walk(ch)
+					return
+				}
+			case cst.KindFieldDecl:
+				sp := ch.FullSpan()
+				if sp.Start <= offset && offset <= sp.End {
+					walk(ch)
+					return
+				}
+			case cst.KindEnumDecl, cst.KindServiceDecl, cst.KindOptionDecl,
+				cst.KindCompactOptions, cst.KindExtensionsDecl, cst.KindReservedDecl,
+				cst.KindMessageLiteral:
+				sp := ch.Span()
+				if nodeHasUnclosedDelimiter(ch) {
+					sp.End = ch.FullSpan().End
+				}
+				if sp.Start <= offset && offset <= sp.End {
+					best = cst.Node{}
+					return
+				}
+			}
+		}
+	}
+	walk(root)
+	return best
+}
+
+func nodeHasUnclosedDelimiter(n cst.Node) bool {
+	openBraces := 0
+	openBrackets := 0
+	for tok := range n.Tokens() {
+		if tok.Kind() != token.KindSymbol {
+			continue
+		}
+		switch tok.Text() {
+		case "{":
+			openBraces++
+		case "}":
+			if openBraces > 0 {
+				openBraces--
+			}
+		case "[":
+			openBrackets++
+		case "]":
+			if openBrackets > 0 {
+				openBrackets--
+			}
+		}
+	}
+	return openBraces > 0 || openBrackets > 0
+}
+
+var nonFieldStarterKeywords = map[string]bool{
+	"syntax": true, "edition": true, "import": true, "package": true,
+	"option": true, "message": true, "enum": true, "service": true,
+	"rpc": true, "oneof": true, "extensions": true, "extend": true,
+	"reserved": true, "group": true, "export": true, "local": true,
+}
+
+func matchUntaggedFieldLineSpan(lineBytes []byte, lineBaseOffset int) (span.Span, bool) {
+	lx := token.NewLexer(lineBytes, token.DefaultOptions())
+	type rawTok struct {
+		kind token.Kind
+		text string
+		sp   span.Span
+	}
+	var toks []rawTok
+	for {
+		rt := lx.Next()
+		if rt.Kind == token.KindEOF {
+			break
+		}
+		toks = append(toks, rawTok{
+			kind: rt.Kind,
+			text: string(lineBytes[rt.Span.Start:rt.Span.End]),
+			sp:   span.Span{Start: lineBaseOffset + rt.Span.Start, End: lineBaseOffset + rt.Span.End},
+		})
+	}
+	if len(toks) < 2 {
+		return span.Span{}, false
+	}
+
+	i := 0
+	if toks[i].kind == token.KindIdent && (toks[i].text == "optional" || toks[i].text == "repeated" || toks[i].text == "required") {
+		i++
+		if i >= len(toks) {
+			return span.Span{}, false
+		}
+	}
+
+	if toks[i].kind == token.KindIdent && toks[i].text == "map" && i+1 < len(toks) && toks[i+1].kind == token.KindSymbol && toks[i+1].text == "<" {
+		i += 2
+		if i >= len(toks) || toks[i].kind != token.KindIdent {
+			return span.Span{}, false
+		}
+		i++
+		if i >= len(toks) || toks[i].kind != token.KindSymbol || toks[i].text != "," {
+			return span.Span{}, false
+		}
+		i++
+		if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." {
+			i++
+		}
+		if i >= len(toks) || toks[i].kind != token.KindIdent {
+			return span.Span{}, false
+		}
+		i++
+		for i+1 < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." && toks[i+1].kind == token.KindIdent {
+			i += 2
+		}
+		if i >= len(toks) || toks[i].kind != token.KindSymbol || toks[i].text != ">" {
+			return span.Span{}, false
+		}
+		i++
+	} else {
+		if toks[i].kind == token.KindSymbol && toks[i].text == "." {
+			i++
+		} else if toks[i].kind == token.KindIdent && nonFieldStarterKeywords[toks[i].text] {
+			return span.Span{}, false
+		}
+		if i >= len(toks) || toks[i].kind != token.KindIdent {
+			return span.Span{}, false
+		}
+		i++
+		for i+1 < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." && toks[i+1].kind == token.KindIdent {
+			i += 2
+		}
+	}
+
+	if i >= len(toks) || toks[i].kind != token.KindIdent {
+		return span.Span{}, false
+	}
+	nameEnd := toks[i].sp.End
+	tailEnd := nameEnd
+	i++
+
+	if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "=" {
+		tailEnd = toks[i].sp.End
+		i++
+		if i < len(toks) && toks[i].kind == token.KindInt && toks[i].text == "0" {
+			tailEnd = toks[i].sp.End
+			i++
+		}
+	}
+	if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == ";" {
+		tailEnd = toks[i].sp.End
+		i++
+	}
+	if i != len(toks) {
+		return span.Span{}, false
+	}
+	return span.Span{Start: nameEnd, End: tailEnd}, true
 }
 
 func nextAvailableEnumValueNumber(enumNode cst.Node) (int32, string, bool) {
@@ -1020,29 +1458,102 @@ func nextAvailableEnumValueNumber(enumNode cst.Node) (int32, string, bool) {
 	return 0, "", false
 }
 
+func parseProtoPositiveInt32Token(tok cst.Token) (int32, bool) {
+	if tok.Kind() != token.KindInt {
+		return 0, false
+	}
+	u, ok := token.ParseUintLiteral(tok.Text(), math.MaxInt32)
+	if !ok || u == 0 {
+		return 0, false
+	}
+	return int32(u), true
+}
+
 func parseElemInt32(fn func() (cst.Element, bool)) (int32, bool) {
 	el, ok := fn()
 	if !ok {
 		return 0, false
 	}
 	if tok, tOK := el.AsToken(); tOK && tok.Kind() == token.KindInt {
-		v, err := strconv.ParseInt(tok.Text(), 0, 32)
-		return int32(v), err == nil
+		u, uOK := token.ParseUintLiteral(tok.Text(), math.MaxInt32)
+		if !uOK {
+			return 0, false
+		}
+		return int32(u), true
 	}
 	if nd, nOK := el.AsNode(); nOK && nd.Kind() == cst.KindSignedNumber {
 		sn, _ := syntax.CastSignedNumber(nd)
 		_, neg := sn.Minus()
 		if lit, lOK := sn.Literal(); lOK && lit.Kind() == token.KindInt {
-			v, err := strconv.ParseInt(lit.Text(), 0, 64)
-			if err == nil {
-				if neg {
-					v = -v
-				}
-				return int32(v), true
+			var maxMag uint64 = math.MaxInt32
+			if neg {
+				maxMag = 1 << 31
 			}
+			u, uOK := token.ParseUintLiteral(lit.Text(), maxMag)
+			if !uOK {
+				return 0, false
+			}
+			if neg {
+				return int32(-int64(u)), true
+			}
+			return int32(u), true
 		}
 	}
 	return 0, false
+}
+
+func parenthesizedOptionReplaceSpan(
+	tree *syntax.Tree,
+	openParenTok cst.Token,
+	afterParen []cst.Token,
+	offset int,
+) (string, span.Span) {
+	prefix, _ := typedQualifiedPrefix(afterParen, offset)
+	repStart := openParenTok.Span().Start
+	repEnd := max(openParenTok.Span().End, offset)
+	if tree != nil {
+		seenOpen := false
+		prevEnd := openParenTok.Span().End
+		allowLeadingDot := true
+		expectIdent := true
+		for tok := range tree.Root().Tokens() {
+			if !seenOpen {
+				if tok.Span() == openParenTok.Span() {
+					seenOpen = true
+				}
+				continue
+			}
+			if tok.Kind() == token.KindEOF {
+				break
+			}
+			if tok.Span().Start != prevEnd {
+				break
+			}
+			if tok.Kind() == token.KindSymbol && tok.Text() == ")" {
+				repEnd = max(repEnd, tok.Span().End)
+				break
+			}
+			if tok.Kind() == token.KindSymbol && tok.Text() == "." {
+				if !allowLeadingDot && expectIdent {
+					break
+				}
+				allowLeadingDot = false
+				expectIdent = true
+				prevEnd = tok.Span().End
+				repEnd = max(repEnd, prevEnd)
+				continue
+			}
+			if tok.Kind() == token.KindIdent && expectIdent {
+				allowLeadingDot = false
+				expectIdent = false
+				prevEnd = tok.Span().End
+				repEnd = max(repEnd, prevEnd)
+				continue
+			}
+			break
+		}
+	}
+	return prefix, span.Span{Start: repStart, End: repEnd}
 }
 
 func (s *Snapshot) completeSpecialTypeContext(

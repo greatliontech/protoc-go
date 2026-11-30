@@ -321,128 +321,205 @@ func (s *Snapshot) References(path string, offset int, includeDeclaration bool) 
 	}
 	switch loc.Kind {
 	case TargetImport:
-		var out []Location
-		if includeDeclaration && s.Exists(loc.ImportPath) {
-			if t, tErr := s.Tree(loc.ImportPath); tErr == nil {
-				hs := fileHeaderSpan(t)
-				out = append(out, Location{File: loc.ImportPath, Span: hs, NameSpan: hs})
-			}
-		}
-		for _, fp := range s.VisibleFiles() {
-			t, tErr := s.Tree(fp)
-			if tErr != nil {
-				continue
-			}
-			for impDecl := range t.View().Imports() {
-				if unq, ok := impDecl.UnquotedPath(); ok && unq == loc.ImportPath {
-					pSpan := impDecl.Node().Span()
-					if pn, pOK := impDecl.Path(); pOK {
-						pSpan = pn.Node().Span()
-					}
-					out = append(out, Location{
-						File:     fp,
-						Span:     impDecl.Node().Span(),
-						NameSpan: pSpan,
-					})
-				}
-			}
-		}
-		sortLocations(out)
-		return dedupLocations(out), nil
-
+		return s.referencesToFile(loc.ImportPath, includeDeclaration), nil
 	case TargetPackage:
-		var out []Location
-		includeWKTs := isGoogleProtobufPkg(loc.PackageName)
-		allRes := s.compileAllVisiblePartial(includeWKTs, path)
-		for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
-			t, tErr := s.Tree(fp)
-			if tErr != nil {
-				continue
-			}
-			if includeDeclaration {
-				for pkgDecl := range t.View().Packages() {
-					if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == loc.PackageName {
-						out = append(out, Location{
-							File:     fp,
-							Span:     pkgDecl.Node().Span(),
-							NameSpan: q.Node().Span(),
-						})
-					}
-				}
-			}
-			for _, ref := range s.collectFileReferences(fp, t, allRes) {
-				if pkgSp, ok := matchPackagePrefixSpan(ref, loc.PackageName); ok {
-					out = append(out, Location{
-						File:     fp,
-						Span:     ref.refSpan,
-						NameSpan: pkgSp,
-					})
-				}
-			}
-		}
-		sortLocations(out)
-		return dedupLocations(out), nil
-
+		return s.referencesToPackage(loc.PackageName, includeDeclaration, path), nil
 	case TargetSymbolDecl, TargetSymbolRef:
 		if loc.Symbol == nil {
 			return nil, nil
 		}
-		wantFull := loc.Symbol.FullName
-		msgFull, fldFull, isGroup := s.resolveGroupDualNames(loc.Symbol)
-		var out []Location
-		if includeDeclaration && loc.Symbol.File != "" && s.Exists(loc.Symbol.File) {
-			out = append(out, Location{
-				File:     loc.Symbol.File,
-				Span:     loc.Symbol.Span,
-				NameSpan: loc.Symbol.NameSpan,
-			})
-		}
-
 		includeWKTs := loc.Symbol.IsWKT || (s.ws != nil && s.ws.includeStd && wkt.Contains(path))
-		allRes := s.compileAllVisiblePartial(includeWKTs, path)
-		for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
-			t, tErr := s.Tree(fp)
-			if tErr != nil {
-				continue
+		return s.referencesToSymbolInfo(loc.Symbol, includeDeclaration, includeWKTs, path), nil
+	default:
+		return nil, nil
+	}
+}
+
+// ReferencesToFile finds all import Locations referencing importPath across the
+// Snapshot's visible files (plus importPath's header span when includeDeclaration
+// is true).
+func (s *Snapshot) ReferencesToFile(importPath string, includeDeclaration bool) ([]Location, error) {
+	if err := source.ValidatePath(importPath); err != nil {
+		return nil, err
+	}
+	if s == nil || s.ws == nil {
+		return nil, nil
+	}
+	return s.referencesToFile(importPath, includeDeclaration), nil
+}
+
+// ReferencesToPackage finds all Locations referencing pkg across the Snapshot's
+// visible files (plus `package` declarations when includeDeclaration is true).
+func (s *Snapshot) ReferencesToPackage(pkg protoreflect.FullName, includeDeclaration bool) ([]Location, error) {
+	if s == nil || s.ws == nil || pkg == "" {
+		return nil, nil
+	}
+	return s.referencesToPackage(pkg, includeDeclaration), nil
+}
+
+// ReferencesToSymbol finds all Locations referencing fullName across the
+// Snapshot's visible files (plus its declaration when includeDeclaration is true).
+func (s *Snapshot) ReferencesToSymbol(fullName protoreflect.FullName, includeDeclaration bool) ([]Location, error) {
+	if s == nil || s.ws == nil || fullName == "" {
+		return nil, nil
+	}
+	sym := s.resolveSymbolByFullName(fullName)
+	if sym != nil {
+		return s.referencesToSymbolInfo(sym, includeDeclaration, sym.IsWKT), nil
+	}
+	includeWKTs := isGoogleProtobufPkg(fullName.Parent())
+	fake := &SymbolInfo{FullName: fullName, Name: string(fullName.Name()), Parent: fullName.Parent(), IsWKT: includeWKTs}
+	return s.referencesToSymbolInfo(fake, false, includeWKTs), nil
+}
+
+func (s *Snapshot) resolveSymbolByFullName(fullName protoreflect.FullName) *SymbolInfo {
+	if s == nil || s.ws == nil || fullName == "" {
+		return nil
+	}
+	includeWKTs := isGoogleProtobufPkg(fullName.Parent()) || isGoogleProtobufPkg(fullName)
+	allRes := s.compileAllVisiblePartial(includeWKTs)
+	if info := s.lookupSymbolInfo(fullName, 0, allRes); info != nil {
+		return info
+	}
+	if fd, ok := s.findFallbackExtensionByName(fullName); ok && fd.ParentFile() != nil {
+		depFile := fd.ParentFile().Path()
+		var declSpan, nameSpan span.Span
+		if curDecl, curName, cOK := s.currentDeclSpans(depFile, fullName); cOK {
+			declSpan, nameSpan = curDecl, curName
+		}
+		return s.buildSymbolInfo(fullName, string(fd.Name()), fullName.Parent(), "", compile.SymbolExtension, depFile, declSpan, nameSpan)
+	}
+	for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
+		decls, _, err := s.fileDeclarations(fp)
+		if err != nil {
+			continue
+		}
+		for _, d := range decls {
+			if d.fullName == fullName {
+				return s.buildSymbolInfo(d.fullName, d.name, d.parent, d.enumParent, d.kind, fp, d.span, d.nameSpan)
 			}
-			for _, ref := range s.collectFileReferences(fp, t, allRes) {
-				if isGroup {
-					if ref.targetFullName == msgFull || ref.targetFullName == fldFull {
-						out = append(out, Location{
-							File:     fp,
-							Span:     ref.refSpan,
-							NameSpan: ref.identSpan,
-						})
-					} else if subSp, ok := matchParentMessagePrefixSpan(ref, msgFull); ok {
-						out = append(out, Location{
-							File:     fp,
-							Span:     ref.refSpan,
-							NameSpan: subSp,
-						})
-					}
-					continue
+		}
+	}
+	return nil
+}
+
+func (s *Snapshot) referencesToFile(importPath string, includeDeclaration bool) []Location {
+	var out []Location
+	if includeDeclaration && s.Exists(importPath) {
+		if t, tErr := s.Tree(importPath); tErr == nil {
+			hs := fileHeaderSpan(t)
+			out = append(out, Location{File: importPath, Span: hs, NameSpan: hs})
+		}
+	}
+	for _, fp := range s.VisibleFiles() {
+		t, tErr := s.Tree(fp)
+		if tErr != nil {
+			continue
+		}
+		for impDecl := range t.View().Imports() {
+			if unq, ok := impDecl.UnquotedPath(); ok && unq == importPath {
+				pSpan := impDecl.Node().Span()
+				if pn, pOK := impDecl.Path(); pOK {
+					pSpan = pn.Node().Span()
 				}
-				if ref.targetFullName == wantFull {
+				out = append(out, Location{
+					File:     fp,
+					Span:     impDecl.Node().Span(),
+					NameSpan: pSpan,
+				})
+			}
+		}
+	}
+	sortLocations(out)
+	return dedupLocations(out)
+}
+
+func (s *Snapshot) referencesToPackage(pkg protoreflect.FullName, includeDeclaration bool, extraPaths ...string) []Location {
+	var out []Location
+	includeWKTs := isGoogleProtobufPkg(pkg)
+	allRes := s.compileAllVisiblePartial(includeWKTs, extraPaths...)
+	for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
+		t, tErr := s.Tree(fp)
+		if tErr != nil {
+			continue
+		}
+		if includeDeclaration {
+			for pkgDecl := range t.View().Packages() {
+				if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == pkg {
+					out = append(out, Location{
+						File:     fp,
+						Span:     pkgDecl.Node().Span(),
+						NameSpan: q.Node().Span(),
+					})
+				}
+			}
+		}
+		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			if pkgSp, ok := matchPackagePrefixSpan(ref, pkg); ok {
+				out = append(out, Location{
+					File:     fp,
+					Span:     ref.refSpan,
+					NameSpan: pkgSp,
+				})
+			}
+		}
+	}
+	sortLocations(out)
+	return dedupLocations(out)
+}
+
+func (s *Snapshot) referencesToSymbolInfo(sym *SymbolInfo, includeDeclaration bool, includeWKTs bool, extraPaths ...string) []Location {
+	wantFull := sym.FullName
+	msgFull, fldFull, isGroup := s.resolveGroupDualNames(sym)
+	var out []Location
+	if includeDeclaration && sym.File != "" && s.Exists(sym.File) {
+		out = append(out, Location{
+			File:     sym.File,
+			Span:     sym.Span,
+			NameSpan: sym.NameSpan,
+		})
+	}
+
+	allRes := s.compileAllVisiblePartial(includeWKTs, extraPaths...)
+	for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
+		t, tErr := s.Tree(fp)
+		if tErr != nil {
+			continue
+		}
+		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			if isGroup {
+				if ref.targetFullName == msgFull || ref.targetFullName == fldFull {
 					out = append(out, Location{
 						File:     fp,
 						Span:     ref.refSpan,
 						NameSpan: ref.identSpan,
 					})
-				} else if subSp, ok := matchParentMessagePrefixSpan(ref, wantFull); ok {
+				} else if subSp, ok := matchParentMessagePrefixSpan(ref, msgFull); ok {
 					out = append(out, Location{
 						File:     fp,
 						Span:     ref.refSpan,
 						NameSpan: subSp,
 					})
 				}
+				continue
+			}
+			if ref.targetFullName == wantFull {
+				out = append(out, Location{
+					File:     fp,
+					Span:     ref.refSpan,
+					NameSpan: ref.identSpan,
+				})
+			} else if subSp, ok := matchParentMessagePrefixSpan(ref, wantFull); ok {
+				out = append(out, Location{
+					File:     fp,
+					Span:     ref.refSpan,
+					NameSpan: subSp,
+				})
 			}
 		}
-		sortLocations(out)
-		return dedupLocations(out), nil
-
-	default:
-		return nil, nil
 	}
+	sortLocations(out)
+	return dedupLocations(out)
 }
 
 // UnusedImports returns the unreferenced import declarations in path (excluding
@@ -634,6 +711,16 @@ func (s *Snapshot) resolveGroupDualNames(sym *SymbolInfo) (msgFull, fldFull prot
 	}
 	tree, err := s.Tree(sym.File)
 	if err != nil {
+		if d, ok := s.findFallbackDescriptorByName(sym.FullName); ok && d != nil {
+			if fd, isFld := d.(protoreflect.FieldDescriptor); isFld && isProto2GroupField(fd) {
+				return fd.Message().FullName(), fd.FullName(), true
+			}
+			if md, isMsg := d.(protoreflect.MessageDescriptor); isMsg {
+				if grpFld, found := findParentGroupField(md); found {
+					return md.FullName(), grpFld, true
+				}
+			}
+		}
 		return "", "", false
 	}
 	tok, ok := tree.Root().TokenAtOffset(sym.NameSpan.Start)
@@ -649,6 +736,49 @@ func (s *Snapshot) resolveGroupDualNames(sym *SymbolInfo) (msgFull, fldFull prot
 		return "", "", false
 	}
 	return joinScope(sym.Parent, capName), joinScope(sym.Parent, strings.ToLower(capName)), true
+}
+
+func isProto2GroupField(fd protoreflect.FieldDescriptor) bool {
+	return fd != nil &&
+		fd.Kind() == protoreflect.GroupKind &&
+		fd.Message() != nil &&
+		fd.ParentFile() != nil &&
+		fd.ParentFile().Syntax() == protoreflect.Proto2 &&
+		fd.Message().ParentFile() == fd.ParentFile() &&
+		fd.Message().Parent() == fd.Parent() &&
+		string(fd.Name()) == strings.ToLower(string(fd.Message().Name()))
+}
+
+func findParentGroupField(md protoreflect.MessageDescriptor) (protoreflect.FullName, bool) {
+	if md == nil || md.ParentFile() == nil || md.ParentFile().Syntax() != protoreflect.Proto2 {
+		return "", false
+	}
+	checkList := func(flds interface {
+		Len() int
+		Get(int) protoreflect.FieldDescriptor
+	}) (protoreflect.FullName, bool) {
+		for i := range flds.Len() {
+			fd := flds.Get(i)
+			if isProto2GroupField(fd) && fd.Message().FullName() == md.FullName() {
+				return fd.FullName(), true
+			}
+		}
+		return "", false
+	}
+	switch p := md.Parent().(type) {
+	case protoreflect.MessageDescriptor:
+		if fn, ok := checkList(p.Fields()); ok {
+			return fn, true
+		}
+		if fn, ok := checkList(p.Extensions()); ok {
+			return fn, true
+		}
+	case protoreflect.FileDescriptor:
+		if fn, ok := checkList(p.Extensions()); ok {
+			return fn, true
+		}
+	}
+	return "", false
 }
 
 func (s *Snapshot) buildSymbolInfo(
@@ -1266,17 +1396,6 @@ func (s *Snapshot) collectFileReferences(
 		}
 		res := syms.Resolve(filePath, rtDeps, optDeps, raw, anchor, lookupMode, false)
 		if res.Status != compile.LookupOK || res.Symbol == nil {
-			if d := resolvePrebuiltTypeFallback(s, raw, anchor, rtDeps, lookupMode); d != nil {
-				out = append(out, newNodeRefOccurrence(
-					tr.Node(),
-					d.FullName(),
-					descriptorToSymbolKind(d, compile.SymbolMessage),
-					d.ParentFile().Package(),
-					pkg,
-					false,
-					true,
-				))
-			}
 			return
 		}
 		out = append(out, newNodeRefOccurrence(
@@ -1349,17 +1468,6 @@ func (s *Snapshot) collectFileReferences(
 						true,
 					))
 					extFD = s.findExtensionFieldDescriptor(res.Symbol.FullName, compRes)
-				} else if candFD := resolveWKTExtensionFallback(rawPart, anchor, rtDeps, optDeps, s); candFD != nil {
-					extFD = candFD
-					out = append(out, newNodeRefOccurrence(
-						innerNode,
-						extFD.FullName(),
-						compile.SymbolExtension,
-						extFD.ParentFile().Package(),
-						pkg,
-						false,
-						true,
-					))
 				}
 				leafFD = extFD
 				if extFD != nil && (extFD.Kind() == protoreflect.MessageKind || extFD.Kind() == protoreflect.GroupKind) {
@@ -1756,21 +1864,6 @@ func (s *Snapshot) collectAggregateRefs(
 						if hasVal {
 							walkMsgValue(valEl, s.findMessageDescriptor(res.Symbol.FullName, compRes))
 						}
-					} else if d := resolvePrebuiltTypeFallback(s, "."+cleanType, "", rtDeps, compile.LookupTypes); d != nil {
-						if subMD, mOK := d.(protoreflect.MessageDescriptor); mOK {
-							*out = append(*out, newNodeRefOccurrence(
-								fname.Node(),
-								subMD.FullName(),
-								compile.SymbolMessage,
-								subMD.ParentFile().Package(),
-								"",
-								true,
-								false,
-							))
-							if hasVal {
-								walkMsgValue(valEl, subMD)
-							}
-						}
 					}
 					continue
 				}
@@ -1857,85 +1950,6 @@ func (s *Snapshot) definingPackageOfFile(file string, compRes *compile.Result) p
 		}
 	}
 	return ""
-}
-
-func resolvePrebuiltTypeFallback(
-	s *Snapshot,
-	raw string,
-	anchor protoreflect.FullName,
-	rtDeps map[string]bool,
-	mode compile.ResolveMode,
-) protoreflect.Descriptor {
-	if s == nil || s.ws == nil || (s.ws.descriptors == nil && !s.ws.includeStd) {
-		return nil
-	}
-	checkCand := func(fn protoreflect.FullName) protoreflect.Descriptor {
-		d, ok := s.findFallbackDescriptorByName(fn)
-		if !ok || !rtDeps[d.ParentFile().Path()] {
-			return nil
-		}
-		switch d.(type) {
-		case protoreflect.MessageDescriptor, protoreflect.EnumDescriptor:
-			return d
-		default:
-			if mode == compile.LookupTypes {
-				return nil
-			}
-			return d
-		}
-	}
-
-	if strings.HasPrefix(raw, ".") {
-		return checkCand(protoreflect.FullName(raw[1:]))
-	}
-	scope := string(anchor)
-	for {
-		lastDot := strings.LastIndexByte(scope, '.')
-		if lastDot < 0 {
-			return checkCand(protoreflect.FullName(raw))
-		}
-		scope = scope[:lastDot]
-		if d := checkCand(protoreflect.FullName(scope + "." + raw)); d != nil {
-			return d
-		}
-	}
-}
-
-func resolveWKTExtensionFallback(
-	raw string,
-	anchor protoreflect.FullName,
-	rtDeps map[string]bool,
-	optDeps map[string]bool,
-	s *Snapshot,
-) protoreflect.FieldDescriptor {
-	if s == nil || s.ws == nil || (s.ws.descriptors == nil && !s.ws.includeStd) {
-		return nil
-	}
-	checkExt := func(fn protoreflect.FullName) protoreflect.FieldDescriptor {
-		fd, ok := s.findFallbackExtensionByName(fn)
-		if !ok {
-			return nil
-		}
-		p := fd.ParentFile().Path()
-		if !rtDeps[p] && !optDeps[p] {
-			return nil
-		}
-		return fd
-	}
-	if strings.HasPrefix(raw, ".") {
-		return checkExt(protoreflect.FullName(raw[1:]))
-	}
-	scope := string(anchor)
-	for {
-		lastDot := strings.LastIndexByte(scope, '.')
-		if lastDot < 0 {
-			return checkExt(protoreflect.FullName(raw))
-		}
-		scope = scope[:lastDot]
-		if fd := checkExt(protoreflect.FullName(scope + "." + raw)); fd != nil {
-			return fd
-		}
-	}
 }
 
 func (s *Snapshot) findMessageDescriptor(fullName protoreflect.FullName, compRes *compile.Result) protoreflect.MessageDescriptor {

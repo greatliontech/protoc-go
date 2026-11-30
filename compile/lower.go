@@ -276,10 +276,6 @@ func newCompilerState(closure *closure, cfg lowerConfig, initDiags []diag.Diagno
 	}
 }
 
-func nodePtr(n cst.Node) *cst.Node {
-	return &n
-}
-
 func (cs *compilerState) lowerAndLinkAll() {
 	// Pass A: Lower AST into FileDescriptorProto skeletons & register all symbols.
 	for _, lf := range cs.closure.Order {
@@ -389,7 +385,7 @@ func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 		ann: &descriptor.SourceAnnotations{
 			FileMeta: descriptor.SourceMeta{
 				Span: fv.Node().Span(),
-				Node: nodePtr(fv.Node()),
+				Node: fv.Node(),
 			},
 		},
 		hadError: lf.Tree.HasProtoErrors() || cs.fileHadLoadError[lf.Path],
@@ -577,7 +573,7 @@ func (cs *compilerState) lowerEnum(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     le.span,
 		NameSpan: le.nameSpan,
-		Node:     nodePtr(edView.Node()),
+		Node:     edView.Node(),
 	})
 
 	if name != "" {
@@ -680,7 +676,7 @@ func (cs *compilerState) lowerEnumValue(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     lev.span,
 		NameSpan: lev.nameSpan,
-		Node:     nodePtr(evView.Node()),
+		Node:     evView.Node(),
 	})
 
 	if vName != "" {
@@ -754,7 +750,7 @@ func (cs *compilerState) lowerMessage(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     lm.span,
 		NameSpan: lm.nameSpan,
-		Node:     nodePtr(mdView.Node()),
+		Node:     mdView.Node(),
 	})
 
 	withinDepth := cs.checkMessageDepth(low, nameSpan, depth)
@@ -1031,7 +1027,7 @@ func (cs *compilerState) lowerOneof(
 	low.ann.RecordMeta(oPath, descriptor.SourceMeta{
 		Span:     odView.Node().Span(),
 		NameSpan: oNameSpan,
-		Node:     nodePtr(odView.Node()),
+		Node:     odView.Node(),
 	})
 
 	if oName != "" {
@@ -1145,7 +1141,7 @@ func (cs *compilerState) lowerRegularOrMapField(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     fdView.Node().Span(),
 		NameSpan: fNameSpan,
-		Node:     nodePtr(fdView.Node()),
+		Node:     fdView.Node(),
 	})
 
 	if mt, isMap := fdView.MapType(); isMap {
@@ -1446,7 +1442,7 @@ func (cs *compilerState) lowerGroup(
 	low.ann.RecordMeta(fieldSrcPath, descriptor.SourceMeta{
 		Span:     gdView.Node().Span(),
 		NameSpan: groupNameSpan,
-		Node:     nodePtr(gdView.Node()),
+		Node:     gdView.Node(),
 	})
 
 	if copts, ok := gdView.Options(); ok {
@@ -1469,7 +1465,7 @@ func (cs *compilerState) lowerGroup(
 	low.ann.RecordMeta(msgSrcPath, descriptor.SourceMeta{
 		Span:     gm.span,
 		NameSpan: groupNameSpan,
-		Node:     nodePtr(gdView.Node()),
+		Node:     gdView.Node(),
 	})
 
 	withinDepth := cs.checkMessageDepth(low, groupNameSpan, depth)
@@ -1628,7 +1624,7 @@ func (cs *compilerState) lowerExtensionField(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     fdView.Node().Span(),
 		NameSpan: fNameSpan,
-		Node:     nodePtr(fdView.Node()),
+		Node:     fdView.Node(),
 	})
 	cs.applyFieldCompactOptions(low, lf, fdView, srcPath)
 
@@ -1703,7 +1699,7 @@ func (cs *compilerState) lowerExtensionsDecl(
 		low.ann.RecordMeta(rPath, descriptor.SourceMeta{
 			Span:     rng.Node().Span(),
 			NameSpan: rng.Node().Span(),
-			Node:     nodePtr(rng.Node()),
+			Node:     rng.Node(),
 		})
 
 		if hasOpts {
@@ -1847,7 +1843,7 @@ func (cs *compilerState) lowerService(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     ls.span,
 		NameSpan: sNameSpan,
-		Node:     nodePtr(sdView.Node()),
+		Node:     sdView.Node(),
 	})
 
 	if sName != "" {
@@ -1938,7 +1934,7 @@ func (cs *compilerState) lowerMethod(
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     lm.span,
 		NameSpan: mNameSpan,
-		Node:     nodePtr(mdView.Node()),
+		Node:     mdView.Node(),
 	})
 
 	if mName != "" {

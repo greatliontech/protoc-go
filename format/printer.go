@@ -262,38 +262,6 @@ func (p *printer) setWS(tok cst.Token, ws string) {
 	p.tokens[k] = ti
 }
 
-func firstTokenOfNode(n cst.Node) (cst.Token, bool) {
-	for tok := range n.Tokens() {
-		if tok.Kind() != token.KindEOF {
-			return tok, true
-		}
-	}
-	return cst.Token{}, false
-}
-
-func lastTokenOfNode(n cst.Node) (cst.Token, bool) {
-	var last cst.Token
-	found := false
-	for tok := range n.Tokens() {
-		if tok.Kind() == token.KindEOF {
-			continue
-		}
-		last = tok
-		found = true
-	}
-	return last, found
-}
-
-func lastTokenOfElement(el cst.Element) (cst.Token, bool) {
-	if tok, ok := el.AsToken(); ok {
-		return tok, true
-	}
-	if nd, ok := el.AsNode(); ok {
-		return lastTokenOfNode(nd)
-	}
-	return cst.Token{}, false
-}
-
 func (p *printer) moveSeparatorToToken(sep, target cst.Token) {
 	if sep.IsZero() || target.IsZero() {
 		return
@@ -320,7 +288,7 @@ func (p *printer) moveSeparatorToToken(sep, target cst.Token) {
 }
 
 func (p *printer) moveSeparator(sep cst.Token, targetElem cst.Element) {
-	last, ok := lastTokenOfElement(targetElem)
+	last, ok := targetElem.LastToken()
 	if !ok {
 		return
 	}
@@ -391,7 +359,7 @@ func (p *printer) relocate() {
 				continue
 			}
 
-			if first, ok := firstTokenOfNode(d); ok {
+			if first, ok := d.FirstToken(); ok {
 				flushCarried(first)
 			}
 			if bodyCloser, hasBody := scopeCloser(d); hasBody {
@@ -481,7 +449,7 @@ func (p *printer) extractPreamble() {
 	if firstDecl.IsZero() {
 		return
 	}
-	firstTok, ok := firstTokenOfNode(firstDecl)
+	firstTok, ok := firstDecl.FirstToken()
 	if !ok {
 		return
 	}

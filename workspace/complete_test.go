@@ -250,3 +250,172 @@ func TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid(t *testing.T) {
 		}
 	})
 }
+
+func TestParenthesizedCustomOptionsProtoIntBoundsAndSuggestFieldNumber(t *testing.T) {
+	t.Parallel()
+
+	optSrc := []byte(`syntax = "proto3";
+package opt.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FieldOptions {
+  string trace_id = 50001;
+}
+`)
+	appSrc := []byte(`syntax = "proto3";
+package app.v1;
+import "opt/trace.proto";
+message Order {
+  string id = 1 [(opt.v1.trace_id) = "v1"];
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"opt/trace.proto": optSrc,
+			"app/order.proto": appSrc,
+		}),
+		Files:                  []string{"opt/trace.proto", "app/order.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	// 1. Cursor immediately after `(` in `[(|opt.v1.trace_id)` returns `(opt.v1.trace_id)`
+	// whose ReplaceSpan covers the entire `(opt.v1.trace_id)` parenthesized segment!
+	afterOpenParen := strings.Index(string(appSrc), "(opt.v1.trace_id)") + 1
+	items, err := snap.Completions("app/order.proto", afterOpenParen)
+	if err != nil {
+		t.Fatalf("Completions([(opt.v1.trace_id)): %v", err)
+	}
+	var traceItem *CompletionItem
+	for i := range items {
+		if items[i].Label == "(opt.v1.trace_id)" {
+			traceItem = &items[i]
+			break
+		}
+	}
+	if traceItem == nil {
+		t.Fatalf("expected (opt.v1.trace_id) at cursor right after '(', got %v", items)
+	}
+	updated, err := ApplyEdits(appSrc, []TextEdit{{Span: traceItem.ReplaceSpan, NewText: traceItem.InsertText}})
+	if err != nil || string(updated) != string(appSrc) {
+		t.Fatalf("applying parenthesized option completion corrupted source:\ngot:  %s\nwant: %s (err=%v)", string(updated), string(appSrc), err)
+	}
+
+	// 1b. Unclosed `[(` followed by a newline or space-separated field declaration MUST NOT clobber subsequent tokens!
+	for _, unclosedCase := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "newline_after_open_paren",
+			src:  "syntax = \"proto3\";\npackage app.v1;\nimport \"opt/trace.proto\";\nmessage Order {\n  string id = 1 [(\n  string name = 2;\n}\n",
+			want: "syntax = \"proto3\";\npackage app.v1;\nimport \"opt/trace.proto\";\nmessage Order {\n  string id = 1 [(opt.v1.trace_id)\n  string name = 2;\n}\n",
+		},
+		{
+			name: "space_after_open_paren",
+			src:  "syntax = \"proto3\";\npackage app.v1;\nimport \"opt/trace.proto\";\nmessage Order { string id = 1 [( string name = 2; }\n",
+			want: "syntax = \"proto3\";\npackage app.v1;\nimport \"opt/trace.proto\";\nmessage Order { string id = 1 [(opt.v1.trace_id) string name = 2; }\n",
+		},
+	} {
+		sUnclosed, _ := snap.Update("app/order.proto", []byte(unclosedCase.src))
+		curOff := strings.Index(unclosedCase.src, "[(") + 2
+		uItems, uErr := sUnclosed.Completions("app/order.proto", curOff)
+		if uErr != nil {
+			t.Fatalf("%s: Completions: %v", unclosedCase.name, uErr)
+		}
+		var chosen *CompletionItem
+		for i := range uItems {
+			if uItems[i].Label == "(opt.v1.trace_id)" {
+				chosen = &uItems[i]
+				break
+			}
+		}
+		if chosen == nil {
+			t.Fatalf("%s: missing (opt.v1.trace_id) completion in %v", unclosedCase.name, uItems)
+		}
+		gotSrc, aErr := ApplyEdits([]byte(unclosedCase.src), []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
+		if aErr != nil || string(gotSrc) != unclosedCase.want {
+			t.Fatalf("%s: ApplyEdits got:\n%s\nwant:\n%s (err=%v)", unclosedCase.name, string(gotSrc), unclosedCase.want, aErr)
+		}
+	}
+
+	// 2. Signed/unsigned int32 overflow in `reserved` must NOT wrap into a low valid Protobuf int32!
+	// Note `4294967297` == `(1<<32) + 1` (wraps to `1` if truncated) and `-4294967296` == `-(1<<32)` (wraps to `0` if truncated in enum reserved)!
+	badResSrc := []byte("syntax = \"proto3\";\npackage app.v1;\nmessage BadRes {\n  reserved 4294967297;\n  string a = ")
+	sBadRes, _ := snap.Update("app/order.proto", badResSrc)
+	badResItems, err := sBadRes.Completions("app/order.proto", len(badResSrc))
+	if err != nil || len(badResItems) != 1 || badResItems[0].InsertText != "1" {
+		t.Fatalf("expected overflow message reserved literal to be ignored without int32 wraparound (want 1), got %v (err=%v)", badResItems, err)
+	}
+	badEnumSrc := []byte("syntax = \"proto3\";\npackage app.v1;\nenum BadEnum {\n  reserved -4294967296;\n  FIRST = ")
+	sBadEnum, _ := snap.Update("app/order.proto", badEnumSrc)
+	badEnumItems, err := sBadEnum.Completions("app/order.proto", len(badEnumSrc))
+	if err != nil || len(badEnumItems) != 1 || badEnumItems[0].InsertText != "0" {
+		t.Fatalf("expected signed negative int32 overflow in enum reserved to be ignored without wrapping to 0, got %v (err=%v)", badEnumItems, err)
+	}
+
+	// 3. SuggestFieldNumber / SuggestFieldNumberInSource across untagged, `= 0`, reserved, group, and valid fields!
+	untaggedSrc := []byte("syntax = \"proto3\";\npackage app.v1;\nmessage M {\n  reserved 3;\n  string a = 2;\n  string b // trailing comment\n}\n")
+	bOff := strings.Index(string(untaggedSrc), "string b") + 4
+	sug, ok := SuggestFieldNumberInSource("m.proto", untaggedSrc, bOff)
+	if !ok || sug.Number != 4 || !sug.NeedsQuickFix {
+		t.Fatalf("SuggestFieldNumberInSource(untagged) = (%+v, %v), want Number=4 NeedsQuickFix=true", sug, ok)
+	}
+	patchedUntagged, err := ApplyEdits(untaggedSrc, []TextEdit{sug.Edit})
+	if err != nil || !strings.Contains(string(patchedUntagged), "  string b = 4; // trailing comment\n") {
+		t.Fatalf("SuggestFieldNumberInSource(untagged) edit result:\n%s (err=%v)", string(patchedUntagged), err)
+	}
+
+	grpSrc := []byte(`syntax = "proto2";
+package app.v1;
+message Outer {
+  optional group Inner = 1 {
+    optional int32 x = 2;
+    optional string pending = 0;
+  }
+}
+`)
+	sGrp, _ := snap.Update("app/order.proto", grpSrc)
+	pendOff := strings.Index(string(grpSrc), "pending = 0") + 2
+	grpSug, ok, err := sGrp.SuggestFieldNumber("app/order.proto", pendOff)
+	if err != nil || !ok || grpSug.Number != 3 || !grpSug.NeedsQuickFix {
+		t.Fatalf("SuggestFieldNumber(group pending = 0) = (%+v, %v, %v), want Number=3 NeedsQuickFix=true", grpSug, ok, err)
+	}
+	validOff := strings.Index(string(grpSrc), "x = 2") + 1
+	validSug, ok, err := sGrp.SuggestFieldNumber("app/order.proto", validOff)
+	if err != nil || !ok || validSug.Number != 3 || validSug.NeedsQuickFix {
+		t.Fatalf("SuggestFieldNumber(valid x = 2) = (%+v, %v, %v), want Number=3 NeedsQuickFix=false", validSug, ok, err)
+	}
+
+	// 4. SuggestFieldNumberInSource must NOT suggest outer message tags inside nested `extend`,
+	// multi-line option message literals, or multi-line compact options, and MUST handle trailing
+	// whitespace at EOF of an unclosed message!
+	nestedExtendSrc := []byte("syntax = \"proto2\";\nmessage Outer {\n  optional int32 id = 1;\n  extend Other {\n    optional string ext_field\n  }\n}\n")
+	if badSug, badOK := SuggestFieldNumberInSource("ext.proto", nestedExtendSrc, strings.Index(string(nestedExtendSrc), "ext_field")+3); badOK {
+		t.Fatalf("SuggestFieldNumberInSource falsely suggested outer tag inside nested extend: %+v", badSug)
+	}
+	optLitSrc := []byte("syntax = \"proto3\";\nmessage Outer {\n  int32 id = 1;\n  option (my_opt) = {\n    foo bar\n  };\n}\n")
+	if badSug, badOK := SuggestFieldNumberInSource("opt.proto", optLitSrc, strings.Index(string(optLitSrc), "foo bar")+4); badOK {
+		t.Fatalf("SuggestFieldNumberInSource falsely suggested tag inside option message literal: %+v", badSug)
+	}
+	compactOptSrc := []byte("syntax = \"proto3\";\nmessage Outer {\n  int32 id = 1 [\n    foo bar\n  ];\n}\n")
+	if badSug, badOK := SuggestFieldNumberInSource("copt.proto", compactOptSrc, strings.Index(string(compactOptSrc), "foo bar")+4); badOK {
+		t.Fatalf("SuggestFieldNumberInSource falsely suggested tag inside compact options: %+v", badSug)
+	}
+	grpOptLitSrc := []byte("syntax = \"proto2\";\nmessage Outer {\n  optional int32 id = 1;\n  optional group MyGroup = 2 [(my_opt) = {\n    foo bar\n  }] {\n    optional int32 x = 1;\n  }\n}\n")
+	if badSug, badOK := SuggestFieldNumberInSource("gopt1.proto", grpOptLitSrc, strings.Index(string(grpOptLitSrc), "foo bar")+4); badOK {
+		t.Fatalf("SuggestFieldNumberInSource falsely suggested outer tag inside group option literal: %+v", badSug)
+	}
+	grpBrokenOptSrc := []byte("syntax = \"proto2\";\nmessage Outer {\n  optional int32 id = 1;\n  optional group MyGroup = 2 [\n    foo bar\n  ] {\n    optional int32 x = 1;\n  }\n}\n")
+	if badSug, badOK := SuggestFieldNumberInSource("gopt2.proto", grpBrokenOptSrc, strings.Index(string(grpBrokenOptSrc), "foo bar")+4); badOK {
+		t.Fatalf("SuggestFieldNumberInSource falsely suggested outer tag inside broken group compact options: %+v", badSug)
+	}
+	unclosedMsgEOF := []byte("syntax = \"proto3\";\nmessage Unclosed {\n  int32 a = 1;\n  string b ")
+	eofSug, eofOK := SuggestFieldNumberInSource("unclosed.proto", unclosedMsgEOF, len(unclosedMsgEOF))
+	if !eofOK || eofSug.Number != 2 || !eofSug.NeedsQuickFix {
+		t.Fatalf("SuggestFieldNumberInSource(unclosed message trailing space) = (%+v, %v), want Number=2 NeedsQuickFix=true", eofSug, eofOK)
+	}
+}

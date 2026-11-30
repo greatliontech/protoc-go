@@ -28,6 +28,17 @@ type RenamePlan struct {
 	Changes map[string][]TextEdit
 }
 
+// RenameTarget describes a validated renameable symbol or package under a cursor
+// offset, including the exact byte Span to highlight/replace in an editor and
+// the initial Placeholder text.
+type RenameTarget struct {
+	Kind        TargetKind
+	Span        span.Span
+	Placeholder string
+	PackageName protoreflect.FullName
+	Symbol      *SymbolInfo
+}
+
 // ApplyEdits applies a sorted non-overlapping slice of TextEdits to src and
 // returns a fresh byte slice without mutating src.
 func ApplyEdits(src []byte, edits []TextEdit) ([]byte, error) {
@@ -90,6 +101,232 @@ func (s *Snapshot) ApplyRename(plan *RenamePlan) (*Snapshot, error) {
 		}
 	}
 	return cur, nil
+}
+
+// PrepareRename validates whether the symbol or package at byte offset in path
+// can be renamed without modifying read-only dependencies or well-known types,
+// returning its replacement Span and initial Placeholder without synthesizing
+// probe identifiers or re-compiling edited buffers.
+func (s *Snapshot) PrepareRename(path string, offset int) (*RenameTarget, error) {
+	loc, err := s.Locate(path, offset)
+	if err != nil {
+		return nil, err
+	}
+	switch loc.Kind {
+	case TargetPackage:
+		if err := s.checkPackageRenameable(path, loc.PackageName, true); err != nil {
+			return nil, err
+		}
+		return &RenameTarget{
+			Kind:        TargetPackage,
+			Span:        loc.RefSpan,
+			Placeholder: string(loc.PackageName),
+			PackageName: loc.PackageName,
+		}, nil
+
+	case TargetSymbolDecl, TargetSymbolRef:
+		if loc.Symbol == nil {
+			return nil, &RenameError{
+				Path:   path,
+				Reason: "unresolved symbol at cursor",
+				Err:    ErrRenameTarget,
+			}
+		}
+		if err := s.checkSymbolRenameable(path, loc.Symbol); err != nil {
+			return nil, err
+		}
+		placeholder := loc.Symbol.Name
+		if msgFull, _, isGroup := s.resolveGroupDualNames(loc.Symbol); isGroup && msgFull != "" {
+			placeholder = string(msgFull.Name())
+		}
+		return &RenameTarget{
+			Kind:        loc.Kind,
+			Span:        loc.TokenSpan,
+			Placeholder: placeholder,
+			Symbol:      loc.Symbol,
+		}, nil
+
+	default:
+		return nil, &RenameError{
+			Path:   path,
+			Reason: "cursor is not on a renameable symbol or package",
+			Err:    ErrRenameTarget,
+		}
+	}
+}
+
+// CheckRenamePackage verifies that no read-only file or pre-materialized
+// descriptor in s declares or references oldPkg.
+func (s *Snapshot) CheckRenamePackage(oldPkg protoreflect.FullName) error {
+	if s == nil || s.ws == nil || oldPkg == "" {
+		return nil
+	}
+	return s.checkPackageRenameable("", oldPkg, false)
+}
+
+// CheckRenameSymbol verifies that fullName is not defined in or referenced by
+// any read-only file or pre-materialized descriptor in s.
+func (s *Snapshot) CheckRenameSymbol(fullName protoreflect.FullName) error {
+	if s == nil || s.ws == nil || fullName == "" {
+		return nil
+	}
+	sym := s.resolveSymbolByFullName(fullName)
+	if sym == nil {
+		return nil
+	}
+	return s.checkSymbolRenameable(sym.File, sym)
+}
+
+// RenamePackage computes a collision-checked cross-file RenamePlan renaming
+// oldPkg to newPkg across s.
+func (s *Snapshot) RenamePackage(oldPkg protoreflect.FullName, newPkg string) (*RenamePlan, error) {
+	if s == nil || s.ws == nil || oldPkg == "" {
+		return nil, &RenameError{
+			Target: string(oldPkg),
+			Reason: "empty package target",
+			Err:    ErrRenameTarget,
+		}
+	}
+	return s.planPackageRename("", oldPkg, newPkg)
+}
+
+// RenameSymbol computes a collision-checked cross-file RenamePlan renaming the
+// symbol identified by fullName to newName across s.
+func (s *Snapshot) RenameSymbol(fullName protoreflect.FullName, newName string) (*RenamePlan, error) {
+	if s == nil || s.ws == nil || fullName == "" {
+		return nil, &RenameError{
+			Target: string(fullName),
+			Reason: "empty symbol target",
+			Err:    ErrRenameTarget,
+		}
+	}
+	sym := s.resolveSymbolByFullName(fullName)
+	if sym == nil {
+		return nil, &RenameError{
+			Target: string(fullName),
+			Reason: fmt.Sprintf("symbol %q not found in workspace", fullName),
+			Err:    ErrRenameTarget,
+		}
+	}
+	return s.planSymbolRename(sym.File, sym, newName)
+}
+
+func (s *Snapshot) checkPackageRenameable(originPath string, oldPkg protoreflect.FullName, requireEditableDecl bool) error {
+	if oldPkg == "" {
+		return &RenameError{
+			Path:   originPath,
+			Reason: "empty package name",
+			Err:    ErrRenameTarget,
+		}
+	}
+	includeWKTs := isGoogleProtobufPkg(oldPkg)
+	allRes := s.compileAllVisiblePartial(includeWKTs, originPath)
+	scanFiles := s.scanFilesForTarget(allRes, includeWKTs)
+
+	sawPkgDecl := false
+	for _, fp := range scanFiles {
+		if preDF, ok := s.prebuiltDescriptor(fp); ok {
+			if preDF.Package() == oldPkg || s.prebuiltDescriptorReferencesPackage(preDF, oldPkg, allRes) {
+				return &RenameError{
+					Path:   fp,
+					Target: string(oldPkg),
+					Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+					Err:    ErrReadOnly,
+				}
+			}
+			continue
+		}
+		t, err := s.Tree(fp)
+		if err != nil {
+			continue
+		}
+		for pkgDecl := range t.View().Packages() {
+			if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == oldPkg {
+				sawPkgDecl = true
+				if s.IsReadOnly(fp) {
+					return &RenameError{
+						Path:   fp,
+						Target: string(oldPkg),
+						Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+						Err:    ErrReadOnly,
+					}
+				}
+			}
+		}
+		if s.IsReadOnly(fp) {
+			for _, ref := range s.collectFileReferences(fp, t, allRes) {
+				if ref.definingPkg == oldPkg {
+					return &RenameError{
+						Path:   fp,
+						Target: string(oldPkg),
+						Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
+						Err:    ErrReadOnly,
+					}
+				}
+			}
+		}
+	}
+	if requireEditableDecl && !sawPkgDecl {
+		return &RenameError{
+			Path:   originPath,
+			Target: string(oldPkg),
+			Reason: fmt.Sprintf("package %q has no editable package declaration in workspace", oldPkg),
+			Err:    ErrRenameTarget,
+		}
+	}
+	return nil
+}
+
+func (s *Snapshot) checkSymbolRenameable(originPath string, sym *SymbolInfo) error {
+	if sym.IsReadOnly || s.IsReadOnly(sym.File) {
+		return &RenameError{
+			Path:   sym.File,
+			Target: string(sym.FullName),
+			Reason: fmt.Sprintf("symbol %s is defined in read-only file %s", sym.FullName, sym.File),
+			Err:    ErrReadOnly,
+		}
+	}
+	msgFull, fldFull, isGroupDecl := s.resolveGroupDualNames(sym)
+	allRes := s.compileAllVisiblePartial(false, originPath, sym.File)
+	for _, fp := range s.scanFilesForTarget(allRes, false) {
+		if preDF, ok := s.prebuiltDescriptor(fp); ok {
+			if s.prebuiltDescriptorReferencesSymbol(preDF, sym.FullName, msgFull, fldFull, isGroupDecl) {
+				return &RenameError{
+					Path:   fp,
+					Target: string(sym.FullName),
+					Reason: fmt.Sprintf("reference in read-only file %s cannot be modified", fp),
+					Err:    ErrReadOnly,
+				}
+			}
+			continue
+		}
+		if !s.IsReadOnly(fp) {
+			continue
+		}
+		t, err := s.Tree(fp)
+		if err != nil {
+			continue
+		}
+		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			matched := false
+			if isGroupDecl {
+				_, subOK := matchParentMessagePrefixSpan(ref, msgFull)
+				matched = ref.targetFullName == msgFull || ref.targetFullName == fldFull || subOK
+			} else {
+				_, subOK := matchParentMessagePrefixSpan(ref, sym.FullName)
+				matched = ref.targetFullName == sym.FullName || subOK
+			}
+			if matched {
+				return &RenameError{
+					Path:   fp,
+					Target: string(sym.FullName),
+					Reason: fmt.Sprintf("reference in read-only file %s cannot be modified", fp),
+					Err:    ErrReadOnly,
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Rename computes a collision-checked cross-file RenamePlan renaming the

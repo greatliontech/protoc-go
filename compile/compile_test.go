@@ -74,7 +74,7 @@ service BillingService {
 	}
 	invDesc := billingCF.Descriptor().Messages().ByName("Invoice")
 	invMsg, ok := invDesc.(*descriptor.Message)
-	if !ok || invMsg.Meta().Span.IsEmpty() || invMsg.Meta().NameSpan.IsEmpty() || invMsg.Meta().Node == nil {
+	if !ok || invMsg.Meta().Span.IsEmpty() || invMsg.Meta().NameSpan.IsEmpty() || invMsg.Meta().Node.IsZero() {
 		t.Fatalf("Invoice descriptor missing CST SourceMeta spans or Node: %+v", invDesc)
 	}
 	refs := billingCF.ReferencedSymbols()

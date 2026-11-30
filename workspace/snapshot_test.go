@@ -776,10 +776,10 @@ func TestSnapshotCanonicalWKTNoFalseShiftedSCIAndTreeIdentity(t *testing.T) {
 		t.Fatalf("Snapshot.Tree(%s) != CompileResult.Tree(%s)", wktPath, wktPath)
 	}
 	wktDF, ok := res1.FileDescriptor(wktPath)
-	if !ok || wktDF == nil || wktDF.Meta().Node == nil {
+	if !ok || wktDF == nil || wktDF.Meta().Node.IsZero() {
 		t.Fatalf("missing FileDescriptor or Meta().Node for %s", wktPath)
 	}
-	if *wktDF.Meta().Node != wktTree.Root() {
+	if wktDF.Meta().Node != wktTree.Root() {
 		t.Fatalf("WKT FileDescriptor.Meta().Node != CompileResult.Tree.Root()")
 	}
 
@@ -802,7 +802,7 @@ func TestSnapshotCanonicalWKTNoFalseShiftedSCIAndTreeIdentity(t *testing.T) {
 		t.Fatalf("after trivia edit Stats() = %+v, want LinkHits=1 LinkMisses=1", stats)
 	}
 	wktDF2, ok := res2.FileDescriptor(wktPath)
-	if !ok || wktDF2 == nil || wktDF2.Meta().Node == nil || *wktDF2.Meta().Node != wktTree.Root() {
+	if !ok || wktDF2 == nil || wktDF2.Meta().Node.IsZero() || wktDF2.Meta().Node != wktTree.Root() {
 		t.Fatalf("shifted CompileResult lost canonical WKT Meta().Node identity")
 	}
 }
@@ -1116,5 +1116,59 @@ export message Broken {
 	if err != nil || tsImpHov == nil || tsImpHov.Features == nil ||
 		tsImpHov.Features.GetFieldPresence() != descriptorpb.FeatureSet_EXPLICIT {
 		t.Fatalf("Hover on shadowed WKT import returned wrong FeatureSet: (%+v, %v)", tsImpHov, err)
+	}
+}
+
+func TestWorkspaceBoundedParseAndLinkLRUCaches(t *testing.T) {
+	t.Parallel()
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/live.proto": []byte("syntax = \"proto3\";\npackage acme;\nmessage M { int32 v = 1; }\n"),
+		}),
+		Files:                  []string{"acme/live.proto"},
+		IncludeStandardImports: false,
+		MaxParseCacheEntries:   3,
+		MaxLinkCacheEntries:    3,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap := ws.Snapshot()
+	for i := range 12 {
+		src := []byte(fmt.Sprintf("syntax = \"proto3\";\npackage acme;\nmessage M%d { int32 v = %d; }\n", i, i+1))
+		snap, err = snap.Update("acme/live.proto", src)
+		if err != nil {
+			t.Fatalf("Update(%d): %v", i, err)
+		}
+		if _, err := snap.Compile([]string{"acme/live.proto"}, DefaultCompileOptions()); err != nil {
+			t.Fatalf("Compile(%d): %v", i, err)
+		}
+	}
+
+	ws.parseMu.Lock()
+	parseLen := len(ws.parseCache)
+	parseLRULen := ws.parseLRU.Len()
+	ws.parseMu.Unlock()
+	if parseLen > 3 || parseLRULen > 3 || parseLen != parseLRULen {
+		t.Fatalf("parseCache unbounded or out of sync: map=%d, lru=%d (cap=3)", parseLen, parseLRULen)
+	}
+
+	ws.linkMu.Lock()
+	linkLen := len(ws.linkCache)
+	linkLRULen := ws.linkLRU.Len()
+	ws.linkMu.Unlock()
+	if linkLen > 3 || linkLRULen > 3 || linkLen != linkLRULen {
+		t.Fatalf("linkCache unbounded or out of sync: map=%d, lru=%d (cap=3)", linkLen, linkLRULen)
+	}
+
+	// Re-compiling the most recent snapshot must still hit both caches!
+	hitsBefore := ws.Stats().LinkHits
+	if _, err := snap.Compile([]string{"acme/live.proto"}, DefaultCompileOptions()); err != nil {
+		t.Fatalf("repeat Compile: %v", err)
+	}
+	if ws.Stats().LinkHits <= hitsBefore {
+		t.Fatalf("expected LinkHits to advance on cached recent snapshot")
 	}
 }

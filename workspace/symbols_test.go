@@ -8,6 +8,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
 	"pgregory.net/rapid"
 )
 
@@ -281,6 +282,44 @@ func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testin
 			}
 		}
 	})
+}
+
+func TestPureFromTreeOutlineFoldingAndSemanticTokens(t *testing.T) {
+	t.Parallel()
+
+	if DocumentSymbolsFromTree(nil) != nil || FoldingRangesFromTree(nil) != nil || SemanticTokensFromTree(nil) != nil {
+		t.Fatalf("expected nil slices for nil *syntax.Tree")
+	}
+
+	raw := []byte("// line 1\n// line 2\nsyntax = \"proto3\";\npackage acme.v1;\nmessage Box {\n  string id = 1;\n}\n")
+	tree := syntax.Parse(raw, syntax.Options{File: "acme/box.proto"})
+
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"acme/box.proto": raw}),
+		Files:                  []string{"acme/box.proto"},
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	wantSyms, _ := snap.DocumentSymbols("acme/box.proto")
+	gotSyms := DocumentSymbolsFromTree(tree)
+	if len(gotSyms) != len(wantSyms) || len(gotSyms) != 2 || gotSyms[1].Name != "Box" {
+		t.Fatalf("DocumentSymbolsFromTree = %v, want %v", gotSyms, wantSyms)
+	}
+
+	wantFolds, _ := snap.FoldingRanges("acme/box.proto")
+	gotFolds := FoldingRangesFromTree(tree)
+	if !slices.Equal(gotFolds, wantFolds) {
+		t.Fatalf("FoldingRangesFromTree = %v, want %v", gotFolds, wantFolds)
+	}
+
+	gotSem := SemanticTokensFromTree(tree)
+	if len(gotSem) == 0 || gotSem[0].Kind != SemComment {
+		t.Fatalf("SemanticTokensFromTree = %v, expected leading SemComment", gotSem)
+	}
 }
 
 func BenchmarkWorkspaceSymbolsAndSemanticTokens(b *testing.B) {

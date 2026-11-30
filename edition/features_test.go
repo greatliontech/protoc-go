@@ -101,3 +101,31 @@ func TestEnforceProtoLimitsAndCppStringTypeWireRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestIsBuiltInFeatureSchemaFile(t *testing.T) {
+	t.Parallel()
+
+	builtIn := []string{
+		"google/protobuf/descriptor.proto",
+		"google/protobuf/cpp_features.proto",
+		"google/protobuf/java_features.proto",
+		"google/protobuf/go_features.proto",
+		"google/protobuf/c_sharp_features.proto",
+	}
+	for _, p := range builtIn {
+		if !IsBuiltInFeatureSchemaFile(p) {
+			t.Errorf("IsBuiltInFeatureSchemaFile(%q) = false, want true", p)
+		}
+	}
+	nonBuiltIn := []string{
+		"",
+		"google/protobuf/timestamp.proto",
+		"google/protobuf/any.proto",
+		"acme/custom_features.proto",
+	}
+	for _, p := range nonBuiltIn {
+		if IsBuiltInFeatureSchemaFile(p) {
+			t.Errorf("IsBuiltInFeatureSchemaFile(%q) = true, want false", p)
+		}
+	}
+}

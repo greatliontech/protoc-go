@@ -590,3 +590,111 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestPrepareRenameTargetKeyedRenameAndProbeCollisionImmunity(t *testing.T) {
+	t.Parallel()
+
+	// Declare `PbPrepareRenameProbe` in the exact same scope as `Account` and a
+	// proto2 `group MyGroup = 2`: PrepareRename must succeed cleanly without
+	// colliding against any synthetic probe identifier!
+	defSrc := []byte(`syntax = "proto2";
+package acme.v1;
+
+message PbPrepareRenameProbe {}
+
+message Account {
+  optional string id = 1;
+  optional group MyGroup = 2 {
+    optional int32 code = 1;
+  }
+}
+`)
+	useSrc := []byte(`syntax = "proto2";
+package acme.v2;
+import "acme/def.proto";
+
+message Holder {
+  optional acme.v1.Account acc = 1;
+}
+`)
+	roSrc := []byte(`syntax = "proto2";
+package vendor.ro;
+message ReadOnlyMsg {}
+`)
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/def.proto":  defSrc,
+			"acme/use.proto":  useSrc,
+			"vendor/ro.proto": roSrc,
+		}),
+		Files:                  []string{"acme/def.proto", "acme/use.proto"},
+		ReadOnlyFiles:          []string{"vendor/ro.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	accRefOff := bytes.Index(useSrc, []byte("Account acc")) + 2
+	prepAcc, err := snap.PrepareRename("acme/use.proto", accRefOff)
+	if err != nil {
+		t.Fatalf("PrepareRename(Account): %v", err)
+	}
+	if prepAcc.Placeholder != "Account" || string(useSrc[prepAcc.Span.Start:prepAcc.Span.End]) != "Account" {
+		t.Fatalf("PrepareRename(Account) = %+v", prepAcc)
+	}
+
+	grpOff := bytes.Index(defSrc, []byte("MyGroup = 2")) + 2
+	prepGrp, err := snap.PrepareRename("acme/def.proto", grpOff)
+	if err != nil || prepGrp.Placeholder != "MyGroup" {
+		t.Fatalf("PrepareRename(MyGroup) = (%+v, %v), want Placeholder=\"MyGroup\"", prepGrp, err)
+	}
+
+	pkgOff := bytes.Index(defSrc, []byte("acme.v1")) + 2
+	prepPkg, err := snap.PrepareRename("acme/def.proto", pkgOff)
+	if err != nil || prepPkg.Placeholder != "acme.v1" || prepPkg.Kind != TargetPackage {
+		t.Fatalf("PrepareRename(package acme.v1) = (%+v, %v)", prepPkg, err)
+	}
+
+	// Read-only symbol and package preflight checks must return ErrReadOnly!
+	roOff := bytes.Index(roSrc, []byte("ReadOnlyMsg")) + 2
+	if _, err := snap.PrepareRename("vendor/ro.proto", roOff); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("PrepareRename(read-only symbol) = %v, want ErrReadOnly", err)
+	}
+	if err := snap.CheckRenameSymbol("vendor.ro.ReadOnlyMsg"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("CheckRenameSymbol(read-only) = %v, want ErrReadOnly", err)
+	}
+	if err := snap.CheckRenamePackage("vendor.ro"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("CheckRenamePackage(read-only) = %v, want ErrReadOnly", err)
+	}
+	if err := snap.CheckRenameSymbol("acme.v1.Account"); err != nil {
+		t.Fatalf("CheckRenameSymbol(editable) = %v, want nil", err)
+	}
+	if err := snap.CheckRenamePackage("acme.v1"); err != nil {
+		t.Fatalf("CheckRenamePackage(editable) = %v, want nil", err)
+	}
+
+	// Target-keyed RenameSymbol and RenamePackage!
+	symPlan, err := snap.RenameSymbol("acme.v1.Account", "CustomerAccount")
+	if err != nil {
+		t.Fatalf("RenameSymbol(acme.v1.Account): %v", err)
+	}
+	snap2, err := snap.ApplyRename(symPlan)
+	if err != nil {
+		t.Fatalf("ApplyRename(symPlan): %v", err)
+	}
+	pkgPlan, err := snap2.RenamePackage("acme.v1", "acme.core.v1")
+	if err != nil {
+		t.Fatalf("RenamePackage(acme.v1): %v", err)
+	}
+	snap3, err := snap2.ApplyRename(pkgPlan)
+	if err != nil {
+		t.Fatalf("ApplyRename(pkgPlan): %v", err)
+	}
+	res, err := snap3.Compile([]string{"acme/def.proto", "acme/use.proto"}, DefaultCompileOptions())
+	if err != nil || res.HasErrors() {
+		t.Fatalf("Compile after RenameSymbol+RenamePackage failed: err=%v, diags=%v", err, res.Diagnostics())
+	}
+}

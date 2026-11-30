@@ -217,6 +217,48 @@ func TestTokenAtOffsetEdgeCasesAndSyntheticTrees(t *testing.T) {
 	if _, ok := emptyRoot.TokenAtOffset(0); ok {
 		t.Fatal("expected empty root TokenAtOffset(0) to return false")
 	}
+	if _, ok := emptyRoot.FirstToken(); ok {
+		t.Fatal("expected empty root FirstToken() to return false")
+	}
+	if _, ok := emptyRoot.LastToken(); ok {
+		t.Fatal("expected empty root LastToken() to return false")
+	}
+	var zeroNode cst.Node
+	if _, ok := zeroNode.FirstToken(); ok {
+		t.Fatal("expected zero Node FirstToken() to return false")
+	}
+	if _, ok := zeroNode.LastToken(); ok {
+		t.Fatal("expected zero Node LastToken() to return false")
+	}
+	var zeroElem cst.Element
+	if _, ok := zeroElem.FirstToken(); ok || func() bool { _, ok2 := zeroElem.LastToken(); return ok2 }() {
+		t.Fatal("expected zero Element FirstToken/LastToken to return false")
+	}
+
+	sampleSrc := []byte("syntax = \"proto3\";\nmessage Box { int32 id = 1; }\n")
+	sampleRoot := buildSampleRedTree(t, sampleSrc)
+	ft, okF := sampleRoot.FirstToken()
+	lt, okL := sampleRoot.LastToken()
+	if !okF || ft.Text() != "syntax" {
+		t.Fatalf("FirstToken = (%q, %v), want (\"syntax\", true)", ft.Text(), okF)
+	}
+	if !okL || lt.Text() != "}" {
+		t.Fatalf("LastToken = (%q, %v), want (\"}\", true)", lt.Text(), okL)
+	}
+	firstElem := sampleRoot.Child(0)
+	if eft, ok := firstElem.FirstToken(); !ok || eft.Text() != "syntax" {
+		t.Fatalf("Element.FirstToken = (%q, %v), want \"syntax\"", eft.Text(), ok)
+	}
+	if elt, ok := firstElem.LastToken(); !ok || elt.Text() != "=" {
+		t.Fatalf("Element.LastToken = (%q, %v), want \"=\"", elt.Text(), ok)
+	}
+	eofElem := sampleRoot.Child(sampleRoot.NumChildren() - 1)
+	if _, ok := eofElem.FirstToken(); ok {
+		t.Fatal("EOF Element.FirstToken unexpectedly returned true")
+	}
+	if _, ok := eofElem.LastToken(); ok {
+		t.Fatal("EOF Element.LastToken unexpectedly returned true")
+	}
 
 	// Synthetic tree with trailing 0-length interior GreenNode and no KindEOF.
 	tokA := cst.NewGreenToken(token.KindIdent, "abc", nil, nil)

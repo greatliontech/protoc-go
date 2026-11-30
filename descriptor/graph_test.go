@@ -1,6 +1,7 @@
 package descriptor
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/edition"
@@ -264,5 +265,271 @@ func TestResolvedFeaturesDefensiveCloneAndBoundsSafety(t *testing.T) {
 	}
 	if (*Set)(nil).AllFiles() != nil || len(set.AllFiles()) != 1 {
 		t.Fatalf("Set.AllFiles() mismatch: nil=%v, len=%d", (*Set)(nil).AllFiles(), len(set.AllFiles()))
+	}
+}
+
+func TestOptionsDefensiveCloningClosureFeatureSetAndScopedName(t *testing.T) {
+	t.Parallel()
+
+	depFDP := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/dep.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("editions"),
+		Edition: edition.Edition2024.ToProto().Enum(),
+	}
+	optDepFDP := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/opt.proto"),
+		Package: proto.String("acme.opt"),
+		Syntax:  proto.String("editions"),
+		Edition: edition.Edition2024.ToProto().Enum(),
+	}
+	topFDP := &descriptorpb.FileDescriptorProto{
+		Name:             proto.String("acme/top.proto"),
+		Package:          proto.String("acme"),
+		Syntax:           proto.String("editions"),
+		Edition:          edition.Edition2024.ToProto().Enum(),
+		Dependency:       []string{"acme/dep.proto"},
+		OptionDependency: []string{"acme/opt.proto"},
+		Options:          &descriptorpb.FileOptions{Deprecated: proto.Bool(false), JavaPackage: proto.String("com.acme")},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name:    proto.String("Item"),
+				Options: &descriptorpb.MessageOptions{Deprecated: proto.Bool(false)},
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{
+					{
+						Start:   proto.Int32(100),
+						End:     proto.Int32(200),
+						Options: &descriptorpb.ExtensionRangeOptions{Verification: descriptorpb.ExtensionRangeOptions_UNVERIFIED.Enum()},
+					},
+				},
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("pick"), Options: &descriptorpb.OneofOptions{}},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:       proto.String("id"),
+						Number:     proto.Int32(1),
+						Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						OneofIndex: proto.Int32(0),
+						Options:    &descriptorpb.FieldOptions{Deprecated: proto.Bool(false)},
+					},
+				},
+			},
+		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name:    proto.String("Kind"),
+				Options: &descriptorpb.EnumOptions{Deprecated: proto.Bool(false)},
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{
+						Name:    proto.String("KIND_UNSPECIFIED"),
+						Number:  proto.Int32(0),
+						Options: &descriptorpb.EnumValueOptions{Deprecated: proto.Bool(false)},
+					},
+				},
+			},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name:    proto.String("Svc"),
+				Options: &descriptorpb.ServiceOptions{Deprecated: proto.Bool(false)},
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("Run"),
+						InputType:  proto.String(".acme.Item"),
+						OutputType: proto.String(".acme.Item"),
+						Options:    &descriptorpb.MethodOptions{Deprecated: proto.Bool(false)},
+					},
+				},
+			},
+		},
+	}
+
+	set, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{depFDP, optDepFDP, topFDP},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet: %v", err)
+	}
+	f, _ := set.FileByPath("acme/top.proto")
+	msg := f.Messages().Get(0).(*Message)
+	fld := msg.Fields().Get(0).(*Field)
+	oo := msg.Oneofs().Get(0).(*Oneof)
+	en := f.Enums().Get(0).(*Enum)
+	ev := en.Values().Get(0).(*EnumValue)
+	svc := f.Services().Get(0).(*Service)
+	meth := svc.Methods().Get(0).(*Method)
+
+	// 1. Mutating returned Options() or ExtensionRangeOptions(0) must never mutate descriptor state!
+	f.Options().(*descriptorpb.FileOptions).Deprecated = proto.Bool(true)
+	if f.Options().(*descriptorpb.FileOptions).GetDeprecated() {
+		t.Fatalf("File.Options() leaked mutable pointer")
+	}
+	msg.Options().(*descriptorpb.MessageOptions).Deprecated = proto.Bool(true)
+	if msg.Options().(*descriptorpb.MessageOptions).GetDeprecated() {
+		t.Fatalf("Message.Options() leaked mutable pointer")
+	}
+	msg.ExtensionRangeOptions(0).(*descriptorpb.ExtensionRangeOptions).Verification = descriptorpb.ExtensionRangeOptions_DECLARATION.Enum()
+	if msg.ExtensionRangeOptions(0).(*descriptorpb.ExtensionRangeOptions).GetVerification() != descriptorpb.ExtensionRangeOptions_UNVERIFIED {
+		t.Fatalf("Message.ExtensionRangeOptions(0) leaked mutable pointer")
+	}
+	fld.Options().(*descriptorpb.FieldOptions).Deprecated = proto.Bool(true)
+	if fld.Options().(*descriptorpb.FieldOptions).GetDeprecated() {
+		t.Fatalf("Field.Options() leaked mutable pointer")
+	}
+	if oo.Options() == oo.Options() {
+		t.Fatalf("Oneof.Options() returned identical pointer across calls")
+	}
+	en.Options().(*descriptorpb.EnumOptions).Deprecated = proto.Bool(true)
+	if en.Options().(*descriptorpb.EnumOptions).GetDeprecated() {
+		t.Fatalf("Enum.Options() leaked mutable pointer")
+	}
+	ev.Options().(*descriptorpb.EnumValueOptions).Deprecated = proto.Bool(true)
+	if ev.Options().(*descriptorpb.EnumValueOptions).GetDeprecated() {
+		t.Fatalf("EnumValue.Options() leaked mutable pointer")
+	}
+	svc.Options().(*descriptorpb.ServiceOptions).Deprecated = proto.Bool(true)
+	if svc.Options().(*descriptorpb.ServiceOptions).GetDeprecated() {
+		t.Fatalf("Service.Options() leaked mutable pointer")
+	}
+	meth.Options().(*descriptorpb.MethodOptions).Deprecated = proto.Bool(true)
+	if meth.Options().(*descriptorpb.MethodOptions).GetDeprecated() {
+		t.Fatalf("Method.Options() leaked mutable pointer")
+	}
+
+	// 2. OptionImports & TopologicalClosure!
+	if optImps := OptionImports(f); optImps.Len() != 1 || optImps.Get(0).Path() != "acme/opt.proto" {
+		t.Fatalf("OptionImports(f) = %d, want [acme/opt.proto]", optImps.Len())
+	}
+	closure := TopologicalClosure([]protoreflect.FileDescriptor{f}, nil)
+	var paths []string
+	for _, fd := range closure {
+		paths = append(paths, fd.Path())
+	}
+	wantClosure := []string{"acme/dep.proto", "acme/opt.proto", "acme/top.proto"}
+	if !slices.Equal(paths, wantClosure) {
+		t.Fatalf("TopologicalClosure = %v, want %v", paths, wantClosure)
+	}
+
+	// 3. ResolveStandardFeatureSet works on both protoc-go *File and standard protodesc FileDescriptor!
+	fs1, ed1, err := ResolveStandardFeatureSet(fld)
+	if err != nil || ed1 != edition.Edition2024 || fs1.GetFieldPresence() != descriptorpb.FeatureSet_EXPLICIT {
+		t.Fatalf("ResolveStandardFeatureSet(fld) = (%v, %v, %v)", fs1, ed1, err)
+	}
+	stdFile, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("std/p3.proto"),
+		Syntax:  proto.String("proto3"),
+		Package: proto.String("std"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("M"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:    proto.String("nums"),
+				Number:  proto.Int32(1),
+				Label:   descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+				Type:    descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				Options: &descriptorpb.FieldOptions{Packed: proto.Bool(false)},
+			}},
+		}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs2, ed2, err := ResolveStandardFeatureSet(stdFile)
+	if err != nil || ed2 != edition.Proto3 || fs2.GetFieldPresence() != descriptorpb.FeatureSet_IMPLICIT {
+		t.Fatalf("ResolveStandardFeatureSet(protodesc proto3) = (%v, %v, %v)", fs2, ed2, err)
+	}
+	fsUnpacked, _, err := ResolveStandardFeatureSet(stdFile.Messages().ByName("M").Fields().ByName("nums"))
+	if err != nil || fsUnpacked.GetRepeatedFieldEncoding() != descriptorpb.FeatureSet_EXPANDED {
+		t.Fatalf("ResolveStandardFeatureSet(proto3 packed=false) = (%v, %v), want EXPANDED", fsUnpacked, err)
+	}
+
+	stdP2, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("std/p2.proto"),
+		Syntax:  proto.String("proto2"),
+		Package: proto.String("std"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Legacy"),
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:   proto.String("req_id"),
+					Number: proto.Int32(1),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_REQUIRED.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				},
+				{
+					Name:     proto.String("item"),
+					Number:   proto.Int32(2),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".std.Legacy.Item"),
+				},
+			},
+			NestedType: []*descriptorpb.DescriptorProto{{Name: proto.String("Item")}},
+		}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsReq, _, err := ResolveStandardFeatureSet(stdP2.Messages().ByName("Legacy").Fields().ByName("req_id"))
+	if err != nil || fsReq.GetFieldPresence() != descriptorpb.FeatureSet_LEGACY_REQUIRED {
+		t.Fatalf("ResolveStandardFeatureSet(proto2 required) = (%v, %v), want LEGACY_REQUIRED", fsReq, err)
+	}
+	fsGrp, _, err := ResolveStandardFeatureSet(stdP2.Messages().ByName("Legacy").Fields().ByName("item"))
+	if err != nil || fsGrp.GetMessageEncoding() != descriptorpb.FeatureSet_DELIMITED {
+		t.Fatalf("ResolveStandardFeatureSet(proto2 group) = (%v, %v), want DELIMITED", fsGrp, err)
+	}
+
+	stdEdOneof, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("std/ed_oneof.proto"),
+		Syntax:  proto.String("editions"),
+		Edition: edition.Edition2024.ToProto().Enum(),
+		Package: proto.String("std"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Carrier"),
+			OneofDecl: []*descriptorpb.OneofDescriptorProto{{
+				Name: proto.String("pick"),
+				Options: &descriptorpb.OneofOptions{
+					Features: &descriptorpb.FeatureSet{
+						Utf8Validation: descriptorpb.FeatureSet_NONE.Enum(),
+					},
+				},
+			}},
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:       proto.String("raw_str"),
+				Number:     proto.Int32(1),
+				Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				OneofIndex: proto.Int32(0),
+			}},
+		}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsOneofFld, _, err := ResolveStandardFeatureSet(stdEdOneof.Messages().ByName("Carrier").Fields().ByName("raw_str"))
+	if err != nil || fsOneofFld.GetUtf8Validation() != descriptorpb.FeatureSet_NONE {
+		t.Fatalf("ResolveStandardFeatureSet(editions oneof inheritance) = (%v, %v), want NONE", fsOneofFld, err)
+	}
+
+	// 4. ResolveScopedName enforces non-backtracking first-segment aggregate shadowing!
+	table := map[protoreflect.FullName]ScopeSymbolClass{
+		"pkg.Outer.Foo": ScopeSymbolType,      // shadows root `Foo.Bar`
+		"Foo":           ScopeSymbolAggregate, // root package `Foo`
+		"Foo.Bar":       ScopeSymbolType,
+		"pkg.Outer.val": ScopeSymbolValue, // non-type field `val`
+		"pkg.val":       ScopeSymbolType,  // enclosing message `pkg.val`
+	}
+	cand, matched, committed := ResolveScopedName("Foo.Bar", "pkg.Outer.field", true, func(fn protoreflect.FullName) ScopeSymbolClass {
+		return table[fn]
+	})
+	if cand != "pkg.Outer.Foo.Bar" || !matched || !committed {
+		t.Fatalf("ResolveScopedName(shadowed aggregate) = (%q, %v, %v), want (\"pkg.Outer.Foo.Bar\", true, true)", cand, matched, committed)
+	}
+	candType, matchedType, committedType := ResolveScopedName("val", "pkg.Outer.field", true, func(fn protoreflect.FullName) ScopeSymbolClass {
+		return table[fn]
+	})
+	if candType != "pkg.val" || !matchedType || committedType {
+		t.Fatalf("ResolveScopedName(typeOnly skips field) = (%q, %v, %v), want (\"pkg.val\", true, false)", candType, matchedType, committedType)
 	}
 }

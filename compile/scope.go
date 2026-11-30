@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/token"
@@ -46,6 +47,19 @@ func (k SymbolKind) IsPackage() bool {
 // relative symbol lookup (message, enum, package/subpackage, or service).
 func (k SymbolKind) IsAggregate() bool {
 	return k.IsType() || k.IsPackage() || k == SymbolService
+}
+
+func (k SymbolKind) scopeClass() descriptor.ScopeSymbolClass {
+	switch {
+	case k == symbolNone:
+		return descriptor.ScopeSymbolNone
+	case k.IsType():
+		return descriptor.ScopeSymbolType
+	case k.IsAggregate():
+		return descriptor.ScopeSymbolAggregate
+	default:
+		return descriptor.ScopeSymbolValue
+	}
 }
 
 // Symbol represents a named declaration registered in SymbolTable.
@@ -513,66 +527,46 @@ func (t *SymbolTable) lookupInternal(
 		return LookupResult{Status: LookupNotFound}
 	}
 
-	if name[0] == '.' {
-		return finishRoot(protoreflect.FullName(name[1:]))
-	}
-
-	firstPart := name
-	hasRest := false
-	if dot := strings.IndexByte(name, '.'); dot >= 0 {
-		firstPart = name[:dot]
-		hasRest = true
-	}
-
-	scope := string(relativeTo)
-	for {
-		lastDot := strings.LastIndexByte(scope, '.')
-		if lastDot < 0 {
-			return finishRoot(protoreflect.FullName(name))
+	var matchedSym *Symbol
+	cand, matchedInScope, committedAggregate := descriptor.ResolveScopedName(name, relativeTo, mode == LookupTypes, func(fn protoreflect.FullName) descriptor.ScopeSymbolClass {
+		sym, _ := probe(fn)
+		if sym == nil {
+			return descriptor.ScopeSymbolNone
 		}
-		scope = scope[:lastDot]
-
-		candFirst := protoreflect.FullName(scope + "." + firstPart)
-		firstSym, _ := probe(candFirst)
-		if firstSym == nil {
-			continue
-		}
-		if hasRest {
-			if !firstSym.Kind.IsAggregate() {
-				continue
-			}
-			fullCand := protoreflect.FullName(scope + "." + name)
-			if fullSym, fullUnimp := probe(fullCand); fullSym != nil {
-				if record {
-					t.recordReference(fromFile, fullSym)
-				}
-				return LookupResult{
-					Status:       LookupOK,
-					Symbol:       fullSym,
-					ResolvedName: fullCand,
-				}
-			} else if fullUnimp != nil {
-				return LookupResult{
-					Status:       LookupNotImported,
-					ResolvedName: fullCand,
-					Unimported:   fullUnimp,
-				}
+		matchedSym = sym
+		return sym.Kind.scopeClass()
+	})
+	if !matchedInScope {
+		return finishRoot(cand)
+	}
+	if committedAggregate {
+		if fullSym, fullUnimp := probe(cand); fullSym != nil {
+			if record {
+				t.recordReference(fromFile, fullSym)
 			}
 			return LookupResult{
-				Status:       LookupShadowedAggregate,
-				ResolvedName: fullCand,
+				Status:       LookupOK,
+				Symbol:       fullSym,
+				ResolvedName: cand,
+			}
+		} else if fullUnimp != nil {
+			return LookupResult{
+				Status:       LookupNotImported,
+				ResolvedName: cand,
+				Unimported:   fullUnimp,
 			}
 		}
-		if mode == LookupTypes && !firstSym.Kind.IsType() {
-			continue
-		}
-		if record {
-			t.recordReference(fromFile, firstSym)
-		}
 		return LookupResult{
-			Status:       LookupOK,
-			Symbol:       firstSym,
-			ResolvedName: candFirst,
+			Status:       LookupShadowedAggregate,
+			ResolvedName: cand,
 		}
+	}
+	if record {
+		t.recordReference(fromFile, matchedSym)
+	}
+	return LookupResult{
+		Status:       LookupOK,
+		Symbol:       matchedSym,
+		ResolvedName: cand,
 	}
 }

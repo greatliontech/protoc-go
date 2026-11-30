@@ -610,16 +610,8 @@ func collectAllImportedFiles(
 	return out
 }
 
-var builtInFeatureSchemaPaths = map[string]bool{
-	"google/protobuf/descriptor.proto":       true,
-	"google/protobuf/cpp_features.proto":     true,
-	"google/protobuf/java_features.proto":    true,
-	"google/protobuf/go_features.proto":      true,
-	"google/protobuf/c_sharp_features.proto": true,
-}
-
 func collectCustomFeatureExtensions(df protoreflect.FileDescriptor, dst *[]protoreflect.ExtensionDescriptor) {
-	if builtInFeatureSchemaPaths[df.Path()] {
+	if edition.IsBuiltInFeatureSchemaFile(df.Path()) {
 		return
 	}
 	maybeAdd := func(xd protoreflect.ExtensionDescriptor) {
@@ -661,8 +653,17 @@ func (k symKind) isType() bool {
 	return k == symMessage || k == symEnum
 }
 
-func (k symKind) isAggregate() bool {
-	return k == symMessage || k == symEnum || k == symPackage || k == symService
+func (k symKind) scopeClass() ScopeSymbolClass {
+	switch k {
+	case symNone:
+		return ScopeSymbolNone
+	case symMessage, symEnum:
+		return ScopeSymbolType
+	case symPackage, symService:
+		return ScopeSymbolAggregate
+	default:
+		return ScopeSymbolValue
+	}
 }
 
 func hasUninterpretedOptions(fdp *descriptorpb.FileDescriptorProto) bool {
@@ -1378,50 +1379,22 @@ func (b *fileBuilder) resolveSymbol(
 	relativeTo protoreflect.FullName,
 	typeOnly bool,
 ) (protoreflect.FullName, symKind, bool) {
+	var matchedKind symKind
+	cand, matchedInScope, committedAggregate := ResolveScopedName(raw, relativeTo, typeOnly, func(fn protoreflect.FullName) ScopeSymbolClass {
+		k := b.symTable[fn]
+		if k != symNone {
+			matchedKind = k
+		}
+		return k.scopeClass()
+	})
 	if raw == "" {
 		return "", symNone, false
 	}
-	if raw[0] == '.' {
-		fn := protoreflect.FullName(raw[1:])
-		kind := b.symTable[fn]
-		return fn, kind, kind != symNone
+	if matchedInScope && !committedAggregate {
+		return cand, matchedKind, true
 	}
-
-	firstPart := raw
-	hasRest := false
-	if dot := strings.IndexByte(raw, '.'); dot >= 0 {
-		firstPart = raw[:dot]
-		hasRest = true
-	}
-
-	scope := string(relativeTo)
-	for {
-		lastDot := strings.LastIndexByte(scope, '.')
-		if lastDot < 0 {
-			fn := protoreflect.FullName(raw)
-			kind := b.symTable[fn]
-			return fn, kind, kind != symNone
-		}
-		scope = scope[:lastDot]
-
-		candFirst := protoreflect.FullName(scope + "." + firstPart)
-		kind := b.symTable[candFirst]
-		if kind == symNone {
-			continue
-		}
-		if hasRest {
-			if !kind.isAggregate() {
-				continue
-			}
-			fullCand := protoreflect.FullName(scope + "." + raw)
-			fullKind := b.symTable[fullCand]
-			return fullCand, fullKind, fullKind != symNone
-		}
-		if typeOnly && !kind.isType() {
-			continue
-		}
-		return candFirst, kind, true
-	}
+	kind := b.symTable[cand]
+	return cand, kind, kind != symNone
 }
 
 func (b *fileBuilder) lookupMessage(

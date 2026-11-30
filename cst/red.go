@@ -221,6 +221,34 @@ func (e Element) Span() span.Span {
 	return e.tok.Span()
 }
 
+// FirstToken returns the first non-EOF Token inside e in O(depth).
+func (e Element) FirstToken() (Token, bool) {
+	if e.tok.green != nil {
+		if e.tok.green.kind == token.KindEOF {
+			return Token{}, false
+		}
+		return e.tok, true
+	}
+	if e.node != nil {
+		return (Node{anchor: e.node}).FirstToken()
+	}
+	return Token{}, false
+}
+
+// LastToken returns the last non-EOF Token inside e in O(depth).
+func (e Element) LastToken() (Token, bool) {
+	if e.tok.green != nil {
+		if e.tok.green.kind == token.KindEOF {
+			return Token{}, false
+		}
+		return e.tok, true
+	}
+	if e.node != nil {
+		return (Node{anchor: e.node}).LastToken()
+	}
+	return Token{}, false
+}
+
 type nodeAnchor struct {
 	green        *GreenNode
 	offset       int
@@ -526,6 +554,54 @@ func (n Node) FirstChildToken(kind token.Kind) (Token, bool) {
 	for i, ch := range n.anchor.green.children {
 		if ch.tok != nil && ch.tok.kind == kind {
 			return n.anchor.childElement(i).tok, true
+		}
+	}
+	return Token{}, false
+}
+
+// FirstToken returns the first non-EOF descendant Token under n in O(depth).
+func (n Node) FirstToken() (Token, bool) {
+	if n.anchor == nil {
+		return Token{}, false
+	}
+	return firstNonEOFToken(n.anchor)
+}
+
+func firstNonEOFToken(a *nodeAnchor) (Token, bool) {
+	for i := range a.green.children {
+		el := a.childElement(i)
+		if el.tok.green != nil {
+			if el.tok.green.kind == token.KindEOF {
+				continue
+			}
+			return el.tok, true
+		}
+		if tok, ok := firstNonEOFToken(el.node); ok {
+			return tok, true
+		}
+	}
+	return Token{}, false
+}
+
+// LastToken returns the last non-EOF descendant Token under n in O(depth).
+func (n Node) LastToken() (Token, bool) {
+	if n.anchor == nil {
+		return Token{}, false
+	}
+	return lastNonEOFToken(n.anchor)
+}
+
+func lastNonEOFToken(a *nodeAnchor) (Token, bool) {
+	for i := len(a.green.children) - 1; i >= 0; i-- {
+		el := a.childElement(i)
+		if el.tok.green != nil {
+			if el.tok.green.kind == token.KindEOF {
+				continue
+			}
+			return el.tok, true
+		}
+		if tok, ok := lastNonEOFToken(el.node); ok {
+			return tok, true
 		}
 	}
 	return Token{}, false

@@ -57,6 +57,9 @@ func TestCanonical20FileBundleAndPreMaterializedDescriptors(t *testing.T) {
 		if !ok || f == nil || f.Path() != p {
 			t.Fatalf("Lookup(%q) = (%v, %v)", p, f, ok)
 		}
+		if f.SourceLocations().Len() == 0 {
+			t.Fatalf("Lookup(%q).SourceLocations() is empty; expected SourceCodeInfo in embedded wkt.binpb", p)
+		}
 		rf, rok := LookupReflect(p)
 		if !rok || rf != f {
 			t.Fatalf("LookupReflect(%q) pointer mismatch", p)

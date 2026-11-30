@@ -3,6 +3,7 @@ package syntax_test
 import (
 	"bytes"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -560,5 +561,46 @@ service OrderService {
 	b.ReportAllocs()
 	for b.Loop() {
 		runtime.KeepAlive(syntax.Parse(src, opts))
+	}
+}
+
+func TestTreeProtoDiagnosticsAndDeclaredImports(t *testing.T) {
+	t.Parallel()
+
+	var nilTree *syntax.Tree
+	if nilTree.HasProtoErrors() || nilTree.ProtoDiagnostics() != nil || nilTree.DeclaredImports() != nil {
+		t.Fatal("nil Tree helpers should return zero/nil")
+	}
+
+	src := []byte(`edition = "2024";
+package acme.v1;
+import "a/one.proto";
+import public "b/two.proto";
+import option "c/opt.proto";
+option (acme.v1.cfg) = { bad: [1, 2,] };
+`)
+	tree := syntax.Parse(src, syntax.Options{File: "acme/v1/svc.proto"})
+	if tree.HasProtoErrors() {
+		t.Fatalf("HasProtoErrors() = true on interior aggregate-only error: %v", tree.ProtoDiagnostics())
+	}
+	if len(tree.ProtoDiagnostics()) != 0 {
+		t.Fatalf("ProtoDiagnostics() = %v, want empty when only aggregate syntax error exists", tree.ProtoDiagnostics())
+	}
+	if !tree.HasErrors() || len(tree.Diagnostics()) == 0 {
+		t.Fatal("expected interior aggregate error in Diagnostics()")
+	}
+	wantImps := []string{"a/one.proto", "b/two.proto", "c/opt.proto"}
+	if got := tree.DeclaredImports(); !slices.Equal(got, wantImps) {
+		t.Fatalf("DeclaredImports() = %v, want %v", got, wantImps)
+	}
+
+	aggTree := syntax.ParseAggregate([]byte(`a: 1`), syntax.DefaultOptions())
+	if aggTree.DeclaredImports() != nil {
+		t.Fatalf("ParseAggregate DeclaredImports() = %v, want nil", aggTree.DeclaredImports())
+	}
+
+	badOuter := syntax.Parse([]byte("syntax = \"proto3\";\nmessage {\n"), syntax.Options{File: "bad.proto"})
+	if !badOuter.HasProtoErrors() || len(badOuter.ProtoDiagnostics()) == 0 {
+		t.Fatal("expected outer syntax error in ProtoDiagnostics()")
 	}
 }

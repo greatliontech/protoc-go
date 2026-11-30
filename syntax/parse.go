@@ -146,12 +146,47 @@ func (t *Tree) HasErrors() bool {
 // error (excluding interior `{ ... }` aggregate syntax errors, which are
 // evaluated during Stage-2 option resolution only after option name lookup).
 func (t *Tree) HasProtoErrors() bool {
+	if t == nil {
+		return false
+	}
 	for _, d := range t.diags {
 		if d.Severity == diag.SeverityError && !IsAggregateCode(d.Code) {
 			return true
 		}
 	}
 	return false
+}
+
+// ProtoDiagnostics returns a defensive copy of all lexical and outer .proto
+// syntax diagnostics in t (excluding interior `{ ... }` aggregate syntax
+// diagnostics, matching HasProtoErrors).
+func (t *Tree) ProtoDiagnostics() []diag.Diagnostic {
+	if t == nil {
+		return nil
+	}
+	var out []diag.Diagnostic
+	for _, d := range t.diags {
+		if !IsAggregateCode(d.Code) {
+			out = append(out, d.Clone())
+		}
+	}
+	return out
+}
+
+// DeclaredImports returns the unquoted virtual paths of all syntactically valid
+// `import` declarations in t (including `public`, `weak`, and `option` imports)
+// in declaration order.
+func (t *Tree) DeclaredImports() []string {
+	if t == nil || t.isAggregate {
+		return nil
+	}
+	var out []string
+	for imp := range t.View().Imports() {
+		if unq, ok := imp.UnquotedPath(); ok {
+			out = append(out, unq)
+		}
+	}
+	return out
 }
 
 type fieldContext uint8
