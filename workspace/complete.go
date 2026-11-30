@@ -408,14 +408,18 @@ func (s *Snapshot) completeOptionContext(
 			hasOpenParen = false
 		}
 	}
+	var prefix string
+	var repSpan span.Span
 	if hasOpenParen {
 		openTok := optToks[openParenIdx]
 		afterParen := optToks[openParenIdx+1:]
-		prefix, repSpan := parenthesizedOptionReplaceSpan(tree, openTok, afterParen, offset)
-		return s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, true, compRes)
+		prefix, repSpan = parenthesizedOptionReplaceSpan(tree, openTok, afterParen, offset)
+		if openParenIdx > 0 || len(afterParen) > 0 {
+			return s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, true, compRes)
+		}
+	} else {
+		prefix, repSpan = typedQualifiedPrefix(optToks, offset)
 	}
-
-	prefix, repSpan := typedQualifiedPrefix(optToks, offset)
 	var out []CompletionItem
 
 	// 1. Built-in fields on optionsMsgFull (+ `default` and `json_name` on FieldOptions `[...]`).

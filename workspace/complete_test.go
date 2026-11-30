@@ -288,19 +288,25 @@ message Order {
 	if err != nil {
 		t.Fatalf("Completions([(opt.v1.trace_id)): %v", err)
 	}
-	var traceItem *CompletionItem
+	var traceItem, depItem *CompletionItem
 	for i := range items {
-		if items[i].Label == "(opt.v1.trace_id)" {
+		switch items[i].Label {
+		case "(opt.v1.trace_id)":
 			traceItem = &items[i]
-			break
+		case "deprecated":
+			depItem = &items[i]
 		}
 	}
-	if traceItem == nil {
-		t.Fatalf("expected (opt.v1.trace_id) at cursor right after '(', got %v", items)
+	if traceItem == nil || depItem == nil {
+		t.Fatalf("expected both (opt.v1.trace_id) and built-in deprecated at cursor right after '(', got %v", items)
 	}
 	updated, err := ApplyEdits(appSrc, []TextEdit{{Span: traceItem.ReplaceSpan, NewText: traceItem.InsertText}})
 	if err != nil || string(updated) != string(appSrc) {
 		t.Fatalf("applying parenthesized option completion corrupted source:\ngot:  %s\nwant: %s (err=%v)", string(updated), string(appSrc), err)
+	}
+	updatedDep, err := ApplyEdits(appSrc, []TextEdit{{Span: depItem.ReplaceSpan, NewText: depItem.InsertText}})
+	if err != nil || !strings.Contains(string(updatedDep), `[deprecated = "v1"]`) {
+		t.Fatalf("applying built-in option completion over parenthesized span failed:\ngot: %s (err=%v)", string(updatedDep), err)
 	}
 
 	// 1b. Unclosed `[(` followed by a newline or space-separated field declaration MUST NOT clobber subsequent tokens!
