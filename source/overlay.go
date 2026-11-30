@@ -2,6 +2,7 @@ package source
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -92,6 +93,36 @@ func (o *Overlay) Open(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	return o.base.Open(path)
+}
+
+// Exists reports whether path resolves to an existing file in o without cloning
+// its bytes or allocating on ErrNotFound when backed by a Resolver implementing
+// Exists(string) (bool, error), while preserving invalid-path and operational
+// I/O errors from the base Resolver.
+func (o *Overlay) Exists(path string) (bool, error) {
+	if err := ValidatePath(path); err != nil {
+		return false, err
+	}
+	if o == nil {
+		return false, nil
+	}
+	if entry, ok := o.overrides[path]; ok {
+		return !entry.deleted, nil
+	}
+	if o.base == nil {
+		return false, nil
+	}
+	if ex, ok := o.base.(interface{ Exists(string) (bool, error) }); ok {
+		return ex.Exists(path)
+	}
+	_, err := o.base.Open(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return false, err
 }
 
 // HasOverride reports whether path is overridden in o and whether that override

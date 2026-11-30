@@ -133,4 +133,16 @@ func TestChainPrecedenceAndErrorPropagation(t *testing.T) {
 	if _, err := chain.Open("../invalid.proto"); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("Chain.Open(../invalid.proto) = %v, want ErrInvalidPath", err)
 	}
+	if ok, err := first.Exists("shared.proto"); err != nil || !ok {
+		t.Fatalf("MapResolver.Exists(shared.proto) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := first.Exists("absent.proto"); err != nil || ok {
+		t.Fatalf("MapResolver.Exists(absent.proto) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := first.Exists("../invalid.proto"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("MapResolver.Exists(../invalid.proto) = %v, want ErrInvalidPath", err)
+	}
+	if ok, err := (*MapResolver)(nil).Exists("shared.proto"); err != nil || ok {
+		t.Fatalf("nil MapResolver.Exists = (%v, %v), want (false, nil)", ok, err)
+	}
 }

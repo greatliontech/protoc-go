@@ -1,11 +1,16 @@
 package edition
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"pgregory.net/rapid"
 )
 
@@ -242,5 +247,85 @@ func TestFeatureInheritanceAssociativityRapid(t *testing.T) {
 	}
 	if res2026.Edition() != Edition2026 {
 		t.Fatalf("res2026.Edition() = %v, want %v", res2026.Edition(), Edition2026)
+	}
+
+	// Verify Merge handles a parent FeatureSet populated with a distinct ExtensionType
+	// for built-in tag 1002 AND an extra custom extension with unsorted unknown varints!
+	reg := new(protoregistry.Files)
+	_ = reg.RegisterFile(descriptorpb.File_google_protobuf_descriptor_proto)
+	altGoFD, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:       proto.String("alt_go_features.proto"),
+		Package:    proto.String("pb"),
+		Syntax:     proto.String("proto2"),
+		Dependency: []string{"google/protobuf/descriptor.proto"},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("AltGoFeatures"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:   proto.String("legacy_unmarshal_json_enum"),
+				Number: proto.Int32(1),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum(),
+			}},
+		}},
+		Extension: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:     proto.String("go"),
+				Number:   proto.Int32(1002),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+				TypeName: proto.String(".pb.AltGoFeatures"),
+				Extendee: proto.String(".google.protobuf.FeatureSet"),
+			},
+			{
+				Name:     proto.String("custom_feat"),
+				Number:   proto.Int32(5000),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+				TypeName: proto.String(".pb.AltGoFeatures"),
+				Extendee: proto.String(".google.protobuf.FeatureSet"),
+			},
+		},
+	}, reg)
+	if err != nil {
+		t.Fatalf("NewFile(altGoFD): %v", err)
+	}
+	altGoExt := dynamicpb.NewExtensionType(altGoFD.Extensions().Get(0))
+	altGoMsg := dynamicpb.NewMessage(altGoFD.Messages().Get(0))
+	altGoMsg.Set(altGoFD.Messages().Get(0).Fields().Get(0), protoreflect.ValueOfBool(false))
+	parentAlt := res2026.Baseline()
+	parentAlt.ProtoReflect().Set(altGoExt.TypeDescriptor(), protoreflect.ValueOfMessage(altGoMsg))
+	childCore := &descriptorpb.FeatureSet{FieldPresence: descriptorpb.FeatureSet_IMPLICIT.Enum()}
+	gotAlt, err := res2026.Merge(parentAlt, childCore)
+	if err != nil {
+		t.Fatalf("Merge(parentAlt, childCore) panicked or failed: %v", err)
+	}
+	wantAlt, err := mergeFeatureSetsRaw(res2026.baseline, parentAlt, childCore)
+	if err != nil {
+		t.Fatalf("mergeFeatureSetsRaw(parentAlt): %v", err)
+	}
+	wGot, _ := proto.MarshalOptions{Deterministic: true}.Marshal(gotAlt)
+	wWant, _ := proto.MarshalOptions{Deterministic: true}.Marshal(wantAlt)
+	if !bytes.Equal(wGot, wWant) {
+		t.Fatalf("Merge(parentAlt) wire mismatch vs mergeFeatureSetsRaw: got %x, want %x", wGot, wWant)
+	}
+
+	customExt := dynamicpb.NewExtensionType(altGoFD.Extensions().Get(1))
+	customMsg := dynamicpb.NewMessage(altGoFD.Messages().Get(0))
+	// Out-of-order unknown varint subfields inside custom extension (tag 3 = 1 then tag 2 = 1).
+	customMsg.SetUnknown([]byte{0x18, 0x01, 0x10, 0x01})
+	parentExtra := res2026.Baseline()
+	parentExtra.ProtoReflect().Set(customExt.TypeDescriptor(), protoreflect.ValueOfMessage(customMsg))
+	gotExtra, err := res2026.Merge(parentExtra, childCore)
+	if err != nil {
+		t.Fatalf("Merge(parentExtra, childCore): %v", err)
+	}
+	wantExtra, err := mergeFeatureSetsRaw(res2026.baseline, parentExtra, childCore)
+	if err != nil {
+		t.Fatalf("mergeFeatureSetsRaw(parentExtra): %v", err)
+	}
+	wGotExtra, _ := proto.MarshalOptions{Deterministic: true}.Marshal(gotExtra)
+	wWantExtra, _ := proto.MarshalOptions{Deterministic: true}.Marshal(wantExtra)
+	if !bytes.Equal(wGotExtra, wWantExtra) {
+		t.Fatalf("Merge(parentExtra) wire mismatch vs mergeFeatureSetsRaw: got %x, want %x", wGotExtra, wWantExtra)
 	}
 }

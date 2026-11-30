@@ -278,7 +278,7 @@ func (s *Snapshot) Definition(path string, offset int) ([]Location, error) {
 
 	case TargetPackage:
 		var out []Location
-		for _, fp := range s.VisibleFiles() {
+		for _, fp := range s.visibleSlice() {
 			t, tErr := s.Tree(fp)
 			if tErr != nil {
 				continue
@@ -411,7 +411,7 @@ func (s *Snapshot) referencesToFile(importPath string, includeDeclaration bool) 
 			out = append(out, Location{File: importPath, Span: hs, NameSpan: hs})
 		}
 	}
-	for _, fp := range s.VisibleFiles() {
+	for _, fp := range s.visibleSlice() {
 		t, tErr := s.Tree(fp)
 		if tErr != nil {
 			continue
@@ -647,38 +647,38 @@ func isGoogleProtobufPkg(pkg protoreflect.FullName) bool {
 }
 
 func (s *Snapshot) scanFilesForTarget(compRes *compile.Result, includeWKTs bool) []string {
-	all := s.allScanFiles(compRes)
-	if includeWKTs || s == nil || s.ws == nil || !s.ws.includeStd {
-		return all
+	if s == nil || s.ws == nil {
+		return nil
 	}
-	out := make([]string, 0, len(all))
-	for _, fp := range all {
-		if wkt.Contains(fp) {
-			continue
+	if includeWKTs || !s.ws.includeStd {
+		return s.allScanFiles(compRes)
+	}
+	visible := s.visibleNonWKTSlice()
+	if compRes == nil {
+		return visible
+	}
+	for _, cf := range compRes.Files() {
+		p := cf.Path()
+		if !s.isUnshadowedCanonicalWKT(p) {
+			visible = insertSortedUnique(visible, p)
 		}
-		out = append(out, fp)
 	}
-	return out
+	return visible
 }
 
 func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...string) *compile.Result {
-	var entries []string
-	for _, p := range s.files {
-		entries = append(entries, p)
+	var base []string
+	if includeWKTs {
+		base = s.visibleSlice()
+	} else {
+		base = s.visibleNonWKTSlice()
 	}
-	for _, p := range s.ws.readOnlyFiles {
-		entries = insertSortedUnique(entries, p)
-	}
-	for _, df := range s.activePrebuiltDescriptors() {
-		entries = insertSortedUnique(entries, df.Path())
-	}
-	if s.ws.includeStd && includeWKTs {
-		for _, wp := range wkt.Paths() {
-			entries = insertSortedUnique(entries, wp)
-		}
-	}
+	entries := base
 	for _, ep := range extraPaths {
 		if ep == "" {
+			continue
+		}
+		if _, found := slices.BinarySearch(entries, ep); found {
 			continue
 		}
 		if !s.Exists(ep) {
@@ -686,7 +686,7 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 				continue
 			}
 		}
-		if s.ws.includeStd && !includeWKTs && wkt.Contains(ep) {
+		if s.ws.includeStd && !includeWKTs && s.isUnshadowedCanonicalWKT(ep) {
 			continue
 		}
 		entries = insertSortedUnique(entries, ep)
@@ -696,6 +696,36 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 	}
 	if len(entries) == 0 {
 		return nil
+	}
+	if len(entries) == len(base) {
+		if !includeWKTs {
+			if len(entries) == len(s.files) && len(s.files) > 0 && slices.Equal(entries, s.files) {
+				s.partialOnce.Do(func() {
+					s.partialRes, _, s.partialErr = s.compileInternal(s.files, CompileOptions{
+						IncludeImports:      true,
+						RetainSourceOptions: true,
+						Partial:             true,
+					})
+				})
+				return s.partialRes
+			}
+			s.visNoWKTOnce.Do(func() {
+				s.visNoWKTRes, _, _ = s.compileInternal(entries, CompileOptions{
+					IncludeImports:      true,
+					RetainSourceOptions: true,
+					Partial:             true,
+				})
+			})
+			return s.visNoWKTRes
+		}
+		s.visWithWKTOnce.Do(func() {
+			s.visWithWKTRes, _, _ = s.compileInternal(entries, CompileOptions{
+				IncludeImports:      true,
+				RetainSourceOptions: true,
+				Partial:             true,
+			})
+		})
+		return s.visWithWKTRes
 	}
 	res, _, _ := s.compileInternal(entries, CompileOptions{
 		IncludeImports:      true,
@@ -1379,6 +1409,38 @@ func (s *Snapshot) collectFileReferences(
 	if tree == nil || compRes == nil || compRes.Symbols() == nil {
 		return nil
 	}
+	key := fileRefsKey{path: filePath, tree: tree, res: compRes}
+	if s != nil {
+		s.refsMu.RLock()
+		if s.refs != nil {
+			if cached, ok := s.refs[key]; ok {
+				s.refsMu.RUnlock()
+				return cached
+			}
+		}
+		s.refsMu.RUnlock()
+	}
+	computed := s.computeFileReferences(filePath, tree, compRes)
+	if s != nil {
+		s.refsMu.Lock()
+		if s.refs == nil {
+			s.refs = make(map[fileRefsKey][]fileRefOccurrence, 4)
+		}
+		if existing, ok := s.refs[key]; ok {
+			s.refsMu.Unlock()
+			return existing
+		}
+		s.refs[key] = computed
+		s.refsMu.Unlock()
+	}
+	return computed
+}
+
+func (s *Snapshot) computeFileReferences(
+	filePath string,
+	tree *syntax.Tree,
+	compRes *compile.Result,
+) []fileRefOccurrence {
 	syms := compRes.Symbols()
 	pkg := filePackage(tree)
 	mode := tree.Mode()

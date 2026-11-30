@@ -86,6 +86,19 @@ func (m *MapResolver) Open(path string) ([]byte, error) {
 	return bytes.Clone(data), nil
 }
 
+// Exists reports whether path is a valid canonical virtual path stored in m
+// without cloning its bytes or allocating an ErrNotFound wrapper.
+func (m *MapResolver) Exists(path string) (bool, error) {
+	if err := ValidatePath(path); err != nil {
+		return false, err
+	}
+	if m == nil {
+		return false, nil
+	}
+	_, ok := m.files[path]
+	return ok, nil
+}
+
 // Paths returns the sorted list of canonical virtual paths stored in m.
 func (m *MapResolver) Paths() []string {
 	if m == nil || len(m.paths) == 0 {

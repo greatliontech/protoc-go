@@ -102,7 +102,7 @@ func NewLexer(src []byte, opts Options) *Lexer {
 		bag:          bag,
 		prevEnd:      -1,
 		prevKind:     KindEOF,
-		trivSlab:     make([]Trivia, 0, max(len(src)/10+4, 16)),
+		trivSlab:     make([]Trivia, 0, max(len(src)/16+8, 16)),
 		pendingStart: -1,
 	}
 	if l.mode == ModeProto && len(src) > 0 && src[0] == 0xEF {

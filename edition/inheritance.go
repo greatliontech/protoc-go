@@ -13,11 +13,38 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
+type baselineExtSpec struct {
+	extFD  protoreflect.FieldDescriptor
+	subFDs []protoreflect.FieldDescriptor
+}
+
+type emptyExtResolver struct{}
+
+func (emptyExtResolver) FindExtensionByName(protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	return nil, protoregistry.NotFound
+}
+
+func (emptyExtResolver) FindExtensionByNumber(protoreflect.FullName, protoreflect.FieldNumber) (protoreflect.ExtensionType, error) {
+	return nil, protoregistry.NotFound
+}
+
+func (emptyExtResolver) FindMessageByName(protoreflect.FullName) (protoreflect.MessageType, error) {
+	return nil, protoregistry.NotFound
+}
+
+func (emptyExtResolver) FindMessageByURL(string) (protoreflect.MessageType, error) {
+	return nil, protoregistry.NotFound
+}
+
+var featureSetHasOnly8KnownFields = (&descriptorpb.FeatureSet{}).ProtoReflect().Descriptor().Fields().Len() == 8
+
 // Resolver resolves effective FeatureSet values for a single file Edition
 // against a compiled FeatureSetDefaults specification.
 type Resolver struct {
-	edition  Edition
-	baseline *descriptorpb.FeatureSet
+	edition       Edition
+	baseline      *descriptorpb.FeatureSet
+	cleanBaseline bool
+	baselineExts  []baselineExtSpec
 }
 
 var getDefaultResolvers = sync.OnceValue(func() map[Edition]*Resolver {
@@ -41,6 +68,7 @@ var getDefaultResolvers = sync.OnceValue(func() map[Edition]*Resolver {
 			hydrated := &descriptorpb.FeatureSet{}
 			if uErr := (proto.UnmarshalOptions{AllowPartial: true, Resolver: builtInExtRes}).Unmarshal(wire, hydrated); uErr == nil {
 				r.baseline = hydrated
+				r.initFastPath()
 			}
 		}
 		out[ed] = r
@@ -113,10 +141,230 @@ func newResolverWithDefaults(ed Edition, defaults *descriptorpb.FeatureSetDefaul
 	if err != nil {
 		return nil, err
 	}
-	return &Resolver{
+	r := &Resolver{
 		edition:  ed,
 		baseline: base,
-	}, nil
+	}
+	r.initFastPath()
+	return r, nil
+}
+
+func (r *Resolver) initFastPath() {
+	r.cleanBaseline = false
+	r.baselineExts = nil
+	if r.baseline == nil || !featureSetHasOnly8KnownFields || !hasCanonicalEnforceProtoLimitsOnlyUnknown(r.baseline) {
+		return
+	}
+	clean := true
+	var specs []baselineExtSpec
+	r.baseline.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, val protoreflect.Value) bool {
+		if !fd.IsExtension() {
+			return true
+		}
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
+			clean = false
+			return false
+		}
+		sub := val.Message()
+		subDesc := sub.Descriptor()
+		if len(sub.GetUnknown()) > 0 || subDesc.ExtensionRanges().Len() > 0 || subDesc.Extensions().Len() > 0 {
+			clean = false
+			return false
+		}
+		var subFDs []protoreflect.FieldDescriptor
+		fields := subDesc.Fields()
+		for i := range fields.Len() {
+			sfd := fields.Get(i)
+			if (sfd.Kind() != protoreflect.BoolKind && sfd.Kind() != protoreflect.EnumKind) ||
+				sfd.Cardinality() == protoreflect.Required ||
+				sfd.IsList() ||
+				sfd.IsMap() {
+				clean = false
+				return false
+			}
+			if sub.Has(sfd) {
+				subFDs = append(subFDs, sfd)
+			}
+		}
+		specs = append(specs, baselineExtSpec{extFD: fd, subFDs: subFDs})
+		return true
+	})
+	if !clean {
+		return
+	}
+	slices.SortFunc(specs, func(a, b baselineExtSpec) int {
+		return cmp.Compare(a.extFD.Number(), b.extFD.Number())
+	})
+	r.cleanBaseline = true
+	r.baselineExts = specs
+}
+
+func hasCanonicalEnforceProtoLimitsOnlyUnknown(fs *descriptorpb.FeatureSet) bool {
+	if fs == nil {
+		return true
+	}
+	raw := fs.ProtoReflect().GetUnknown()
+	if len(raw) == 0 {
+		return true
+	}
+	seenLimits := false
+	for len(raw) > 0 {
+		num, wtyp, tagLen := protowire.ConsumeTag(raw)
+		if tagLen < 0 || num != enforceProtoLimitsFieldNo || wtyp != protowire.VarintType || seenLimits {
+			return false
+		}
+		v, valLen := protowire.ConsumeVarint(raw[tagLen:])
+		if valLen < 0 || tagLen != 1 || valLen != protowire.SizeVarint(v) {
+			return false
+		}
+		seenLimits = true
+		raw = raw[tagLen+valLen:]
+	}
+	return true
+}
+
+func knownAndUnknownSize(fs *descriptorpb.FeatureSet) int {
+	sz := len(fs.ProtoReflect().GetUnknown())
+	if fs.FieldPresence != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.FieldPresence))
+	}
+	if fs.EnumType != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.EnumType))
+	}
+	if fs.RepeatedFieldEncoding != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.RepeatedFieldEncoding))
+	}
+	if fs.Utf8Validation != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.Utf8Validation))
+	}
+	if fs.MessageEncoding != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.MessageEncoding))
+	}
+	if fs.JsonFormat != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.JsonFormat))
+	}
+	if fs.EnforceNamingStyle != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.EnforceNamingStyle))
+	}
+	if fs.DefaultSymbolVisibility != nil {
+		sz += 1 + protowire.SizeVarint(uint64(*fs.DefaultSymbolVisibility))
+	}
+	return sz
+}
+
+func isCoreOnlyFeatureSet(fs *descriptorpb.FeatureSet) bool {
+	if fs == nil {
+		return true
+	}
+	if !featureSetHasOnly8KnownFields || !hasCanonicalEnforceProtoLimitsOnlyUnknown(fs) {
+		return false
+	}
+	return proto.Size(fs) == knownAndUnknownSize(fs)
+}
+
+func (r *Resolver) subsumesBaseline(parent *descriptorpb.FeatureSet) bool {
+	if parent == nil ||
+		!featureSetHasOnly8KnownFields ||
+		parent.FieldPresence == nil ||
+		parent.EnumType == nil ||
+		parent.RepeatedFieldEncoding == nil ||
+		parent.Utf8Validation == nil ||
+		parent.MessageEncoding == nil ||
+		parent.JsonFormat == nil ||
+		parent.EnforceNamingStyle == nil ||
+		parent.DefaultSymbolVisibility == nil ||
+		!hasCanonicalEnforceProtoLimitsOnlyUnknown(parent) {
+		return false
+	}
+	if _, ok := GetEnforceProtoLimits(parent); !ok {
+		return false
+	}
+	expectedSize := knownAndUnknownSize(parent)
+	pm := parent.ProtoReflect()
+	for _, spec := range r.baselineExts {
+		if !pm.Has(spec.extFD) {
+			return false
+		}
+		sub, isMsg := pm.Get(spec.extFD).Interface().(protoreflect.Message)
+		if !isMsg || sub.Descriptor() != spec.extFD.Message() || len(sub.GetUnknown()) > 0 {
+			return false
+		}
+		for _, sfd := range spec.subFDs {
+			if !sub.Has(sfd) {
+				return false
+			}
+		}
+		subSize := proto.Size(sub.Interface())
+		expectedSize += protowire.SizeTag(spec.extFD.Number()) + protowire.SizeBytes(subSize)
+	}
+	return expectedSize == proto.Size(parent)
+}
+
+func overlayCoreFeaturesInPlace(dst, src *descriptorpb.FeatureSet) {
+	if src == nil {
+		return
+	}
+	if src.FieldPresence != nil {
+		if dst.FieldPresence != nil {
+			*dst.FieldPresence = *src.FieldPresence
+		} else {
+			dst.FieldPresence = (*src.FieldPresence).Enum()
+		}
+	}
+	if src.EnumType != nil {
+		if dst.EnumType != nil {
+			*dst.EnumType = *src.EnumType
+		} else {
+			dst.EnumType = (*src.EnumType).Enum()
+		}
+	}
+	if src.RepeatedFieldEncoding != nil {
+		if dst.RepeatedFieldEncoding != nil {
+			*dst.RepeatedFieldEncoding = *src.RepeatedFieldEncoding
+		} else {
+			dst.RepeatedFieldEncoding = (*src.RepeatedFieldEncoding).Enum()
+		}
+	}
+	if src.Utf8Validation != nil {
+		if dst.Utf8Validation != nil {
+			*dst.Utf8Validation = *src.Utf8Validation
+		} else {
+			dst.Utf8Validation = (*src.Utf8Validation).Enum()
+		}
+	}
+	if src.MessageEncoding != nil {
+		if dst.MessageEncoding != nil {
+			*dst.MessageEncoding = *src.MessageEncoding
+		} else {
+			dst.MessageEncoding = (*src.MessageEncoding).Enum()
+		}
+	}
+	if src.JsonFormat != nil {
+		if dst.JsonFormat != nil {
+			*dst.JsonFormat = *src.JsonFormat
+		} else {
+			dst.JsonFormat = (*src.JsonFormat).Enum()
+		}
+	}
+	if src.EnforceNamingStyle != nil {
+		if dst.EnforceNamingStyle != nil {
+			*dst.EnforceNamingStyle = *src.EnforceNamingStyle
+		} else {
+			dst.EnforceNamingStyle = (*src.EnforceNamingStyle).Enum()
+		}
+	}
+	if src.DefaultSymbolVisibility != nil {
+		if dst.DefaultSymbolVisibility != nil {
+			*dst.DefaultSymbolVisibility = *src.DefaultSymbolVisibility
+		} else {
+			dst.DefaultSymbolVisibility = (*src.DefaultSymbolVisibility).Enum()
+		}
+	}
+	if v, ok := GetEnforceProtoLimits(src); ok {
+		if cur, curOK := GetEnforceProtoLimits(dst); !curOK || cur != v {
+			SetEnforceProtoLimits(dst, v)
+		}
+	}
 }
 
 // Edition returns the file edition bound to r.
@@ -144,6 +392,25 @@ func (r *Resolver) Merge(parent, child *descriptorpb.FeatureSet) (*descriptorpb.
 	}
 	if parent == nil && child == nil {
 		return proto.Clone(r.baseline).(*descriptorpb.FeatureSet), nil
+	}
+	if r.cleanBaseline && isCoreOnlyFeatureSet(child) {
+		if isCoreOnlyFeatureSet(parent) {
+			out := proto.Clone(r.baseline).(*descriptorpb.FeatureSet)
+			overlayCoreFeaturesInPlace(out, parent)
+			overlayCoreFeaturesInPlace(out, child)
+			if err := ValidateMergedFeatures(out); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+		if r.subsumesBaseline(parent) {
+			out := proto.Clone(parent).(*descriptorpb.FeatureSet)
+			overlayCoreFeaturesInPlace(out, child)
+			if err := ValidateMergedFeatures(out); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
 	}
 	merged, err := mergeFeatureSetsRaw(r.baseline, parent, child)
 	if err != nil {
@@ -516,7 +783,7 @@ func mergeFeatureSetsRaw(layers ...*descriptorpb.FeatureSet) (*descriptorpb.Feat
 			}
 			payload = append(payload, entry.rawOther...)
 			subMsg := outReflect.Mutable(kd).Message()
-			if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(payload, subMsg.Interface()); err != nil {
+			if err := (proto.UnmarshalOptions{Resolver: emptyExtResolver{}}).Unmarshal(payload, subMsg.Interface()); err != nil {
 				return nil, fmt.Errorf("edition: unmarshaling merged feature extension %s: %w", kd.FullName(), err)
 			}
 			continue

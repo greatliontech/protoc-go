@@ -31,7 +31,7 @@ func buildStage1SourceCodeInfo(tree *syntax.Tree) *descriptorpb.SourceCodeInfo {
 	if tree == nil {
 		return nil
 	}
-	var allTokens []cst.Token
+	allTokens := make([]cst.Token, 0, max(tree.Root().FullSpan().End/12, 16))
 	collectAllTokens(tree.Root(), &allTokens)
 	idxByStart := make(map[int]int, len(allTokens))
 	for i, tok := range allTokens {

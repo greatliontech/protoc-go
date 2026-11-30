@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/source"
@@ -696,5 +697,62 @@ message ReadOnlyMsg {}
 	res, err := snap3.Compile([]string{"acme/def.proto", "acme/use.proto"}, DefaultCompileOptions())
 	if err != nil || res.HasErrors() {
 		t.Fatalf("Compile after RenameSymbol+RenamePackage failed: err=%v, diags=%v", err, res.Diagnostics())
+	}
+}
+
+func BenchmarkSnapshotPrepareAndRenameSymbol(b *testing.B) {
+	defSrc := []byte(`edition = "2024";
+package acme.v1;
+
+import "google/protobuf/descriptor.proto";
+
+export message Account {
+  string id = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  Account owner = 50001;
+}
+`)
+	useSrc := []byte(`edition = "2024";
+package consumer.v1;
+
+import "acme/def.proto";
+
+export message Order {
+  option (acme.v1.owner) = { id: "a1" };
+  acme.v1.Account buyer = 1;
+  repeated acme.v1.Account watchers = 2;
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/def.proto": defSrc,
+			"acme/use.proto": useSrc,
+		}),
+		Files:                  []string{"acme/def.proto", "acme/use.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap := ws.Snapshot()
+	off := bytes.Index(useSrc, []byte("Account")) + 2
+	if _, err := snap.PrepareRename("acme/use.proto", off); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		prep, err := snap.PrepareRename("acme/use.proto", off)
+		if err != nil {
+			b.Fatal(err)
+		}
+		plan, err := snap.RenameSymbol("acme.v1.Account", "CustomerAccount")
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(prep)
+		runtime.KeepAlive(plan)
 	}
 }

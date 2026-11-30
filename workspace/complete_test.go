@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -423,5 +424,59 @@ message Outer {
 	eofSug, eofOK := SuggestFieldNumberInSource("unclosed.proto", unclosedMsgEOF, len(unclosedMsgEOF))
 	if !eofOK || eofSug.Number != 2 || !eofSug.NeedsQuickFix {
 		t.Fatalf("SuggestFieldNumberInSource(unclosed message trailing space) = (%+v, %v), want Number=2 NeedsQuickFix=true", eofSug, eofOK)
+	}
+}
+
+func BenchmarkSnapshotCompletionsCustomOptionsAndFieldNumbers(b *testing.B) {
+	depSrc := []byte(`edition = "2024";
+package acme.dep;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions {
+  string audit_tag = 50001;
+  int32 priority = 50002;
+}
+`)
+	appSrc := []byte(`edition = "2024";
+package acme.app;
+
+import "acme/dep.proto";
+
+export message Order {
+  string id = 1 [(
+  int32 next_field = 0;
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": depSrc,
+			"acme/app.proto": appSrc,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap := ws.Snapshot()
+	optOff := strings.Index(string(appSrc), "[(") + 2
+	numOff := strings.Index(string(appSrc), "= 0") + 2
+	if _, err := snap.Completions("acme/app.proto", optOff); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		items, err := snap.Completions("acme/app.proto", optOff)
+		if err != nil {
+			b.Fatal(err)
+		}
+		sug, ok, err := snap.SuggestFieldNumber("acme/app.proto", numOff)
+		if err != nil || !ok {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(items)
+		runtime.KeepAlive(sug)
 	}
 }

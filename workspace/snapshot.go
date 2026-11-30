@@ -378,6 +378,12 @@ func hasFirewallExactTriggers(tree *syntax.Tree) bool {
 	return false
 }
 
+type fileRefsKey struct {
+	path string
+	tree *syntax.Tree
+	res  *compile.Result
+}
+
 // Snapshot is an immutable, concurrency-safe point-in-time view of a Workspace
 // paired with copy-on-write file overlays.
 type Snapshot struct {
@@ -388,9 +394,26 @@ type Snapshot struct {
 	unitsMu sync.RWMutex
 	units   map[string]*parsedUnit
 
+	refsMu sync.RWMutex
+	refs   map[fileRefsKey][]fileRefOccurrence
+
+	fallbackOnce sync.Once
+	prebuilts    []*descriptor.File
+	fallbacks    []protoreflect.FileDescriptor
+
+	visibleOnce sync.Once
+	visible     []string
+	visibleNoWK []string
+
 	partialOnce sync.Once
 	partialRes  *compile.Result
 	partialErr  error
+
+	visNoWKTOnce sync.Once
+	visNoWKTRes  *compile.Result
+
+	visWithWKTOnce sync.Once
+	visWithWKTRes  *compile.Result
 }
 
 // Workspace returns the parent *Workspace owning s's memoization caches.
@@ -413,34 +436,63 @@ func (s *Snapshot) Files() []string {
 // read-only dependency files, active pre-materialized dependency descriptors,
 // and (when enabled) the 20 canonical well-known types.
 func (s *Snapshot) VisibleFiles() []string {
+	return slices.Clone(s.visibleSlice())
+}
+
+func (s *Snapshot) initVisible() {
 	if s == nil || s.ws == nil {
-		return nil
+		return
 	}
-	descFiles := s.activePrebuiltDescriptors()
-	seen := make(map[string]struct{}, len(s.files)+len(s.ws.readOnlyFiles)+len(descFiles)+20)
-	var out []string
-	add := func(p string) {
-		if _, dup := seen[p]; !dup {
-			seen[p] = struct{}{}
-			out = append(out, p)
+	s.visibleOnce.Do(func() {
+		descFiles := s.activePrebuiltDescriptors()
+		seen := make(map[string]struct{}, len(s.files)+len(s.ws.readOnlyFiles)+len(descFiles)+20)
+		var out []string
+		add := func(p string) {
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
 		}
-	}
-	for _, p := range s.files {
-		add(p)
-	}
-	for _, p := range s.ws.readOnlyFiles {
-		add(p)
-	}
-	if s.ws.includeStd {
+		for _, p := range s.files {
+			add(p)
+		}
+		for _, p := range s.ws.readOnlyFiles {
+			add(p)
+		}
+		for _, df := range descFiles {
+			add(df.Path())
+		}
+		if !s.ws.includeStd {
+			slices.Sort(out)
+			s.visible = out
+			s.visibleNoWK = out
+			return
+		}
+		noWK := slices.Clone(out)
+		slices.Sort(noWK)
+		s.visibleNoWK = noWK
 		for _, p := range wkt.Paths() {
 			add(p)
 		}
+		slices.Sort(out)
+		s.visible = out
+	})
+}
+
+func (s *Snapshot) visibleSlice() []string {
+	if s == nil || s.ws == nil {
+		return nil
 	}
-	for _, df := range descFiles {
-		add(df.Path())
+	s.initVisible()
+	return s.visible
+}
+
+func (s *Snapshot) visibleNonWKTSlice() []string {
+	if s == nil || s.ws == nil {
+		return nil
 	}
-	slices.Sort(out)
-	return out
+	s.initVisible()
+	return s.visibleNoWK
 }
 
 func (s *Snapshot) prebuiltDescriptor(path string) (*descriptor.File, bool) {
@@ -468,59 +520,76 @@ func (s *Snapshot) isUnshadowedCanonicalWKT(path string) bool {
 	if s == nil || s.ws == nil || !s.ws.includeStd || !wkt.Contains(path) {
 		return false
 	}
-	_, err := s.overlay.Open(path)
-	return errors.Is(err, source.ErrNotFound)
+	if overridden, _ := s.overlay.HasOverride(path); overridden {
+		return false
+	}
+	exists, err := s.overlay.Exists(path)
+	return err == nil && !exists
+}
+
+func (s *Snapshot) initFallbacks() {
+	if s == nil || s.ws == nil {
+		return
+	}
+	s.fallbackOnce.Do(func() {
+		if s.ws.descriptors != nil {
+			all := s.ws.descriptors.AllFiles()
+			pre := make([]*descriptor.File, 0, len(all))
+			seenPre := make(map[string]struct{}, len(all))
+			for _, fd := range all {
+				df, ok := fd.(*descriptor.File)
+				if !ok || df == nil || df.IsPlaceholder() {
+					continue
+				}
+				p := df.Path()
+				if _, dup := seenPre[p]; dup {
+					continue
+				}
+				if source.ValidatePath(p) != nil || s.Exists(p) {
+					continue
+				}
+				seenPre[p] = struct{}{}
+				pre = append(pre, df)
+			}
+			s.prebuilts = pre
+		}
+
+		out := make([]protoreflect.FileDescriptor, 0, len(s.prebuilts)+20)
+		seen := make(map[string]struct{}, len(s.prebuilts)+20)
+		for _, df := range s.prebuilts {
+			seen[df.Path()] = struct{}{}
+			out = append(out, df)
+		}
+		if s.ws.includeStd {
+			for _, wf := range wkt.DescriptorSet().AllFiles() {
+				if wf == nil || wf.IsPlaceholder() {
+					continue
+				}
+				p := wf.Path()
+				if _, dup := seen[p]; !dup && s.isUnshadowedCanonicalWKT(p) {
+					seen[p] = struct{}{}
+					out = append(out, wf)
+				}
+			}
+		}
+		s.fallbacks = out
+	})
 }
 
 func (s *Snapshot) activePrebuiltDescriptors() []*descriptor.File {
 	if s == nil || s.ws == nil || s.ws.descriptors == nil {
 		return nil
 	}
-	all := s.ws.descriptors.AllFiles()
-	out := make([]*descriptor.File, 0, len(all))
-	seen := make(map[string]struct{}, len(all))
-	for _, fd := range all {
-		df, ok := fd.(*descriptor.File)
-		if !ok || df == nil || df.IsPlaceholder() {
-			continue
-		}
-		p := df.Path()
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		if source.ValidatePath(p) != nil || s.Exists(p) {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, df)
-	}
-	return out
+	s.initFallbacks()
+	return s.prebuilts
 }
 
 func (s *Snapshot) activeFallbackFileDescriptors() []protoreflect.FileDescriptor {
 	if s == nil || s.ws == nil {
 		return nil
 	}
-	pre := s.activePrebuiltDescriptors()
-	out := make([]protoreflect.FileDescriptor, 0, len(pre)+20)
-	seen := make(map[string]struct{}, len(pre)+20)
-	for _, df := range pre {
-		seen[df.Path()] = struct{}{}
-		out = append(out, df)
-	}
-	if s.ws.includeStd {
-		for _, wf := range wkt.DescriptorSet().AllFiles() {
-			if wf == nil || wf.IsPlaceholder() {
-				continue
-			}
-			p := wf.Path()
-			if _, dup := seen[p]; !dup && s.isUnshadowedCanonicalWKT(p) {
-				seen[p] = struct{}{}
-				out = append(out, wf)
-			}
-		}
-	}
-	return out
+	s.initFallbacks()
+	return s.fallbacks
 }
 
 // IsReadOnly reports whether path is a read-only dependency, pre-materialized
@@ -538,7 +607,7 @@ func (s *Snapshot) IsReadOnly(path string) bool {
 	// Unlisted files resolved from baseResolver that were never opened/registered
 	// in s.files are treated as read-only dependencies during Rename unless opened.
 	if s.ws.baseResolver != nil {
-		if _, err := s.overlay.Open(path); err == nil {
+		if exists, err := s.overlay.Exists(path); err == nil && exists {
 			return true
 		}
 	}
@@ -562,11 +631,30 @@ func (s *Snapshot) Resolver() source.Resolver {
 
 // Exists reports whether path resolves in s.
 func (s *Snapshot) Exists(path string) bool {
-	if s == nil {
+	if s == nil || s.ws == nil || source.ValidatePath(path) != nil {
 		return false
 	}
-	_, err := s.ReadFile(path)
-	return err == nil
+	s.unitsMu.RLock()
+	if s.units != nil {
+		if _, ok := s.units[path]; ok {
+			s.unitsMu.RUnlock()
+			return true
+		}
+	}
+	s.unitsMu.RUnlock()
+
+	exists, err := s.overlay.Exists(path)
+	if err != nil {
+		return false
+	}
+	if exists {
+		return true
+	}
+	if s.ws.includeStd && wkt.Contains(path) {
+		overridden, deleted := s.overlay.HasOverride(path)
+		return !(overridden && deleted)
+	}
+	return false
 }
 
 // ReadFile returns a defensive copy of path's current bytes in s.
@@ -609,13 +697,7 @@ func (s *Snapshot) parsedUnit(path string) (*parsedUnit, error) {
 	s.unitsMu.RUnlock()
 
 	var u *parsedUnit
-	data, err := s.overlay.Open(path)
-	if err == nil {
-		u = s.ws.getOrParse(path, data)
-	} else if errors.Is(err, source.ErrNotFound) && s.ws.includeStd && wkt.Contains(path) {
-		if overridden, deleted := s.overlay.HasOverride(path); overridden && deleted {
-			return nil, err
-		}
+	if s.isUnshadowedCanonicalWKT(path) {
 		if wktU, ok := getCanonicalWKTUnits()[path]; ok {
 			u = wktU
 			s.ws.parseHits.Add(1)
@@ -627,7 +709,26 @@ func (s *Snapshot) parsedUnit(path string) (*parsedUnit, error) {
 			u = s.ws.getOrParse(path, wktData)
 		}
 	} else {
-		return nil, err
+		data, err := s.overlay.Open(path)
+		if err == nil {
+			u = s.ws.getOrParse(path, data)
+		} else if errors.Is(err, source.ErrNotFound) && s.ws.includeStd && wkt.Contains(path) {
+			if overridden, deleted := s.overlay.HasOverride(path); overridden && deleted {
+				return nil, err
+			}
+			if wktU, ok := getCanonicalWKTUnits()[path]; ok {
+				u = wktU
+				s.ws.parseHits.Add(1)
+			} else {
+				wktData, wErr := wkt.Resolver().Open(path)
+				if wErr != nil {
+					return nil, wErr
+				}
+				u = s.ws.getOrParse(path, wktData)
+			}
+		} else {
+			return nil, err
+		}
 	}
 
 	s.unitsMu.Lock()
@@ -808,7 +909,7 @@ func (s *Snapshot) Close(path string) (*Snapshot, error) {
 }
 
 func (s *Snapshot) allScanFiles(compRes *compile.Result) []string {
-	visible := s.VisibleFiles()
+	visible := s.visibleSlice()
 	if compRes == nil {
 		return visible
 	}

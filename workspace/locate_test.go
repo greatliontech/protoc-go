@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"bytes"
+	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -718,5 +720,135 @@ message Consumer {
 	itemMsgRefs, err := delimSnap.ReferencesToSymbol("prebuilt.Holder.Item", false)
 	if err != nil || len(itemMsgRefs) != 1 {
 		t.Fatalf("ReferencesToSymbol(Edition 2023 nested message Item) = (%v, %v), want 1 ref (Item type only, not item field)", itemMsgRefs, err)
+	}
+
+	// Non-ErrNotFound I/O errors from baseResolver (including nested Overlay) on WKT paths
+	// must NOT be masked by Exists or Tree, and must NOT poison unimported editable files!
+	ioBoom := errors.New("simulated disk failure")
+	failingOverlay := source.NewOverlay(source.ResolverFunc(func(p string) ([]byte, error) {
+		if p == "acme/app.proto" {
+			return []byte("syntax = \"proto3\";\npackage acme.app;\nmessage Widget { int32 id = 1; }\nmessage Box { Widget w = 1; }\n"), nil
+		}
+		if p == "google/protobuf/duration.proto" {
+			// Unlisted and unimported WKT-path file must NOT be compiled as a direct entry.
+			return []byte("syntax = \"proto3\";\npackage acme.app;\nmessage Gadget {}\n"), nil
+		}
+		if p == "google/protobuf/timestamp.proto" {
+			return nil, ioBoom
+		}
+		return nil, source.ErrNotFound
+	}))
+	failWS, err := New(Options{
+		Resolver:               failingOverlay,
+		Files:                  []string{"acme/app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(failWS): %v", err)
+	}
+	failSnap := failWS.Snapshot()
+	if failSnap.Exists("google/protobuf/timestamp.proto") {
+		t.Fatalf("Exists(timestamp.proto) = true when baseResolver returned I/O error, want false")
+	}
+	if _, err := failSnap.Tree("google/protobuf/timestamp.proto"); !errors.Is(err, ioBoom) {
+		t.Fatalf("Tree(timestamp.proto) = %v, want %v", err, ioBoom)
+	}
+	if appRefs, err := failSnap.ReferencesToSymbol("acme.app.Widget", true); err != nil || len(appRefs) != 2 {
+		t.Fatalf("ReferencesToSymbol(Widget) with unimported failing WKT = (%v, %v), want 2 refs", appRefs, err)
+	}
+	if _, err := failSnap.RenameSymbol("acme.app.Widget", "Gadget"); err != nil {
+		t.Fatalf("RenameSymbol(Widget) with unimported failing WKT failed: %v", err)
+	}
+
+	// User-shadowed WKT in ReadOnlyFiles must remain visible to ReferencesToSymbol and guard RenameSymbol!
+	shadowBaseSrc := []byte("syntax = \"proto3\";\npackage acme.core;\nmessage Core { string id = 1; }\n")
+	shadowWKTSrc := []byte("syntax = \"proto3\";\npackage custom.shadow;\nimport \"acme/core.proto\";\nmessage ShadowTimestamp { acme.core.Core c = 1; }\n")
+	shadowWS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/core.proto":                 shadowBaseSrc,
+			"google/protobuf/timestamp.proto": shadowWKTSrc,
+		}),
+		Files:                  []string{"acme/core.proto"},
+		ReadOnlyFiles:          []string{"google/protobuf/timestamp.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(shadowWS): %v", err)
+	}
+	shadowSnap := shadowWS.Snapshot()
+	if shadowRefs, err := shadowSnap.ReferencesToSymbol("custom.shadow.ShadowTimestamp", true); err != nil || len(shadowRefs) != 1 {
+		t.Fatalf("ReferencesToSymbol(ShadowTimestamp) = (%v, %v), want 1 declaration in shadowed WKT", shadowRefs, err)
+	}
+	if _, err := shadowSnap.RenameSymbol("acme.core.Core", "RenamedCore"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("RenameSymbol referenced by read-only shadowed WKT = %v, want ErrReadOnly", err)
+	}
+}
+
+func BenchmarkSnapshotLocateAndReferences(b *testing.B) {
+	commonSrc := []byte(`edition = "2024";
+package acme.common;
+
+import "google/protobuf/descriptor.proto";
+
+export message AccountID {
+  string value = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  AccountID default_owner = 50001;
+}
+`)
+	svcSrc := []byte(`edition = "2024";
+package acme.service;
+
+import "acme/common.proto";
+import "google/protobuf/timestamp.proto";
+
+export message GetAccountRequest {
+  option (acme.common.default_owner) = { value: "root" };
+  acme.common.AccountID id = 1;
+  google.protobuf.Timestamp at = 2;
+}
+
+export message GetAccountResponse {
+  acme.common.AccountID id = 1;
+}
+
+service AccountService {
+  rpc GetAccount(GetAccountRequest) returns (GetAccountResponse);
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/common.proto":  commonSrc,
+			"acme/service.proto": svcSrc,
+		}),
+		Files:                  []string{"acme/common.proto", "acme/service.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap := ws.Snapshot()
+	refOff := bytes.Index(svcSrc, []byte("AccountID")) + 2
+	if _, err := snap.Locate("acme/service.proto", refOff); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := snap.ReferencesToSymbol("acme.common.AccountID", true); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		loc, err := snap.Locate("acme/service.proto", refOff)
+		if err != nil {
+			b.Fatal(err)
+		}
+		refs, err := snap.ReferencesToSymbol("acme.common.AccountID", true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(loc)
+		runtime.KeepAlive(refs)
 	}
 }

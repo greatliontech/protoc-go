@@ -403,12 +403,17 @@ func (l *enumRanges) Has(n protoreflect.EnumNumber) bool {
 	return false
 }
 
+type locChain struct {
+	first int32
+	last  int32
+}
+
 type sourceLocations struct {
 	sourceLocationsPragma
 	file       *File
 	items      []protoreflect.SourceLocation
 	hasSpan    []bool
-	firstByKey map[string]int
+	indexByKey map[string]locChain
 }
 
 func newSourceLocations(file *File, sci *descriptorpb.SourceCodeInfo) sourceLocations {
@@ -416,13 +421,29 @@ func newSourceLocations(file *File, sci *descriptorpb.SourceCodeInfo) sourceLoca
 		return sourceLocations{file: file}
 	}
 	rawLocs := sci.GetLocation()
+	totalPathInts := 0
+	for _, rl := range rawLocs {
+		totalPathInts += len(rl.GetPath())
+	}
+	var pathSlab []int32
+	if totalPathInts > 0 {
+		pathSlab = make([]int32, totalPathInts)
+	}
+	slabPos := 0
+
 	items := make([]protoreflect.SourceLocation, len(rawLocs))
 	hasSpan := make([]bool, len(rawLocs))
-	firstByKey := make(map[string]int, len(rawLocs))
-	prevByKey := make(map[string]int, len(rawLocs))
+	indexByKey := make(map[string]locChain, max(len(rawLocs)*3/4, 4))
 
 	for i, rl := range rawLocs {
-		p := protoreflect.SourcePath(slices.Clone(rl.GetPath()))
+		var p protoreflect.SourcePath
+		if rp := rl.GetPath(); len(rp) > 0 {
+			endPos := slabPos + len(rp)
+			sub := pathSlab[slabPos:endPos:endPos]
+			copy(sub, rp)
+			p = protoreflect.SourcePath(sub)
+			slabPos = endPos
+		}
 		sp := rl.GetSpan()
 		var startLine, startCol, endLine, endCol int
 		switch len(sp) {
@@ -433,29 +454,35 @@ func newSourceLocations(file *File, sci *descriptorpb.SourceCodeInfo) sourceLoca
 			startLine, startCol, endLine, endCol = int(sp[0]), int(sp[1]), int(sp[2]), int(sp[3])
 			hasSpan[i] = true
 		}
+		var detached []string
+		if rdc := rl.GetLeadingDetachedComments(); len(rdc) > 0 {
+			detached = slices.Clone(rdc)
+		}
 		items[i] = protoreflect.SourceLocation{
 			Path:                    p,
 			StartLine:               startLine,
 			StartColumn:             startCol,
 			EndLine:                 endLine,
 			EndColumn:               endCol,
-			LeadingDetachedComments: slices.Clone(rl.GetLeadingDetachedComments()),
+			LeadingDetachedComments: detached,
 			LeadingComments:         rl.GetLeadingComments(),
 			TrailingComments:        rl.GetTrailingComments(),
 		}
 		key := pathKey(p)
-		if prevIdx, exists := prevByKey[key]; exists {
-			items[prevIdx].Next = i
+		if ch, exists := indexByKey[key]; exists {
+			items[ch.last].Next = i
+			ch.last = int32(i)
+			indexByKey[key] = ch
 		} else {
-			firstByKey[key] = i
+			idx32 := int32(i)
+			indexByKey[key] = locChain{first: idx32, last: idx32}
 		}
-		prevByKey[key] = i
 	}
 	return sourceLocations{
 		file:       file,
 		items:      items,
 		hasSpan:    hasSpan,
-		firstByKey: firstByKey,
+		indexByKey: indexByKey,
 	}
 }
 
@@ -466,11 +493,11 @@ func (l *sourceLocations) ByPath(path protoreflect.SourcePath) protoreflect.Sour
 	if len(l.items) == 0 {
 		return protoreflect.SourceLocation{}
 	}
-	idx, ok := l.firstByKey[pathKey(path)]
+	ch, ok := l.indexByKey[pathKey(path)]
 	if !ok {
 		return protoreflect.SourceLocation{}
 	}
-	return l.items[idx]
+	return l.items[ch.first]
 }
 
 func (l *sourceLocations) ByDescriptor(desc protoreflect.Descriptor) protoreflect.SourceLocation {
@@ -508,7 +535,13 @@ func SourcePathKey(p []int32) string {
 	if len(p) == 0 {
 		return ""
 	}
-	buf := make([]byte, len(p)*4)
+	var stackBuf [64]byte
+	var buf []byte
+	if len(p)*4 <= len(stackBuf) {
+		buf = stackBuf[:len(p)*4]
+	} else {
+		buf = make([]byte, len(p)*4)
+	}
 	for i, v := range p {
 		u := uint32(v)
 		buf[i*4] = byte(u >> 24)

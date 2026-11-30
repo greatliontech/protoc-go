@@ -1,6 +1,7 @@
 package edition
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -486,5 +487,68 @@ func TestResolveFieldEditionDefaultAllScalarKindsAndCustomFeatureValue(t *testin
 		if _, _, dErr := ResolveFieldEditionDefault(badFD.Messages().Get(0).Fields().Get(0), Edition2024); dErr == nil {
 			t.Fatalf("expected error for Go-syntax literal %q (%v), got nil", bad.val, bad.typ)
 		}
+	}
+}
+
+func BenchmarkResolveEditionDefaultsAndCustomFeatures(b *testing.B) {
+	schema := getBuiltInSchema()
+	var goExt protoreflect.ExtensionDescriptor
+	for _, ext := range schema.langExts {
+		if ext.FullName() == "pb.go" {
+			goExt = ext
+			break
+		}
+	}
+	if goExt == nil || goExt.Message().Fields().Len() == 0 {
+		b.Fatal("missing pb.go feature extension")
+	}
+	goField := goExt.Message().Fields().Get(0)
+
+	sampleFDP := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/sample.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("editions"),
+		Edition: Edition2024.ToProto().Enum(),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Order"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:   proto.String("id"),
+				Number: proto.Int32(1),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			}},
+		}},
+	}
+	sampleFD, err := protodesc.NewFile(sampleFDP, schema.files)
+	if err != nil {
+		b.Fatal(err)
+	}
+	fldDesc := sampleFD.Messages().Get(0).Fields().Get(0)
+	res, err := NewDefaultResolver(Edition2024)
+	if err != nil {
+		b.Fatal(err)
+	}
+	fileFS := res.Baseline()
+	childOverride := &descriptorpb.FeatureSet{
+		FieldPresence: descriptorpb.FeatureSet_IMPLICIT.Enum(),
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		v1, ok1, err := ResolveFieldEditionDefault(goField, Edition2024)
+		if err != nil || !ok1 {
+			b.Fatal(err)
+		}
+		v2, ok2, err := ResolveCustomFeatureValue(fldDesc, Edition2024, goExt, goField)
+		if err != nil || !ok2 {
+			b.Fatal(err)
+		}
+		childFS, err := res.Merge(fileFS, childOverride)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(v1)
+		runtime.KeepAlive(v2)
+		runtime.KeepAlive(childFS)
 	}
 }

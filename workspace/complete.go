@@ -216,7 +216,7 @@ func (s *Snapshot) completeImportContext(
 	}
 
 	var out []CompletionItem
-	for _, vp := range s.VisibleFiles() {
+	for _, vp := range s.visibleSlice() {
 		if vp == selfPath {
 			continue
 		}
@@ -248,7 +248,7 @@ func (s *Snapshot) buildImportItemsForStringToken(selfPath string, strTok cst.To
 	repSpan := span.Span{Start: innerStart, End: innerEnd}
 
 	var out []CompletionItem
-	for _, vp := range s.VisibleFiles() {
+	for _, vp := range s.visibleSlice() {
 		if vp == selfPath || !strings.HasPrefix(vp, typedPrefix) {
 			continue
 		}

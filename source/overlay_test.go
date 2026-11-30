@@ -120,6 +120,9 @@ func TestOverlayStateMachineRapid(t *testing.T) {
 			for _, p := range universe {
 				got, err := snap.ov.Open(p)
 				want, exists := snap.model[p]
+				if gotEx, exErr := snap.ov.Exists(p); exErr != nil || gotEx != exists {
+					rt.Fatalf("step %d path %q: Exists = (%v, %v), want (%v, nil)", stepIdx, p, gotEx, exErr, exists)
+				}
 				if !exists {
 					if !errors.Is(err, ErrNotFound) {
 						rt.Fatalf("step %d path %q: Open err = %v, want ErrNotFound", stepIdx, p, err)

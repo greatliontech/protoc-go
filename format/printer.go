@@ -133,6 +133,58 @@ type tokInfo struct {
 	ws       string
 }
 
+type tokEntry struct {
+	key  tokKey
+	info tokInfo
+}
+
+func cmpTokKey(a, b tokKey) int {
+	if a.start != b.start {
+		if a.start < b.start {
+			return -1
+		}
+		return 1
+	}
+	return int(a.kind) - int(b.kind)
+}
+
+type wsAccum struct {
+	single   string
+	buf      strings.Builder
+	usingBuf bool
+}
+
+func (w *wsAccum) add(s string) {
+	if s == "" {
+		return
+	}
+	if !w.usingBuf {
+		if w.single == "" {
+			w.single = s
+			return
+		}
+		w.buf.Reset()
+		w.buf.WriteString(w.single)
+		w.buf.WriteString(s)
+		w.single = ""
+		w.usingBuf = true
+		return
+	}
+	w.buf.WriteString(s)
+}
+
+func (w *wsAccum) take() string {
+	if w.usingBuf {
+		s := w.buf.String()
+		w.buf.Reset()
+		w.usingBuf = false
+		return s
+	}
+	s := w.single
+	w.single = ""
+	return s
+}
+
 type openerState struct {
 	pending  bool
 	indented bool
@@ -141,7 +193,8 @@ type openerState struct {
 type printer struct {
 	root         cst.Node
 	eof          cst.Token
-	tokens       map[tokKey]tokInfo
+	tokens       []tokEntry
+	tokCursor    int
 	preamble     []comment
 	out          bytes.Buffer
 	level        int
@@ -157,59 +210,72 @@ type printer struct {
 
 func newPrinter(root cst.Node) *printer {
 	fullLen := root.FullSpan().End
-	tokens := make(map[tokKey]tokInfo, max(fullLen/8, 16))
+	tokCount := 0
+	for range root.Tokens() {
+		tokCount++
+	}
+	tokens := make([]tokEntry, 0, tokCount)
 	var eof cst.Token
 	carryWS := ""
+	ordered := true
 
-	var wsBuf strings.Builder
-	var trailWS strings.Builder
+	var wsBuf wsAccum
+	var trailWS wsAccum
 
 	for tok := range root.Tokens() {
-		wsBuf.Reset()
-		wsBuf.WriteString(carryWS)
+		wsBuf.add(carryWS)
 
 		var leading []comment
 		for tr := range tok.Leading() {
 			switch tr.Kind() {
 			case token.TriviaWhitespace, token.TriviaNewline:
-				wsBuf.WriteString(tr.Text())
+				wsBuf.add(tr.Text())
 			case token.TriviaLineComment, token.TriviaBlockComment:
 				leading = append(leading, comment{
 					text: normalizeCommentCRLF(tr.Text()),
-					ws:   wsBuf.String(),
+					ws:   wsBuf.take(),
 				})
-				wsBuf.Reset()
 			case token.TriviaBOM, token.TriviaInvalidControl:
 				// Strip leading UTF-8 BOM; invalid control runs already trigger
 				// lexical error diagnostics gated by FormatTree.
 			}
 		}
-		tokWS := wsBuf.String()
+		tokWS := wsBuf.take()
 
-		trailWS.Reset()
 		var trailing []comment
 		for tr := range tok.Trailing() {
 			switch tr.Kind() {
 			case token.TriviaWhitespace, token.TriviaNewline:
-				trailWS.WriteString(tr.Text())
+				trailWS.add(tr.Text())
 			case token.TriviaLineComment, token.TriviaBlockComment:
 				trailing = append(trailing, comment{
 					text: normalizeCommentCRLF(tr.Text()),
-					ws:   trailWS.String(),
+					ws:   trailWS.take(),
 				})
-				trailWS.Reset()
 			}
 		}
-		carryWS = trailWS.String()
+		carryWS = trailWS.take()
 
-		tokens[keyOf(tok)] = tokInfo{
-			leading:  leading,
-			trailing: trailing,
-			ws:       tokWS,
+		k := keyOf(tok)
+		if len(tokens) > 0 && cmpTokKey(tokens[len(tokens)-1].key, k) >= 0 {
+			ordered = false
 		}
+		tokens = append(tokens, tokEntry{
+			key: k,
+			info: tokInfo{
+				leading:  leading,
+				trailing: trailing,
+				ws:       tokWS,
+			},
+		})
 		if tok.Kind() == token.KindEOF {
 			eof = tok
 		}
+	}
+	if !ordered {
+		slices.SortFunc(tokens, func(a, b tokEntry) int {
+			return cmpTokKey(a.key, b.key)
+		})
 	}
 
 	p := &printer{
@@ -234,32 +300,54 @@ func newlines(s string) int {
 	return strings.Count(s, "\n")
 }
 
+func (p *printer) findTokIdx(k tokKey) int {
+	n := len(p.tokens)
+	if p.tokCursor >= 0 && p.tokCursor < n {
+		if p.tokens[p.tokCursor].key == k {
+			return p.tokCursor
+		}
+		if p.tokCursor+1 < n && p.tokens[p.tokCursor+1].key == k {
+			p.tokCursor++
+			return p.tokCursor
+		}
+	}
+	idx, ok := slices.BinarySearchFunc(p.tokens, k, func(e tokEntry, target tokKey) int {
+		return cmpTokKey(e.key, target)
+	})
+	if !ok {
+		return -1
+	}
+	p.tokCursor = idx
+	return idx
+}
+
 func (p *printer) info(tok cst.Token) tokInfo {
 	if tok.IsZero() {
 		return tokInfo{}
 	}
-	return p.tokens[keyOf(tok)]
+	idx := p.findTokIdx(keyOf(tok))
+	if idx < 0 {
+		return tokInfo{}
+	}
+	return p.tokens[idx].info
 }
 
 func (p *printer) setLeading(tok cst.Token, cs []comment) {
-	k := keyOf(tok)
-	ti := p.tokens[k]
-	ti.leading = cs
-	p.tokens[k] = ti
+	if idx := p.findTokIdx(keyOf(tok)); idx >= 0 {
+		p.tokens[idx].info.leading = cs
+	}
 }
 
 func (p *printer) setTrailing(tok cst.Token, cs []comment) {
-	k := keyOf(tok)
-	ti := p.tokens[k]
-	ti.trailing = cs
-	p.tokens[k] = ti
+	if idx := p.findTokIdx(keyOf(tok)); idx >= 0 {
+		p.tokens[idx].info.trailing = cs
+	}
 }
 
 func (p *printer) setWS(tok cst.Token, ws string) {
-	k := keyOf(tok)
-	ti := p.tokens[k]
-	ti.ws = ws
-	p.tokens[k] = ti
+	if idx := p.findTokIdx(keyOf(tok)); idx >= 0 {
+		p.tokens[idx].info.ws = ws
+	}
 }
 
 func (p *printer) moveSeparatorToToken(sep, target cst.Token) {
