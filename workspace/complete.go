@@ -3,6 +3,7 @@ package workspace
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -63,14 +64,18 @@ func (k CompletionKind) String() string {
 }
 
 // CompletionItem represents a protocol-free completion candidate and its byte
-// replacement span in the target buffer.
+// replacement span in the target buffer. When ImportPath is non-empty,
+// accepting the candidate requires adding `import "<ImportPath>";` to the
+// current .proto file.
 type CompletionItem struct {
 	Label         string
 	InsertText    string
 	Kind          CompletionKind
 	Detail        string
 	Documentation string
+	Deprecated    bool
 	ReplaceSpan   span.Span
+	ImportPath    string
 }
 
 var allScalarTypeNames = []string{
@@ -119,11 +124,16 @@ func (s *Snapshot) Completions(path string, offset int) ([]CompletionItem, error
 
 	compRes, _, _ := s.compileFilePartial(path)
 	tokensBefore := collectTokensBeforeOffset(u.tree, offset)
-	stmtToks := sliceCurrentStatementTokens(tokensBefore)
+	stmtToks := trimLeadingBrokenLineTokens(u.tree, sliceCurrentStatementTokens(tokensBefore), offset)
 	blockKind, blockNode := enclosingBlockAtOffset(u.tree, offset)
 
 	// 1. Inside or immediately after `import [public|weak|option] "..."`!
 	if items, handled := s.completeImportContext(path, u, offset, stmtToks); handled {
+		return items, nil
+	}
+
+	// 1b. Inside a `{ ... }` or `< ... >` textformat aggregate option literal!
+	if items, handled := s.completeOptionAggregateContext(path, u, offset, compRes); handled {
 		return items, nil
 	}
 
@@ -243,8 +253,10 @@ func (s *Snapshot) buildImportItemsForStringToken(selfPath string, strTok cst.To
 	if len(raw) >= 2 && (raw[len(raw)-1] == '"' || raw[len(raw)-1] == '\'') {
 		innerEnd--
 	}
-	prefixEnd := min(max(offset, innerStart), innerEnd)
-	typedPrefix := raw[innerStart-sp.Start : prefixEnd-sp.Start]
+	if offset < innerStart || offset > innerEnd {
+		return nil
+	}
+	typedPrefix := raw[innerStart-sp.Start : offset-sp.Start]
 	repSpan := span.Span{Start: innerStart, End: innerEnd}
 
 	var out []CompletionItem
@@ -271,496 +283,6 @@ func importDetail(s *Snapshot, p string) string {
 		return "read-only dependency"
 	}
 	return "workspace file"
-}
-
-func detectOptionContext(
-	blockKind cst.NodeKind,
-	allBefore []cst.Token,
-	stmtToks []cst.Token,
-	_ int,
-) (optionsMsgFull protoreflect.FullName, inBrackets bool, optTokens []cst.Token, ok bool) {
-	// Case A: Unclosed `[` compact options list in the current statement!
-	brackDepth := 0
-	lastOpenIdx := -1
-	braceDepth := 0
-	for i, tok := range stmtToks {
-		if tok.Kind() == token.KindSymbol {
-			switch tok.Text() {
-			case "{", "<":
-				if brackDepth > 0 {
-					braceDepth++
-				}
-			case "}", ">":
-				if braceDepth > 0 {
-					braceDepth--
-				}
-			case "[":
-				if braceDepth == 0 {
-					if brackDepth == 0 {
-						lastOpenIdx = i
-					}
-					brackDepth++
-				}
-			case "]":
-				if braceDepth == 0 && brackDepth > 0 {
-					brackDepth--
-					if brackDepth == 0 {
-						lastOpenIdx = -1
-					}
-				}
-			}
-		}
-	}
-	if brackDepth == 1 && braceDepth == 0 && lastOpenIdx >= 0 {
-		// Slice after the last top-level `,` inside `[...`!
-		entryToks := stmtToks[lastOpenIdx+1:]
-		parenDepth := 0
-		for i := len(entryToks) - 1; i >= 0; i-- {
-			t := entryToks[i]
-			if t.Kind() == token.KindSymbol {
-				switch t.Text() {
-				case ")":
-					parenDepth++
-				case "(":
-					if parenDepth > 0 {
-						parenDepth--
-					}
-				case ",":
-					if parenDepth == 0 {
-						entryToks = entryToks[i+1:]
-						i = -1
-					}
-				}
-			}
-		}
-		target := protoreflect.FullName("google.protobuf.FieldOptions")
-		if blockKind == cst.KindEnumDecl {
-			target = "google.protobuf.EnumValueOptions"
-		} else if len(stmtToks) > 0 && stmtToks[0].Text() == "extensions" {
-			target = "google.protobuf.ExtensionRangeOptions"
-		}
-		return target, true, entryToks, true
-	}
-
-	// Case B: `option ...` statement!
-	if len(stmtToks) > 0 && stmtToks[0].Kind() == token.KindIdent && stmtToks[0].Text() == "option" {
-		_ = allBefore
-		return blockOptionsMessageName(blockKind), false, stmtToks[1:], true
-	}
-	return "", false, nil, false
-}
-
-func blockOptionsMessageName(blockKind cst.NodeKind) protoreflect.FullName {
-	switch blockKind {
-	case cst.KindMessageDecl, cst.KindGroupDecl:
-		return "google.protobuf.MessageOptions"
-	case cst.KindOneofDecl:
-		return "google.protobuf.OneofOptions"
-	case cst.KindEnumDecl:
-		return "google.protobuf.EnumOptions"
-	case cst.KindServiceDecl:
-		return "google.protobuf.ServiceOptions"
-	case cst.KindMethodDecl:
-		return "google.protobuf.MethodOptions"
-	default:
-		return "google.protobuf.FileOptions"
-	}
-}
-
-func (s *Snapshot) completeOptionContext(
-	filePath string,
-	tree *syntax.Tree,
-	offset int,
-	optionsMsgFull protoreflect.FullName,
-	inBrackets bool,
-	optToks []cst.Token,
-	compRes *compile.Result,
-) []CompletionItem {
-	// Split at `=` if present!
-	eqIdx := -1
-	for i, t := range optToks {
-		if t.Kind() == token.KindSymbol && t.Text() == "=" {
-			eqIdx = i
-			break
-		}
-	}
-
-	if eqIdx >= 0 {
-		lhs := optToks[:eqIdx]
-		rhs := optToks[eqIdx+1:]
-		return s.completeOptionValue(tree, offset, optionsMsgFull, lhs, rhs, compRes)
-	}
-
-	// Completing option name / `features.*` / `(<ext>)`!
-	if len(optToks) >= 2 && optToks[0].Kind() == token.KindIdent && optToks[0].Text() == "features" &&
-		optToks[1].Kind() == token.KindSymbol && optToks[1].Text() == "." {
-		return s.completeFeaturesPath(filePath, tree, offset, optToks[2:], compRes)
-	}
-
-	// Check if user opened `(` for a custom option extension!
-	hasOpenParen := false
-	openParenIdx := -1
-	for i, t := range optToks {
-		if t.Kind() == token.KindSymbol && t.Text() == "(" {
-			hasOpenParen = true
-			openParenIdx = i
-		} else if t.Kind() == token.KindSymbol && t.Text() == ")" {
-			hasOpenParen = false
-		}
-	}
-	var prefix string
-	var repSpan span.Span
-	if hasOpenParen {
-		openTok := optToks[openParenIdx]
-		afterParen := optToks[openParenIdx+1:]
-		prefix, repSpan = parenthesizedOptionReplaceSpan(tree, openTok, afterParen, offset)
-		if openParenIdx > 0 || len(afterParen) > 0 {
-			return s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, true, compRes)
-		}
-	} else {
-		prefix, repSpan = typedQualifiedPrefix(optToks, offset)
-	}
-	var out []CompletionItem
-
-	// 1. Built-in fields on optionsMsgFull (+ `default` and `json_name` on FieldOptions `[...]`).
-	if inBrackets && optionsMsgFull == "google.protobuf.FieldOptions" {
-		for _, pseudo := range []string{"default", "json_name"} {
-			if strings.HasPrefix(pseudo, prefix) {
-				out = append(out, CompletionItem{
-					Label:       pseudo,
-					InsertText:  pseudo,
-					Kind:        CompletionOption,
-					Detail:      "built-in field option",
-					ReplaceSpan: repSpan,
-				})
-			}
-		}
-	}
-	if md := s.findMessageDescriptor(optionsMsgFull, compRes); md != nil {
-		fields := md.Fields()
-		for i := range fields.Len() {
-			fd := fields.Get(i)
-			name := string(fd.Name())
-			if name == "uninterpreted_option" || !strings.HasPrefix(name, prefix) {
-				continue
-			}
-			kind := CompletionOption
-			if name == "features" {
-				kind = CompletionFeature
-			}
-			out = append(out, CompletionItem{
-				Label:       name,
-				InsertText:  name,
-				Kind:        kind,
-				Detail:      string(optionsMsgFull),
-				ReplaceSpan: repSpan,
-			})
-		}
-	}
-
-	// 2. Custom option extensions wrapped in `(...)`!
-	out = append(out, s.completeCustomOptionExtensions(filePath, tree, optionsMsgFull, prefix, repSpan, true, compRes)...)
-	sortCompletionItems(out)
-	return out
-}
-
-func (s *Snapshot) completeFeaturesPath(
-	filePath string,
-	tree *syntax.Tree,
-	offset int,
-	afterDot []cst.Token,
-	compRes *compile.Result,
-) []CompletionItem {
-	// Handle `features.(pb.go).<field>` when a closed `(...)` + `.` precedes offset!
-	if len(afterDot) >= 4 && afterDot[0].Text() == "(" {
-		closeIdx := -1
-		for i, t := range afterDot {
-			if t.Kind() == token.KindSymbol && t.Text() == ")" {
-				closeIdx = i
-				break
-			}
-		}
-		if closeIdx > 0 && closeIdx+1 < len(afterDot) && afterDot[closeIdx+1].Text() == "." {
-			var extRaw strings.Builder
-			for _, t := range afterDot[1:closeIdx] {
-				extRaw.WriteString(t.Text())
-			}
-			subToks := afterDot[closeIdx+2:]
-			prefix, repSpan := typedQualifiedPrefix(subToks, offset)
-			extFD := s.resolveFeatureExtensionDescriptor(filePath, tree, extRaw.String(), compRes)
-			if extFD != nil && extFD.Message() != nil {
-				var out []CompletionItem
-				flds := extFD.Message().Fields()
-				for i := range flds.Len() {
-					fd := flds.Get(i)
-					nm := string(fd.Name())
-					if strings.HasPrefix(nm, prefix) {
-						out = append(out, CompletionItem{
-							Label:       nm,
-							InsertText:  nm,
-							Kind:        CompletionFeature,
-							Detail:      string(extFD.Message().FullName()),
-							ReplaceSpan: repSpan,
-						})
-					}
-				}
-				sortCompletionItems(out)
-				return out
-			}
-			return nil
-		}
-		if closeIdx < 0 {
-			// Inside unclosed `features.(<cursor>`!
-			prefix, repSpan := parenthesizedOptionReplaceSpan(tree, afterDot[0], afterDot[1:], offset)
-			return s.completeCustomOptionExtensions(filePath, tree, "google.protobuf.FeatureSet", prefix, repSpan, true, compRes)
-		}
-	}
-
-	prefix, repSpan := typedQualifiedPrefix(afterDot, offset)
-	var out []CompletionItem
-	for _, cf := range coreFeatureFields {
-		if strings.HasPrefix(cf.name, prefix) {
-			out = append(out, CompletionItem{
-				Label:       cf.name,
-				InsertText:  cf.name,
-				Kind:        CompletionFeature,
-				Detail:      "google.protobuf.FeatureSet",
-				ReplaceSpan: repSpan,
-			})
-		}
-	}
-	out = append(out, s.completeCustomOptionExtensions(filePath, tree, "google.protobuf.FeatureSet", prefix, repSpan, true, compRes)...)
-	sortCompletionItems(out)
-	return out
-}
-
-func (s *Snapshot) completeOptionValue(
-	tree *syntax.Tree,
-	offset int,
-	optionsMsgFull protoreflect.FullName,
-	lhs []cst.Token,
-	rhs []cst.Token,
-	compRes *compile.Result,
-) []CompletionItem {
-	prefix, repSpan := typedQualifiedPrefix(rhs, offset)
-
-	// Check `features.<core_field> = <cursor>` first so even `enforce_proto_limits`
-	// and `STYLE2026` complete cleanly!
-	if len(lhs) == 3 && lhs[0].Text() == "features" && lhs[1].Text() == "." {
-		featName := lhs[2].Text()
-		for _, cf := range coreFeatureFields {
-			if cf.name == featName {
-				var out []CompletionItem
-				for _, val := range cf.values {
-					if strings.HasPrefix(val, prefix) {
-						out = append(out, CompletionItem{
-							Label:       val,
-							InsertText:  val,
-							Kind:        CompletionEnumValue,
-							Detail:      "feature value",
-							ReplaceSpan: repSpan,
-						})
-					}
-				}
-				return out
-			}
-		}
-	}
-
-	// Resolve general option path `lhs` starting from optionsMsgFull!
-	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
-	var leafFD protoreflect.FieldDescriptor
-	for i := 0; i < len(lhs); i++ {
-		t := lhs[i]
-		if t.Kind() == token.KindSymbol && t.Text() == "." {
-			continue
-		}
-		if t.Kind() == token.KindSymbol && t.Text() == "(" {
-			var extBuilder strings.Builder
-			i++
-			for i < len(lhs) && !(lhs[i].Kind() == token.KindSymbol && lhs[i].Text() == ")") {
-				extBuilder.WriteString(lhs[i].Text())
-				i++
-			}
-			extFD := s.resolveFeatureExtensionDescriptor(tree.File(), tree, extBuilder.String(), compRes)
-			leafFD = extFD
-			if extFD != nil && extFD.Message() != nil {
-				curMsg = extFD.Message()
-			} else {
-				curMsg = nil
-			}
-			continue
-		}
-		if curMsg == nil {
-			leafFD = nil
-			break
-		}
-		fd := curMsg.Fields().ByName(protoreflect.Name(t.Text()))
-		leafFD = fd
-		if fd != nil && fd.Message() != nil {
-			curMsg = fd.Message()
-		} else {
-			curMsg = nil
-		}
-	}
-
-	if leafFD == nil {
-		return nil
-	}
-	var out []CompletionItem
-	switch leafFD.Kind() {
-	case protoreflect.BoolKind:
-		for _, bVal := range []string{"true", "false"} {
-			if strings.HasPrefix(bVal, prefix) {
-				out = append(out, CompletionItem{
-					Label:       bVal,
-					InsertText:  bVal,
-					Kind:        CompletionKeyword,
-					Detail:      "bool",
-					ReplaceSpan: repSpan,
-				})
-			}
-		}
-	case protoreflect.EnumKind:
-		if ed := leafFD.Enum(); ed != nil {
-			vals := ed.Values()
-			for i := range vals.Len() {
-				ev := vals.Get(i)
-				nm := string(ev.Name())
-				if strings.HasPrefix(nm, prefix) && !strings.HasSuffix(nm, "_UNKNOWN") {
-					out = append(out, CompletionItem{
-						Label:       nm,
-						InsertText:  nm,
-						Kind:        CompletionEnumValue,
-						Detail:      string(ed.FullName()),
-						ReplaceSpan: repSpan,
-					})
-				}
-			}
-		}
-	}
-	return out
-}
-
-func (s *Snapshot) resolveFeatureExtensionDescriptor(
-	filePath string,
-	tree *syntax.Tree,
-	rawExt string,
-	compRes *compile.Result,
-) protoreflect.FieldDescriptor {
-	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
-	if compRes != nil && compRes.Symbols() != nil {
-		anchor := scopeAnchorFor(filePackage(tree), "")
-		res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, rawExt, anchor, compile.LookupAll, true)
-		if res.Status == compile.LookupOK && res.Symbol != nil {
-			if fd := s.findExtensionFieldDescriptor(res.Symbol.FullName, compRes); fd != nil {
-				return fd
-			}
-		}
-	}
-	if fd := s.findExtensionFieldDescriptor(protoreflect.FullName(strings.TrimPrefix(rawExt, ".")), compRes); fd != nil {
-		p := fd.ParentFile().Path()
-		if rtDeps[p] || optDeps[p] {
-			return fd
-		}
-	}
-	return nil
-}
-
-func (s *Snapshot) completeCustomOptionExtensions(
-	filePath string,
-	tree *syntax.Tree,
-	extendeeFull protoreflect.FullName,
-	typedPrefix string,
-	repSpan span.Span,
-	wrapParens bool,
-	compRes *compile.Result,
-) []CompletionItem {
-	pkg := filePackage(tree)
-	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
-	isAllowed := func(p string) bool { return rtDeps[p] || optDeps[p] }
-	seen := make(map[protoreflect.FullName]bool)
-	var out []CompletionItem
-
-	addExt := func(xd protoreflect.FieldDescriptor, definingFile string) {
-		if xd == nil || xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != extendeeFull {
-			return
-		}
-		if seen[xd.FullName()] {
-			return
-		}
-		// Same-file custom FeatureSet extensions cannot be used in the file defining them!
-		if extendeeFull == "google.protobuf.FeatureSet" && definingFile == filePath {
-			return
-		}
-		seen[xd.FullName()] = true
-
-		shortLabel := formatRelativeSymbolName(xd.FullName(), pkg)
-		candText := shortLabel
-		if strings.HasPrefix(typedPrefix, ".") {
-			candText = "." + string(xd.FullName())
-		} else if !strings.HasPrefix(candText, typedPrefix) && strings.HasPrefix(string(xd.FullName()), typedPrefix) {
-			candText = string(xd.FullName())
-		}
-		if !strings.HasPrefix(candText, typedPrefix) {
-			return
-		}
-		insert := candText
-		label := candText
-		if wrapParens {
-			insert = "(" + candText + ")"
-			label = "(" + candText + ")"
-		}
-		kind := CompletionOption
-		if extendeeFull == "google.protobuf.FeatureSet" {
-			kind = CompletionFeature
-		}
-		out = append(out, CompletionItem{
-			Label:       label,
-			InsertText:  insert,
-			Kind:        kind,
-			Detail:      fmt.Sprintf("extends %s", extendeeFull),
-			ReplaceSpan: repSpan,
-		})
-	}
-
-	if compRes != nil && compRes.Set() != nil {
-		for _, fd := range compRes.Set().Files() {
-			if !isAllowed(fd.Path()) {
-				continue
-			}
-			collectFileExtensions(fd, addExt)
-		}
-	}
-	for _, fd := range s.activeFallbackFileDescriptors() {
-		if !isAllowed(fd.Path()) {
-			continue
-		}
-		collectFileExtensions(fd, addExt)
-	}
-	return out
-}
-
-func collectFileExtensions(fd protoreflect.FileDescriptor, fn func(protoreflect.FieldDescriptor, string)) {
-	exts := fd.Extensions()
-	for i := range exts.Len() {
-		fn(exts.Get(i), fd.Path())
-	}
-	var walkMsg func(md protoreflect.MessageDescriptor)
-	walkMsg = func(md protoreflect.MessageDescriptor) {
-		mExts := md.Extensions()
-		for i := range mExts.Len() {
-			fn(mExts.Get(i), fd.Path())
-		}
-		nested := md.Messages()
-		for i := range nested.Len() {
-			walkMsg(nested.Get(i))
-		}
-	}
-	msgs := fd.Messages()
-	for i := range msgs.Len() {
-		walkMsg(msgs.Get(i))
-	}
 }
 
 func completeNumberAssignment(
@@ -797,9 +319,14 @@ func completeNumberAssignment(
 	}
 	prefix := ""
 	repSpan := span.Span{Start: offset, End: offset}
-	if len(afterEq) == 1 && (afterEq[0].Kind() == token.KindInt || afterEq[0].Kind() == token.KindIdent) {
-		prefix = afterEq[0].Text()
-		repSpan = afterEq[0].Span()
+	if len(afterEq) == 1 {
+		if offset > afterEq[0].Span().End {
+			return nil, true
+		}
+		if afterEq[0].Kind() == token.KindInt || afterEq[0].Kind() == token.KindIdent {
+			prefix = afterEq[0].Text()[:offset-afterEq[0].Span().Start]
+			repSpan = afterEq[0].Span()
+		}
 	}
 
 	switch blockKind {
@@ -1506,60 +1033,6 @@ func parseElemInt32(fn func() (cst.Element, bool)) (int32, bool) {
 	return 0, false
 }
 
-func parenthesizedOptionReplaceSpan(
-	tree *syntax.Tree,
-	openParenTok cst.Token,
-	afterParen []cst.Token,
-	offset int,
-) (string, span.Span) {
-	prefix, _ := typedQualifiedPrefix(afterParen, offset)
-	repStart := openParenTok.Span().Start
-	repEnd := max(openParenTok.Span().End, offset)
-	if tree != nil {
-		seenOpen := false
-		prevEnd := openParenTok.Span().End
-		allowLeadingDot := true
-		expectIdent := true
-		for tok := range tree.Root().Tokens() {
-			if !seenOpen {
-				if tok.Span() == openParenTok.Span() {
-					seenOpen = true
-				}
-				continue
-			}
-			if tok.Kind() == token.KindEOF {
-				break
-			}
-			if tok.Span().Start != prevEnd {
-				break
-			}
-			if tok.Kind() == token.KindSymbol && tok.Text() == ")" {
-				repEnd = max(repEnd, tok.Span().End)
-				break
-			}
-			if tok.Kind() == token.KindSymbol && tok.Text() == "." {
-				if !allowLeadingDot && expectIdent {
-					break
-				}
-				allowLeadingDot = false
-				expectIdent = true
-				prevEnd = tok.Span().End
-				repEnd = max(repEnd, prevEnd)
-				continue
-			}
-			if tok.Kind() == token.KindIdent && expectIdent {
-				allowLeadingDot = false
-				expectIdent = false
-				prevEnd = tok.Span().End
-				repEnd = max(repEnd, prevEnd)
-				continue
-			}
-			break
-		}
-	}
-	return prefix, span.Span{Start: repStart, End: repEnd}
-}
-
 func (s *Snapshot) completeSpecialTypeContext(
 	filePath string,
 	tree *syntax.Tree,
@@ -1595,7 +1068,7 @@ func (s *Snapshot) completeSpecialTypeContext(
 			// Map value type: all scalars + visible messages & enums!
 			prefix, repSpan := typedQualifiedPrefix(stmtToks[commaIdx+1:], offset)
 			items := buildScalarCompletions(allScalarTypeNames, prefix, repSpan)
-			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, compRes)...)
+			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, false, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
@@ -1604,7 +1077,7 @@ func (s *Snapshot) completeSpecialTypeContext(
 	// 2. `extend <Extendee>` before `{`!
 	if len(stmtToks) >= 1 && stmtToks[0].Text() == "extend" {
 		prefix, repSpan := typedQualifiedPrefix(stmtToks[1:], offset)
-		items := s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, compRes)
+		items := s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, true, compRes)
 		sortCompletionItems(items)
 		return items, true
 	}
@@ -1645,7 +1118,7 @@ func (s *Snapshot) completeSpecialTypeContext(
 					ReplaceSpan: repSpan,
 				})
 			}
-			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, compRes)...)
+			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, false, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
@@ -1733,7 +1206,7 @@ func (s *Snapshot) completeMessageOrOneofBody(
 		}
 	}
 
-	items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, compRes)...)
+	items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, false, compRes)...)
 	sortCompletionItems(items)
 	return items
 }
@@ -1829,21 +1302,30 @@ func (s *Snapshot) visibleTypeCompletions(
 	typedPrefix string,
 	repSpan span.Span,
 	includeEnums bool,
+	isExtendee bool,
 	compRes *compile.Result,
 ) []CompletionItem {
 	rtDeps, _ := computeCSTImportClosures(filePath, tree, s)
+	directOptDeps := directOptionImports(tree)
+	visiblePaths := s.visibleSlice()
+	isVisiblePath := func(p string) bool {
+		_, ok := slices.BinarySearch(visiblePaths, p)
+		return ok
+	}
 	seen := make(map[protoreflect.FullName]bool)
 	var out []CompletionItem
 
-	considerDescriptor := func(d protoreflect.Descriptor, defFile string) {
+	considerDescriptor := func(d protoreflect.Descriptor, defFile string, unimported bool) {
 		var kind CompletionKind
-		var isExportedCrossFile bool = true
+		var symKind compile.SymbolKind
+		isExportedCrossFile := true
 		switch x := d.(type) {
 		case protoreflect.MessageDescriptor:
 			if x.IsMapEntry() {
 				return
 			}
 			kind = CompletionMessageType
+			symKind = compile.SymbolMessage
 			if defFile != filePath {
 				if dm, ok := x.(*descriptor.Message); ok {
 					isExportedCrossFile = dm.EffectiveVisibility() != descriptorpb.SymbolVisibility_VISIBILITY_LOCAL
@@ -1854,6 +1336,7 @@ func (s *Snapshot) visibleTypeCompletions(
 				return
 			}
 			kind = CompletionEnumType
+			symKind = compile.SymbolEnum
 			if defFile != filePath {
 				if de, ok := x.(*descriptor.Enum); ok {
 					isExportedCrossFile = de.EffectiveVisibility() != descriptorpb.SymbolVisibility_VISIBILITY_LOCAL
@@ -1865,64 +1348,58 @@ func (s *Snapshot) visibleTypeCompletions(
 		if !isExportedCrossFile || seen[d.FullName()] {
 			return
 		}
-		seen[d.FullName()] = true
-
 		cand, ok := matchTypeCandidate(d.FullName(), enclosingScope, typedPrefix)
 		if !ok {
 			return
 		}
+		seen[d.FullName()] = true
+
+		imp := ""
+		detail := string(d.FullName())
+		if unimported && defFile != filePath {
+			imp = defFile
+			detail = fmt.Sprintf("%s (import %q)", d.FullName(), defFile)
+		}
 		out = append(out, CompletionItem{
-			Label:       cand,
-			InsertText:  cand,
-			Kind:        kind,
-			Detail:      string(d.FullName()),
-			ReplaceSpan: repSpan,
+			Label:         cand,
+			InsertText:    cand,
+			Kind:          kind,
+			Detail:        detail,
+			Documentation: s.descriptorDoc(d, symKind),
+			Deprecated:    isDescriptorDeprecated(d),
+			ReplaceSpan:   repSpan,
+			ImportPath:    imp,
 		})
 	}
 
-	var walkMsg func(md protoreflect.MessageDescriptor, defFile string)
-	walkMsg = func(md protoreflect.MessageDescriptor, defFile string) {
-		considerDescriptor(md, defFile)
+	var walkMsg func(md protoreflect.MessageDescriptor, defFile string, unimported bool)
+	walkMsg = func(md protoreflect.MessageDescriptor, defFile string, unimported bool) {
+		considerDescriptor(md, defFile, unimported)
 		enums := md.Enums()
 		for i := range enums.Len() {
-			considerDescriptor(enums.Get(i), defFile)
+			considerDescriptor(enums.Get(i), defFile, unimported)
 		}
 		nested := md.Messages()
 		for i := range nested.Len() {
-			walkMsg(nested.Get(i), defFile)
+			walkMsg(nested.Get(i), defFile, unimported)
 		}
 	}
 
-	walkFile := func(fd protoreflect.FileDescriptor) {
-		if !rtDeps[fd.Path()] {
+	walkFile := func(fd protoreflect.FileDescriptor, unimported bool) {
+		if fd == nil {
 			return
 		}
 		enums := fd.Enums()
 		for i := range enums.Len() {
-			considerDescriptor(enums.Get(i), fd.Path())
+			considerDescriptor(enums.Get(i), fd.Path(), unimported)
 		}
 		msgs := fd.Messages()
 		for i := range msgs.Len() {
-			walkMsg(msgs.Get(i), fd.Path())
+			walkMsg(msgs.Get(i), fd.Path(), unimported)
 		}
 	}
 
-	if compRes != nil && compRes.Set() != nil {
-		for _, fd := range compRes.Set().Files() {
-			walkFile(fd)
-		}
-	}
-	for _, fd := range s.activeFallbackFileDescriptors() {
-		walkFile(fd)
-	}
-
-	// Fallback to CST declarations in filePath and runtime-imported files when broken
-	// buffers prevent full descriptor materialization!
-	for depPath := range rtDeps {
-		decls, depTree, err := s.fileDeclarations(depPath)
-		if err != nil {
-			continue
-		}
+	addCSTDeclsFromFile := func(depPath string, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
 		for _, d := range decls {
 			if seen[d.fullName] {
 				continue
@@ -1930,6 +1407,9 @@ func (s *Snapshot) visibleTypeCompletions(
 			var kind CompletionKind
 			switch d.kind {
 			case compile.SymbolMessage:
+				if unimported && d.node.Kind() != cst.KindMessageDecl {
+					continue
+				}
 				kind = CompletionMessageType
 			case compile.SymbolEnum:
 				if !includeEnums {
@@ -1939,7 +1419,7 @@ func (s *Snapshot) visibleTypeCompletions(
 			default:
 				continue
 			}
-			if depPath != filePath && isCSTLocalDecl(d.node, depTree) {
+			if depPath != filePath && !isCSTCrossFileVisible(d.node, depTree) {
 				continue
 			}
 			cand, ok := matchTypeCandidate(d.fullName, enclosingScope, typedPrefix)
@@ -1947,17 +1427,118 @@ func (s *Snapshot) visibleTypeCompletions(
 				continue
 			}
 			seen[d.fullName] = true
+			imp := ""
+			detail := string(d.fullName)
+			if unimported && depPath != filePath {
+				imp = depPath
+				detail = fmt.Sprintf("%s (import %q)", d.fullName, depPath)
+			}
 			out = append(out, CompletionItem{
-				Label:       cand,
-				InsertText:  cand,
-				Kind:        kind,
-				Detail:      string(d.fullName),
-				ReplaceSpan: repSpan,
+				Label:         cand,
+				InsertText:    cand,
+				Kind:          kind,
+				Detail:        detail,
+				Documentation: extractDeclarationDoc(depTree, d.node),
+				Deprecated:    d.deprecated,
+				ReplaceSpan:   repSpan,
+				ImportPath:    imp,
 			})
 		}
 	}
 
+	// Pass 1: already runtime-imported files (`ImportPath == ""`).
+	if compRes != nil && compRes.Set() != nil {
+		for _, fd := range compRes.Set().Files() {
+			if rtDeps[fd.Path()] {
+				walkFile(fd, false)
+			}
+		}
+	}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		if rtDeps[fd.Path()] {
+			walkFile(fd, false)
+		}
+	}
+	for _, depPath := range slices.Sorted(maps.Keys(rtDeps)) {
+		decls, depTree, err := s.fileDeclarations(depPath)
+		if err != nil {
+			continue
+		}
+		addCSTDeclsFromFile(depPath, decls, depTree, false)
+	}
+
+	// Pass 2: unimported visible files (`ImportPath == definingFile`), excluding
+	// files isolated behind a direct `import option` in `filePath`.
+	allowInternalWKT := isExtendee || hasExplicitProtoMetaPrefix(typedPrefix)
+	if compRes != nil && compRes.Set() != nil {
+		for _, fd := range compRes.Set().Files() {
+			p := fd.Path()
+			if !rtDeps[p] && !directOptDeps[p] && isVisiblePath(p) && (allowInternalWKT || !isInternalMetadataWKT(p)) {
+				walkFile(fd, true)
+			}
+		}
+	}
+	for _, wsPath := range s.files {
+		if rtDeps[wsPath] || directOptDeps[wsPath] || (!allowInternalWKT && isInternalMetadataWKT(wsPath)) {
+			continue
+		}
+		if decls, depTree, err := s.fileDeclarations(wsPath); err == nil {
+			addCSTDeclsFromFile(wsPath, decls, depTree, true)
+		}
+	}
+	if s.ws != nil {
+		for _, fd := range s.ws.readOnlyExtensionFiles() {
+			p := fd.Path()
+			if !rtDeps[p] && !directOptDeps[p] && s.Exists(p) && (allowInternalWKT || !isInternalMetadataWKT(p)) {
+				walkFile(fd, true)
+			}
+		}
+		for _, roU := range s.ws.readOnlyUnits() {
+			if rtDeps[roU.path] || directOptDeps[roU.path] || !s.Exists(roU.path) || (!allowInternalWKT && isInternalMetadataWKT(roU.path)) {
+				continue
+			}
+			addCSTDeclsFromFile(roU.path, roU.declarations(), roU.tree, true)
+		}
+	}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		p := fd.Path()
+		if !rtDeps[p] && !directOptDeps[p] && (allowInternalWKT || !isInternalMetadataWKT(p)) {
+			walkFile(fd, true)
+		}
+	}
+
 	return out
+}
+
+func isInternalMetadataWKT(path string) bool {
+	if path == "google/protobuf/descriptor.proto" || path == "google/protobuf/compiler/plugin.proto" {
+		return true
+	}
+	return strings.HasPrefix(path, "google/protobuf/") && strings.HasSuffix(path, "_features.proto")
+}
+
+func hasExplicitProtoMetaPrefix(typedPrefix string) bool {
+	clean := strings.TrimPrefix(typedPrefix, ".")
+	return strings.HasPrefix(clean, "google.protobuf") || strings.HasPrefix(clean, "pb.")
+}
+
+func directOptionImports(tree *syntax.Tree) map[string]bool {
+	out := make(map[string]bool)
+	if tree == nil {
+		return out
+	}
+	for imp := range tree.View().Imports() {
+		if imp.Modifier() == syntax.ImportOption {
+			if target, ok := imp.UnquotedPath(); ok && target != "" {
+				out[target] = true
+			}
+		}
+	}
+	return out
+}
+
+func isCSTCrossFileVisible(n cst.Node, tree *syntax.Tree) bool {
+	return !isCSTLocalDecl(n, tree)
 }
 
 func isCSTLocalDecl(n cst.Node, tree *syntax.Tree) bool {
@@ -1976,25 +1557,88 @@ func isCSTLocalDecl(n cst.Node, tree *syntax.Tree) bool {
 	if vis == syntax.VisibilityExport {
 		return false
 	}
-	// Edition 2026 defaults unannotated declarations to STRICT (`local`), and
-	// Edition 2024 defaults nested unannotated declarations to `local` (`EXPORT_TOP_LEVEL`).
-	if tree != nil {
-		if edDecl, ok := tree.View().Edition(); ok {
-			if unq, uOK := edDecl.Unquoted(); uOK {
-				if parsed, err := edition.ParseEditionHeader(unq); err == nil {
-					if parsed >= edition.Edition2026 {
-						return true
+	if tree == nil {
+		return false
+	}
+	edDecl, ok := tree.View().Edition()
+	if !ok {
+		return false
+	}
+	unq, uOK := edDecl.Unquoted()
+	if !uOK {
+		return false
+	}
+	parsed, err := edition.ParseEditionHeader(unq)
+	if err != nil {
+		return false
+	}
+
+	// Inspect top-level `option features.default_symbol_visibility = ...` or
+	// `option features = { default_symbol_visibility: ... }` overrides when present.
+	if override := cstFileDefaultSymbolVisibility(tree); override != "" {
+		switch override {
+		case "EXPORT_ALL":
+			return false
+		case "EXPORT_TOP_LEVEL":
+			p, pOK := n.Parent()
+			return pOK && p.Kind() != cst.KindFile
+		case "LOCAL_ALL", "STRICT":
+			return true
+		}
+	}
+
+	if parsed >= edition.Edition2026 {
+		return true
+	}
+	if parsed == edition.Edition2024 {
+		if p, pOK := n.Parent(); pOK && p.Kind() != cst.KindFile {
+			return true
+		}
+	}
+	return false
+}
+
+func cstFileDefaultSymbolVisibility(tree *syntax.Tree) string {
+	var last string
+	for ch := range tree.Root().ChildNodes() {
+		if ch.Kind() != cst.KindOptionDecl {
+			continue
+		}
+		od, _ := syntax.CastOptionDecl(ch)
+		oname, ok := od.Name()
+		if !ok {
+			continue
+		}
+		valEl, hasVal := od.ValueElement()
+		if !hasVal {
+			continue
+		}
+		canon := oname.Canonical()
+		if canon == "features.default_symbol_visibility" {
+			if tok, isTok := valEl.AsToken(); isTok && tok.Kind() == token.KindIdent {
+				last = tok.Text()
+			}
+			continue
+		}
+		if canon == "features" {
+			if nd, isNode := valEl.AsNode(); isNode && nd.Kind() == cst.KindMessageLiteral {
+				ml, _ := syntax.CastMessageLiteral(nd)
+				for mf := range ml.Fields() {
+					fn, fOK := mf.Name()
+					fVal, vOK := mf.ValueElement()
+					if !fOK || !vOK || fn.IsBracketed() {
+						continue
 					}
-					if parsed == edition.Edition2024 {
-						if p, pOK := n.Parent(); pOK && p.Kind() != cst.KindFile {
-							return true
+					if idTok, iOK := fn.IdentToken(); iOK && idTok.Text() == "default_symbol_visibility" {
+						if vTok, vtOK := fVal.AsToken(); vtOK && vTok.Kind() == token.KindIdent {
+							last = vTok.Text()
 						}
 					}
 				}
 			}
 		}
 	}
-	return false
+	return last
 }
 
 func matchTypeCandidate(fullName, enclosingScope protoreflect.FullName, typedPrefix string) (string, bool) {
@@ -2023,6 +1667,9 @@ func matchTypeCandidate(fullName, enclosingScope protoreflect.FullName, typedPre
 	}
 	if strings.HasPrefix(string(fullName), typedPrefix) {
 		return string(fullName), true
+	}
+	if typedPrefix != "" && strings.HasPrefix(string(fullName.Name()), typedPrefix) {
+		return rel, true
 	}
 	return "", false
 }
@@ -2090,6 +1737,8 @@ func sliceCurrentStatementTokens(before []cst.Token) []cst.Token {
 		case "}":
 			if brackDepth > 0 {
 				braceDepth++
+			} else if openIdx := findMatchingAggregateOpenBrace(before, i); openIdx >= 0 {
+				i = openIdx
 			} else {
 				return before[i+1:]
 			}
@@ -2106,6 +1755,173 @@ func sliceCurrentStatementTokens(before []cst.Token) []cst.Token {
 		}
 	}
 	return before
+}
+
+// trimLeadingBrokenLineTokens drops tokens from an earlier unterminated line
+// (missing `;`) at delimiter depth 0 (`(...)`, `[...]`, `{...}`, `map<...>`)
+// when neither the token ending the prior line nor the token starting the next
+// line continues the same statement across the line break.
+func trimLeadingBrokenLineTokens(tree *syntax.Tree, stmtToks []cst.Token, offset int) []cst.Token {
+	if tree == nil || len(stmtToks) == 0 {
+		return stmtToks
+	}
+	li := tree.LineIndex()
+	curPos, ok := li.OffsetToPos(offset)
+	if !ok {
+		return stmtToks
+	}
+
+	startIdx := 0
+	parenDepth := 0
+	brackDepth := 0
+	braceDepth := 0
+	angleDepth := 0
+
+	updateDepth := func(idx int, tok cst.Token) {
+		if tok.Kind() != token.KindSymbol {
+			return
+		}
+		switch tok.Text() {
+		case "(":
+			parenDepth++
+		case ")":
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case "[":
+			brackDepth++
+		case "]":
+			if brackDepth > 0 {
+				brackDepth--
+			}
+		case "{":
+			braceDepth++
+		case "}":
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case "<":
+			if angleDepth > 0 || (idx > startIdx && (stmtToks[idx-1].Text() == "map" || stmtToks[idx-1].Text() == "=")) {
+				angleDepth++
+			}
+		case ">":
+			if angleDepth > 0 {
+				angleDepth--
+			}
+		}
+	}
+
+	prevEndPos, pOK := li.OffsetToPos(max(stmtToks[0].Span().Start, stmtToks[0].Span().End-1))
+	prevEndLine := 0
+	if pOK {
+		prevEndLine = prevEndPos.Line
+	}
+	updateDepth(0, stmtToks[0])
+
+	for i := 1; i < len(stmtToks); i++ {
+		tok := stmtToks[i]
+		tp, tOK := li.OffsetToPos(tok.Span().Start)
+		tokLine := prevEndLine
+		if tOK {
+			tokLine = tp.Line
+		}
+		if tokLine > prevEndLine && parenDepth == 0 && brackDepth == 0 && braceDepth == 0 && angleDepth == 0 {
+			if !isStatementContinuationStarter(stmtToks, startIdx, i-1) && !isLineContinuationFollower(tok) {
+				startIdx = i
+			}
+		}
+		ep, eOK := li.OffsetToPos(max(tok.Span().Start, tok.Span().End-1))
+		if eOK {
+			prevEndLine = ep.Line
+		} else {
+			prevEndLine = tokLine
+		}
+		updateDepth(i, tok)
+	}
+
+	if curPos.Line > prevEndLine && parenDepth == 0 && brackDepth == 0 && braceDepth == 0 && angleDepth == 0 {
+		if !isStatementContinuationStarter(stmtToks, startIdx, len(stmtToks)-1) {
+			return nil
+		}
+	}
+	return stmtToks[startIdx:]
+}
+
+func isStatementContinuationStarter(stmtToks []cst.Token, startIdx, idx int) bool {
+	tok := stmtToks[idx]
+	if tok.Kind() == token.KindSymbol {
+		switch tok.Text() {
+		case ".", "<", ",", "(", "[", "=":
+			return true
+		}
+		return false
+	}
+	if tok.Kind() != token.KindIdent {
+		return false
+	}
+	firstTxt := stmtToks[startIdx].Text()
+	if idx == startIdx {
+		switch tok.Text() {
+		case "syntax", "edition", "package", "import", "option",
+			"optional", "repeated", "required", "export", "local",
+			"message", "enum", "service", "oneof", "extend",
+			"extensions", "reserved", "rpc":
+			return true
+		}
+		return false
+	}
+	switch tok.Text() {
+	case "public", "weak", "option":
+		return firstTxt == "import"
+	case "message", "enum":
+		return idx == startIdx+1 && (firstTxt == "export" || firstTxt == "local")
+	case "group":
+		return idx == startIdx+1 && (firstTxt == "optional" || firstTxt == "repeated" || firstTxt == "required")
+	case "returns", "stream":
+		return firstTxt == "rpc"
+	case "to":
+		return firstTxt == "reserved" || firstTxt == "extensions"
+	}
+	return false
+}
+
+func isLineContinuationFollower(tok cst.Token) bool {
+	if tok.Kind() == token.KindSymbol {
+		switch tok.Text() {
+		case "=", "[", "(", ".", ",", ">", "{":
+			return true
+		}
+		return false
+	}
+	if tok.Kind() == token.KindIdent {
+		return tok.Text() == "returns" || tok.Text() == "to"
+	}
+	return false
+}
+
+// findMatchingAggregateOpenBrace checks whether before[closeIdx] (`}`) closes an
+// option aggregate `{ ... }` value preceded by `=`, returning the index of `{`
+// when it does and -1 when `}` closes a declaration block (`message`, `enum`, etc.).
+func findMatchingAggregateOpenBrace(before []cst.Token, closeIdx int) int {
+	depth := 1
+	for j := closeIdx - 1; j >= 0; j-- {
+		if before[j].Kind() != token.KindSymbol {
+			continue
+		}
+		switch before[j].Text() {
+		case "}":
+			depth++
+		case "{":
+			depth--
+			if depth == 0 {
+				if j > 0 && before[j-1].Kind() == token.KindSymbol && before[j-1].Text() == "=" {
+					return j
+				}
+				return -1
+			}
+		}
+	}
+	return -1
 }
 
 func enclosingBlockAtOffset(tree *syntax.Tree, offset int) (cst.NodeKind, cst.Node) {
@@ -2165,9 +1981,7 @@ func typedQualifiedPrefix(toks []cst.Token, offset int) (string, span.Span) {
 		return "", span.Span{Start: offset, End: offset}
 	}
 	last := toks[len(toks)-1]
-	// Only attach to the trailing ident/dot chain if there is no whitespace gap
-	// after the final token (unless the final token is `.`!).
-	if offset > last.Span().End && !(last.Kind() == token.KindSymbol && last.Text() == ".") {
+	if offset > last.Span().End {
 		return "", span.Span{Start: offset, End: offset}
 	}
 
@@ -2235,6 +2049,573 @@ func sortCompletionItems(items []CompletionItem) {
 		if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Label, b.Label)
+		aUnimp := a.ImportPath != ""
+		bUnimp := b.ImportPath != ""
+		if aUnimp != bUnimp {
+			if !aUnimp {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(a.Label, b.Label); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ImportPath, b.ImportPath)
 	})
+}
+
+// SuggestedImports returns sorted, deduplicated visible .proto import paths
+// that would resolve an unresolved type reference, custom option extension
+// `(ext)`, or bracketed aggregate extension / `google.protobuf.Any` payload
+// `[type.googleapis.com/...]` at byte offset in path. It returns (nil, nil)
+// when the reference at offset already resolves or cannot be satisfied by
+// adding a `import "<path>";` statement.
+func (s *Snapshot) SuggestedImports(path string, offset int) ([]string, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	offset = min(max(0, offset), len(u.src))
+
+	tok, hasTok := cursorTokenAt(u.tree.Root(), offset)
+	if !hasTok || tok.Kind() == token.KindEOF {
+		return nil, nil
+	}
+
+	compRes, _, _ := s.compileFilePartial(path)
+	rtDeps, optDeps := computeCSTImportClosures(path, u.tree, s)
+	directOptDeps := directOptionImports(u.tree)
+	visiblePaths := s.visibleSlice()
+	isVisiblePath := func(p string) bool {
+		_, ok := slices.BinarySearch(visiblePaths, p)
+		return ok
+	}
+
+	for anc := range tokAncestorChain(tok) {
+		switch anc.Kind() {
+		case cst.KindTypeRef:
+			tr, _ := syntax.CastTypeRef(anc)
+			if _, isSc := tr.Scalar(u.tree.Mode()); isSc {
+				return nil, nil
+			}
+			rawRef := tr.Text()
+			if rawRef == "" {
+				return nil, nil
+			}
+			allowEnums := true
+			lookupMode := compile.LookupTypes
+			enclosingScope := enclosingScopeAtOffset(u.tree, anc.Span().Start)
+			if p, pOK := anc.Parent(); pOK {
+				switch p.Kind() {
+				case cst.KindExtendDecl:
+					allowEnums = false
+					lookupMode = compile.LookupAll
+				case cst.KindMethodType:
+					allowEnums = false
+					lookupMode = compile.LookupAll
+					if svcScope, ok := enclosingServiceScopeAtOffset(u.tree, anc.Span().Start); ok {
+						enclosingScope = svcScope
+					}
+				}
+			}
+			if compRes != nil && compRes.Symbols() != nil {
+				res := compRes.Symbols().Resolve(path, rtDeps, optDeps, rawRef, scopeAnchorFor(enclosingScope, ""), lookupMode, false)
+				if res.Status == compile.LookupOK && res.Symbol != nil &&
+					(res.Symbol.Kind == compile.SymbolMessage || (allowEnums && res.Symbol.Kind == compile.SymbolEnum)) {
+					return nil, nil
+				}
+			}
+			return s.collectMatchingRuntimeTypeImports(path, rawRef, enclosingScope, allowEnums, lookupMode, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes), nil
+
+		case cst.KindOptionNamePart:
+			part, _ := syntax.CastOptionNamePart(anc)
+			if !part.IsExtension() || part.Text() == "" {
+				continue
+			}
+			var ownerNode cst.Node
+			for oAnc := range tokAncestorChain(tok) {
+				if oAnc.Kind() == cst.KindOptionDecl || oAnc.Kind() == cst.KindOptionAssign {
+					ownerNode = oAnc
+					break
+				}
+			}
+			if ownerNode.IsZero() {
+				return nil, nil
+			}
+			optionsMsgFull, oname, anchor, ok := extractOptionOwnerInfo(u.tree, ownerNode, anc.Span().Start)
+			if !ok {
+				return nil, nil
+			}
+			targetExtendee := s.resolveExtendeeBeforeOptionPart(path, u.tree, anchor, optionsMsgFull, oname, part.Node().Span(), compRes)
+			if targetExtendee == "" {
+				return nil, nil
+			}
+			if s.resolveOptionExtension(path, u.tree, anchor, nil, targetExtendee, part.Text(), false, compRes) != nil {
+				return nil, nil
+			}
+			anchorScope := firstScopeFromAnchor(anchor)
+			return s.collectMatchingExtensionImports(path, part.Text(), anchorScope, targetExtendee, rtDeps, optDeps, isVisiblePath, compRes), nil
+
+		case cst.KindMessageFieldName:
+			fname, _ := syntax.CastMessageFieldName(anc)
+			if !fname.IsBracketed() {
+				continue
+			}
+			curMD := s.resolveEnclosingAggregateDescriptor(path, u.tree, anc, compRes)
+			if curMD == nil {
+				return nil, nil
+			}
+			urlPrefix, fullType := fname.SplitBracketed()
+			if urlPrefix != "" {
+				if curMD.FullName() != "google.protobuf.Any" ||
+					(urlPrefix != "type.googleapis.com/" && urlPrefix != "type.googleprod.com/") {
+					return nil, nil
+				}
+				cleanType := strings.TrimPrefix(fullType, ".")
+				if cleanType == "" {
+					return nil, nil
+				}
+				if compRes != nil && compRes.Symbols() != nil {
+					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, "."+cleanType, "", compile.LookupAll, false)
+					if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
+						return nil, nil
+					}
+				}
+				return s.collectMatchingRuntimeTypeImports(path, "."+cleanType, "", false, compile.LookupAll, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes), nil
+			}
+			if fullType == "" {
+				return nil, nil
+			}
+			if s.resolveOptionExtension(path, u.tree, curMD.FullName(), curMD, curMD.FullName(), fullType, false, compRes) != nil {
+				return nil, nil
+			}
+			cands := s.collectMatchingExtensionImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, isVisiblePath, compRes)
+			if descriptor.IsMessageSetDescriptor(curMD) {
+				if compRes != nil && compRes.Symbols() != nil {
+					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
+					if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
+						if isMessageSetExtensionMessage(s.findMessageDescriptor(res.Symbol.FullName, compRes), curMD.FullName()) {
+							return nil, nil
+						}
+					}
+				}
+				cands = append(cands, s.collectMatchingMessageSetImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)...)
+				slices.Sort(cands)
+				cands = slices.Compact(cands)
+			}
+			return cands, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Snapshot) resolveExtendeeBeforeOptionPart(
+	filePath string,
+	tree *syntax.Tree,
+	anchor protoreflect.FullName,
+	optionsMsgFull protoreflect.FullName,
+	oname syntax.OptionName,
+	targetPartSpan span.Span,
+	compRes *compile.Result,
+) protoreflect.FullName {
+	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
+	curMsgFull := optionsMsgFull
+	atRoot := true
+	for p := range oname.Parts() {
+		if p.Node().Span() == targetPartSpan {
+			return curMsgFull
+		}
+		rawPart := p.Text()
+		if rawPart == "" {
+			return ""
+		}
+		if p.IsExtension() {
+			if !atRoot && curMsg == nil {
+				return ""
+			}
+			extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, rawPart, true, compRes)
+			if extFD == nil || extFD.Message() == nil || extFD.Cardinality() == protoreflect.Repeated {
+				return ""
+			}
+			curMsg = extFD.Message()
+			curMsgFull = curMsg.FullName()
+			atRoot = false
+		} else {
+			if atRoot && rawPart == "features" {
+				curMsgFull = "google.protobuf.FeatureSet"
+				curMsg = s.findMessageDescriptor(curMsgFull, compRes)
+				atRoot = false
+				continue
+			}
+			if curMsg == nil {
+				return ""
+			}
+			fd := curMsg.Fields().ByName(protoreflect.Name(rawPart))
+			if fd == nil {
+				fd = curMsg.Fields().ByTextName(rawPart)
+			}
+			if fd == nil || fd.Message() == nil || fd.Cardinality() == protoreflect.Repeated {
+				return ""
+			}
+			curMsg = fd.Message()
+			curMsgFull = curMsg.FullName()
+			atRoot = false
+		}
+	}
+	return ""
+}
+
+func (s *Snapshot) resolveEnclosingAggregateDescriptor(
+	filePath string,
+	tree *syntax.Tree,
+	fnameNode cst.Node,
+	compRes *compile.Result,
+) protoreflect.MessageDescriptor {
+	var mlChain []syntax.MessageLiteral
+	var ownerNode cst.Node
+	for cur, ok := fnameNode.Parent(); ok; cur, ok = cur.Parent() {
+		if cur.Kind() == cst.KindMessageLiteral {
+			ml, _ := syntax.CastMessageLiteral(cur)
+			mlChain = append(mlChain, ml)
+		} else if cur.Kind() == cst.KindOptionDecl || cur.Kind() == cst.KindOptionAssign {
+			ownerNode = cur
+			break
+		}
+	}
+	if len(mlChain) == 0 || ownerNode.IsZero() {
+		return nil
+	}
+	slices.Reverse(mlChain)
+	optionsMsgFull, oname, anchor, hasOpt := extractOptionOwnerInfo(tree, ownerNode, fnameNode.Span().Start)
+	if !hasOpt {
+		return nil
+	}
+	leafFD := s.resolveOptionNameDescriptor(filePath, tree, anchor, optionsMsgFull, oname, true, compRes)
+	if leafFD == nil || leafFD.Message() == nil {
+		return nil
+	}
+	curMD := leafFD.Message()
+	for i := 0; i < len(mlChain)-1; i++ {
+		nextSpan := mlChain[i+1].Node().Span()
+		var stepped protoreflect.MessageDescriptor
+		for mf := range mlChain[i].Fields() {
+			fsp := mf.Node().Span()
+			if nextSpan.Start >= fsp.Start && nextSpan.End <= fsp.End {
+				fn, hasName := mf.Name()
+				_, subMD, _ := s.resolveAggregateFieldTarget(filePath, tree, curMD, fn, hasName, compRes)
+				stepped = subMD
+				break
+			}
+		}
+		if stepped == nil {
+			return nil
+		}
+		curMD = stepped
+	}
+	return curMD
+}
+
+func willResolveInScope(
+	symFull protoreflect.FullName,
+	enclosingScope protoreflect.FullName,
+	rawRef string,
+	lookupMode compile.ResolveMode,
+	compRes *compile.Result,
+	callerFile string,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	allowOpt bool,
+) bool {
+	if rawRef == "" || symFull == "" {
+		return false
+	}
+	var syms *compile.SymbolTable
+	if compRes != nil {
+		syms = compRes.Symbols()
+	}
+	if syms != nil {
+		if occupied := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); occupied.Status == compile.LookupOK {
+			return false
+		}
+	}
+	if strings.HasPrefix(rawRef, ".") {
+		trimmed := rawRef[1:]
+		if trimmed != string(symFull) {
+			return false
+		}
+		if syms != nil {
+			if firstSeg, _, hasRest := strings.Cut(trimmed, "."); hasRest {
+				if resFirst := syms.Resolve(callerFile, rtDeps, optDeps, "."+firstSeg, "", compile.LookupAll, allowOpt); resFirst.Status == compile.LookupOK && resFirst.Symbol != nil && !resFirst.Symbol.Kind.IsPackage() {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	firstSeg, _, hasRest := strings.Cut(rawRef, ".")
+	for cur := enclosingScope; ; cur = cur.Parent() {
+		if joinScope(cur, rawRef) == symFull {
+			if hasRest && syms != nil {
+				firstFull := joinScope(cur, firstSeg)
+				if resFirst := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(firstFull), "", compile.LookupAll, allowOpt); resFirst.Status == compile.LookupOK && resFirst.Symbol != nil && !resFirst.Symbol.Kind.IsPackage() {
+					return false
+				}
+			}
+			return true
+		}
+		if cur != "" && syms != nil {
+			probe := joinScope(cur, firstSeg)
+			if resProbe := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(probe), "", compile.LookupAll, allowOpt); resProbe.Status == compile.LookupOK && resProbe.Symbol != nil {
+				k := resProbe.Symbol.Kind
+				if (hasRest && k.IsAggregate()) || (!hasRest && (lookupMode == compile.LookupAll || k.IsType())) {
+					return false
+				}
+			}
+		}
+		if cur == "" {
+			break
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) collectMatchingRuntimeTypeImports(
+	callerFile string,
+	rawRef string,
+	enclosingScope protoreflect.FullName,
+	allowEnums bool,
+	lookupMode compile.ResolveMode,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	directOptDeps map[string]bool,
+	isVisiblePath func(string) bool,
+	compRes *compile.Result,
+) []string {
+	var out []string
+	checkDesc := func(d protoreflect.Descriptor, defFile string) {
+		switch x := d.(type) {
+		case protoreflect.MessageDescriptor:
+			if x.IsMapEntry() {
+				return
+			}
+			if dm, ok := x.(*descriptor.Message); ok && dm.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
+				return
+			}
+		case protoreflect.EnumDescriptor:
+			if !allowEnums {
+				return
+			}
+			if de, ok := x.(*descriptor.Enum); ok && de.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
+				return
+			}
+		default:
+			return
+		}
+		if willResolveInScope(d.FullName(), enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
+			out = append(out, defFile)
+		}
+	}
+	var walkMsg func(md protoreflect.MessageDescriptor, defFile string)
+	walkMsg = func(md protoreflect.MessageDescriptor, defFile string) {
+		checkDesc(md, defFile)
+		enums := md.Enums()
+		for i := range enums.Len() {
+			checkDesc(enums.Get(i), defFile)
+		}
+		nested := md.Messages()
+		for i := range nested.Len() {
+			walkMsg(nested.Get(i), defFile)
+		}
+	}
+	walkFile := func(fd protoreflect.FileDescriptor) {
+		if fd == nil {
+			return
+		}
+		p := fd.Path()
+		if p == callerFile || rtDeps[p] || directOptDeps[p] {
+			return
+		}
+		enums := fd.Enums()
+		for i := range enums.Len() {
+			checkDesc(enums.Get(i), p)
+		}
+		msgs := fd.Messages()
+		for i := range msgs.Len() {
+			walkMsg(msgs.Get(i), p)
+		}
+	}
+
+	if compRes != nil && compRes.Set() != nil {
+		for _, fd := range compRes.Set().Files() {
+			if isVisiblePath(fd.Path()) {
+				walkFile(fd)
+			}
+		}
+	}
+	for _, wsPath := range s.files {
+		if wsPath == callerFile || rtDeps[wsPath] || directOptDeps[wsPath] {
+			continue
+		}
+		decls, depTree, err := s.fileDeclarations(wsPath)
+		if err != nil {
+			continue
+		}
+		for _, d := range decls {
+			if d.kind != compile.SymbolMessage && (!allowEnums || d.kind != compile.SymbolEnum) {
+				continue
+			}
+			if d.kind == compile.SymbolMessage && d.node.Kind() != cst.KindMessageDecl {
+				continue
+			}
+			if !isCSTCrossFileVisible(d.node, depTree) {
+				continue
+			}
+			if willResolveInScope(d.fullName, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
+				out = append(out, wsPath)
+			}
+		}
+	}
+	if s.ws != nil {
+		for _, fd := range s.ws.readOnlyExtensionFiles() {
+			if s.Exists(fd.Path()) {
+				walkFile(fd)
+			}
+		}
+		for _, roU := range s.ws.readOnlyUnits() {
+			if roU.path == callerFile || rtDeps[roU.path] || directOptDeps[roU.path] || !s.Exists(roU.path) {
+				continue
+			}
+			for _, d := range roU.declarations() {
+				if d.kind != compile.SymbolMessage && (!allowEnums || d.kind != compile.SymbolEnum) {
+					continue
+				}
+				if d.kind == compile.SymbolMessage && d.node.Kind() != cst.KindMessageDecl {
+					continue
+				}
+				if !isCSTCrossFileVisible(d.node, roU.tree) {
+					continue
+				}
+				if willResolveInScope(d.fullName, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
+					out = append(out, roU.path)
+				}
+			}
+		}
+	}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		walkFile(fd)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (s *Snapshot) collectMatchingMessageSetImports(
+	callerFile string,
+	rawRef string,
+	anchorScope protoreflect.FullName,
+	targetSet protoreflect.FullName,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	directOptDeps map[string]bool,
+	isVisiblePath func(string) bool,
+	compRes *compile.Result,
+) []string {
+	var out []string
+	var walkMsg func(md protoreflect.MessageDescriptor, defFile string)
+	walkMsg = func(md protoreflect.MessageDescriptor, defFile string) {
+		if !md.IsMapEntry() {
+			visible := true
+			if dm, ok := md.(*descriptor.Message); ok && dm.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
+				visible = false
+			}
+			if visible && isMessageSetExtensionMessage(md, targetSet) &&
+				willResolveInScope(md.FullName(), anchorScope, rawRef, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, false) {
+				out = append(out, defFile)
+			}
+		}
+		nested := md.Messages()
+		for i := range nested.Len() {
+			walkMsg(nested.Get(i), defFile)
+		}
+	}
+	walkFile := func(fd protoreflect.FileDescriptor) {
+		if fd == nil {
+			return
+		}
+		p := fd.Path()
+		if p == callerFile || rtDeps[p] || directOptDeps[p] {
+			return
+		}
+		msgs := fd.Messages()
+		for i := range msgs.Len() {
+			walkMsg(msgs.Get(i), p)
+		}
+	}
+	if compRes != nil && compRes.Set() != nil {
+		for _, fd := range compRes.Set().Files() {
+			if isVisiblePath(fd.Path()) {
+				walkFile(fd)
+			}
+		}
+	}
+	if s.ws != nil {
+		for _, fd := range s.ws.readOnlyExtensionFiles() {
+			if s.Exists(fd.Path()) {
+				walkFile(fd)
+			}
+		}
+	}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		walkFile(fd)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (s *Snapshot) collectMatchingExtensionImports(
+	callerFile string,
+	rawExt string,
+	anchorScope protoreflect.FullName,
+	extendeeFull protoreflect.FullName,
+	rtDeps map[string]bool,
+	optDeps map[string]bool,
+	isVisiblePath func(string) bool,
+	compRes *compile.Result,
+) []string {
+	var out []string
+	checkExt := func(xd protoreflect.FieldDescriptor, defFile string) {
+		if xd == nil || xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != extendeeFull {
+			return
+		}
+		if defFile == callerFile || rtDeps[defFile] || optDeps[defFile] {
+			return
+		}
+		if !isCrossFileVisibleExtension(xd, defFile, callerFile) {
+			return
+		}
+		if willResolveInScope(xd.FullName(), anchorScope, rawExt, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, true) {
+			out = append(out, defFile)
+		}
+	}
+	if compRes != nil && compRes.Set() != nil {
+		for _, fd := range compRes.Set().Files() {
+			if isVisiblePath(fd.Path()) {
+				collectFileExtensions(fd, checkExt)
+			}
+		}
+	}
+	if s.ws != nil {
+		for _, fd := range s.ws.readOnlyExtensionFiles() {
+			if s.Exists(fd.Path()) {
+				collectFileExtensions(fd, checkExt)
+			}
+		}
+	}
+	for _, fd := range s.activeFallbackFileDescriptors() {
+		collectFileExtensions(fd, checkExt)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

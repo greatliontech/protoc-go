@@ -21,6 +21,7 @@ type DocumentSymbol struct {
 	Name          string
 	Detail        string
 	Kind          compile.SymbolKind
+	Deprecated    bool
 	Span          span.Span
 	SelectionSpan span.Span
 	Children      []DocumentSymbol
@@ -33,8 +34,38 @@ type WorkspaceSymbol struct {
 	ContainerName protoreflect.FullName
 	File          string
 	Kind          compile.SymbolKind
+	Deprecated    bool
 	Span          span.Span
 	SelectionSpan span.Span
+}
+
+// DocumentHighlightKind classifies a single-file highlight occurrence.
+type DocumentHighlightKind uint8
+
+const (
+	HighlightText DocumentHighlightKind = iota + 1
+	HighlightRead
+	HighlightWrite
+)
+
+// String returns a short identifier for k.
+func (k DocumentHighlightKind) String() string {
+	switch k {
+	case HighlightText:
+		return "text"
+	case HighlightRead:
+		return "read"
+	case HighlightWrite:
+		return "write"
+	default:
+		return "unknown"
+	}
+}
+
+// DocumentHighlight pairs a byte Span in a single .proto file with its read/write role.
+type DocumentHighlight struct {
+	Span span.Span
+	Kind DocumentHighlightKind
 }
 
 // SemanticTokenKind classifies a lexical or syntactic token for semantic highlighting.
@@ -188,6 +219,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 			Name:          nm.Text(),
 			Detail:        detail,
 			Kind:          kind,
+			Deprecated:    isCSTDeclDeprecated(fd.Node()),
 			Span:          sp,
 			SelectionSpan: sel,
 		}, true
@@ -202,6 +234,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 		sym := DocumentSymbol{
 			Name:          nm.Text(),
 			Kind:          compile.SymbolEnum,
+			Deprecated:    isCSTDeclDeprecated(ed.Node()),
 			Span:          sp,
 			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
 		}
@@ -218,6 +251,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 						Name:          vnm.Text(),
 						Detail:        detail,
 						Kind:          compile.SymbolEnumValue,
+						Deprecated:    isCSTDeclDeprecated(ev.Node()),
 						Span:          vsp,
 						SelectionSpan: clampSelectionSpan(vsp, vnm.Span()),
 					})
@@ -242,6 +276,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 			Name:          nm.Text(),
 			Detail:        "group",
 			Kind:          kind,
+			Deprecated:    isCSTDeclDeprecated(gd.Node()),
 			Span:          sp,
 			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
 			Children:      buildMsgChildren(gd.Node()),
@@ -288,6 +323,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 					osym := DocumentSymbol{
 						Name:          nm.Text(),
 						Kind:          compile.SymbolOneof,
+						Deprecated:    isCSTDeclDeprecated(od.Node()),
 						Span:          osp,
 						SelectionSpan: clampSelectionSpan(osp, nm.Span()),
 					}
@@ -314,6 +350,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 					children = append(children, DocumentSymbol{
 						Name:          nm.Text(),
 						Kind:          compile.SymbolMessage,
+						Deprecated:    isCSTDeclDeprecated(nmd.Node()),
 						Span:          msp,
 						SelectionSpan: clampSelectionSpan(msp, nm.Span()),
 						Children:      buildMsgChildren(nmd.Node()),
@@ -353,6 +390,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 				out = append(out, DocumentSymbol{
 					Name:          nm.Text(),
 					Kind:          compile.SymbolMessage,
+					Deprecated:    isCSTDeclDeprecated(md.Node()),
 					Span:          msp,
 					SelectionSpan: clampSelectionSpan(msp, nm.Span()),
 					Children:      buildMsgChildren(md.Node()),
@@ -373,6 +411,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 				ssym := DocumentSymbol{
 					Name:          nm.Text(),
 					Kind:          compile.SymbolService,
+					Deprecated:    isCSTDeclDeprecated(sd.Node()),
 					Span:          ssp,
 					SelectionSpan: clampSelectionSpan(ssp, nm.Span()),
 				}
@@ -396,6 +435,7 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 								Name:          mnm.Text(),
 								Detail:        fmt.Sprintf("(%s) returns (%s)", inStr, outStr),
 								Kind:          compile.SymbolMethod,
+								Deprecated:    isCSTDeclDeprecated(meth.Node()),
 								Span:          mtsp,
 								SelectionSpan: clampSelectionSpan(mtsp, mnm.Span()),
 							})
@@ -407,6 +447,39 @@ func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 		}
 	}
 	return out
+}
+
+func isCSTDeclDeprecated(n cst.Node) bool {
+	if n.IsZero() {
+		return false
+	}
+	isTrueToken := func(el cst.Element, ok bool) bool {
+		if !ok {
+			return false
+		}
+		tok, isTok := el.AsToken()
+		return isTok && tok.Kind() == token.KindIdent && tok.Text() == "true"
+	}
+	var deprecated bool
+	for ch := range n.ChildNodes() {
+		switch ch.Kind() {
+		case cst.KindOptionDecl:
+			od, _ := syntax.CastOptionDecl(ch)
+			if oname, ok := od.Name(); ok && oname.Canonical() == "deprecated" {
+				valEl, vOK := od.ValueElement()
+				deprecated = isTrueToken(valEl, vOK)
+			}
+		case cst.KindCompactOptions:
+			co, _ := syntax.CastCompactOptions(ch)
+			for entry := range co.Entries() {
+				if oname, ok := entry.Name(); ok && oname.Canonical() == "deprecated" {
+					valEl, vOK := entry.ValueElement()
+					deprecated = isTrueToken(valEl, vOK)
+				}
+			}
+		}
+	}
+	return deprecated
 }
 
 func clampSelectionSpan(outer, sel span.Span) span.Span {
@@ -456,6 +529,7 @@ func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 				ContainerName: container,
 				File:          fp,
 				Kind:          d.kind,
+				Deprecated:    d.deprecated,
 				Span:          d.span,
 				SelectionSpan: clampSelectionSpan(d.span, d.nameSpan),
 			})
@@ -591,7 +665,7 @@ func buildSemanticTokens(
 		if prev, exists := bySpan[d.nameSpan]; exists {
 			mods |= prev.mods
 		}
-		if s != nil && isDescriptorDeprecated(s.findReflectDescriptor(d.fullName, d.enumParent, d.kind, compRes)) {
+		if d.deprecated || (s != nil && isDescriptorDeprecated(s.findReflectDescriptor(d.fullName, d.enumParent, d.kind, compRes))) {
 			mods |= SemModDeprecated
 		}
 		bySpan[d.nameSpan] = classifiedSpan{
@@ -1095,4 +1169,359 @@ func collectTriviaFolds(slice []cst.Trivia, isMultiLine func(span.Span) bool, ou
 		}
 	}
 	flushLineRun()
+}
+
+// DocumentHighlights returns sorted, non-overlapping single-file highlight
+// occurrences (declarations as HighlightWrite, option/aggregate field-key
+// assignments as HighlightWrite, and type/package/import/enum-value uses as
+// HighlightRead) for the symbol, package, or import under byte offset in path.
+func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighlight, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	loc, err := s.Locate(path, offset)
+	if err != nil {
+		return nil, err
+	}
+
+	var raw []DocumentHighlight
+	switch loc.Kind {
+	case TargetImport:
+		for impDecl := range u.tree.View().Imports() {
+			if unq, ok := impDecl.UnquotedPath(); ok && unq == loc.ImportPath {
+				pSpan := impDecl.Node().Span()
+				if pn, pOK := impDecl.Path(); pOK {
+					pSpan = pn.Node().Span()
+				}
+				if pSpan.Len() > 0 {
+					raw = append(raw, DocumentHighlight{Span: pSpan, Kind: HighlightRead})
+				}
+			}
+		}
+
+	case TargetPackage:
+		for pkgDecl := range u.tree.View().Packages() {
+			if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == loc.PackageName {
+				if q.Node().Span().Len() > 0 {
+					raw = append(raw, DocumentHighlight{Span: q.Node().Span(), Kind: HighlightWrite})
+				}
+			}
+		}
+		compRes, _, _ := s.compileFilePartial(path)
+		for _, ref := range s.collectFileReferences(path, u.tree, compRes) {
+			if pkgSp, ok := matchPackagePrefixSpan(ref, loc.PackageName); ok && pkgSp.Len() > 0 {
+				raw = append(raw, DocumentHighlight{Span: pkgSp, Kind: HighlightRead})
+			}
+		}
+
+	case TargetSymbolDecl, TargetSymbolRef:
+		if loc.Symbol == nil {
+			return nil, nil
+		}
+		sym := loc.Symbol
+		wantFull := sym.FullName
+		msgFull, fldFull, isGroup := s.resolveGroupDualNames(sym)
+
+		if sym.File == path && sym.NameSpan.Len() > 0 {
+			raw = append(raw, DocumentHighlight{Span: sym.NameSpan, Kind: HighlightWrite})
+		} else {
+			for _, d := range u.declarations() {
+				if (d.fullName == wantFull || (isGroup && (d.fullName == msgFull || d.fullName == fldFull))) && d.nameSpan.Len() > 0 {
+					raw = append(raw, DocumentHighlight{Span: d.nameSpan, Kind: HighlightWrite})
+				}
+			}
+		}
+
+		compRes, _, _ := s.compileFilePartial(path)
+		for _, ref := range s.collectFileReferences(path, u.tree, compRes) {
+			matchedDirect := ref.targetFullName == wantFull || (isGroup && (ref.targetFullName == msgFull || ref.targetFullName == fldFull))
+			if matchedDirect && ref.identSpan.Len() > 0 {
+				kind := HighlightRead
+				if (ref.targetKind == compile.SymbolField || ref.targetKind == compile.SymbolExtension) &&
+					isOptionOrAggregateFieldAssignment(u.tree, ref.identSpan) {
+					kind = HighlightWrite
+				}
+				raw = append(raw, DocumentHighlight{Span: ref.identSpan, Kind: kind})
+				continue
+			}
+			prefixTarget := wantFull
+			if isGroup {
+				prefixTarget = msgFull
+			}
+			if subSp, ok := matchParentMessagePrefixSpan(ref, prefixTarget); ok && subSp.Len() > 0 {
+				raw = append(raw, DocumentHighlight{Span: subSp, Kind: HighlightRead})
+			}
+		}
+
+	default:
+		return nil, nil
+	}
+
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	slices.SortFunc(raw, func(a, b DocumentHighlight) int {
+		if c := cmp.Compare(a.Span.Start, b.Span.Start); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Span.End, b.Span.End); c != 0 {
+			return c
+		}
+		// Prefer HighlightWrite over HighlightRead on identical spans.
+		return cmp.Compare(b.Kind, a.Kind)
+	})
+	out := make([]DocumentHighlight, 0, len(raw))
+	for _, h := range raw {
+		if len(out) > 0 && out[len(out)-1].Span == h.Span {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+func isOptionOrAggregateFieldAssignment(tree *syntax.Tree, sp span.Span) bool {
+	if tree == nil {
+		return false
+	}
+	tok, ok := tree.Root().TokenAtOffset(sp.Start)
+	if !ok {
+		return false
+	}
+	for anc := range tokAncestorChain(tok) {
+		switch anc.Kind() {
+		case cst.KindOptionName, cst.KindMessageFieldName:
+			return true
+		}
+	}
+	return false
+}
+
+// SelectionRanges computes strictly expanding inner-to-outer byte-offset
+// selection chains in path, aligned 1:1 with offsets.
+func (s *Snapshot) SelectionRanges(path string, offsets []int) ([][]span.Span, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	tree, err := s.Tree(path)
+	if err != nil {
+		return nil, err
+	}
+	return SelectionRangesFromTree(tree, offsets), nil
+}
+
+// SelectionRangesFromTree computes strictly expanding inner-to-outer byte-offset
+// selection chains directly from a parsed *syntax.Tree without allocating a
+// Workspace or Snapshot.
+func SelectionRangesFromTree(tree *syntax.Tree, offsets []int) [][]span.Span {
+	if tree == nil {
+		return nil
+	}
+	out := make([][]span.Span, len(offsets))
+	root := tree.Root()
+	rootFull := root.FullSpan()
+	for i, rawOff := range offsets {
+		out[i] = buildSelectionChain(root, rootFull, rawOff)
+	}
+	return out
+}
+
+func buildSelectionChain(root cst.Node, rootFull span.Span, rawOff int) []span.Span {
+	off := min(max(0, rawOff), rootFull.End)
+	var cands []span.Span
+	walkedAncestors := false
+
+	if commentInner, commentFull, inComment := findCommentSelectionSpans(root, off); inComment {
+		cands = append(cands, commentInner, commentFull)
+	} else if tok, ok := cursorTokenAt(root, off); ok && tok.Kind() != token.KindEOF {
+		tsp := tok.Span()
+		switch tok.Kind() {
+		case token.KindString:
+			raw := tok.Text()
+			inS, inE := tsp.Start, tsp.End
+			if len(raw) > 0 && (raw[0] == '"' || raw[0] == '\'') {
+				inS++
+			}
+			if len(raw) >= 2 && (raw[len(raw)-1] == '"' || raw[len(raw)-1] == '\'') {
+				inE--
+			}
+			if inS < inE && inS <= off && off <= inE {
+				cands = append(cands, span.Span{Start: inS, End: inE})
+			}
+		case token.KindURLChars:
+			if segSp, segOK := urlSegmentSpanAt(tok, off); segOK {
+				cands = append(cands, segSp)
+			}
+		}
+		if tsp.Start <= off && off <= tsp.End {
+			cands = append(cands, tsp)
+		}
+		for anc := range tokAncestorChain(tok) {
+			if bodySp, bOK := delimitedInteriorSpan(anc); bOK && bodySp.Start <= off && off <= bodySp.End {
+				cands = append(cands, bodySp)
+			}
+			asp := anc.Span()
+			if asp.Start <= off && off <= asp.End {
+				cands = append(cands, asp)
+			}
+		}
+		walkedAncestors = true
+	}
+
+	if !walkedAncestors {
+		triviaTok, ok := root.TokenAtOffset(off)
+		if !ok && off > 0 {
+			triviaTok, ok = root.TokenAtOffset(off - 1)
+		}
+		if ok {
+			for anc := range tokAncestorChain(triviaTok) {
+				if bodySp, bOK := delimitedInteriorSpan(anc); bOK && bodySp.Start <= off && off <= bodySp.End {
+					cands = append(cands, bodySp)
+				}
+				asp := anc.Span()
+				if asp.Start <= off && off <= asp.End {
+					cands = append(cands, asp)
+				}
+			}
+		}
+	}
+	cands = append(cands, rootFull)
+
+	var chain []span.Span
+	for _, sp := range cands {
+		if sp.Start < 0 || sp.End > rootFull.End || sp.End < sp.Start {
+			continue
+		}
+		if off < sp.Start || off > sp.End {
+			continue
+		}
+		if len(chain) == 0 {
+			chain = append(chain, sp)
+			continue
+		}
+		prev := chain[len(chain)-1]
+		if sp == prev {
+			continue
+		}
+		if sp.Start <= prev.Start && sp.End >= prev.End {
+			chain = append(chain, sp)
+		}
+	}
+	if len(chain) == 0 {
+		chain = []span.Span{{Start: off, End: off}}
+		if rootFull != chain[0] {
+			chain = append(chain, rootFull)
+		}
+	}
+	return chain
+}
+
+func findCommentSelectionSpans(root cst.Node, off int) (inner, full span.Span, ok bool) {
+	checkTrivia := func(tr cst.Trivia) (span.Span, span.Span, bool) {
+		sp := tr.Span()
+		if off < sp.Start || off > sp.End {
+			return span.Span{}, span.Span{}, false
+		}
+		switch tr.Kind() {
+		case token.TriviaLineComment:
+			raw := tr.Text()
+			trimEnd := sp.End
+			if strings.HasSuffix(raw, "\n") {
+				trimEnd--
+				if strings.HasSuffix(raw, "\r\n") && trimEnd > sp.Start {
+					trimEnd--
+				}
+			}
+			if off > trimEnd {
+				return span.Span{}, span.Span{}, false
+			}
+			inStart := min(sp.Start+2, trimEnd)
+			if inStart < trimEnd && inStart <= off && off <= trimEnd {
+				return span.Span{Start: inStart, End: trimEnd}, span.Span{Start: sp.Start, End: trimEnd}, true
+			}
+			return span.Span{Start: sp.Start, End: trimEnd}, span.Span{Start: sp.Start, End: trimEnd}, true
+		case token.TriviaBlockComment:
+			raw := tr.Text()
+			inStart := sp.Start
+			inEnd := sp.End
+			if strings.HasPrefix(raw, "/*") {
+				inStart += 2
+			}
+			if strings.HasSuffix(raw, "*/") && inEnd-2 >= inStart {
+				inEnd -= 2
+			}
+			if inStart < inEnd && inStart <= off && off <= inEnd {
+				return span.Span{Start: inStart, End: inEnd}, sp, true
+			}
+			return sp, sp, true
+		}
+		return span.Span{}, span.Span{}, false
+	}
+	for tok := range root.Tokens() {
+		for tr := range tok.Leading() {
+			if inSp, fSp, found := checkTrivia(tr); found {
+				return inSp, fSp, true
+			}
+		}
+		for tr := range tok.Trailing() {
+			if inSp, fSp, found := checkTrivia(tr); found {
+				return inSp, fSp, true
+			}
+		}
+	}
+	return span.Span{}, span.Span{}, false
+}
+
+func urlSegmentSpanAt(tok cst.Token, off int) (span.Span, bool) {
+	sp := tok.Span()
+	if off < sp.Start || off > sp.End {
+		return span.Span{}, false
+	}
+	txt := tok.Text()
+	rel := off - sp.Start
+	isSep := func(b byte) bool { return b == '.' || b == '/' }
+	start := rel
+	for start > 0 && !isSep(txt[start-1]) {
+		start--
+	}
+	end := rel
+	for end < len(txt) && !isSep(txt[end]) {
+		end++
+	}
+	if start >= end {
+		return span.Span{}, false
+	}
+	return span.Span{Start: sp.Start + start, End: sp.Start + end}, true
+}
+
+func delimitedInteriorSpan(n cst.Node) (span.Span, bool) {
+	checkPair := func(openSym, closeSym string) (span.Span, bool) {
+		lb, hasLB := findChildSymbol(n, openSym)
+		rb, hasRB := findLastChildSymbol(n, closeSym)
+		if !hasLB || !hasRB || rb.Span().Start <= lb.Span().End {
+			return span.Span{}, false
+		}
+		return span.Span{Start: lb.Span().End, End: rb.Span().Start}, true
+	}
+	switch n.Kind() {
+	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl,
+		cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl, cst.KindMethodDecl:
+		return checkPair("{", "}")
+	case cst.KindMessageLiteral:
+		if sp, ok := checkPair("{", "}"); ok {
+			return sp, true
+		}
+		return checkPair("<", ">")
+	case cst.KindCompactOptions, cst.KindArrayLiteral, cst.KindMessageFieldName:
+		return checkPair("[", "]")
+	case cst.KindMethodType, cst.KindOptionNamePart:
+		return checkPair("(", ")")
+	case cst.KindMapType:
+		return checkPair("<", ">")
+	}
+	return span.Span{}, false
 }

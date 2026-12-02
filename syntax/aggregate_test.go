@@ -162,6 +162,22 @@ message AfterBracketComments {
 		t.Fatalf("expected CodeAggregateSyntax on unclosed standalone brace, got %v", unclosedStandalone.Diagnostics())
 	}
 
+	// Incomplete field missing ':' must preserve the immediately following valid field node.
+	partialRecovery := syntax.ParseAggregate([]byte("dangling_ident\ncovering < fields: \"id\" >\n"), syntax.DefaultOptions())
+	foundCovering := false
+	for ch := range partialRecovery.Root().ChildNodes() {
+		if mf, ok := syntax.CastMessageField(ch); ok {
+			if nm, nOK := mf.Name(); nOK {
+				if id, iOK := nm.IdentToken(); iOK && id.Text() == "covering" {
+					foundCovering = true
+				}
+			}
+		}
+	}
+	if !foundCovering {
+		t.Fatalf("expected 'covering < ... >' field node to survive recovery after incomplete bare identifier")
+	}
+
 	// Recursion limit guard on >100 nested aggregates.
 	var deep strings.Builder
 	for range 105 {

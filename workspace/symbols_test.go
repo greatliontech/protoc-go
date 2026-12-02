@@ -322,6 +322,241 @@ func TestPureFromTreeOutlineFoldingAndSemanticTokens(t *testing.T) {
 	}
 }
 
+func TestDocumentHighlightsSelectionRangesAndDeprecatedSymbols(t *testing.T) {
+	t.Parallel()
+
+	src := []byte(`// Header comment
+syntax = "proto2";
+package acme.hl;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  optional string tag_opt = 50001;
+}
+
+enum LegacyState {
+  option deprecated = true;
+  LEGACY_UNSPECIFIED = 0;
+  LEGACY_OLD = 1 [deprecated = true];
+}
+
+message Item {
+  option (tag_opt) = "primary";
+  optional string id = 1 [deprecated = true];
+  optional LegacyState state = 2;
+  optional Item parent = 3;
+}
+
+service ItemService {
+  option deprecated = true;
+  rpc GetItem(Item) returns (acme.hl.Item) {
+    option deprecated = true;
+  }
+}
+`)
+
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"acme/hl.proto": src}),
+		Files:                  []string{"acme/hl.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	// 1. DocumentSymbols & WorkspaceSymbols surface `Deprecated: true` accurately!
+	docSyms, err := snap.DocumentSymbols("acme/hl.proto")
+	if err != nil {
+		t.Fatalf("DocumentSymbols: %v", err)
+	}
+	var sawDepEnum, sawDepEnumVal, sawDepField, sawDepSvc, sawDepMethod bool
+	for _, ds := range docSyms {
+		switch ds.Name {
+		case "LegacyState":
+			sawDepEnum = ds.Deprecated
+			for _, ch := range ds.Children {
+				if ch.Name == "LEGACY_OLD" && ch.Deprecated {
+					sawDepEnumVal = true
+				}
+				if ch.Name == "LEGACY_UNSPECIFIED" && ch.Deprecated {
+					t.Fatalf("LEGACY_UNSPECIFIED unexpectedly marked Deprecated")
+				}
+			}
+		case "Item":
+			if ds.Deprecated {
+				t.Fatalf("Item unexpectedly marked Deprecated")
+			}
+			for _, ch := range ds.Children {
+				if ch.Name == "id" && ch.Deprecated {
+					sawDepField = true
+				}
+			}
+		case "ItemService":
+			sawDepSvc = ds.Deprecated
+			for _, ch := range ds.Children {
+				if ch.Name == "GetItem" && ch.Deprecated {
+					sawDepMethod = true
+				}
+			}
+		}
+	}
+	if !sawDepEnum || !sawDepEnumVal || !sawDepField || !sawDepSvc || !sawDepMethod {
+		t.Fatalf("DocumentSymbols Deprecated flags missing: enum=%v ev=%v fld=%v svc=%v meth=%v",
+			sawDepEnum, sawDepEnumVal, sawDepField, sawDepSvc, sawDepMethod)
+	}
+
+	wsSyms, err := snap.WorkspaceSymbols("legacy")
+	if err != nil {
+		t.Fatalf("WorkspaceSymbols: %v", err)
+	}
+	wsDep := make(map[string]bool)
+	for _, s := range wsSyms {
+		wsDep[s.Name] = s.Deprecated
+	}
+	if !wsDep["LegacyState"] || !wsDep["LEGACY_OLD"] || wsDep["LEGACY_UNSPECIFIED"] {
+		t.Fatalf("WorkspaceSymbols Deprecated mismatch: %v", wsDep)
+	}
+
+	// 2. DocumentHighlights: declaration `Item` (Write) + 3 references (`optional Item parent`, `GetItem(Item)`, `returns (acme.hl.Item)`) (Read)!
+	itemDeclOff := bytesIndex(src, "message Item") + len("message ")
+	itemHLs, err := snap.DocumentHighlights("acme/hl.proto", itemDeclOff)
+	if err != nil {
+		t.Fatalf("DocumentHighlights(Item): %v", err)
+	}
+	if len(itemHLs) != 4 {
+		t.Fatalf("DocumentHighlights(Item) len = %d, want 4: %v", len(itemHLs), itemHLs)
+	}
+	writeCount, readCount := 0, 0
+	for _, h := range itemHLs {
+		if h.Kind.String() == "" || h.Kind.String() == "unknown" {
+			t.Fatalf("unexpected DocumentHighlightKind.String() for %v", h)
+		}
+		if string(src[h.Span.Start:h.Span.End]) != "Item" {
+			t.Fatalf("highlighted span text = %q, want \"Item\"", string(src[h.Span.Start:h.Span.End]))
+		}
+		switch h.Kind {
+		case HighlightWrite:
+			writeCount++
+		case HighlightRead:
+			readCount++
+		}
+	}
+	if writeCount != 1 || readCount != 3 {
+		t.Fatalf("DocumentHighlights(Item) write=%d read=%d, want 1 write and 3 reads", writeCount, readCount)
+	}
+
+	// Highlighting `tag_opt` marks both its declaration and `option (tag_opt) = ...` assignment as HighlightWrite!
+	tagOff := bytesIndex(src, "tag_opt = 50001") + 2
+	tagHLs, err := snap.DocumentHighlights("acme/hl.proto", tagOff)
+	if err != nil || len(tagHLs) != 2 || tagHLs[0].Kind != HighlightWrite || tagHLs[1].Kind != HighlightWrite {
+		t.Fatalf("DocumentHighlights(tag_opt) = %v (err=%v), want 2 HighlightWrite occurrences", tagHLs, err)
+	}
+
+	// Highlighting `package acme.hl` highlights both the declaration (`HighlightWrite`) and `acme.hl` prefix in `acme.hl.Item` (`HighlightRead`)!
+	pkgOff := bytesIndex(src, "acme.hl;") + 2
+	pkgHLs, err := snap.DocumentHighlights("acme/hl.proto", pkgOff)
+	if err != nil || len(pkgHLs) != 2 || pkgHLs[0].Kind != HighlightWrite || pkgHLs[1].Kind != HighlightRead {
+		t.Fatalf("DocumentHighlights(package acme.hl) = %v (err=%v)", pkgHLs, err)
+	}
+
+	// 3. SelectionRanges inside `"primary"`, inside `Item` field `parent`, and inside `// Header comment`!
+	strOff := bytesIndex(src, `"primary"`) + 3
+	fldOff := bytesIndex(src, "parent = 3") + 2
+	cmtOff := bytesIndex(src, "Header") + 2
+	ranges, err := snap.SelectionRanges("acme/hl.proto", []int{strOff, fldOff, cmtOff})
+	if err != nil || len(ranges) != 3 {
+		t.Fatalf("SelectionRanges = %v (err=%v)", ranges, err)
+	}
+	// First range of `"primary"` is unquoted `primary`, second is `"primary"`!
+	if len(ranges[0]) < 4 || string(src[ranges[0][0].Start:ranges[0][0].End]) != "primary" || string(src[ranges[0][1].Start:ranges[0][1].End]) != `"primary"` {
+		t.Fatalf("unexpected string SelectionRanges chain: %v", ranges[0])
+	}
+	tree, _ := snap.Tree("acme/hl.proto")
+	fromTree := SelectionRangesFromTree(tree, []int{strOff, fldOff, cmtOff})
+	for i := range ranges {
+		if !slices.Equal(ranges[i], fromTree[i]) {
+			t.Fatalf("SelectionRangesFromTree[%d] = %v, want %v", i, fromTree[i], ranges[i])
+		}
+	}
+
+	// 4. SelectionRanges inside nested comments and blank-line whitespace preserve enclosing block chains!
+	nestedTriviaSrc := []byte("edition = \"2024\";\npackage acme.hl;\nexport message Outer {\n  export message Inner {\n    // inner comment\n    \n    string id = 1;\n  }\n}\n")
+	nestedTree := syntax.Parse(nestedTriviaSrc, syntax.Options{File: "nested.proto"})
+	innerCmtOff := bytesIndex(nestedTriviaSrc, "inner comment") + 3
+	blankLineOff := bytesIndex(nestedTriviaSrc, "\n    \n    string") + 3
+	triviaRanges := SelectionRangesFromTree(nestedTree, []int{innerCmtOff, blankLineOff})
+	if len(triviaRanges[0]) < 6 {
+		t.Fatalf("expected comment inside Inner to expand through comment -> Inner body -> Inner -> Outer body -> Outer -> file, got %d levels: %v", len(triviaRanges[0]), triviaRanges[0])
+	}
+	if len(triviaRanges[1]) < 5 {
+		t.Fatalf("expected blank line inside Inner to expand through Inner body -> Inner -> Outer body -> Outer -> file, got %d levels: %v", len(triviaRanges[1]), triviaRanges[1])
+	}
+}
+
+func TestSelectionRangesUniversalContainmentAndStrictExpansionRapid(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		withOpt := rapid.Bool().Draw(rt, "with_opt")
+		broken := rapid.Bool().Draw(rt, "broken")
+
+		var buf []byte
+		buf = append(buf, "// doc comment\nedition = \"2024\";\npackage acme.sel;\nexport message Box {\n  string label = 1;\n"...)
+		if withOpt {
+			buf = append(buf, "  option (my.opt) = { nested: { key: \"val\" } };\n"...)
+		}
+		if broken {
+			buf = append(buf, "  message Unclosed {\n    int32 x = \n"...)
+		} else {
+			buf = append(buf, "}\n"...)
+		}
+
+		tree := syntax.Parse(buf, syntax.Options{File: "sel.proto"})
+		offsets := make([]int, len(buf)+1)
+		for i := 0; i <= len(buf); i++ {
+			offsets[i] = i
+		}
+		all := SelectionRangesFromTree(tree, offsets)
+		if len(all) != len(offsets) {
+			rt.Fatalf("SelectionRangesFromTree len=%d, want %d", len(all), len(offsets))
+		}
+		for off, chain := range all {
+			if len(chain) == 0 {
+				rt.Fatalf("empty selection chain at off=%d", off)
+			}
+			for j, sp := range chain {
+				if sp.Start < 0 || sp.End < sp.Start || sp.End > len(buf) {
+					rt.Fatalf("out-of-bounds span %v at off=%d idx=%d", sp, off, j)
+				}
+				if off < sp.Start || off > sp.End {
+					rt.Fatalf("span %v does not contain off=%d at idx=%d", sp, off, j)
+				}
+				if j > 0 {
+					prev := chain[j-1]
+					if sp == prev || sp.Start > prev.Start || sp.End < prev.End {
+						rt.Fatalf("non-expanding selection chain at off=%d: prev=%v cur=%v", off, prev, sp)
+					}
+				}
+			}
+			last := chain[len(chain)-1]
+			if last.Start != 0 || last.End != len(buf) {
+				rt.Fatalf("outermost selection span = %v, want {0, %d}", last, len(buf))
+			}
+		}
+	})
+}
+
+func bytesIndex(b []byte, sub string) int {
+	for i := 0; i+len(sub) <= len(b); i++ {
+		if string(b[i:i+len(sub)]) == sub {
+			return i
+		}
+	}
+	return -1
+}
+
 func BenchmarkWorkspaceSymbolsAndSemanticTokens(b *testing.B) {
 	files := make(map[string][]byte, 16)
 	paths := make([]string, 0, 16)

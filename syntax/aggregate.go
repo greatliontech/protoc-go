@@ -126,7 +126,9 @@ func (p *parser) parseAggregateFieldList(closeSym string, outerBraceDepth int) {
 
 		before := p.tokenCount
 		if !p.parseMessageField(closeSym, outerBraceDepth) {
-			p.recoverAggregateField(closeSym, outerBraceDepth, before)
+			if p.tokenCount == before || !(p.cur.Kind == token.KindIdent || p.atSymbol("[")) {
+				p.recoverAggregateField(closeSym, outerBraceDepth, before)
+			}
 		} else if p.tokenCount == before {
 			p.recoverAggregateField(closeSym, outerBraceDepth, before)
 		}

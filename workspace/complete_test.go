@@ -427,6 +427,469 @@ message Outer {
 	}
 }
 
+func TestUnimportedTypeCompletionsDeprecatedAndSuggestedImports(t *testing.T) {
+	t.Parallel()
+
+	roMoneyProto := []byte(`edition = "2024";
+package google.type;
+
+// Represents an amount of money with its currency type.
+export message Money {
+  string currency_code = 1;
+  int64 units = 2;
+}
+
+local message HiddenBox {
+  export message NestedCurrency {
+    string code = 1;
+  }
+}
+`)
+
+	roSamePkgProto := []byte(`edition = "2024";
+package acme.app;
+
+export message Pagination {
+  option deprecated = true;
+  int32 page_size = 1;
+}
+
+export enum SortOrder {
+  SORT_ORDER_UNSPECIFIED = 0;
+}
+`)
+
+	roLocalAllProto := []byte(`edition = "2024";
+package acme.secret;
+option features.default_symbol_visibility = LOCAL_ALL;
+
+message DefaultLocalMsg {
+  string x = 1;
+}
+`)
+
+	roAnnotationsProto := []byte(`syntax = "proto3";
+package google.api;
+import "google/protobuf/descriptor.proto";
+message HttpRule { string get = 2; }
+extend google.protobuf.MethodOptions {
+  HttpRule http = 72295728;
+}
+`)
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"google/type/money.proto":      roMoneyProto,
+			"acme/common/pagination.proto": roSamePkgProto,
+			"acme/secret/internal.proto":   roLocalAllProto,
+			"google/api/annotations.proto": roAnnotationsProto,
+			"acme/app/service.proto":       []byte("edition = \"2024\";\npackage acme.app;\n"),
+		}),
+		Files:                  []string{"acme/app/service.proto"},
+		ReadOnlyFiles:          []string{"google/type/money.proto", "acme/common/pagination.proto", "acme/secret/internal.proto", "google/api/annotations.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	base := ws.Snapshot()
+
+	findItem := func(items []CompletionItem, label string) (CompletionItem, bool) {
+		for _, it := range items {
+			if it.Label == label {
+				return it, true
+			}
+		}
+		return CompletionItem{}, false
+	}
+
+	// 1. Short-name & qualified unimported type completions (`Time` -> `google.protobuf.Timestamp`,
+	//    `Mon` -> `google.type.Money`, `Pag` -> `Pagination` Deprecated=true, `NestedCur` -> `google.type.HiddenBox.NestedCurrency`,
+	//    and `extend FieldOpt` -> `google.protobuf.FieldOptions` with `descriptor.proto` ImportPath),
+	//    while hiding `DefaultLocalMsg` under `default_symbol_visibility = LOCAL_ALL`!
+	typeCompSrc := `edition = "2024";
+package acme.app;
+
+export message Order {
+  Time
+  Mon
+  Pag
+  NestedCur
+  acme.secret.
+  acme.dep.
+  
+}
+
+extend FieldOpt
+`
+	sComp, _ := base.Update("acme/app/service.proto", []byte(typeCompSrc))
+
+	timeOff := strings.Index(typeCompSrc, "  Time") + len("  Time")
+	timeItems, err := sComp.Completions("acme/app/service.proto", timeOff)
+	if err != nil {
+		t.Fatalf("Completions(Time): %v", err)
+	}
+	tsItem, ok := findItem(timeItems, "google.protobuf.Timestamp")
+	if !ok || tsItem.ImportPath != "google/protobuf/timestamp.proto" {
+		t.Fatalf("expected google.protobuf.Timestamp with timestamp.proto ImportPath, got %+v (ok=%v)", tsItem, ok)
+	}
+
+	monOff := strings.Index(typeCompSrc, "  Mon") + len("  Mon")
+	monItems, err := sComp.Completions("acme/app/service.proto", monOff)
+	if err != nil {
+		t.Fatalf("Completions(Mon): %v", err)
+	}
+	monItem, ok := findItem(monItems, "google.type.Money")
+	if !ok || monItem.ImportPath != "google/type/money.proto" || !strings.Contains(monItem.Documentation, "amount of money") {
+		t.Fatalf("expected google.type.Money with ImportPath & doc, got %+v (ok=%v)", monItem, ok)
+	}
+
+	pagOff := strings.Index(typeCompSrc, "  Pag") + len("  Pag")
+	pagItems, err := sComp.Completions("acme/app/service.proto", pagOff)
+	if err != nil {
+		t.Fatalf("Completions(Pag): %v", err)
+	}
+	pagItem, ok := findItem(pagItems, "Pagination")
+	if !ok || pagItem.ImportPath != "acme/common/pagination.proto" || !pagItem.Deprecated {
+		t.Fatalf("expected unqualified Pagination with Deprecated=true and ImportPath, got %+v (ok=%v)", pagItem, ok)
+	}
+
+	nestedOff := strings.Index(typeCompSrc, "  NestedCur") + len("  NestedCur")
+	nestedItems, err := sComp.Completions("acme/app/service.proto", nestedOff)
+	if err != nil {
+		t.Fatalf("Completions(NestedCur): %v", err)
+	}
+	if ncItem, ok := findItem(nestedItems, "google.type.HiddenBox.NestedCurrency"); !ok || ncItem.ImportPath != "google/type/money.proto" {
+		t.Fatalf("expected NestedCurrency inside local container, got %v", nestedItems)
+	}
+
+	secretOff := strings.Index(typeCompSrc, "  acme.secret.") + len("  acme.secret.")
+	secretItems, err := sComp.Completions("acme/app/service.proto", secretOff)
+	if err != nil || len(secretItems) != 0 {
+		t.Fatalf("expected LOCAL_ALL file symbols to be hidden across files, got %v (err=%v)", secretItems, err)
+	}
+
+	// Trailing dot followed by newline + spaces must have cursor-containing ReplaceSpan!
+	afterDotNewlineOff := strings.Index(typeCompSrc, "  acme.dep.\n  ") + len("  acme.dep.\n  ")
+	nlItems, err := sComp.Completions("acme/app/service.proto", afterDotNewlineOff)
+	if err != nil {
+		t.Fatalf("Completions(after dot + newline): %v", err)
+	}
+	for _, it := range nlItems {
+		if afterDotNewlineOff < it.ReplaceSpan.Start || afterDotNewlineOff > it.ReplaceSpan.End {
+			t.Fatalf("ReplaceSpan %+v does not contain offset %d after dot+newline", it.ReplaceSpan, afterDotNewlineOff)
+		}
+	}
+
+	extTargetOff := strings.Index(typeCompSrc, "extend FieldOpt") + len("extend FieldOpt")
+	extTargetItems, err := sComp.Completions("acme/app/service.proto", extTargetOff)
+	if err != nil {
+		t.Fatalf("Completions(extend FieldOpt): %v", err)
+	}
+	foItem, ok := findItem(extTargetItems, "google.protobuf.FieldOptions")
+	if !ok || foItem.ImportPath != "google/protobuf/descriptor.proto" {
+		t.Fatalf("expected google.protobuf.FieldOptions with descriptor.proto ImportPath in extend target, got %+v (ok=%v)", foItem, ok)
+	}
+
+	// 2. SuggestedImports on pasted unresolved types, custom options, and Any payloads,
+	//    verifying C++ lexical scope soundness!
+	pastedSrc := `edition = "2024";
+package acme.app;
+
+import "google/protobuf/any.proto";
+
+export message Order {
+  google.protobuf.Timestamp created_at = 1;
+  Timestamp bare_wkt_will_not_resolve = 2;
+  Pagination page = 3;
+  SortOrder sort = 4;
+  google.protobuf.Any detail = 5;
+}
+
+service OrderService {
+  rpc GetOrder(Order) returns (Order) {
+    option (google.api.http) = { get: "/v1/orders" };
+  }
+}
+`
+	sPaste, _ := base.Update("acme/app/service.proto", []byte(pastedSrc))
+
+	// Qualified `google.protobuf.Timestamp` -> suggests `"google/protobuf/timestamp.proto"`.
+	impTS, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "Timestamp created_at")+2)
+	if err != nil || !slices.Equal(impTS, []string{"google/protobuf/timestamp.proto"}) {
+		t.Fatalf("SuggestedImports(google.protobuf.Timestamp) = %v (err=%v), want [google/protobuf/timestamp.proto]", impTS, err)
+	}
+
+	// Bare `Timestamp` in `package acme.app` -> MUST return empty because importing `timestamp.proto` (`package google.protobuf`) will NOT resolve bare `Timestamp`!
+	impBareTS, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "Timestamp bare_wkt")+2)
+	if err != nil || len(impBareTS) != 0 {
+		t.Fatalf("SuggestedImports(bare Timestamp in package acme.app) = %v (err=%v), want empty", impBareTS, err)
+	}
+
+	// Bare `Pagination` and `SortOrder` in same `package acme.app` -> suggests `"acme/common/pagination.proto"`!
+	impPag, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "Pagination page")+2)
+	if err != nil || !slices.Equal(impPag, []string{"acme/common/pagination.proto"}) {
+		t.Fatalf("SuggestedImports(Pagination) = %v (err=%v), want [acme/common/pagination.proto]", impPag, err)
+	}
+	impEnum, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "SortOrder sort")+2)
+	if err != nil || !slices.Equal(impEnum, []string{"acme/common/pagination.proto"}) {
+		t.Fatalf("SuggestedImports(SortOrder) = %v (err=%v), want [acme/common/pagination.proto]", impEnum, err)
+	}
+
+	// Already-imported `google.protobuf.Any` -> returns empty!
+	impAnyAlready, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "google.protobuf.Any detail")+20)
+	if err != nil || len(impAnyAlready) != 0 {
+		t.Fatalf("SuggestedImports(already imported Any) = %v (err=%v), want empty", impAnyAlready, err)
+	}
+
+	// Unresolved `(google.api.http)` custom option -> suggests `"google/api/annotations.proto"`!
+	impHTTP, err := sPaste.SuggestedImports("acme/app/service.proto", strings.Index(pastedSrc, "google.api.http")+5)
+	if err != nil || !slices.Equal(impHTTP, []string{"google/api/annotations.proto"}) {
+		t.Fatalf("SuggestedImports(google.api.http) = %v (err=%v), want [google/api/annotations.proto]", impHTTP, err)
+	}
+
+	// 3. Broken-line recovery across `option`, `extensions [...]`, `map`, `extend`, `= <num>`, and keyword-named fields!
+	brokenLinesSrc := `edition = "2024";
+package acme.app;
+
+export message BrokenRecover {
+  string broken0 = 1
+  extensions 100 to 200 [(google.api.
+  ];
+  string broken1 = 2
+  option (google.api.);
+  string broken2 = 3
+  map<string, Pag>;
+  string broken3 = 4
+  int32 next_id = ;
+  string message
+  Pag
+}
+
+int32 stray_broken = 99
+extend FieldOpt
+`
+	sBroken, _ := base.Update("acme/app/service.proto", []byte(brokenLinesSrc))
+	brokenOptOff := strings.Index(brokenLinesSrc, "option (google.api.") + len("option (google.api.")
+	brokenOptItems, err := sBroken.Completions("acme/app/service.proto", brokenOptOff)
+	if err != nil {
+		t.Fatalf("Completions(broken line before option): %v", err)
+	}
+	if _, badField := findItem(brokenOptItems, "(google.api.field_behavior)"); badField {
+		t.Fatalf("broken line before MessageOptions leaked FieldOptions: %v", brokenOptItems)
+	}
+	brokenExtRangeOff := strings.Index(brokenLinesSrc, "extensions 100 to 200 [(google.api.") + len("extensions 100 to 200 [")
+	brokenExtRangeItems, err := sBroken.Completions("acme/app/service.proto", brokenExtRangeOff)
+	if err != nil {
+		t.Fatalf("Completions(broken line before extensions [): %v", err)
+	}
+	if _, ok := findItem(brokenExtRangeItems, "verification"); !ok {
+		t.Fatalf("expected ExtensionRangeOptions field 'verification' after missing semicolon, got %v", brokenExtRangeItems)
+	}
+	brokenMapOff := strings.Index(brokenLinesSrc, "map<string, Pag") + len("map<string, Pag")
+	brokenMapItems, err := sBroken.Completions("acme/app/service.proto", brokenMapOff)
+	if err != nil {
+		t.Fatalf("Completions(broken line before map<string, Pag): %v", err)
+	}
+	if _, ok := findItem(brokenMapItems, "Pagination"); !ok {
+		t.Fatalf("expected Pagination in map value after missing semicolon, got %v", brokenMapItems)
+	}
+	brokenNumOff := strings.Index(brokenLinesSrc, "int32 next_id = ") + len("int32 next_id = ")
+	brokenNumItems, err := sBroken.Completions("acme/app/service.proto", brokenNumOff)
+	if err != nil {
+		t.Fatalf("Completions(broken line before int32 next_id = ): %v", err)
+	}
+	if _, ok := findItem(brokenNumItems, "5"); !ok {
+		t.Fatalf("expected field number 5 after missing semicolon, got %v", brokenNumItems)
+	}
+	kwFieldAfterOff := strings.Index(brokenLinesSrc, "\n  Pag\n") + len("\n  Pag")
+	kwFieldAfterItems, err := sBroken.Completions("acme/app/service.proto", kwFieldAfterOff)
+	if err != nil {
+		t.Fatalf("Completions(Pag after untagged 'string message'): %v", err)
+	}
+	if _, ok := findItem(kwFieldAfterItems, "Pagination"); !ok {
+		t.Fatalf("expected Pagination after untagged 'string message' line, got %v", kwFieldAfterItems)
+	}
+	brokenExtendOff := strings.Index(brokenLinesSrc, "extend FieldOpt") + len("extend FieldOpt")
+	brokenExtendItems, err := sBroken.Completions("acme/app/service.proto", brokenExtendOff)
+	if err != nil {
+		t.Fatalf("Completions(extend FieldOpt after missing semicolon): %v", err)
+	}
+	if _, ok := findItem(brokenExtendItems, "google.protobuf.FieldOptions"); !ok {
+		t.Fatalf("expected google.protobuf.FieldOptions in extend after missing semicolon, got %v", brokenExtendItems)
+	}
+
+	// 4. Deep C++ scoping edge cases for SuggestedImports:
+	//    - MessageOptions `(foo)` NOT shadowed by `M.foo` field (`MessageOptions` searches `M.Parent()`).
+	//    - Non-aggregate field `sub` NOT shadowing `sub.Target`, and non-type field `Item` NOT shadowing `Item`.
+	//    - Multi-file subpackage `app.sub` shadowing root `sub.Target` even when unimported `a_sub.proto` sorts before imported `b_sub.proto`.
+	//    - `extend req` inside `package req.v1` suggesting `req/v1/model.proto` (`message req`) despite root `SymbolSubpackage("req")`.
+	//    - `service S` method `Item` shadowing `Item` in `rpc Other(Item)`.
+	//    - Nested array-of-messages `items: [{ [ext.tag]: "v" }]` and `MessageSet` `[ExtMsg]` vs plain `[PlainMsg]` validation!
+	scopingWS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a_sub.proto": []byte(`edition = "2024";
+package app.sub;
+export message OtherInSub {}
+`),
+			"b_sub.proto": []byte(`edition = "2024";
+package app.sub;
+export message ImportedInSub {}
+`),
+			"sub/target.proto": []byte(`edition = "2024";
+package sub;
+export message Target {}
+`),
+			"item.proto": []byte(`edition = "2024";
+package app;
+import "google/protobuf/descriptor.proto";
+export message Item {}
+extend google.protobuf.MessageOptions {
+  int32 foo = 50001;
+}
+`),
+			"container.proto": []byte(`edition = "2024";
+package app;
+import "google/protobuf/descriptor.proto";
+export message Elem {
+  extensions 100 to 200;
+}
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+export message HolderOpt {
+  repeated Elem items = 1;
+  WireSet wire = 2;
+}
+extend google.protobuf.MessageOptions {
+  HolderOpt holder = 50002;
+}
+`),
+			"elem_ext.proto": []byte(`edition = "2024";
+package app;
+import "container.proto";
+extend Elem {
+  string elem_tag = 101;
+}
+export message ValidWireExt {
+  extend WireSet {
+    ValidWireExt message_set_extension = 10;
+  }
+}
+export message PlainUnrelatedMsg {
+  string x = 1;
+}
+`),
+			"app.proto": []byte(`edition = "2024";
+package app;
+import "b_sub.proto";
+import "container.proto";
+
+export message Order {
+  option (foo) = 42;
+  option (holder) = {
+    items: [{ [elem_tag]: "ok" }],
+    wire: {
+      [ValidWireExt]: {},
+      [PlainUnrelatedMsg]: {}
+    }
+  };
+  int32 foo = 1;
+  int32 sub = 2;
+  sub.Target shadowed_by_pkg_b_sub = 3;
+  int32 Item = 4;
+  Item item_field = 5;
+}
+
+service OrderSvc {
+  rpc Item(Order) returns (Order);
+  rpc Other(Item) returns (Order);
+}
+`),
+			"no_b_sub.proto": []byte(`edition = "2024";
+package app;
+export message CleanOrder {
+  int32 sub = 1;
+  sub.Target resolves_root_sub = 2;
+}
+`),
+			"req/v1/model.proto": []byte(`edition = "2024";
+package req.v1;
+export message req {
+  extensions 100 to 200;
+}
+`),
+			"req/v1/ext.proto": []byte(`edition = "2024";
+package req.v1;
+extend req {
+  int32 custom_id = 101;
+}
+`),
+		}),
+		Files: []string{
+			"a_sub.proto", "b_sub.proto", "sub/target.proto", "item.proto",
+			"container.proto", "elem_ext.proto", "app.proto", "no_b_sub.proto",
+			"req/v1/model.proto", "req/v1/ext.proto",
+		},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(scopingWS): %v", err)
+	}
+	scSnap := scopingWS.Snapshot()
+	appRawBytes, _ := scSnap.Tree("app.proto")
+	_ = appRawBytes
+	appSrcStr := string(scSnap.ws.initial.mustSrc(t, "app.proto"))
+
+	// `(foo)` on `Order` -> NOT shadowed by `int32 foo = 1`, suggests `"item.proto"`!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "(foo)")+2); err != nil || !slices.Equal(got, []string{"item.proto"}) {
+		t.Fatalf("SuggestedImports(MessageOptions (foo)) = %v (err=%v), want [item.proto]", got, err)
+	}
+	// Nested array-of-messages `items: [{ [elem_tag]: "ok" }]` -> suggests `"elem_ext.proto"`!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "[elem_tag]")+3); err != nil || !slices.Equal(got, []string{"elem_ext.proto"}) {
+		t.Fatalf("SuggestedImports(nested array [elem_tag]) = %v (err=%v), want [elem_ext.proto]", got, err)
+	}
+	// `MessageSet` `[ValidWireExt]` -> suggests `"elem_ext.proto"`, whereas `[PlainUnrelatedMsg]` -> empty!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "[ValidWireExt]")+3); err != nil || !slices.Equal(got, []string{"elem_ext.proto"}) {
+		t.Fatalf("SuggestedImports([ValidWireExt]) = %v (err=%v), want [elem_ext.proto]", got, err)
+	}
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "[PlainUnrelatedMsg]")+3); err != nil || len(got) != 0 {
+		t.Fatalf("SuggestedImports([PlainUnrelatedMsg] in MessageSet) = %v (err=%v), want empty", got, err)
+	}
+	// Multi-file package `app.sub` (imported via `b_sub.proto`) shadows `sub.Target`!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "sub.Target shadowed")+5); err != nil || len(got) != 0 {
+		t.Fatalf("SuggestedImports(shadowed sub.Target) = %v (err=%v), want empty", got, err)
+	}
+	// Without `b_sub.proto` imported (`no_b_sub.proto`), field `int32 sub = 1` does NOT shadow `sub.Target`!
+	noBSubStr := string(scSnap.ws.initial.mustSrc(t, "no_b_sub.proto"))
+	if got, err := scSnap.SuggestedImports("no_b_sub.proto", strings.Index(noBSubStr, "sub.Target resolves")+5); err != nil || !slices.Equal(got, []string{"sub/target.proto"}) {
+		t.Fatalf("SuggestedImports(unshadowed sub.Target) = %v (err=%v), want [sub/target.proto]", got, err)
+	}
+	// Field `int32 Item = 4` does NOT shadow type `Item item_field = 5` -> suggests `"item.proto"`!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "Item item_field")+2); err != nil || !slices.Equal(got, []string{"item.proto"}) {
+		t.Fatalf("SuggestedImports(Item past field Item) = %v (err=%v), want [item.proto]", got, err)
+	}
+	// Method `rpc Item` inside `OrderSvc` DOES shadow `rpc Other(Item)` (`LookupAll`) -> empty!
+	if got, err := scSnap.SuggestedImports("app.proto", strings.Index(appSrcStr, "Other(Item)")+7); err != nil || len(got) != 0 {
+		t.Fatalf("SuggestedImports(Other(Item) shadowed by rpc Item) = %v (err=%v), want empty", got, err)
+	}
+	// `extend req` inside `package req.v1` -> suggests `"req/v1/model.proto"` despite root `SymbolSubpackage("req")`!
+	reqExtStr := string(scSnap.ws.initial.mustSrc(t, "req/v1/ext.proto"))
+	if got, err := scSnap.SuggestedImports("req/v1/ext.proto", strings.Index(reqExtStr, "extend req")+8); err != nil || !slices.Equal(got, []string{"req/v1/model.proto"}) {
+		t.Fatalf("SuggestedImports(extend req in package req.v1) = %v (err=%v), want [req/v1/model.proto]", got, err)
+	}
+}
+
+func (s *Snapshot) mustSrc(t *testing.T, path string) []byte {
+	t.Helper()
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		t.Fatalf("parsedUnit(%q): %v", path, err)
+	}
+	return u.src
+}
+
 func BenchmarkSnapshotCompletionsCustomOptionsAndFieldNumbers(b *testing.B) {
 	depSrc := []byte(`edition = "2024";
 package acme.dep;

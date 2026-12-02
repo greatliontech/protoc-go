@@ -35,8 +35,9 @@ type Options struct {
 	Files []string
 
 	// ReadOnlyFiles lists additional visible .proto paths from read-only
-	// dependencies (available for import completion, definition, hover, and
-	// find-references, and refused by mutating overlays and Rename).
+	// dependencies (available for import completion, auto-import type/option
+	// completion, suggested imports, definition, hover, and find-references,
+	// and refused by mutating overlays and Rename).
 	ReadOnlyFiles []string
 
 	// Descriptors optionally supplies pre-materialized read-only dependency
@@ -209,6 +210,11 @@ type Workspace struct {
 	linkHits    atomic.Uint64
 	linkMisses  atomic.Uint64
 
+	roExtOnce   sync.Once
+	roExtFiles  []protoreflect.FileDescriptor
+	roUnitsOnce sync.Once
+	roUnits     []*parsedUnit
+
 	initial *Snapshot
 }
 
@@ -294,6 +300,94 @@ func (w *Workspace) isReadOnlyPath(path string) bool {
 	}
 	_, ok := slices.BinarySearch(w.readOnlyFiles, path)
 	return ok
+}
+
+// readOnlyExtensionFiles lazily compiles and caches the subset of configured
+// ReadOnlyFiles that declare `extend` blocks so unimported custom option
+// completions remain O(1) after the first lookup even across large dependency
+// trees.
+func (w *Workspace) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
+	if w == nil || w.baseResolver == nil || len(w.readOnlyFiles) == 0 || w.initial == nil {
+		return nil
+	}
+	w.roExtOnce.Do(func() {
+		var extPaths []string
+		for _, p := range w.readOnlyFiles {
+			raw, err := w.baseResolver.Open(p)
+			if err != nil || !bytes.Contains(raw, []byte("extend")) {
+				continue
+			}
+			u := w.getOrParse(p, raw)
+			if u != nil && treeDeclaresExtend(u.tree) {
+				extPaths = append(extPaths, p)
+			}
+		}
+		if len(extPaths) == 0 {
+			return
+		}
+		res, _, err := w.initial.compileInternal(extPaths, CompileOptions{
+			IncludeImports:      true,
+			IncludeSourceInfo:   true,
+			RetainSourceOptions: true,
+			Partial:             true,
+		})
+		if err != nil || res == nil || res.Set() == nil {
+			return
+		}
+		out := make([]protoreflect.FileDescriptor, 0, len(extPaths))
+		for _, p := range extPaths {
+			if df, ok := res.Set().FileByPath(p); ok && df != nil && !df.IsPlaceholder() {
+				out = append(out, df)
+			}
+		}
+		w.roExtFiles = out
+	})
+	return w.roExtFiles
+}
+
+// readOnlyUnits lazily parses and caches the declaration indexes of configured
+// ReadOnlyFiles so unimported message/enum completions and import suggestions
+// remain O(1) after the first lookup without linking unrelated dependency files.
+func (w *Workspace) readOnlyUnits() []*parsedUnit {
+	if w == nil || w.baseResolver == nil || len(w.readOnlyFiles) == 0 {
+		return nil
+	}
+	w.roUnitsOnce.Do(func() {
+		out := make([]*parsedUnit, 0, len(w.readOnlyFiles))
+		for _, p := range w.readOnlyFiles {
+			raw, err := w.baseResolver.Open(p)
+			if err != nil {
+				continue
+			}
+			if u := w.getOrParse(p, raw); u != nil {
+				_ = u.declarations()
+				out = append(out, u)
+			}
+		}
+		w.roUnits = out
+	})
+	return w.roUnits
+}
+
+func treeDeclaresExtend(tree *syntax.Tree) bool {
+	if tree == nil {
+		return false
+	}
+	var walk func(n cst.Node) bool
+	walk = func(n cst.Node) bool {
+		for ch := range n.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindExtendDecl:
+				return true
+			case cst.KindMessageDecl, cst.KindGroupDecl:
+				if walk(ch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(tree.Root())
 }
 
 func (w *Workspace) getOrParse(path string, src []byte) *parsedUnit {

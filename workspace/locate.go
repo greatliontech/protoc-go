@@ -97,6 +97,7 @@ type cstDeclEntry struct {
 	span       span.Span
 	nameSpan   span.Span
 	node       cst.Node
+	deprecated bool
 }
 
 type refSegment struct {
@@ -1136,6 +1137,78 @@ func enclosingScopeAtOffset(tree *syntax.Tree, offset int) protoreflect.FullName
 	return pkg
 }
 
+func enclosingServiceScopeAtOffset(tree *syntax.Tree, offset int) (protoreflect.FullName, bool) {
+	if tree == nil {
+		return "", false
+	}
+	pkg := filePackage(tree)
+	root := tree.Root()
+	children := slices.Collect(root.ChildNodes())
+	for i, ch := range children {
+		if ch.Kind() != cst.KindServiceDecl {
+			continue
+		}
+		sd, _ := syntax.CastServiceDecl(ch)
+		var name string
+		if nm, ok := sd.NameToken(); ok {
+			name = nm.Text()
+		}
+		lbrace, hasOpen := findChildSymbol(ch, "{")
+		if !hasOpen || offset < lbrace.Span().End {
+			continue
+		}
+		limitEnd := root.FullSpan().End
+		if i+1 < len(children) {
+			limitEnd = children[i+1].FullSpan().Start
+		}
+		end := max(ch.FullSpan().End, limitEnd)
+		if rbrace, hasClose := findLastChildSymbol(ch, "}"); hasClose {
+			end = rbrace.Span().Start
+		}
+		if offset <= end {
+			return joinScope(pkg, name), true
+		}
+	}
+	return "", false
+}
+
+// optionLookupScopeAndAnchor returns the innermost searched scope (`scope`) and
+// compiler `Resolve` anchor (`anchor`, whose trailing `.segment` is stripped by
+// `ResolveScopedName`) for an option of type `optionsMsgFull` at `offset`.
+func optionLookupScopeAndAnchor(
+	tree *syntax.Tree,
+	optionsMsgFull protoreflect.FullName,
+	offset int,
+) (scope protoreflect.FullName, anchor protoreflect.FullName) {
+	pkg := filePackage(tree)
+	switch optionsMsgFull {
+	case "google.protobuf.FileOptions":
+		return pkg, scopeAnchorFor(pkg, "")
+	case "google.protobuf.MessageOptions", "google.protobuf.ExtensionRangeOptions":
+		_, bn := enclosingBlockAtOffset(tree, offset)
+		for !bn.IsZero() && bn.Kind() != cst.KindMessageDecl && bn.Kind() != cst.KindGroupDecl {
+			bn, _ = bn.Parent()
+		}
+		if !bn.IsZero() {
+			parentScope := enclosingScopeAtOffset(tree, bn.Span().Start)
+			return parentScope, scopeAnchorFor(parentScope, "")
+		}
+		return pkg, scopeAnchorFor(pkg, "")
+	case "google.protobuf.ServiceOptions":
+		return pkg, scopeAnchorFor(pkg, "")
+	case "google.protobuf.MethodOptions":
+		if svcFull, ok := enclosingServiceScopeAtOffset(tree, offset); ok {
+			return svcFull, scopeAnchorFor(svcFull, "")
+		}
+		return pkg, scopeAnchorFor(pkg, "")
+	default:
+		// FieldOptions, OneofOptions, EnumOptions, EnumValueOptions:
+		// enclosingScopeAtOffset already returns the enclosing message (or pkg).
+		enc := enclosingScopeAtOffset(tree, offset)
+		return enc, scopeAnchorFor(enc, "")
+	}
+}
+
 func findChildSymbol(n cst.Node, text string) (cst.Token, bool) {
 	for tok := range n.ChildTokens() {
 		if tok.Kind() == token.KindSymbol && tok.Text() == text {
@@ -1395,6 +1468,9 @@ func indexCSTDeclarations(tree *syntax.Tree) []cstDeclEntry {
 			}
 		}
 	}
+	for i := range out {
+		out[i].deprecated = isCSTDeclDeprecated(out[i].node)
+	}
 	return out
 }
 
@@ -1627,7 +1703,7 @@ func (s *Snapshot) computeFileReferences(
 		}
 	}
 
-	var walkMsgBody func(body cst.Node, msgFull protoreflect.FullName)
+	var walkMsgBody func(body cst.Node, parentScope protoreflect.FullName, mName string)
 	walkField := func(fd syntax.FieldDecl, lexicalScope protoreflect.FullName) {
 		var fName string
 		if nm, ok := fd.NameToken(); ok {
@@ -1670,13 +1746,14 @@ func (s *Snapshot) computeFileReferences(
 				if copts, ok := gd.Options(); ok {
 					walkCompactOpts(copts, "google.protobuf.FieldOptions", gAnchor, nil)
 				}
-				walkMsgBody(gd.Node(), joinScope(lexicalScope, gName))
+				walkMsgBody(gd.Node(), lexicalScope, gName)
 			}
 		}
 	}
 
-	walkMsgBody = func(body cst.Node, msgFull protoreflect.FullName) {
-		msgAnchor := scopeAnchorFor(msgFull, "")
+	walkMsgBody = func(body cst.Node, parentScope protoreflect.FullName, mName string) {
+		msgFull := joinScope(parentScope, mName)
+		msgAnchor := scopeAnchorFor(parentScope, mName)
 		for ch := range body.ChildNodes() {
 			switch ch.Kind() {
 			case cst.KindOptionDecl:
@@ -1698,7 +1775,7 @@ func (s *Snapshot) computeFileReferences(
 				if copts, ok := gd.Options(); ok {
 					walkCompactOpts(copts, "google.protobuf.FieldOptions", gAnchor, nil)
 				}
-				walkMsgBody(gd.Node(), joinScope(msgFull, gName))
+				walkMsgBody(gd.Node(), msgFull, gName)
 			case cst.KindOneofDecl:
 				od, _ := syntax.CastOneofDecl(ch)
 				var oName string
@@ -1727,7 +1804,7 @@ func (s *Snapshot) computeFileReferences(
 						if copts, ok := gd.Options(); ok {
 							walkCompactOpts(copts, "google.protobuf.FieldOptions", gAnchor, nil)
 						}
-						walkMsgBody(gd.Node(), joinScope(msgFull, gName))
+						walkMsgBody(gd.Node(), msgFull, gName)
 					}
 				}
 			case cst.KindExtensionsDecl:
@@ -1741,7 +1818,7 @@ func (s *Snapshot) computeFileReferences(
 				if nm, ok := nmd.NameToken(); ok {
 					nName = nm.Text()
 				}
-				walkMsgBody(nmd.Node(), joinScope(msgFull, nName))
+				walkMsgBody(nmd.Node(), msgFull, nName)
 			case cst.KindEnumDecl:
 				ned, _ := syntax.CastEnumDecl(ch)
 				walkEnum(ned, msgFull)
@@ -1767,7 +1844,7 @@ func (s *Snapshot) computeFileReferences(
 			if nm, ok := md.NameToken(); ok {
 				mName = nm.Text()
 			}
-			walkMsgBody(md.Node(), joinScope(pkg, mName))
+			walkMsgBody(md.Node(), pkg, mName)
 		case cst.KindEnumDecl:
 			ed, _ := syntax.CastEnumDecl(ch)
 			walkEnum(ed, pkg)
@@ -1781,7 +1858,7 @@ func (s *Snapshot) computeFileReferences(
 				sName = nm.Text()
 			}
 			svcFull := joinScope(pkg, sName)
-			svcAnchor := scopeAnchorFor(svcFull, "")
+			svcAnchor := scopeAnchorFor(pkg, sName)
 			for sch := range sd.Node().ChildNodes() {
 				switch sch.Kind() {
 				case cst.KindOptionDecl:
@@ -1894,7 +1971,7 @@ func (s *Snapshot) collectAggregateRefs(
 		if curMD == nil {
 			return
 		}
-		anchor := scopeAnchorFor(curMD.FullName(), "")
+		anchor := curMD.FullName()
 		for mf := range curML.Fields() {
 			fname, hasName := mf.Name()
 			if !hasName {
@@ -1947,17 +2024,20 @@ func (s *Snapshot) collectAggregateRefs(
 							walkFieldValue(valEl, s.findExtensionFieldDescriptor(res.Symbol.FullName, compRes))
 						}
 					} else if res.Symbol.Kind == compile.SymbolMessage && descriptor.IsMessageSetDescriptor(curMD) {
-						*out = append(*out, newNodeRefOccurrence(
-							fname.Node(),
-							res.Symbol.FullName,
-							compile.SymbolMessage,
-							s.definingPackageOfFile(res.Symbol.File, compRes),
-							enclosingLexPkg,
-							true,
-							true,
-						))
-						if hasVal {
-							walkMsgValue(valEl, s.findMessageDescriptor(res.Symbol.FullName, compRes))
+						msgMD := s.findMessageDescriptor(res.Symbol.FullName, compRes)
+						if isMessageSetExtensionMessage(msgMD, curMD.FullName()) {
+							*out = append(*out, newNodeRefOccurrence(
+								fname.Node(),
+								res.Symbol.FullName,
+								compile.SymbolMessage,
+								s.definingPackageOfFile(res.Symbol.File, compRes),
+								enclosingLexPkg,
+								true,
+								true,
+							))
+							if hasVal {
+								walkMsgValue(valEl, msgMD)
+							}
 						}
 					}
 				}
