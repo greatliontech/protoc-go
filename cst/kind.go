@@ -1,7 +1,3 @@
-// Package cst provides an immutable, position-independent lossless concrete
-// syntax tree (Green nodes and tokens with structural sharing), on-demand
-// parent/offset navigation cursors (Red nodes and tokens), and canonical
-// SourceCodeInfo documentation comment stripping and attachment.
 package cst
 
 import "fmt"

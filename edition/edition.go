@@ -1,8 +1,3 @@
-// Package edition implements Protocol Buffers edition admission, FeatureSetDefaults
-// compilation through Edition 2026 (across all nine core FeatureSet fields, the
-// four standard language feature sets pb.cpp/pb.java/pb.go/pb.csharp, and custom
-// FeatureSet extensions), pre-order FeatureSet inheritance, legacy Proto2/Proto3
-// synthesis, and SymbolVisibility evaluation.
 package edition
 
 import (

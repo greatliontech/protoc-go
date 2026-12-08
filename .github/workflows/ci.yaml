@@ -2,25 +2,62 @@ name: CI
 
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE"
+    branches:
+      - main
   pull_request:
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && format('{0}-{1}', github.event_name, github.sha) || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: Check go.mod tidiness
+        if: matrix.os == 'ubuntu-latest'
+        run: go mod tidy -diff
+      - name: Build and vet
+        shell: bash
+        run: |
+          go build ./...
+          go vet ./...
+      - name: Cross-OS, 32-bit, and oracle-tag vet
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          GOOS=linux GOARCH=386 go vet ./...
+          for os in linux darwin windows freebsd; do
+            GOOS=$os go vet ./...
+            GOOS=$os go vet -tags=protocgo_oracle ./...
+          done
+      - name: Run pure-Go race test suite
+        run: go test -race -count=1 -timeout=15m ./...
+
+  records:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -31,19 +68,21 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-      - name: Check formatting
+          go-version: "1.27.4"
+      - name: Install stipulator
+        run: go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
+      - name: Compile specification corpus
+        run: stipulator compile
+      - name: Verify every binding is current and resolved
+        shell: bash
         run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
-      - name: Check go.mod tidiness
-        run: go mod tidy -diff
-      - name: Build and vet
-        run: |
-          go build ./...
-          go vet ./...
-          GOOS=linux go vet -tags=protocgo_oracle ./...
-          GOOS=darwin go vet -tags=protocgo_oracle ./...
-          GOOS=windows go vet -tags=protocgo_oracle ./...
-      - name: Run pure-Go race test suite
-        run: go test -race -count=1 ./...
+          stipulator verify --no-test --view bindings > "$RUNNER_TEMP/bindings.txt"
+          awk '
+            /REQ-/ && !/ current +resolved / {
+              if (!bad) print "bindings not current and resolved:"
+              bad = 1
+              print
+            }
+            END { exit bad ? 1 : 0 }
+          ' "$RUNNER_TEMP/bindings.txt" >&2
+          grep -cE ' current +resolved ' "$RUNNER_TEMP/bindings.txt"

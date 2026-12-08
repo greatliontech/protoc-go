@@ -1,6 +1,3 @@
-// Package descriptor materializes canonical-pointer protoreflect.FileDescriptor
-// graphs, lossless FileDescriptorProto projections, schema-aware RETENTION_SOURCE
-// stripping, and isolated MessageSet-capable runtime type/extension registries.
 package descriptor
 
 import (

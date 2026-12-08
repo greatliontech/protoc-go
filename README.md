@@ -1,18 +1,29 @@
 # protoc-go
 
-`protoc-go` (`github.com/greatliontech/protoc-go`) is a modular, pure-Go Protocol Buffers compiler, canonical formatter, edition feature resolver, incremental language-intelligence engine, and target-language-neutral code-generator plugin toolbox spanning **`Proto2`**, **`Proto3`**, **`Edition 2023`**, **`Edition 2024`**, and **`Edition 2026`**.
+[![CI](https://github.com/greatliontech/protoc-go/actions/workflows/ci.yaml/badge.svg)](https://github.com/greatliontech/protoc-go/actions/workflows/ci.yaml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/greatliontech/protoc-go.svg)](https://pkg.go.dev/github.com/greatliontech/protoc-go)
+
+`protoc-go` (`github.com/greatliontech/protoc-go`) is a modular, pure-Go Protocol Buffers compiler, canonical formatter, edition feature resolver, incremental language-intelligence engine, and target-language-neutral code-generator plugin toolbox spanning **Proto2**, **Proto3**, **Edition 2023**, **Edition 2024**, and **Edition 2026**.
+
+## Install
+
+```sh
+go get github.com/greatliontech/protoc-go
+```
 
 ## Core Properties
 
 - **100% Pure Go (`CGO_ENABLED=0`, zero `unsafe`):** Built from small, orthogonal public packages with mechanically enforced acyclic tier boundaries.
-- **Zero Global Registry State:** Never reads or mutates `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`. Every compilation, custom-option evaluation, `google.protobuf.Any` expansion, `MessageSet` codec, and plugin hydration operates over isolated per-compilation / per-snapshot registries.
-- **Pure Virtual I/O Seams:** Core lexing, parsing, formatting, edition resolution, descriptor linking, compilation, incremental workspaces, and plugin execution operate strictly over byte slices, `io.Reader`/`io.Writer` streams, and virtual forward-slash `source.Resolver` interfaces. Host filesystem `-I` directory resolution lives in the isolated outer `source/hostfs` adapter.
+- **Zero Global Registry State:** Never reads or mutates `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`. Every compilation, custom-option evaluation, `google.protobuf.Any` expansion, `MessageSet` codec, and plugin hydration operates over isolated per-compilation or per-snapshot registries.
+- **Pure Virtual I/O Seams:** Core lexing, parsing, formatting, edition resolution, descriptor linking, compilation, incremental workspaces, and plugin execution operate strictly over byte slices, `io.Reader` and `io.Writer` streams, and virtual forward-slash `source.Resolver` interfaces. Host filesystem `-I` directory resolution lives in the isolated outer `source/hostfs` adapter with `os.Root` symlink confinement.
 - **Lossless Trivia CST & Error-Recovering Parsing:** Concatenating the token and trivia leaves of any parsed syntax tree reproduces the original `.proto` bytes 100% verbatim, and syntax errors recover into partial declarations and spans so formatters, linters, and LSP servers work seamlessly on incomplete in-editor buffers.
-- **Differential Reference Conformance:** Verified against a pinned, reproducibly built reference compiler oracle across `FileDescriptorSet` output, `SourceCodeInfo` spans and comments, `option_dependency`, `SymbolVisibility` (`export` / `local`), `RETENTION_SOURCE` stripping, `FeatureSetDefaults`, and `CodeGeneratorRequest` / `CodeGeneratorResponse` insertion points.
+- **Differential Reference Conformance:** Verified against a pinned, reproducibly built reference compiler oracle across `FileDescriptorSet` output, `SourceCodeInfo` spans and comments, `option_dependency`, `SymbolVisibility` (`export` and `local`), `RETENTION_SOURCE` stripping, `FeatureSetDefaults`, and `CodeGeneratorRequest` / `CodeGeneratorResponse` insertion points.
 
 ---
 
 ## Package Architecture
+
+See [docs/architecture.md](docs/architecture.md) for pipeline details and tier diagrams.
 
 | Tier | Package | Responsibility |
 | :--- | :--- | :--- |
@@ -27,7 +38,7 @@
 | **Tier 2** | `descriptor` | Canonical-pointer `protoreflect.FileDescriptor` graph, `.binpb` `FileDescriptorSet` loader, lossless `ToFileDescriptorProto`, `RETENTION_SOURCE` stripper, and `MessageSet`-capable isolated registries. |
 | **Tier 2** | `wkt` | Embedded canonical 20-file `google/protobuf/*.proto` `source.Resolver`, pre-materialized `descriptor.Set`, and `descriptor.FallbackResolver`. |
 | **Tier 2** | `compile` | Multi-file closure loading (`public`, `weak`, `option_dependency`), C++ lexical scoping, two-pass custom-option & `Any` evaluation, edition validation, `SourceCodeInfo` synthesis, and resilient `Partial` compilation. |
-| **Tier 3** | `workspace` | Concurrency-safe immutable `Snapshot` overlays, content-addressed CST & declaration-summary link-firewall caching, and protocol-free LSP queries (`Locate`, `Definition`, `References`, `Hover`, `Completions`, `DocumentSymbols`, `WorkspaceSymbols`, `SemanticTokens`, `FoldingRanges`, `Rename`). |
+| **Tier 3** | `workspace` | Concurrency-safe immutable `Snapshot` overlays, content-addressed CST & declaration-summary link-firewall caching, and protocol-free LSP queries (`Locate`, `Definition`, `References`, `Hover`, `Completions`, `DocumentSymbols`, `WorkspaceSymbols`, `SemanticTokens`, `FoldingRanges`, `SelectionRanges`, `Rename`). |
 | **Tier 3** | `plugin` | Target-language-neutral `CodeGeneratorRequest` projection & isolated hydration, pure `io.Reader`/`io.Writer` plugin authoring (`Run`, `Execute`, `Response`, `GeneratedFile`), capability gates, and `@@protoc_insertion_point` splicing with `GeneratedCodeInfo` offset shifting. |
 | **Tier 3** | `protoc` (root) | Thin, pure convenience entry points (`Compile`, `Parse`, `Format`, `NewWorkspace`) over virtual sources and byte slices. |
 | **Tier 3** | `source/hostfs` | Outer host filesystem `-I` include-directory and `<virtual>=<disk>` prefix-mapping `source.Resolver` with `os.Root` symlink confinement and shadowing detection. |
@@ -144,8 +155,20 @@ Canonical behavioral and structural specifications live in [`docs/specs/`](./doc
 - [`workspace.md`](./docs/specs/workspace.md) — Immutable incremental snapshots, declaration-summary firewall, language intelligence, and module-root facade.
 - [`plugin.md`](./docs/specs/plugin.md) — Topological `CodeGeneratorRequest` projection, isolated hydration, plugin authoring, capability gates, and insertion-point splicing.
 
-Run the full verification suite (`gofmt`, `go mod tidy -diff`, cross-OS `go vet`, pure Go `-race` tests, differential reference-oracle suite, and `stipulator` contract verification):
+Run the pure-Go race test suite:
+
+```sh
+go test -race -count=1 ./...
+```
+
+Run the full verification suite (`gofmt`, `go mod tidy -diff`, cross-OS `go vet`, pure-Go `-race` tests, differential reference-oracle suite, and `stipulator` contract verification):
 
 ```sh
 task check
 ```
+
+## Contributing & Security
+
+- Contribution guidelines and fuzzing instructions: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Private vulnerability reporting: [SECURITY.md](SECURITY.md)
+- License: [Apache-2.0](LICENSE)

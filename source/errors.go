@@ -1,5 +1,3 @@
-// Package source defines pure virtual forward-slash source resolution seams and
-// in-memory/io-fs adapters for Protocol Buffers compilation and workspaces.
 package source
 
 import "fmt"

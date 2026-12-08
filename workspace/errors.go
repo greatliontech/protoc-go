@@ -1,6 +1,3 @@
-// Package workspace provides concurrency-safe immutable workspace snapshots,
-// content-addressed CST and FileSummary incremental compilation firewalls, and
-// protocol-free language-intelligence queries over byte offsets and spans.
 package workspace
 
 import "fmt"

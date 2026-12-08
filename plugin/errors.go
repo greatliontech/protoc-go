@@ -1,7 +1,3 @@
-// Package plugin provides target-language-neutral Protocol Buffers code-generator
-// plugin request projection, isolated descriptor hydration, output authoring,
-// capability enforcement, and insertion-point splicing over pure virtual streams
-// and byte slices.
 package plugin
 
 import "fmt"

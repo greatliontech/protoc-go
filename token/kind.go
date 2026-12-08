@@ -1,7 +1,3 @@
-// Package token provides edition-independent lexical scanning, lossless leading
-// and trailing trivia attachment, and numeric/string/bytes literal decoding for
-// .proto and Protocol Buffers textformat sources with zero Protocol Buffers
-// runtime dependencies.
 package token
 
 import (

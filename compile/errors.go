@@ -1,9 +1,3 @@
-// Package compile implements semantic Protocol Buffers compilation across
-// Proto2, Proto3, and Editions 2023–2026: trivia-insensitive FileSummary
-// extraction, closure-only virtual import resolution, C++ non-backtracking
-// lexical scoping, group/map/json_name lowering, two-stage option and
-// textformat/Any evaluation, edition validation, SourceCodeInfo synthesis, and
-// isolated protoreflect descriptor materialization.
 package compile
 
 import (

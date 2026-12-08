@@ -1,5 +1,12 @@
 # Pinned upstream reference checkouts and oracle binaries provisioned by `task ref`
 /.ref/
 
-# Pew benchmark profile blobs
-/benchmarks/.profiles/
+# Local benchmark and mutation testing artifacts
+/benchmarks/
+/.gomutant/
+
+# Go test binaries and profiling outputs
+*.test
+*.out
+*.prof
+*.pprof

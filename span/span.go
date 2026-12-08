@@ -1,7 +1,3 @@
-// Package span provides half-open byte-offset spans, 0-based Protocol Buffers
-// line/column coordinates, and compact line indexing (\n-only line breaks with
-// 8-column tab-expanded UTF-8 byte columns matching SourceCodeInfo and CLI
-// diagnostics) with zero Protocol Buffers runtime dependencies.
 package span
 
 import (

@@ -1,6 +1,3 @@
-// Package diag provides immutable structured syntax and semantic diagnostics,
-// secondary labeled spans, deterministic ordering, and 1-based Tab-8 human
-// formatting with zero Protocol Buffers runtime dependencies.
 package diag
 
 import (

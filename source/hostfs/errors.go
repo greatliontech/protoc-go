@@ -1,7 +1,3 @@
-// Package hostfs provides an isolated outer host-filesystem source.Resolver
-// adapter supporting ordered `-I` include directories, `<virtual>=<disk>`
-// prefix mappings, symlink-confined root opens, and bidirectional virtual/disk
-// path resolution with shadowing detection.
 package hostfs
 
 import "fmt"

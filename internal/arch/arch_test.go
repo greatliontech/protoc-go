@@ -555,7 +555,7 @@ func TestRootFacadeSurfaceAndPurity(t *testing.T) {
 		if base == "types.go" || base == "rapid_test.go" {
 			t.Errorf("%s violates AGENTS.md file-organization law (no grab-bag %s)", relSlash, base)
 		}
-		if base == "oracle_test.go" || base == "fuzz_test.go" {
+		if base == "oracle_test.go" || base == "fuzz_test.go" || base == "doc.go" || base == "example_test.go" {
 			return nil
 		}
 		if strings.HasSuffix(base, "_test.go") {
@@ -685,7 +685,10 @@ func TestOracleStructuralContracts(t *testing.T) {
 		}
 
 		checkDoc := strings.HasPrefix(relSlash, "docs/specs/") ||
+			relSlash == "docs/architecture.md" ||
 			relSlash == "AGENTS.md" ||
+			relSlash == "CONTRIBUTING.md" ||
+			relSlash == "SECURITY.md" ||
 			relSlash == "Taskfile.yml" ||
 			relSlash == "README.md"
 		isGo := strings.HasSuffix(relSlash, ".go")
@@ -784,7 +787,7 @@ func walkAllRepoFiles(root string, visit func(relSlash, fullPath string) error) 
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if name == ".git" || name == ".ref" || name == "benchmarks" {
+			if name == ".git" || name == ".ref" || name == "benchmarks" || name == ".gomutant" {
 				return filepath.SkipDir
 			}
 			return nil

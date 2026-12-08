@@ -1,11 +1,3 @@
-// Package protoc provides pure convenience entry points for Protocol Buffers
-// parsing, canonical formatting, multi-edition semantic compilation, and
-// incremental workspace analysis over virtual sources and byte slices.
-//
-// Each stage of the compiler toolbox is also exposed directly as an orthogonal
-// public subpackage (`span`, `diag`, `token`, `cst`, `syntax`, `format`,
-// `source`, `source/hostfs`, `edition`, `descriptor`, `wkt`, `compile`,
-// `workspace`, and `plugin`) with zero CGO and zero global registry state.
 package protoc
 
 import (
