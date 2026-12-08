@@ -192,6 +192,9 @@ func getExtensionVarintField(fs *descriptorpb.FeatureSet, extNum, fieldNum proto
 		if !fd.IsExtension() || fd.Number() != extNum {
 			return true
 		}
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
+			return true
+		}
 		sub := val.Message()
 		sfd := sub.Descriptor().Fields().ByNumber(fieldNum)
 		if sfd != nil && sub.Has(sfd) {
@@ -267,6 +270,9 @@ func setExtensionVarintField(fs *descriptorpb.FeatureSet, extNum, fieldNum proto
 	var updatedKnown bool
 	m.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
 		if !fd.IsExtension() || fd.Number() != extNum {
+			return true
+		}
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
 			return true
 		}
 		sub := m.Mutable(fd).Message()

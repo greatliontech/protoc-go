@@ -725,6 +725,74 @@ func TestExplicitDefaultValidation(t *testing.T) {
 	}
 }
 
+func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
+	t.Parallel()
+
+	// 1. Cyclic pre-built *File graph must return an explicit cycle error in NewSet & Fallback.
+	fA := &File{path: "cyc_a.proto"}
+	fB := &File{path: "cyc_b.proto"}
+	fA.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: fB}}}
+	fB.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: fA}}}
+	if _, err := NewSet(fA); err == nil {
+		t.Fatal("NewSet on cyclic FileDescriptor graph succeeded, want cycle error")
+	}
+	fbOpts := BuildOptions{
+		Fallback: FallbackFunc(func(path string) (protoreflect.FileDescriptor, error) {
+			if path == "cyc_a.proto" {
+				return fA, nil
+			}
+			return nil, nil
+		}),
+	}
+	if _, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:       proto.String("importer.proto"),
+			Dependency: []string{"cyc_a.proto"},
+		}},
+	}, fbOpts); err == nil {
+		t.Fatal("BuildFileDescriptorSet with cyclic Fallback succeeded, want cycle error")
+	}
+
+	// 2. Nil slice elements in untrusted FileDescriptorProto inputs must return errors instead of panicking.
+	nilCases := []struct {
+		name string
+		fdp  *descriptorpb.FileDescriptorProto
+	}{
+		{name: "nil_enum", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), EnumType: []*descriptorpb.EnumDescriptorProto{nil}}},
+		{name: "nil_enum_val", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), EnumType: []*descriptorpb.EnumDescriptorProto{{Name: proto.String("E"), Value: []*descriptorpb.EnumValueDescriptorProto{nil}}}}},
+		{name: "nil_msg", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), MessageType: []*descriptorpb.DescriptorProto{nil}}},
+		{name: "nil_nested_msg", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("M"), NestedType: []*descriptorpb.DescriptorProto{nil}}}}},
+		{name: "nil_field", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("M"), Field: []*descriptorpb.FieldDescriptorProto{nil}}}}},
+		{name: "nil_oneof", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("M"), OneofDecl: []*descriptorpb.OneofDescriptorProto{nil}}}}},
+		{name: "nil_ext_range", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("M"), ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{nil}}}}},
+		{name: "nil_extension", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), Extension: []*descriptorpb.FieldDescriptorProto{nil}}},
+		{name: "nil_service", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), Service: []*descriptorpb.ServiceDescriptorProto{nil}}},
+		{name: "nil_method", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), Service: []*descriptorpb.ServiceDescriptorProto{{Name: proto.String("S"), Method: []*descriptorpb.MethodDescriptorProto{nil}}}}},
+	}
+	for _, tc := range nilCases {
+		if _, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil); err == nil {
+			t.Errorf("%s: BuildFile succeeded on nil element, want error", tc.name)
+		}
+	}
+
+	// 3. Message nesting depth exceeding maxDescriptorMessageDepth returns an error without stack overflow.
+	rootMsg := &descriptorpb.DescriptorProto{Name: proto.String("M0")}
+	cur := rootMsg
+	for i := 1; i <= maxDescriptorMessageDepth+5; i++ {
+		next := &descriptorpb.DescriptorProto{Name: proto.String("M")}
+		cur.NestedType = []*descriptorpb.DescriptorProto{next}
+		cur = next
+	}
+	deepFDP := &descriptorpb.FileDescriptorProto{
+		Name:        proto.String("deep.proto"),
+		MessageType: []*descriptorpb.DescriptorProto{rootMsg},
+	}
+	if _, err := BuildFile(deepFDP, nil, DefaultBuildOptions(), nil); err == nil {
+		t.Fatal("BuildFile succeeded on excessively nested message graph, want depth error")
+	}
+	HydrateOptions(deepFDP, nil)
+}
+
 func BenchmarkBuildFileDescriptorSet(b *testing.B) {
 	fds := &descriptorpb.FileDescriptorSet{
 		File: []*descriptorpb.FileDescriptorProto{

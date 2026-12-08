@@ -2,19 +2,20 @@
 // in-memory/io-fs adapters for Protocol Buffers compilation and workspaces.
 package source
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
-var (
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
+const (
 	// ErrNotFound indicates that a canonical virtual import path does not exist
 	// in a Resolver.
-	ErrNotFound = errors.New("source: file not found")
+	ErrNotFound sentinelError = "source: file not found"
 
 	// ErrInvalidPath indicates that a virtual import path violates canonical
 	// forward-slash path rules.
-	ErrInvalidPath = errors.New("source: invalid canonical path")
+	ErrInvalidPath sentinelError = "source: invalid canonical path"
 )
 
 // PathError describes why a virtual import path was rejected as non-canonical.

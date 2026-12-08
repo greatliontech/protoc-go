@@ -201,6 +201,9 @@ func loadClosure(entries []string, resolver source.Resolver, opts closureOptions
 		var src []byte
 		var summary *FileSummary
 		loadedCanonWKT := false
+		var shadowedData []byte
+		var shadowedErr error
+		haveShadowedProbe := false
 		if opts.Trees != nil {
 			tree = opts.Trees[filePath]
 		}
@@ -208,8 +211,14 @@ func loadClosure(entries []string, resolver source.Resolver, opts closureOptions
 			if cw, ok := getCanonicalWKTParsed()[filePath]; ok && (tree == nil || tree == cw.tree) {
 				notShadowed := resolver == nil
 				if !notShadowed {
-					if _, rErr := resolver.Open(filePath); errors.Is(rErr, source.ErrNotFound) {
+					data, rErr := resolver.Open(filePath)
+					if errors.Is(rErr, source.ErrNotFound) {
 						notShadowed = true
+					} else {
+						haveShadowedProbe = true
+						shadowedData = data
+						shadowedErr = rErr
+						tree = nil
 					}
 				}
 				if notShadowed {
@@ -235,7 +244,17 @@ func loadClosure(entries []string, resolver source.Resolver, opts closureOptions
 
 		if tree == nil {
 			var openErr error
-			if effResolver == nil {
+			if haveShadowedProbe {
+				if shadowedErr == nil {
+					src = shadowedData
+					tree = syntax.Parse(src, syntax.Options{
+						File:                    filePath,
+						RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
+					})
+				} else {
+					openErr = shadowedErr
+				}
+			} else if effResolver == nil {
 				openErr = source.ErrNotFound
 			} else {
 				var data []byte

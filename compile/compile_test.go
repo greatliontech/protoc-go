@@ -689,6 +689,113 @@ export message Consumer {
 	}
 }
 
+func TestPartialModeSanitizeAvoidsMaxFieldCollisionAndPreservesMessageSetExtension(t *testing.T) {
+	t.Parallel()
+
+	res, err := Compile([]string{"partial_edge.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"partial_edge.proto": []byte(`syntax = "proto2";
+package edge;
+message M {
+  optional int32 max_field = 536870911;
+  optional int32 bad_zero = 0;
+  optional MissingType broken_ref = 2;
+  extensions 100 to max;
+}
+message ExtHolder {
+  extend M {
+    optional int32 nested_bad = 0;
+  }
+}
+extend M {
+  optional int32 top_max_ext = 536870911;
+}
+message MS {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+message Payload {
+  optional int32 v = 1;
+}
+extend MS {
+  optional Payload high_ext = 600000000;
+}
+`),
+		}),
+		IncludeStandardImports: true,
+		Partial:                true,
+	})
+	if err != nil {
+		t.Fatalf("Partial Compile error: %v", err)
+	}
+	cf := res.DirectFiles()[0]
+	fd := cf.Descriptor()
+	if fd == nil {
+		t.Fatal("expected Partial mode to produce non-nil Descriptor() despite maxNormalFieldNumber collision")
+	}
+	mDesc := fd.Messages().ByName("M")
+	if mDesc == nil {
+		t.Fatal("missing message M in partial descriptor")
+	}
+	if mDesc.Fields().ByName("max_field").Number() != 536870911 {
+		t.Fatalf("max_field number = %d, want 536870911", mDesc.Fields().ByName("max_field").Number())
+	}
+	if mDesc.Fields().ByName("bad_zero").Number() == 536870911 {
+		t.Fatalf("bad_zero synthetic number collided with 536870911")
+	}
+	if nestedExt := fd.Messages().ByName("ExtHolder").Extensions().ByName("nested_bad"); nestedExt == nil || nestedExt.Number() == 536870911 {
+		t.Fatalf("nested_bad extension collided with top_max_ext 536870911: %v", nestedExt)
+	}
+	if topExt := fd.Extensions().ByName("top_max_ext"); topExt == nil || topExt.Number() != 536870911 {
+		t.Fatalf("top_max_ext = %v, want 536870911", topExt)
+	}
+	extDesc := fd.Extensions().ByName("high_ext")
+	if extDesc == nil || extDesc.Number() != 600000000 {
+		t.Fatalf("MessageSet extension high_ext = %v (num=%v), want 600000000", extDesc, func() any {
+			if extDesc == nil {
+				return nil
+			}
+			return extDesc.Number()
+		}())
+	}
+
+	// Dedicated test where nested_bad is the VERY FIRST invalid tag sanitized (so nextSynNum
+	// starts at 536870911) and must not collide with the file-level top_max_ext = 536870911.
+	extOnlyRes, err := Compile([]string{"ext_order.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"ext_order.proto": []byte(`syntax = "proto2";
+package extorder;
+message ExtHolder {
+  extend Target {
+    optional int32 nested_bad = 0;
+  }
+}
+message Target {
+  extensions 100 to max;
+}
+extend Target {
+  optional int32 top_max_ext = 536870911;
+}
+`),
+		}),
+		IncludeStandardImports: true,
+		Partial:                true,
+	})
+	if err != nil {
+		t.Fatalf("Partial Compile(ext_order.proto): %v", err)
+	}
+	extOnlyFD := extOnlyRes.DirectFiles()[0].Descriptor()
+	if extOnlyFD == nil {
+		t.Fatal("expected non-nil partial Descriptor() when nested_bad is sanitized before top_max_ext")
+	}
+	if nb := extOnlyFD.Messages().ByName("ExtHolder").Extensions().ByName("nested_bad"); nb == nil || nb.Number() == 536870911 {
+		t.Fatalf("nested_bad collided with file-level top_max_ext=536870911: %v", nb)
+	}
+	if tm := extOnlyFD.Extensions().ByName("top_max_ext"); tm == nil || tm.Number() != 536870911 {
+		t.Fatalf("top_max_ext = %v, want 536870911", tm)
+	}
+}
+
 func BenchmarkCompileSingleFile(b *testing.B) {
 	resolver := source.MustNewMap(map[string][]byte{
 		"acme/v1/account.proto": []byte(`edition = "2024";

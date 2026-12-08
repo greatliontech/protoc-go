@@ -276,3 +276,69 @@ func TestLineIndexDifferentialAndRoundTripRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestLineIndexZeroValueNilAndDenseTabLine(t *testing.T) {
+	t.Parallel()
+
+	// Zero-value &LineIndex{} behaves consistently as a 1-line empty index.
+	var zero LineIndex
+	if zero.SourceLen() != 0 || zero.HasUTF8BOM() || zero.LineCount() != 1 {
+		t.Fatalf("zero LineIndex: len=%d bom=%v lines=%d", zero.SourceLen(), zero.HasUTF8BOM(), zero.LineCount())
+	}
+	if sp, ok := zero.LineSpan(0); !ok || sp != (Span{Start: 0, End: 0}) {
+		t.Fatalf("zero LineSpan(0) = (%v, %v)", sp, ok)
+	}
+	if pos, ok := zero.OffsetToPos(0); !ok || pos != (Pos{Line: 0, Column: 0}) {
+		t.Fatalf("zero OffsetToPos(0) = (%+v, %v)", pos, ok)
+	}
+	if off, ok := zero.PosToOffset(Pos{Line: 0, Column: 0}); !ok || off != 0 {
+		t.Fatalf("zero PosToOffset((0,0)) = (%d, %v)", off, ok)
+	}
+	if _, ok := zero.OffsetToPos(1); ok {
+		t.Fatal("zero OffsetToPos(1) unexpectedly succeeded")
+	}
+
+	// Nil *LineIndex returns safe zero values without panicking.
+	var nilIdx *LineIndex
+	if nilIdx.SourceLen() != 0 || nilIdx.HasUTF8BOM() || nilIdx.LineCount() != 0 {
+		t.Fatal("nil LineIndex metadata mismatch")
+	}
+	if _, ok := nilIdx.OffsetToPos(0); ok {
+		t.Fatal("nil OffsetToPos(0) succeeded")
+	}
+	if _, ok := nilIdx.PosToOffset(Pos{}); ok {
+		t.Fatal("nil PosToOffset succeeded")
+	}
+	if off := nilIdx.ClampPosToOffset(Pos{Line: 1, Column: 5}); off != 0 {
+		t.Fatalf("nil ClampPosToOffset = %d, want 0", off)
+	}
+
+	// Dense single line with thousands of tabs verifies O(log T) binary search
+	// matches the byte-by-byte reference oracle at every position.
+	var dense []byte
+	for i := range 2000 {
+		dense = append(dense, '\t')
+		for range i % 9 {
+			dense = append(dense, 'x')
+		}
+	}
+	idx := NewLineIndex(dense)
+	col := 0
+	for off := 0; off <= len(dense); off++ {
+		got, ok := idx.OffsetToPos(off)
+		if !ok || got.Line != 0 || got.Column != col {
+			t.Fatalf("dense OffsetToPos(%d) = (%+v, %v), want (0,%d)", off, got, ok, col)
+		}
+		rtOff, ok := idx.PosToOffset(got)
+		if !ok || rtOff != off {
+			t.Fatalf("dense PosToOffset(%+v) = (%d, %v), want (%d, true)", got, rtOff, ok, off)
+		}
+		if off < len(dense) {
+			if dense[off] == '\t' {
+				col += tabWidth - (col % tabWidth)
+			} else {
+				col++
+			}
+		}
+	}
+}

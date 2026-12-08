@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestMapResolverIsolationAndValidation(t *testing.T) {
@@ -144,5 +145,59 @@ func TestChainPrecedenceAndErrorPropagation(t *testing.T) {
 	}
 	if ok, err := (*MapResolver)(nil).Exists("shared.proto"); err != nil || ok {
 		t.Fatalf("nil MapResolver.Exists = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+type nonRegularFS struct {
+	mode       fs.FileMode
+	openCalled bool
+}
+
+type nonRegularFile struct {
+	name string
+	mode fs.FileMode
+}
+
+func (f nonRegularFile) Stat() (fs.FileInfo, error) { return f, nil }
+func (f nonRegularFile) Read([]byte) (int, error)   { return 0, errors.New("should not read") }
+func (f nonRegularFile) Close() error               { return nil }
+func (f nonRegularFile) Name() string               { return f.name }
+func (f nonRegularFile) Size() int64                { return 0 }
+func (f nonRegularFile) Mode() fs.FileMode          { return f.mode }
+func (f nonRegularFile) ModTime() (t time.Time)     { return t }
+func (f nonRegularFile) IsDir() bool                { return f.mode.IsDir() }
+func (f nonRegularFile) Sys() any                   { return nil }
+
+func (n *nonRegularFS) Stat(name string) (fs.FileInfo, error) {
+	return nonRegularFile{name: name, mode: n.mode}, nil
+}
+
+func (n *nonRegularFS) Open(name string) (fs.File, error) {
+	n.openCalled = true
+	return nonRegularFile{name: name, mode: n.mode}, nil
+}
+
+type openOnlyNonRegularFS struct{ mode fs.FileMode }
+
+func (n openOnlyNonRegularFS) Open(name string) (fs.File, error) {
+	return nonRegularFile{name: name, mode: n.mode}, nil
+}
+
+func TestFSResolverRejectsNonRegularFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []fs.FileMode{fs.ModeNamedPipe, fs.ModeDevice, fs.ModeSocket} {
+		// StatFS path rejects before Open is even called (prevents FIFO open hang).
+		statFS := &nonRegularFS{mode: mode}
+		if _, err := NewFS(statFS).Open("pipe.proto"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("NewFS(StatFS mode=%v).Open = %v, want ErrNotFound", mode, err)
+		}
+		if statFS.openCalled {
+			t.Fatalf("NewFS(StatFS mode=%v) called Open on non-regular file", mode)
+		}
+		// Non-StatFS path still rejects after f.Stat().
+		if _, err := NewFS(openOnlyNonRegularFS{mode: mode}).Open("pipe.proto"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("NewFS(openOnly mode=%v).Open = %v, want ErrNotFound", mode, err)
+		}
 	}
 }

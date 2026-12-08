@@ -767,3 +767,32 @@ message Outer {
 		return v.Node(), v.IsZero(), ok
 	})
 }
+
+func TestMethodNamedReturnsKeywordDistinction(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("syntax = \"proto3\";\nservice S {\n  rpc returns(Req) returns (Resp);\n}\n")
+	tree := syntax.Parse(src, syntax.DefaultOptions())
+	if tree.HasErrors() {
+		t.Fatalf("unexpected parse errors: %v", tree.Diagnostics())
+	}
+	svcs := slices.Collect(tree.View().Services())
+	if len(svcs) != 1 {
+		t.Fatalf("services count = %d, want 1", len(svcs))
+	}
+	meths := slices.Collect(svcs[0].Methods())
+	if len(meths) != 1 {
+		t.Fatalf("methods count = %d, want 1", len(meths))
+	}
+	nameTok, ok := meths[0].NameToken()
+	if !ok || nameTok.Text() != "returns" {
+		t.Fatalf("NameToken() = (%q, %v), want (\"returns\", true)", nameTok.Text(), ok)
+	}
+	retTok, ok := meths[0].ReturnsKeyword()
+	if !ok || retTok.Text() != "returns" {
+		t.Fatalf("ReturnsKeyword() = (%q, %v), want (\"returns\", true)", retTok.Text(), ok)
+	}
+	if retTok.Span().Start <= nameTok.Span().End {
+		t.Fatalf("ReturnsKeyword() span %v did not follow NameToken() span %v", retTok.Span(), nameTok.Span())
+	}
+}

@@ -102,6 +102,13 @@ func (t *Types) registerEnum(ed protoreflect.EnumDescriptor) {
 }
 
 func (t *Types) registerMessageTree(md protoreflect.MessageDescriptor) {
+	t.registerMessageTreeDepth(md, 0)
+}
+
+func (t *Types) registerMessageTreeDepth(md protoreflect.MessageDescriptor, depth int) {
+	if md == nil || depth > maxDescriptorMessageDepth {
+		return
+	}
 	if _, exists := t.messagesByName[md.FullName()]; !exists {
 		t.messagesByName[md.FullName()] = NewMessageType(md)
 	}
@@ -122,7 +129,7 @@ func (t *Types) registerMessageTree(md protoreflect.MessageDescriptor) {
 		}
 	}
 	for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-		t.registerMessageTree(nested.Get(i))
+		t.registerMessageTreeDepth(nested.Get(i), depth+1)
 	}
 }
 
@@ -275,6 +282,20 @@ type extTypeDesc struct {
 
 func (d extTypeDesc) Type() protoreflect.ExtensionType             { return extType{desc: d} }
 func (d extTypeDesc) Descriptor() protoreflect.ExtensionDescriptor { return d.ExtensionDescriptor }
+
+func (d extTypeDesc) EnforceUTF8() bool {
+	if ef, ok := d.ExtensionDescriptor.(interface{ EnforceUTF8() bool }); ok {
+		return ef.EnforceUTF8()
+	}
+	return d.ExtensionDescriptor.Syntax() == protoreflect.Proto3
+}
+
+func (d extTypeDesc) IsLazy() bool {
+	if lf, ok := d.ExtensionDescriptor.(interface{ IsLazy() bool }); ok {
+		return lf.IsLazy()
+	}
+	return false
+}
 
 type extType struct {
 	desc extTypeDesc
@@ -525,6 +546,9 @@ func sizeMessageSet(in protoiface.SizeInput) protoiface.SizeOutput {
 	}
 	var size int
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
+			return true
+		}
 		msgSize := marshalOpts.Size(v.Message().Interface())
 		size += sizeMessageSetItemHeader(fd.Number())
 		size += protowire.SizeTag(msFieldMessage) + protowire.SizeBytes(msgSize)
@@ -572,6 +596,9 @@ func marshalMessageSet(in protoiface.MarshalInput) (protoiface.MarshalOutput, er
 	}
 
 	for _, e := range entries {
+		if e.fd.Kind() != protoreflect.MessageKind || e.fd.IsList() || e.fd.IsMap() {
+			return protoiface.MarshalOutput{Buf: b}, fmt.Errorf("descriptor: MessageSet extension %s must be a singular message", e.fd.FullName())
+		}
 		payload, err := marshalOpts.Marshal(e.v.Message().Interface())
 		if err != nil {
 			return protoiface.MarshalOutput{Buf: b}, err
@@ -676,6 +703,9 @@ func unmarshalMessageSet(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutp
 			return protoiface.UnmarshalOutput{}, errors.New("descriptor: exceeded maximum recursion depth in MessageSet")
 		}
 		xd := xt.TypeDescriptor()
+		if xd.Kind() != protoreflect.MessageKind || xd.IsList() || xd.IsMap() {
+			return protoiface.UnmarshalOutput{}, fmt.Errorf("descriptor: MessageSet extension %s must be a singular message", xd.FullName())
+		}
 		targetMsg := m.Mutable(xd).Message()
 		if err := childOpts.Unmarshal(payload, targetMsg.Interface()); err != nil {
 			return protoiface.UnmarshalOutput{}, err

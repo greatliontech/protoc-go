@@ -721,6 +721,9 @@ func mergeFeatureSetsRaw(layers ...*descriptorpb.FeatureSet) (*descriptorpb.Feat
 			return cmp.Compare(a.Number(), b.Number())
 		})
 		for _, fd := range layerKnown {
+			if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
+				return nil, fmt.Errorf("edition: feature extension %s must be a singular message", fd.FullName())
+			}
 			entry := ensureExt(fd.Number())
 			extKnownDesc[fd.Number()] = fd
 			subMsg := m.Get(fd).Message()

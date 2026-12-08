@@ -568,8 +568,19 @@ func TestTreeProtoDiagnosticsAndDeclaredImports(t *testing.T) {
 	t.Parallel()
 
 	var nilTree *syntax.Tree
-	if nilTree.HasProtoErrors() || nilTree.ProtoDiagnostics() != nil || nilTree.DeclaredImports() != nil {
-		t.Fatal("nil Tree helpers should return zero/nil")
+	if nilTree.File() != "" ||
+		nilTree.Mode() != syntax.ModeImplicitProto2 ||
+		nilTree.IsAggregate() ||
+		nilTree.Green() != nil ||
+		!nilTree.Root().IsZero() ||
+		!nilTree.View().IsZero() ||
+		nilTree.LineIndex() != nil ||
+		nilTree.Diagnostics() != nil ||
+		nilTree.HasErrors() ||
+		nilTree.HasProtoErrors() ||
+		nilTree.ProtoDiagnostics() != nil ||
+		nilTree.DeclaredImports() != nil {
+		t.Fatal("nil Tree helpers should return zero/nil without panicking")
 	}
 
 	src := []byte(`edition = "2024";
@@ -602,5 +613,38 @@ option (acme.v1.cfg) = { bad: [1, 2,] };
 	badOuter := syntax.Parse([]byte("syntax = \"proto3\";\nmessage {\n"), syntax.Options{File: "bad.proto"})
 	if !badOuter.HasProtoErrors() || len(badOuter.ProtoDiagnostics()) == 0 {
 		t.Fatal("expected outer syntax error in ProtoDiagnostics()")
+	}
+}
+
+func TestMethodOptionBlockRequiresOptionKeyword(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "bogus_ident",
+			src:  `syntax = "proto3"; service S { rpc M(Req) returns (Resp) { bogus deprecated = true; } }`,
+		},
+		{
+			name: "numeric_token",
+			src:  `syntax = "proto3"; service S { rpc M(Req) returns (Resp) { 123 deprecated = true; } }`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tree := syntax.Parse([]byte(tc.src), syntax.Options{File: "bad_rpc.proto"})
+			if !tree.HasProtoErrors() {
+				t.Fatalf("expected parse error for %s, got zero errors", tc.name)
+			}
+			for svc := range tree.View().Services() {
+				for meth := range svc.Methods() {
+					if opts := slices.Collect(meth.Options()); len(opts) != 0 {
+						t.Fatalf("unexpected OptionDecl parsed from invalid token in method body: %d", len(opts))
+					}
+				}
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -32,31 +33,32 @@ const (
 	maxNestedMessageDeclLevels int   = 31
 )
 
-var allowedMapKeyScalars = map[syntax.ScalarType]bool{
-	syntax.ScalarInt32:    true,
-	syntax.ScalarInt64:    true,
-	syntax.ScalarUint32:   true,
-	syntax.ScalarUint64:   true,
-	syntax.ScalarSint32:   true,
-	syntax.ScalarSint64:   true,
-	syntax.ScalarFixed32:  true,
-	syntax.ScalarFixed64:  true,
-	syntax.ScalarSfixed32: true,
-	syntax.ScalarSfixed64: true,
-	syntax.ScalarBool:     true,
-	syntax.ScalarString:   true,
+func isAllowedMapKeyScalar(sc syntax.ScalarType) bool {
+	switch sc {
+	case syntax.ScalarInt32, syntax.ScalarInt64, syntax.ScalarUint32, syntax.ScalarUint64,
+		syntax.ScalarSint32, syntax.ScalarSint64, syntax.ScalarFixed32, syntax.ScalarFixed64,
+		syntax.ScalarSfixed32, syntax.ScalarSfixed64, syntax.ScalarBool, syntax.ScalarString:
+		return true
+	default:
+		return false
+	}
 }
 
-var descriptorOptionExtendees = map[protoreflect.FullName]bool{
-	"google.protobuf.FileOptions":           true,
-	"google.protobuf.MessageOptions":        true,
-	"google.protobuf.FieldOptions":          true,
-	"google.protobuf.OneofOptions":          true,
-	"google.protobuf.EnumOptions":           true,
-	"google.protobuf.EnumValueOptions":      true,
-	"google.protobuf.ServiceOptions":        true,
-	"google.protobuf.MethodOptions":         true,
-	"google.protobuf.ExtensionRangeOptions": true,
+func isDescriptorOptionExtendee(fn protoreflect.FullName) bool {
+	switch fn {
+	case "google.protobuf.FileOptions",
+		"google.protobuf.MessageOptions",
+		"google.protobuf.FieldOptions",
+		"google.protobuf.OneofOptions",
+		"google.protobuf.EnumOptions",
+		"google.protobuf.EnumValueOptions",
+		"google.protobuf.ServiceOptions",
+		"google.protobuf.MethodOptions",
+		"google.protobuf.ExtensionRangeOptions":
+		return true
+	default:
+		return false
+	}
 }
 
 type rawOptionEntry struct {
@@ -1214,7 +1216,7 @@ func (cs *compilerState) populateMapEntry(
 	if kt, ok := mt.KeyType(); ok {
 		keySpan = kt.Node().Span()
 		if sc, scOK := kt.Scalar(low.lf.Tree.Mode()); scOK {
-			if !allowedMapKeyScalars[sc] {
+			if !isAllowedMapKeyScalar(sc) {
 				cs.addError(low, keySpan, CodeMapKeyInvalid, "Key in map fields cannot be float/double, bytes or message types.")
 			}
 			keyFDP.Type = descriptorpb.FieldDescriptorProto_Type(sc).Enum()
@@ -2371,6 +2373,86 @@ func (cs *compilerState) crossLinkAndValidateStructure(low *loweredFile) {
 	}
 }
 
+type indexedRange struct {
+	lo      int32
+	hi      int32
+	origIdx int
+}
+
+type int32RangeIndex struct {
+	items     []indexedRange
+	treeMaxHi []int32
+}
+
+func buildInt32RangeIndex(items []indexedRange) int32RangeIndex {
+	if len(items) == 0 {
+		return int32RangeIndex{}
+	}
+	slices.SortFunc(items, func(a, b indexedRange) int {
+		if c := cmp.Compare(a.lo, b.lo); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.origIdx, b.origIdx)
+	})
+	treeMaxHi := make([]int32, len(items))
+	var fill func(l, r int) int32
+	fill = func(l, r int) int32 {
+		mid := l + (r-l)/2
+		m := items[mid].hi
+		if l < mid {
+			if lm := fill(l, mid-1); lm > m {
+				m = lm
+			}
+		}
+		if mid < r {
+			if rm := fill(mid+1, r); rm > m {
+				m = rm
+			}
+		}
+		treeMaxHi[mid] = m
+		return m
+	}
+	fill(0, len(items)-1)
+	return int32RangeIndex{items: items, treeMaxHi: treeMaxHi}
+}
+
+// overlaps returns all indexed ranges intersecting closed interval [lo, hi]
+// (optionally restricted to origIdx < maxOrigIdx when maxOrigIdx >= 0) in
+// ascending original declaration order.
+func (idx int32RangeIndex) overlaps(lo, hi int32, maxOrigIdx int) []indexedRange {
+	if len(idx.items) == 0 {
+		return nil
+	}
+	var hits []indexedRange
+	var search func(l, r int)
+	search = func(l, r int) {
+		if l > r {
+			return
+		}
+		mid := l + (r-l)/2
+		if idx.treeMaxHi[mid] < lo {
+			return
+		}
+		if l < mid {
+			search(l, mid-1)
+		}
+		item := idx.items[mid]
+		if item.lo <= hi && item.hi >= lo && (maxOrigIdx < 0 || item.origIdx < maxOrigIdx) {
+			hits = append(hits, item)
+		}
+		if mid < r && item.lo <= hi {
+			search(mid+1, r)
+		}
+	}
+	search(0, len(idx.items)-1)
+	if len(hits) > 1 {
+		slices.SortFunc(hits, func(a, b indexedRange) int {
+			return cmp.Compare(a.origIdx, b.origIdx)
+		})
+	}
+	return hits
+}
+
 func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum) {
 	if len(le.values) == 0 {
 		cs.addError(low, le.nameSpan, CodeEnumEmpty, "Enums must contain at least one value.")
@@ -2380,6 +2462,20 @@ func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum
 
 	// Validate reserved ranges `[start, end]` inclusive!
 	rrs := le.proto.GetReservedRange()
+	validEnumRanges := make([]indexedRange, 0, len(rrs))
+	for i, r1 := range rrs {
+		if i < len(le.resRangeValid) && !le.resRangeValid[i] {
+			continue
+		}
+		if r1.GetStart() <= r1.GetEnd() {
+			validEnumRanges = append(validEnumRanges, indexedRange{
+				lo:      r1.GetStart(),
+				hi:      r1.GetEnd(),
+				origIdx: i,
+			})
+		}
+	}
+	enumRangeIdx := buildInt32RangeIndex(validEnumRanges)
 	for i, r1 := range rrs {
 		if i < len(le.resRangeValid) && !le.resRangeValid[i] {
 			continue
@@ -2392,17 +2488,11 @@ func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum
 			cs.addError(low, sp1, CodeReservedRangeInvalid, "Reserved range end number must be greater than start number.")
 			continue
 		}
-		for j := 0; j < i; j++ {
-			if j < len(le.resRangeValid) && !le.resRangeValid[j] {
-				continue
-			}
-			r2 := rrs[j]
-			if r2.GetStart() <= r2.GetEnd() && r1.GetEnd() >= r2.GetStart() && r2.GetEnd() >= r1.GetStart() {
-				cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
-					"Reserved range %d to %d overlaps with already-defined range %d to %d.",
-					r1.GetStart(), r1.GetEnd(), r2.GetStart(), r2.GetEnd(),
-				))
-			}
+		for _, r2 := range enumRangeIdx.overlaps(r1.GetStart(), r1.GetEnd(), i) {
+			cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
+				"Reserved range %d to %d overlaps with already-defined range %d to %d.",
+				r1.GetStart(), r1.GetEnd(), r2.lo, r2.hi,
+			))
 		}
 	}
 
@@ -2428,15 +2518,10 @@ func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum
 		if seenResName[name] {
 			cs.addError(low, ev.nameSpan, CodeReservedConflict, fmt.Sprintf("Enum value %q is using reserved name.", name))
 		}
-		for i, r := range rrs {
-			if i < len(le.resRangeValid) && !le.resRangeValid[i] {
-				continue
-			}
-			if r.GetStart() <= r.GetEnd() && num >= r.GetStart() && num <= r.GetEnd() {
-				cs.addError(low, ev.numSpan, CodeReservedConflict, fmt.Sprintf(
-					"Enum value %q uses reserved number %d.", name, num,
-				))
-			}
+		for range enumRangeIdx.overlaps(num, num, -1) {
+			cs.addError(low, ev.numSpan, CodeReservedConflict, fmt.Sprintf(
+				"Enum value %q uses reserved number %d.", name, num,
+			))
 		}
 		if prev := firstByNum[num]; prev != nil {
 			if !le.explicitAliasOn {
@@ -2456,8 +2541,22 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 		cs.addError(low, lm.nameSpan, CodeFieldCountLimit, "Message exceeds maximum field count of 65535.")
 	}
 
-	// Reserved ranges `[start, end)` half-open!
+	// Reserved ranges `[start, end)` half-open (indexed as closed `[start, end-1]`).
 	rrs := lm.proto.GetReservedRange()
+	validResRanges := make([]indexedRange, 0, len(rrs))
+	for i, r1 := range rrs {
+		if i < len(lm.resRangeValid) && !lm.resRangeValid[i] {
+			continue
+		}
+		if r1.GetStart() < r1.GetEnd() {
+			validResRanges = append(validResRanges, indexedRange{
+				lo:      r1.GetStart(),
+				hi:      r1.GetEnd() - 1,
+				origIdx: i,
+			})
+		}
+	}
+	resRangeIdx := buildInt32RangeIndex(validResRanges)
 	for i, r1 := range rrs {
 		if i < len(lm.resRangeValid) && !lm.resRangeValid[i] {
 			continue
@@ -2473,17 +2572,11 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 			cs.addError(low, sp1, CodeReservedRangeInvalid, "Reserved range end number must be greater than start number.")
 			continue
 		}
-		for j := 0; j < i; j++ {
-			if j < len(lm.resRangeValid) && !lm.resRangeValid[j] {
-				continue
-			}
-			r2 := rrs[j]
-			if r2.GetStart() < r2.GetEnd() && r1.GetEnd() > r2.GetStart() && r2.GetEnd() > r1.GetStart() {
-				cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
-					"Reserved range %d to %d overlaps with already-defined range %d to %d.",
-					r1.GetStart(), r1.GetEnd()-1, r2.GetStart(), r2.GetEnd()-1,
-				))
-			}
+		for _, r2 := range resRangeIdx.overlaps(r1.GetStart(), r1.GetEnd()-1, i) {
+			cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
+				"Reserved range %d to %d overlaps with already-defined range %d to %d.",
+				r1.GetStart(), r1.GetEnd()-1, r2.lo, r2.hi,
+			))
 		}
 	}
 
@@ -2502,11 +2595,26 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 		seenResName[rn] = true
 	}
 
-	// Extension ranges `[start, end)` half-open!
+	// Extension ranges `[start, end)` half-open (indexed as closed `[start, end-1]`).
 	maxExcl := maxNormalRangeExclusive
 	if lm.isMessageSetHint {
 		maxExcl = maxMessageSetExclusive
 	}
+	validExtRanges := make([]indexedRange, 0, len(lm.extRanges))
+	for i, lxr1 := range lm.extRanges {
+		if !lxr1.validSyntax {
+			continue
+		}
+		xr1 := lxr1.proto
+		if xr1.GetStart() < xr1.GetEnd() {
+			validExtRanges = append(validExtRanges, indexedRange{
+				lo:      xr1.GetStart(),
+				hi:      xr1.GetEnd() - 1,
+				origIdx: i,
+			})
+		}
+	}
+	extRangeIdx := buildInt32RangeIndex(validExtRanges)
 	for i, lxr1 := range lm.extRanges {
 		if !lxr1.validSyntax {
 			continue
@@ -2522,28 +2630,17 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 		if xr1.GetEnd() > maxExcl {
 			cs.addError(low, lxr1.span, CodeExtensionRangeInvalid, "Extension numbers cannot be greater than 536870911.")
 		}
-		for k, r := range rrs {
-			if k < len(lm.resRangeValid) && !lm.resRangeValid[k] {
-				continue
-			}
-			if r.GetStart() < r.GetEnd() && xr1.GetEnd() > r.GetStart() && r.GetEnd() > xr1.GetStart() {
-				cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
-					"Extension range %d to %d overlaps with reserved range %d to %d.",
-					xr1.GetStart(), xr1.GetEnd()-1, r.GetStart(), r.GetEnd()-1,
-				))
-			}
+		for _, r := range resRangeIdx.overlaps(xr1.GetStart(), xr1.GetEnd()-1, -1) {
+			cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
+				"Extension range %d to %d overlaps with reserved range %d to %d.",
+				xr1.GetStart(), xr1.GetEnd()-1, r.lo, r.hi,
+			))
 		}
-		for j := 0; j < i; j++ {
-			if !lm.extRanges[j].validSyntax {
-				continue
-			}
-			xr2 := lm.extRanges[j].proto
-			if xr2.GetStart() < xr2.GetEnd() && xr1.GetEnd() > xr2.GetStart() && xr2.GetEnd() > xr1.GetStart() {
-				cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
-					"Extension range %d to %d overlaps with already-defined range %d to %d.",
-					xr1.GetStart(), xr1.GetEnd()-1, xr2.GetStart(), xr2.GetEnd()-1,
-				))
-			}
+		for _, xr2 := range extRangeIdx.overlaps(xr1.GetStart(), xr1.GetEnd()-1, i) {
+			cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
+				"Extension range %d to %d overlaps with already-defined range %d to %d.",
+				xr1.GetStart(), xr1.GetEnd()-1, xr2.lo, xr2.hi,
+			))
 		}
 	}
 
@@ -2565,25 +2662,14 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 			cs.addError(low, lf.nameSpan, CodeReservedConflict, fmt.Sprintf("Field %q uses reserved name.", name))
 		}
 		if lf.hasValidTag && num > 0 {
-			for k, r := range rrs {
-				if k < len(lm.resRangeValid) && !lm.resRangeValid[k] {
-					continue
-				}
-				if r.GetStart() < r.GetEnd() && num >= r.GetStart() && num < r.GetEnd() {
-					cs.addError(low, lf.tagSpan, CodeReservedConflict, fmt.Sprintf("Field %q uses reserved number %d.", name, num))
-				}
+			for range resRangeIdx.overlaps(num, num, -1) {
+				cs.addError(low, lf.tagSpan, CodeReservedConflict, fmt.Sprintf("Field %q uses reserved number %d.", name, num))
 			}
-			for _, lxr := range lm.extRanges {
-				if !lxr.validSyntax {
-					continue
-				}
-				xr := lxr.proto
-				if xr.GetStart() < xr.GetEnd() && num >= xr.GetStart() && num < xr.GetEnd() {
-					cs.addError(low, lf.tagSpan, CodeExtensionRangeOverlap, fmt.Sprintf(
-						"Extension range %d to %d includes field %q (%d).",
-						xr.GetStart(), xr.GetEnd()-1, name, num,
-					))
-				}
+			for _, xr := range extRangeIdx.overlaps(num, num, -1) {
+				cs.addError(low, lf.tagSpan, CodeExtensionRangeOverlap, fmt.Sprintf(
+					"Extension range %d to %d includes field %q (%d).",
+					xr.lo, xr.hi, name, num,
+				))
 			}
 			if prev := firstByNum[num]; prev != nil {
 				cs.addError(low, lf.tagSpan, CodeFieldNumberDuplicate, fmt.Sprintf(
@@ -2713,7 +2799,7 @@ func (cs *compilerState) validateExtensionAgainstExtendee(
 		cs.addError(low, lf.nameSpan, CodeExtensionConstraint, fmt.Sprintf("The extension %s cannot be required.", lf.fullName))
 	}
 
-	if low.ed == edition.Proto3 && !descriptorOptionExtendees[extendeeFullName] {
+	if low.ed == edition.Proto3 && !isDescriptorOptionExtendee(extendeeFullName) {
 		cs.addError(low, lf.extendeeSpan, CodeProto3Restriction, "Extensions in proto3 are only allowed for defining options.")
 	}
 

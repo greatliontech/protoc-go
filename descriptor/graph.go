@@ -691,14 +691,12 @@ func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet {
 // Meta returns the CST span metadata recorded for m.
 func (m *Method) Meta() SourceMeta { return m.meta }
 
-var emptyFileImports fileImports
-
 // OptionImports returns the Edition 2024+ `import option` FileImports declared
 // on fd (supporting both *File and external duck-typed FileDescriptors), or an
 // empty FileImports list when fd is nil or declares none.
 func OptionImports(fd protoreflect.FileDescriptor) protoreflect.FileImports {
 	if fd == nil {
-		return &emptyFileImports
+		return &fileImports{}
 	}
 	if fi, ok := fd.(protoreflect.FileImport); ok {
 		fd = fi.FileDescriptor
@@ -713,7 +711,7 @@ func OptionImports(fd protoreflect.FileDescriptor) protoreflect.FileImports {
 			return imps
 		}
 	}
-	return &emptyFileImports
+	return &fileImports{}
 }
 
 // TopologicalClosure traverses entries in deterministic post-order across both

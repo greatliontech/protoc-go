@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -172,8 +173,8 @@ func TestPrecedenceMappingsShadowingTraversalAndSymlinks(t *testing.T) {
 		escapeLink := filepath.Join(rootA, "escaped.proto")
 		mustWrite(filepath.Join(rootB, "escaped.proto"), "syntax = \"proto3\"; // shadowed behind fail-closed rootA\n")
 		if symErr := os.Symlink(filepath.Join(outsideDir, "secret.proto"), escapeLink); symErr == nil {
-			if _, err := r.Open("escaped.proto"); err == nil {
-				t.Fatalf("default confined Resolver must reject symlink escaping rootA")
+			if _, err := r.Open("escaped.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+				t.Fatalf("default confined Resolver must fail closed on escaping symlink without ErrNotFound, got %v", err)
 			}
 			// DiscoverProtoFiles must NOT leak rootB/escaped.proto when rootA/escaped.proto fails closed!
 			discAfterSym, dErr := r.DiscoverProtoFiles()
@@ -328,6 +329,16 @@ func TestMultiRootPrecedenceAndRoundTripRapid(t *testing.T) {
 	})
 }
 
+func mustSymlinkOrSkipOnWindows(t *testing.T, oldname, newname string) {
+	t.Helper()
+	if err := os.Symlink(oldname, newname); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("skipping symlink subtest on Windows without symlink privilege: %v", err)
+		}
+		t.Fatalf("Symlink(%q, %q): %v", oldname, newname, err)
+	}
+}
+
 func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
 	t.Parallel()
 
@@ -340,10 +351,6 @@ func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
 	subDir := filepath.Join(tmp, "not_a_file")
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
-	}
-	symlinkFile := filepath.Join(tmp, "link_schema.proto")
-	if err := os.Symlink(realFile, symlinkFile); err != nil {
-		t.Fatalf("Symlink: %v", err)
 	}
 
 	mExact, err := ParseFlag("virtual/exact.proto=" + realFile)
@@ -386,82 +393,165 @@ func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
 		t.Fatalf("DiscoverProtoFiles = (%v, %v), want [virtual/exact.proto]", discovered, err)
 	}
 
-	// Symlink on exact-file mapping must fail closed by default and succeed when AllowExternalSymlinks is true.
-	resStrictLink, err := NewMappings(DefaultOptions(), Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
-	if err != nil {
-		t.Fatalf("NewMappings(strict link): %v", err)
-	}
-	if _, err := resStrictLink.Open("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-		t.Fatalf("expected symlink rejection error on Open, got %v", err)
-	}
-	if _, err := resStrictLink.ResolveDiskPath("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-		t.Fatalf("expected symlink rejection error on ResolveDiskPath, got %v", err)
-	}
-	if strictDisc, err := resStrictLink.DiscoverProtoFiles(); err != nil || len(strictDisc) != 0 {
-		t.Fatalf("DiscoverProtoFiles(strict link) = (%v, %v), want ([], nil)", strictDisc, err)
-	}
+	t.Run("symlinks", func(t *testing.T) {
+		symlinkFile := filepath.Join(tmp, "link_schema.proto")
+		mustSymlinkOrSkipOnWindows(t, realFile, symlinkFile)
 
-	resAllowLink, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
-	if err != nil {
-		t.Fatalf("NewMappings(allow link): %v", err)
-	}
-	if gotLink, err := resAllowLink.Open("virtual/link.proto"); err != nil || !bytes.Equal(gotLink, wantBytes) {
-		t.Fatalf("Open(virtual/link.proto with AllowExternalSymlinks) = (%q, %v)", gotLink, err)
-	}
-	if allowDisc, err := resAllowLink.DiscoverProtoFiles(); err != nil || !slices.Equal(allowDisc, []string{"virtual/link.proto"}) {
-		t.Fatalf("DiscoverProtoFiles(allow link) = (%v, %v), want [virtual/link.proto]", allowDisc, err)
-	}
+		// Symlink on exact-file mapping must fail closed by default and succeed when AllowExternalSymlinks is true.
+		resStrictLink, err := NewMappings(DefaultOptions(), Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
+		if err != nil {
+			t.Fatalf("NewMappings(strict link): %v", err)
+		}
+		if _, err := resStrictLink.Open("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("expected symlink rejection error on Open, got %v", err)
+		}
+		if _, err := resStrictLink.ResolveDiskPath("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("expected symlink rejection error on ResolveDiskPath, got %v", err)
+		}
+		if strictDisc, err := resStrictLink.DiscoverProtoFiles(); err != nil || len(strictDisc) != 0 {
+			t.Fatalf("DiscoverProtoFiles(strict link) = (%v, %v), want ([], nil)", strictDisc, err)
+		}
 
-	// Prefix directory mapping whose root DiskPath is itself a symlink to a directory:
-	// Open and DiscoverProtoFiles must both admit interior files confined to that directory,
-	// while failing closed on interior symlinks escaping the root without falling through to a fallback root.
-	realVendorDir := filepath.Join(tmp, "real_vendor")
-	outsideSecret := filepath.Join(tmp, "outside_secret.proto")
-	fallbackRoot := filepath.Join(tmp, "fallback_root")
-	if err := os.MkdirAll(realVendorDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(fallbackRoot, "vendor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realVendorDir, "good.proto"), wantBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(outsideSecret, []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outsideSecret, filepath.Join(realVendorDir, "escape.proto")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fallbackRoot, "vendor", "escape.proto"), []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fallbackRoot, "fallback_only.proto"), wantBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	symlinkVendorDir := filepath.Join(tmp, "vendor_dir_link")
-	if err := os.Symlink(realVendorDir, symlinkVendorDir); err != nil {
-		t.Fatal(err)
-	}
+		resAllowLink, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
+		if err != nil {
+			t.Fatalf("NewMappings(allow link): %v", err)
+		}
+		if gotLink, err := resAllowLink.Open("virtual/link.proto"); err != nil || !bytes.Equal(gotLink, wantBytes) {
+			t.Fatalf("Open(virtual/link.proto with AllowExternalSymlinks) = (%q, %v)", gotLink, err)
+		}
+		if allowDisc, err := resAllowLink.DiscoverProtoFiles(); err != nil || !slices.Equal(allowDisc, []string{"virtual/link.proto"}) {
+			t.Fatalf("DiscoverProtoFiles(allow link) = (%v, %v), want [virtual/link.proto]", allowDisc, err)
+		}
 
-	resPrefixedDirLink, err := NewMappings(
-		DefaultOptions(),
-		Mapping{VirtualPrefix: "vendor", DiskPath: symlinkVendorDir},
-		Mapping{VirtualPrefix: "", DiskPath: fallbackRoot},
-	)
-	if err != nil {
-		t.Fatalf("NewMappings(prefixed symlink dir): %v", err)
-	}
-	if gotGood, err := resPrefixedDirLink.Open("vendor/good.proto"); err != nil || !bytes.Equal(gotGood, wantBytes) {
-		t.Fatalf("Open(vendor/good.proto) = (%q, %v), want %q", gotGood, err, wantBytes)
-	}
-	if _, err := resPrefixedDirLink.Open("vendor/escape.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-		t.Fatalf("Open(vendor/escape.proto) = %v, want fail-closed confinement error without fallback", err)
-	}
-	prefixedDisc, err := resPrefixedDirLink.DiscoverProtoFiles()
-	if err != nil || !slices.Equal(prefixedDisc, []string{"fallback_only.proto", "vendor/good.proto"}) {
-		t.Fatalf("DiscoverProtoFiles(prefixed symlink dir) = (%v, %v), want [fallback_only.proto vendor/good.proto]", prefixedDisc, err)
-	}
+		// Prefix directory mapping whose root DiskPath is itself a symlink to a directory:
+		// Open and DiscoverProtoFiles must both admit interior files confined to that directory,
+		// while failing closed on interior symlinks escaping the root without falling through to a fallback root.
+		realVendorDir := filepath.Join(tmp, "real_vendor")
+		outsideSecret := filepath.Join(tmp, "outside_secret.proto")
+		fallbackRoot := filepath.Join(tmp, "fallback_root")
+		if err := os.MkdirAll(realVendorDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fallbackRoot, "vendor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realVendorDir, "good.proto"), wantBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outsideSecret, []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlinkOrSkipOnWindows(t, outsideSecret, filepath.Join(realVendorDir, "escape.proto"))
+		if err := os.WriteFile(filepath.Join(fallbackRoot, "vendor", "escape.proto"), []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fallbackRoot, "fallback_only.proto"), wantBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symlinkVendorDir := filepath.Join(tmp, "vendor_dir_link")
+		mustSymlinkOrSkipOnWindows(t, realVendorDir, symlinkVendorDir)
+
+		resPrefixedDirLink, err := NewMappings(
+			DefaultOptions(),
+			Mapping{VirtualPrefix: "vendor", DiskPath: symlinkVendorDir},
+			Mapping{VirtualPrefix: "", DiskPath: fallbackRoot},
+		)
+		if err != nil {
+			t.Fatalf("NewMappings(prefixed symlink dir): %v", err)
+		}
+		if gotGood, err := resPrefixedDirLink.Open("vendor/good.proto"); err != nil || !bytes.Equal(gotGood, wantBytes) {
+			t.Fatalf("Open(vendor/good.proto) = (%q, %v), want %q", gotGood, err, wantBytes)
+		}
+		if _, err := resPrefixedDirLink.Open("vendor/escape.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("Open(vendor/escape.proto) = %v, want fail-closed confinement error without fallback", err)
+		}
+		prefixedDisc, err := resPrefixedDirLink.DiscoverProtoFiles()
+		if err != nil || !slices.Equal(prefixedDisc, []string{"fallback_only.proto", "vendor/good.proto"}) {
+			t.Fatalf("DiscoverProtoFiles(prefixed symlink dir) = (%v, %v), want [fallback_only.proto vendor/good.proto]", prefixedDisc, err)
+		}
+	})
+}
+
+func TestDiscoverProtoFilesBoundsSymlinkDAGAndRejectsNonRegularFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlink_dag_bounded", func(t *testing.T) {
+		tmp := t.TempDir()
+		const levels = 20
+		for i := 0; i <= levels; i++ {
+			if err := os.MkdirAll(filepath.Join(tmp, fmt.Sprintf("d%02d", i)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(tmp, fmt.Sprintf("d%02d", levels), "leaf.proto"), []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := range levels {
+			parent := filepath.Join(tmp, fmt.Sprintf("d%02d", i))
+			target := filepath.Join("..", fmt.Sprintf("d%02d", i+1))
+			mustSymlinkOrSkipOnWindows(t, target, filepath.Join(parent, "a"))
+			mustSymlinkOrSkipOnWindows(t, target, filepath.Join(parent, "b"))
+		}
+		res, err := New(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := res.DiscoverProtoFiles(); err == nil {
+			t.Fatal("expected DiscoverProtoFiles to abort exponential symlink DAG with traversal limit error")
+		}
+	})
+
+	t.Run("non_regular_files_rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX device/FIFO checks apply to Unix hosts")
+		}
+		// Exact mapping to character device /dev/null must be rejected as non-regular.
+		devRes, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{
+			VirtualPrefix: "dev.proto",
+			DiskPath:      "/dev/null",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := devRes.Open("dev.proto"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("Open(/dev/null) = %v, want ErrNotFound", err)
+		}
+		if _, err := devRes.ResolveDiskPath("dev.proto"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("ResolveDiskPath(/dev/null) = %v, want ErrNotFound", err)
+		}
+		if _, err := devRes.ResolveVirtualPath("/dev/null"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("ResolveVirtualPath(/dev/null) = %v, want ErrNotFound", err)
+		}
+		if disc, err := devRes.DiscoverProtoFiles(); err != nil || len(disc) != 0 {
+			t.Fatalf("DiscoverProtoFiles(/dev/null) = (%v, %v), want ([], nil)", disc, err)
+		}
+
+		// Named pipe (FIFO) must be skipped by DiscoverProtoFiles and rejected by Open without blocking.
+		tmp := t.TempDir()
+		fifoPath := filepath.Join(tmp, "hang.proto")
+		if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+			if errors.Is(err, exec.ErrNotFound) {
+				t.Skip("mkfifo not available")
+			}
+			t.Fatalf("mkfifo failed: %v (%s)", err, out)
+		}
+		res, err := New(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disc, err := res.DiscoverProtoFiles(); err != nil || len(disc) != 0 {
+			t.Fatalf("DiscoverProtoFiles(FIFO) = (%v, %v), want ([], nil)", disc, err)
+		}
+		if _, err := res.Open("hang.proto"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("Open(FIFO) = %v, want ErrNotFound", err)
+		}
+		if _, err := res.ResolveDiskPath("hang.proto"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("ResolveDiskPath(FIFO) = %v, want ErrNotFound", err)
+		}
+		if _, err := res.ResolveVirtualPath(fifoPath); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("ResolveVirtualPath(FIFO) = %v, want ErrNotFound", err)
+		}
+	})
 }
 
 func BenchmarkDiscoverProtoFiles(b *testing.B) {

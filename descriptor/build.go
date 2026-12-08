@@ -209,11 +209,17 @@ func BuildFileDescriptorSet(fds *descriptorpb.FileDescriptorSet, opts BuildOptio
 		return nil
 	}
 
+	visitingReg := make(map[string]bool)
 	var registerFallbackClosure func(fd protoreflect.FileDescriptor) error
 	registerFallbackClosure = func(fd protoreflect.FileDescriptor) error {
 		if fd == nil || fd.IsPlaceholder() || seenReg[fd.Path()] {
 			return nil
 		}
+		if visitingReg[fd.Path()] {
+			return fmt.Errorf("descriptor: import cycle involving %q", fd.Path())
+		}
+		visitingReg[fd.Path()] = true
+		defer delete(visitingReg, fd.Path())
 		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
 			if err := registerFallbackClosure(imps.Get(i).FileDescriptor); err != nil {
 				return err
@@ -329,12 +335,18 @@ func NewSet(files ...*File) (*Set, error) {
 	builtByPath := make(map[string]*File, len(files))
 	var allDescFiles []protoreflect.FileDescriptor
 	seenReg := make(map[string]bool, len(files)*2)
+	visitingReg := make(map[string]bool)
 
 	var registerClosure func(fd protoreflect.FileDescriptor) error
 	registerClosure = func(fd protoreflect.FileDescriptor) error {
 		if fd == nil || fd.IsPlaceholder() || seenReg[fd.Path()] {
 			return nil
 		}
+		if visitingReg[fd.Path()] {
+			return fmt.Errorf("descriptor: import cycle involving %q", fd.Path())
+		}
+		visitingReg[fd.Path()] = true
+		defer delete(visitingReg, fd.Path())
 		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
 			if err := registerClosure(imps.Get(i).FileDescriptor); err != nil {
 				return err
@@ -418,15 +430,30 @@ func BuildFile(
 			collectCustomFeatureExtensions(df, &customFeatExts)
 		}
 		if len(customFeatExts) > 0 {
-			if compiled, compErr := edition.CompileDefaults(edition.DefaultCompileOptions(), customFeatExts...); compErr == nil {
+			compOpts := edition.DefaultCompileOptions()
+			if compiled, compErr := edition.CompileDefaults(compOpts, customFeatExts...); compErr == nil {
 				defaults = compiled
 			} else {
-				var validExts []protoreflect.ExtensionDescriptor
+				// Filter individually valid feature extensions in O(N) first so a single
+				// invalid extension does not trigger O(N^2) prefix recompilation.
+				var candidateExts []protoreflect.ExtensionDescriptor
 				for _, xd := range customFeatExts {
-					tryList := append(slices.Clone(validExts), xd)
-					if c, tryErr := edition.CompileDefaults(edition.DefaultCompileOptions(), tryList...); tryErr == nil {
-						validExts = tryList
-						defaults = c
+					if _, tryErr := edition.CompileDefaults(compOpts, xd); tryErr == nil {
+						candidateExts = append(candidateExts, xd)
+					}
+				}
+				if len(candidateExts) > 0 {
+					if compiled, cErr := edition.CompileDefaults(compOpts, candidateExts...); cErr == nil {
+						defaults = compiled
+					} else {
+						var validExts []protoreflect.ExtensionDescriptor
+						for _, xd := range candidateExts {
+							tryList := append(slices.Clone(validExts), xd)
+							if c, tryErr := edition.CompileDefaults(compOpts, tryList...); tryErr == nil {
+								validExts = tryList
+								defaults = c
+							}
+						}
 					}
 				}
 			}
@@ -624,17 +651,20 @@ func collectCustomFeatureExtensions(df protoreflect.FileDescriptor, dst *[]proto
 	for i, exts := 0, df.Extensions(); i < exts.Len(); i++ {
 		maybeAdd(exts.Get(i))
 	}
-	var walkMsg func(md protoreflect.MessageDescriptor)
-	walkMsg = func(md protoreflect.MessageDescriptor) {
+	var walkMsg func(md protoreflect.MessageDescriptor, depth int)
+	walkMsg = func(md protoreflect.MessageDescriptor, depth int) {
+		if md == nil || depth > maxDescriptorMessageDepth {
+			return
+		}
 		for i, exts := 0, md.Extensions(); i < exts.Len(); i++ {
 			maybeAdd(exts.Get(i))
 		}
 		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-			walkMsg(nested.Get(i))
+			walkMsg(nested.Get(i), depth+1)
 		}
 	}
 	for i, msgs := 0, df.Messages(); i < msgs.Len(); i++ {
-		walkMsg(msgs.Get(i))
+		walkMsg(msgs.Get(i), 0)
 	}
 }
 
@@ -711,6 +741,13 @@ func hasEnumUninterpretedOptions(edp *descriptorpb.EnumDescriptorProto) bool {
 }
 
 func hasMessageUninterpretedOptions(mdp *descriptorpb.DescriptorProto) bool {
+	return hasMessageUninterpretedOptionsDepth(mdp, 0)
+}
+
+func hasMessageUninterpretedOptionsDepth(mdp *descriptorpb.DescriptorProto, depth int) bool {
+	if mdp == nil || depth > maxDescriptorMessageDepth {
+		return false
+	}
 	if len(mdp.GetOptions().GetUninterpretedOption()) > 0 {
 		return true
 	}
@@ -740,7 +777,7 @@ func hasMessageUninterpretedOptions(mdp *descriptorpb.DescriptorProto) bool {
 		}
 	}
 	for _, nmdp := range mdp.GetNestedType() {
-		if hasMessageUninterpretedOptions(nmdp) {
+		if hasMessageUninterpretedOptionsDepth(nmdp, depth+1) {
 			return true
 		}
 	}
@@ -818,8 +855,11 @@ func (b *fileBuilder) indexExternalSymbols(df protoreflect.FileDescriptor) {
 			b.recordSym(meths.Get(j).FullName(), symOther)
 		}
 	}
-	var walkMsg func(md protoreflect.MessageDescriptor)
-	walkMsg = func(md protoreflect.MessageDescriptor) {
+	var walkMsg func(md protoreflect.MessageDescriptor, depth int)
+	walkMsg = func(md protoreflect.MessageDescriptor, depth int) {
+		if md == nil || depth > maxDescriptorMessageDepth {
+			return
+		}
 		b.msgsByFull[md.FullName()] = md
 		b.recordSym(md.FullName(), symMessage)
 		for i, flds := 0, md.Fields(); i < flds.Len(); i++ {
@@ -835,11 +875,11 @@ func (b *fileBuilder) indexExternalSymbols(df protoreflect.FileDescriptor) {
 			indexEnum(enums.Get(i))
 		}
 		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-			walkMsg(nested.Get(i))
+			walkMsg(nested.Get(i), depth+1)
 		}
 	}
 	for i, msgs := 0, df.Messages(); i < msgs.Len(); i++ {
-		walkMsg(msgs.Get(i))
+		walkMsg(msgs.Get(i), 0)
 	}
 }
 
@@ -889,7 +929,7 @@ func (b *fileBuilder) build(
 
 	topMsgs := make([]*Message, len(b.fdp.GetMessageType()))
 	for i, mdp := range b.fdp.GetMessageType() {
-		msg, msgErr := b.buildMessage(mdp, f, i, f.pkg, []int32{PathFileMessageType, int32(i)}, false, defaultVis, fileResolved)
+		msg, msgErr := b.buildMessage(mdp, f, i, f.pkg, []int32{PathFileMessageType, int32(i)}, false, defaultVis, fileResolved, 0)
 		if msgErr != nil {
 			return nil, msgErr
 		}
@@ -972,20 +1012,23 @@ func fileDeclaresExtensions(fd protoreflect.FileDescriptor) bool {
 	}
 	msgs := fd.Messages()
 	for i := range msgs.Len() {
-		if msgDeclaresExtensions(msgs.Get(i)) {
+		if msgDeclaresExtensions(msgs.Get(i), 0) {
 			return true
 		}
 	}
 	return false
 }
 
-func msgDeclaresExtensions(md protoreflect.MessageDescriptor) bool {
+func msgDeclaresExtensions(md protoreflect.MessageDescriptor, depth int) bool {
+	if md == nil || depth > maxDescriptorMessageDepth {
+		return false
+	}
 	if md.Extensions().Len() > 0 {
 		return true
 	}
 	nested := md.Messages()
 	for i := range nested.Len() {
-		if msgDeclaresExtensions(nested.Get(i)) {
+		if msgDeclaresExtensions(nested.Get(i), depth+1) {
 			return true
 		}
 	}
@@ -1002,6 +1045,9 @@ func (b *fileBuilder) buildEnum(
 	defaultVis descriptorpb.FeatureSet_VisibilityFeature_DefaultSymbolVisibility,
 	parentFeatures *descriptorpb.FeatureSet,
 ) (*Enum, error) {
+	if edp == nil {
+		return nil, fmt.Errorf("descriptor %s: nil EnumDescriptorProto at index %d", b.file.path, index)
+	}
 	var opts *descriptorpb.EnumOptions
 	if edp.Options != nil {
 		opts = proto.Clone(edp.Options).(*descriptorpb.EnumOptions)
@@ -1045,6 +1091,9 @@ func (b *fileBuilder) buildEnum(
 	}
 	vals := make([]*EnumValue, len(edp.GetValue()))
 	for i, vdp := range edp.GetValue() {
+		if vdp == nil {
+			return nil, fmt.Errorf("descriptor %s (%s): nil EnumValueDescriptorProto at index %d", b.file.path, fullName, i)
+		}
 		var vopts *descriptorpb.EnumValueOptions
 		if vdp.Options != nil {
 			vopts = proto.Clone(vdp.Options).(*descriptorpb.EnumValueOptions)
@@ -1085,7 +1134,14 @@ func (b *fileBuilder) buildMessage(
 	isNested bool,
 	defaultVis descriptorpb.FeatureSet_VisibilityFeature_DefaultSymbolVisibility,
 	parentFeatures *descriptorpb.FeatureSet,
+	depth int,
 ) (*Message, error) {
+	if mdp == nil {
+		return nil, fmt.Errorf("descriptor %s: nil DescriptorProto at index %d", b.file.path, index)
+	}
+	if depth > maxDescriptorMessageDepth {
+		return nil, fmt.Errorf("descriptor %s (%s): message nesting depth exceeds limit of %d", b.file.path, mdp.GetName(), maxDescriptorMessageDepth)
+	}
 	var opts *descriptorpb.MessageOptions
 	if mdp.Options != nil {
 		opts = proto.Clone(mdp.Options).(*descriptorpb.MessageOptions)
@@ -1135,6 +1191,9 @@ func (b *fileBuilder) buildMessage(
 		xrFeats := make([]*descriptorpb.FeatureSet, len(mdp.GetExtensionRange()))
 		xrMetas := make([]SourceMeta, len(mdp.GetExtensionRange()))
 		for i, xr := range mdp.GetExtensionRange() {
+			if xr == nil {
+				return nil, fmt.Errorf("descriptor %s (%s): nil ExtensionRange at index %d", b.file.path, fullName, i)
+			}
 			xrs[i] = [2]protoreflect.FieldNumber{
 				protoreflect.FieldNumber(xr.GetStart()),
 				protoreflect.FieldNumber(xr.GetEnd()),
@@ -1158,6 +1217,9 @@ func (b *fileBuilder) buildMessage(
 	// Resolve Oneofs BEFORE Fields because oneof member fields inherit from their Oneof!
 	oneofs := make([]*Oneof, len(mdp.GetOneofDecl()))
 	for i, odp := range mdp.GetOneofDecl() {
+		if odp == nil {
+			return nil, fmt.Errorf("descriptor %s (%s): nil OneofDescriptorProto at index %d", b.file.path, fullName, i)
+		}
 		var oopts *descriptorpb.OneofOptions
 		if odp.Options != nil {
 			oopts = proto.Clone(odp.Options).(*descriptorpb.OneofOptions)
@@ -1186,6 +1248,9 @@ func (b *fileBuilder) buildMessage(
 	fields := make([]*Field, len(mdp.GetField()))
 	oneofMembers := make([][]*Field, len(oneofs))
 	for i, fdp := range mdp.GetField() {
+		if fdp == nil {
+			return nil, fmt.Errorf("descriptor %s (%s): nil FieldDescriptorProto at index %d", b.file.path, fullName, i)
+		}
 		var containingOneof *Oneof
 		featParent := resolved
 		if fdp.OneofIndex != nil {
@@ -1227,7 +1292,7 @@ func (b *fileBuilder) buildMessage(
 	nestedMsgs := make([]*Message, len(mdp.GetNestedType()))
 	for i, nmdp := range mdp.GetNestedType() {
 		nPath := append(slices.Clone(srcPath), PathMessageNestedType, int32(i))
-		nm, nmErr := b.buildMessage(nmdp, msg, i, fullName, nPath, true, defaultVis, resolved)
+		nm, nmErr := b.buildMessage(nmdp, msg, i, fullName, nPath, true, defaultVis, resolved, depth+1)
 		if nmErr != nil {
 			return nil, nmErr
 		}
@@ -1259,6 +1324,9 @@ func (b *fileBuilder) buildField(
 	containingOneof *Oneof,
 	parentFeatures *descriptorpb.FeatureSet,
 ) (*Field, error) {
+	if fdp == nil {
+		return nil, fmt.Errorf("descriptor %s (%s): nil FieldDescriptorProto at index %d", b.file.path, scope, index)
+	}
 	var opts *descriptorpb.FieldOptions
 	if fdp.Options != nil {
 		opts = proto.Clone(fdp.Options).(*descriptorpb.FieldOptions)
@@ -1318,6 +1386,9 @@ func (b *fileBuilder) buildService(
 	srcPath []int32,
 	fileFeatures *descriptorpb.FeatureSet,
 ) (*Service, error) {
+	if sdp == nil {
+		return nil, fmt.Errorf("descriptor %s: nil ServiceDescriptorProto at index %d", b.file.path, index)
+	}
 	var opts *descriptorpb.ServiceOptions
 	if sdp.Options != nil {
 		opts = proto.Clone(sdp.Options).(*descriptorpb.ServiceOptions)
@@ -1343,6 +1414,9 @@ func (b *fileBuilder) buildService(
 
 	methods := make([]*Method, len(sdp.GetMethod()))
 	for i, mdp := range sdp.GetMethod() {
+		if mdp == nil {
+			return nil, fmt.Errorf("descriptor %s (%s): nil MethodDescriptorProto at index %d", b.file.path, fullName, i)
+		}
 		var mopts *descriptorpb.MethodOptions
 		if mdp.Options != nil {
 			mopts = proto.Clone(mdp.Options).(*descriptorpb.MethodOptions)
@@ -1578,7 +1652,11 @@ func (b *fileBuilder) crossLinkAll() error {
 }
 
 func hasUnknownExtensionFields(m protoreflect.Message) bool {
-	if !m.IsValid() {
+	return hasUnknownExtensionFieldsDepth(m, 0)
+}
+
+func hasUnknownExtensionFieldsDepth(m protoreflect.Message, depth int) bool {
+	if !m.IsValid() || depth > maxDescriptorMessageDepth {
 		return false
 	}
 	if raw := m.GetUnknown(); len(raw) > 0 {
@@ -1609,7 +1687,7 @@ func hasUnknownExtensionFields(m protoreflect.Message) bool {
 		case fd.IsMap():
 			if fd.MapValue().Kind() == protoreflect.MessageKind {
 				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
-					if hasUnknownExtensionFields(mv.Message()) {
+					if hasUnknownExtensionFieldsDepth(mv.Message(), depth+1) {
 						found = true
 						return false
 					}
@@ -1619,13 +1697,13 @@ func hasUnknownExtensionFields(m protoreflect.Message) bool {
 		case fd.IsList():
 			list := v.List()
 			for i := range list.Len() {
-				if hasUnknownExtensionFields(list.Get(i).Message()) {
+				if hasUnknownExtensionFieldsDepth(list.Get(i).Message(), depth+1) {
 					found = true
 					return false
 				}
 			}
 		default:
-			if hasUnknownExtensionFields(v.Message()) {
+			if hasUnknownExtensionFieldsDepth(v.Message(), depth+1) {
 				found = true
 			}
 		}
@@ -1646,16 +1724,7 @@ func (b *fileBuilder) hydrateAllOptions(resolver protoregistry.ExtensionTypeReso
 			}
 			seenFeats[fs] = struct{}{}
 		}
-		rm := m.ProtoReflect()
-		if !hasUnknownExtensionFields(rm) {
-			return
-		}
-		wire, err := proto.MarshalOptions{AllowPartial: true, Deterministic: true}.Marshal(m)
-		if err != nil {
-			return
-		}
-		proto.Reset(m)
-		_ = (proto.UnmarshalOptions{AllowPartial: true, Resolver: resolver}).Unmarshal(wire, m)
+		hydrateMessageInPlace(m, resolver)
 	}
 
 	if b.file.opts != nil {

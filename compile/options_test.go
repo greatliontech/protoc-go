@@ -635,3 +635,200 @@ message M {
 		t.Fatalf("Order 2 missing CodeExtensionDuplicate warning: %v", res2.Diagnostics())
 	}
 }
+
+func TestInvalidUTF8StringCustomOptionDoesNotLeakRetentionOrBypassValidation(t *testing.T) {
+	t.Parallel()
+
+	files := source.MustNewMap(map[string][]byte{
+		"bad_utf8.proto": []byte(`edition = "2023";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string bad_utf8 = 50001;
+  int32 wrong_target = 50002 [targets = TARGET_TYPE_FIELD];
+  string secret = 50003 [retention = RETENTION_SOURCE];
+}
+message M {
+  option (bad_utf8) = "\xff";
+  option (wrong_target) = 1;
+  option (secret) = "do-not-ship";
+}
+`),
+	})
+
+	// Strict mode must reject invalid UTF-8 on Edition 2023 VERIFY string option.
+	_, err := Compile([]string{"bad_utf8.proto"}, Options{
+		Resolver:               files,
+		IncludeStandardImports: true,
+	})
+	if err == nil {
+		t.Fatal("expected strict Compile to fail on invalid UTF-8 string option")
+	}
+	var compErr *Error
+	if !errors.As(err, &compErr) {
+		t.Fatalf("expected *compile.Error, got %T (%v)", err, err)
+	}
+	var sawUTF8 bool
+	for _, d := range compErr.Diagnostics() {
+		if d.Code == CodeOptionType && strings.Contains(d.Message, "invalid UTF-8") {
+			sawUTF8 = true
+		}
+	}
+	if !sawUTF8 {
+		t.Fatalf("expected invalid UTF-8 CodeOptionType diagnostic, got %v", compErr.Diagnostics())
+	}
+
+	// Partial mode must retain RETENTION_SOURCE secret in SourceProto and strip it from RuntimeProto!
+	partRes, err := Compile([]string{"bad_utf8.proto"}, Options{
+		Resolver:               files,
+		IncludeStandardImports: true,
+		Partial:                true,
+	})
+	if err != nil {
+		t.Fatalf("Partial Compile error: %v", err)
+	}
+	srcWire, err := proto.Marshal(partRes.DirectFiles()[0].SourceProto())
+	if err != nil {
+		t.Fatalf("Marshal SourceProto: %v", err)
+	}
+	if !strings.Contains(string(srcWire), "do-not-ship") {
+		t.Fatalf("expected RETENTION_SOURCE option to be present in SourceProto before stripping")
+	}
+	rtWire, err := proto.Marshal(partRes.DirectFiles()[0].RuntimeProto())
+	if err != nil {
+		t.Fatalf("Marshal RuntimeProto: %v", err)
+	}
+	if strings.Contains(string(rtWire), "do-not-ship") {
+		t.Fatalf("RETENTION_SOURCE option leaked into RuntimeProto wire bytes")
+	}
+
+	// Non-UTF-8 string option under utf8_validation = NONE must NOT blind sibling target validation!
+	noneTargetFiles := source.MustNewMap(map[string][]byte{
+		"none_target.proto": []byte(`edition = "2023";
+package acme.nt;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string raw_str = 50001 [features.utf8_validation = NONE];
+  int32 wrong_target = 50002 [targets = TARGET_TYPE_FIELD];
+}
+message M {
+  option (raw_str) = "\xff";
+  option (wrong_target) = 1;
+}
+`),
+	})
+	_, ntErr := Compile([]string{"none_target.proto"}, Options{
+		Resolver:               noneTargetFiles,
+		IncludeStandardImports: true,
+	})
+	var ntCompErr *Error
+	if !errors.As(ntErr, &ntCompErr) {
+		t.Fatalf("expected *compile.Error on wrong_target alongside raw_str, got %v", ntErr)
+	}
+	var sawTarget bool
+	for _, d := range ntCompErr.Diagnostics() {
+		if d.Code == CodeOptionTarget {
+			sawTarget = true
+		}
+	}
+	if !sawTarget {
+		t.Fatalf("expected CodeOptionTarget alongside utf8_validation=NONE option, got %v", ntCompErr.Diagnostics())
+	}
+
+	// Proto2 and Edition 2023 with utf8_validation = NONE allow non-UTF-8 string options.
+	allowedFiles := source.MustNewMap(map[string][]byte{
+		"p2.proto": []byte(`syntax = "proto2";
+package acme.p2;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional string raw_str = 50001;
+}
+message M {
+  option (raw_str) = "\xff";
+}
+`),
+		"ed_none.proto": []byte(`edition = "2023";
+package acme.ed;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string raw_str = 50001 [features.utf8_validation = NONE];
+}
+message M {
+  option (raw_str) = "\xff";
+}
+`),
+	})
+	for _, path := range []string{"p2.proto", "ed_none.proto"} {
+		if _, err := Compile([]string{path}, Options{
+			Resolver:               allowedFiles,
+			IncludeStandardImports: true,
+		}); err != nil {
+			t.Fatalf("Compile(%s) unexpectedly failed for non-verified UTF-8 string option: %v", path, err)
+		}
+	}
+}
+
+func TestOptionDuplicateDetectionWithAggregatesDottedPathsAndBytesPayload(t *testing.T) {
+	t.Parallel()
+
+	// Disjoint dotted path after aggregate + raw wire bytes inside a bytes field must succeed.
+	okFiles := source.MustNewMap(map[string][]byte{
+		"ok.proto": []byte(`syntax = "proto3";
+package acme;
+import "google/protobuf/descriptor.proto";
+message Sub {
+  bytes raw = 1;
+  int32 b = 2;
+}
+extend google.protobuf.MessageOptions {
+  Sub cfg = 50001;
+}
+message M {
+  option (cfg) = { raw: "\x10\x01" };
+  option (cfg).b = 2;
+}
+`),
+	})
+	if _, err := Compile([]string{"ok.proto"}, Options{
+		Resolver:               okFiles,
+		IncludeStandardImports: true,
+	}); err != nil {
+		t.Fatalf("Compile(ok.proto) unexpected error: %v", err)
+	}
+
+	// Setting a subfield already populated inside a preceding aggregate must be rejected as duplicate.
+	dupFiles := source.MustNewMap(map[string][]byte{
+		"dup.proto": []byte(`syntax = "proto3";
+package acme;
+import "google/protobuf/descriptor.proto";
+message Sub {
+  int32 a = 1;
+  int32 b = 2;
+}
+extend google.protobuf.MessageOptions {
+  Sub cfg = 50001;
+}
+message M {
+  option (cfg) = { a: 1 };
+  option (cfg).a = 2;
+}
+`),
+	})
+	_, err := Compile([]string{"dup.proto"}, Options{
+		Resolver:               dupFiles,
+		IncludeStandardImports: true,
+	})
+	var compErr *Error
+	if !errors.As(err, &compErr) {
+		t.Fatalf("expected *compile.Error on duplicate aggregate+dotted option, got %v", err)
+	}
+	foundDup := false
+	for _, d := range compErr.Diagnostics() {
+		if d.Code == CodeOptionDuplicate {
+			foundDup = true
+		}
+	}
+	if !foundDup {
+		t.Fatalf("expected CodeOptionDuplicate, got %v", compErr.Diagnostics())
+	}
+}

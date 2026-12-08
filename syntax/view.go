@@ -1546,7 +1546,22 @@ func (v MethodDecl) IsZero() bool { return v.raw.IsZero() }
 func (v MethodDecl) Keyword() (cst.Token, bool) { return firstIdentText(v.raw, "rpc") }
 
 // ReturnsKeyword returns the `returns` keyword token, if present.
-func (v MethodDecl) ReturnsKeyword() (cst.Token, bool) { return firstIdentText(v.raw, "returns") }
+func (v MethodDecl) ReturnsKeyword() (cst.Token, bool) {
+	seenInput := false
+	for el := range v.raw.Children() {
+		if nd, ok := el.AsNode(); ok && nd.Kind() == cst.KindMethodType {
+			seenInput = true
+			continue
+		}
+		if !seenInput {
+			continue
+		}
+		if tok, ok := el.AsToken(); ok && tok.Kind() == token.KindIdent && tok.Text() == "returns" {
+			return tok, true
+		}
+	}
+	return cst.Token{}, false
+}
 
 // LBrace returns the opening '{' token of an option block, if present.
 func (v MethodDecl) LBrace() (cst.Token, bool) { return firstSymbolText(v.raw, "{") }

@@ -4,9 +4,14 @@ import "slices"
 
 const tabWidth = 8
 
+type tabStop struct {
+	byteOff  int
+	colAfter int
+}
+
 type tabLine struct {
-	line int
-	raw  []byte
+	line  int
+	stops []tabStop
 }
 
 // LineIndex maps byte offsets within a .proto source file to and from 0-based
@@ -19,8 +24,8 @@ type tabLine struct {
 //
 // Every tab-free line (including lines containing multi-byte UTF-8 or a UTF-8
 // BOM) requires zero auxiliary byte storage and converts in O(1) subtraction
-// after an O(log L) line binary search; only lines containing '\t' copy their
-// intra-line bytes, so LineIndex never retains a reference to src.
+// after an O(log L) line binary search. Lines containing '\t' record only tab
+// stop coordinates for O(log T) conversions, so LineIndex never retains src.
 type LineIndex struct {
 	srcLen     int
 	hasBOM     bool
@@ -45,30 +50,38 @@ func NewLineIndex(src []byte) *LineIndex {
 	var tabs []tabLine
 	lineStart := 0
 	lineNum := 0
-	hasTab := false
+	col := 0
+	var lineStops []tabStop
 
 	for i, b := range src {
 		if b == '\n' {
-			if hasTab {
+			if len(lineStops) > 0 {
 				tabs = append(tabs, tabLine{
-					line: lineNum,
-					raw:  slices.Clone(src[lineStart:i]),
+					line:  lineNum,
+					stops: lineStops,
 				})
-				hasTab = false
+				lineStops = nil
 			}
 			lineStart = i + 1
 			lineNum++
+			col = 0
 			starts = append(starts, lineStart)
 			continue
 		}
 		if b == '\t' {
-			hasTab = true
+			col += tabWidth - (col % tabWidth)
+			lineStops = append(lineStops, tabStop{
+				byteOff:  i - lineStart,
+				colAfter: col,
+			})
+		} else {
+			col++
 		}
 	}
-	if hasTab {
+	if len(lineStops) > 0 {
 		tabs = append(tabs, tabLine{
-			line: lineNum,
-			raw:  slices.Clone(src[lineStart:]),
+			line:  lineNum,
+			stops: lineStops,
 		})
 	}
 
@@ -82,25 +95,47 @@ func NewLineIndex(src []byte) *LineIndex {
 
 // SourceLen returns the byte length of the indexed source.
 func (idx *LineIndex) SourceLen() int {
+	if idx == nil {
+		return 0
+	}
 	return idx.srcLen
 }
 
 // HasUTF8BOM reports whether the indexed source begins with the 3-byte UTF-8
 // BOM (`0xEF 0xBB 0xBF`) at byte offset 0.
 func (idx *LineIndex) HasUTF8BOM() bool {
+	if idx == nil {
+		return false
+	}
 	return idx.hasBOM
 }
 
-// LineCount returns the number of lines in the indexed source (always >= 1;
-// trailing '\n' opens an empty final line, matching 0-based EOF coordinates).
+// LineCount returns the number of lines in the indexed source (always >= 1 for
+// non-nil indexes, where a trailing '\n' opens an empty final line matching
+// 0-based EOF coordinates).
 func (idx *LineIndex) LineCount() int {
+	if idx == nil {
+		return 0
+	}
+	if len(idx.lineStarts) == 0 {
+		return 1
+	}
 	return len(idx.lineStarts)
 }
 
 // LineSpan returns the byte Span [start, end) of 0-based line (excluding any
 // terminating '\n'), or (Span{}, false) if line is out of bounds.
 func (idx *LineIndex) LineSpan(line int) (Span, bool) {
-	if line < 0 || line >= len(idx.lineStarts) {
+	if idx == nil || line < 0 {
+		return Span{}, false
+	}
+	if len(idx.lineStarts) == 0 {
+		if line == 0 {
+			return Span{Start: 0, End: idx.srcLen}, true
+		}
+		return Span{}, false
+	}
+	if line >= len(idx.lineStarts) {
 		return Span{}, false
 	}
 	start := idx.lineStarts[line]
@@ -112,6 +147,9 @@ func (idx *LineIndex) LineSpan(line int) (Span, bool) {
 }
 
 func (idx *LineIndex) lookupLine(offset int) int {
+	if len(idx.lineStarts) == 0 {
+		return 0
+	}
 	pos, found := slices.BinarySearch(idx.lineStarts, offset)
 	if found {
 		return pos
@@ -119,14 +157,14 @@ func (idx *LineIndex) lookupLine(offset int) int {
 	return pos - 1
 }
 
-func (idx *LineIndex) lookupTabLine(line int) ([]byte, bool) {
+func (idx *LineIndex) lookupTabLine(line int) ([]tabStop, bool) {
 	pos, found := slices.BinarySearchFunc(idx.tabLines, line, func(tl tabLine, target int) int {
 		return tl.line - target
 	})
 	if !found {
 		return nil, false
 	}
-	return idx.tabLines[pos].raw, true
+	return idx.tabLines[pos].stops, true
 }
 
 func (idx *LineIndex) offsetToPosUnchecked(offset int) Pos {
@@ -134,35 +172,37 @@ func (idx *LineIndex) offsetToPosUnchecked(offset int) Pos {
 	lineSpan, _ := idx.LineSpan(line)
 	rel := offset - lineSpan.Start
 
-	raw, hasTab := idx.lookupTabLine(line)
+	stops, hasTab := idx.lookupTabLine(line)
 	if !hasTab {
 		return Pos{Line: line, Column: rel}
 	}
 
-	col := 0
-	for _, b := range raw[:rel] {
-		if b == '\t' {
-			col += tabWidth - (col % tabWidth)
-		} else {
-			col++
-		}
+	// Find the first tab stop with byteOff >= rel so the preceding stop (if any)
+	// is the last tab strictly before rel.
+	k, _ := slices.BinarySearchFunc(stops, rel, func(s tabStop, target int) int {
+		return s.byteOff - target
+	})
+	if k == 0 {
+		return Pos{Line: line, Column: rel}
 	}
+	prev := stops[k-1]
+	col := prev.colAfter + (rel - (prev.byteOff + 1))
 	return Pos{Line: line, Column: col}
 }
 
 // OffsetToPos converts a byte offset in [0, SourceLen()] into a 0-based
-// Tab-8 Pos, returning (Pos{}, false) if offset < 0 or offset > SourceLen().
+// Tab-8 Pos, returning (Pos{}, false) if idx is nil or offset is out of range.
 func (idx *LineIndex) OffsetToPos(offset int) (Pos, bool) {
-	if offset < 0 || offset > idx.srcLen {
+	if idx == nil || offset < 0 || offset > idx.srcLen {
 		return Pos{}, false
 	}
 	return idx.offsetToPosUnchecked(offset), true
 }
 
 // SpanToRange converts s into a 0-based Tab-8 Range, returning (Range{}, false)
-// if !s.IsValidFor(SourceLen()).
+// if idx is nil or !s.IsValidFor(SourceLen()).
 func (idx *LineIndex) SpanToRange(s Span) (Range, bool) {
-	if !s.IsValidFor(idx.srcLen) {
+	if idx == nil || !s.IsValidFor(idx.srcLen) {
 		return Range{}, false
 	}
 	return Range{
@@ -172,11 +212,11 @@ func (idx *LineIndex) SpanToRange(s Span) (Range, bool) {
 }
 
 // PosToOffset converts an exact 0-based Tab-8 Pos into a byte offset in
-// [0, SourceLen()]. It returns (0, false) if pos.Line or pos.Column is
-// negative, pos.Line >= LineCount(), pos.Column exceeds the end of the line
+// [0, SourceLen()]. It returns (0, false) if idx is nil, pos.Line or pos.Column
+// is negative, pos.Line >= LineCount(), pos.Column exceeds the end of the line
 // (before '\n'), or pos.Column lands strictly inside a multi-column '\t' stop.
 func (idx *LineIndex) PosToOffset(pos Pos) (int, bool) {
-	if pos.Line < 0 || pos.Column < 0 {
+	if idx == nil || pos.Line < 0 || pos.Column < 0 {
 		return 0, false
 	}
 	lineSpan, ok := idx.LineSpan(pos.Line)
@@ -184,7 +224,7 @@ func (idx *LineIndex) PosToOffset(pos Pos) (int, bool) {
 		return 0, false
 	}
 
-	raw, hasTab := idx.lookupTabLine(pos.Line)
+	stops, hasTab := idx.lookupTabLine(pos.Line)
 	if !hasTab {
 		if pos.Column > lineSpan.Len() {
 			return 0, false
@@ -192,24 +232,30 @@ func (idx *LineIndex) PosToOffset(pos Pos) (int, bool) {
 		return lineSpan.Start + pos.Column, true
 	}
 
-	col := 0
-	for i, b := range raw {
-		if col == pos.Column {
-			return lineSpan.Start + i, true
+	// Find the first tab stop whose post-tab column strictly exceeds pos.Column.
+	k, _ := slices.BinarySearchFunc(stops, pos.Column, func(s tabStop, target int) int {
+		if s.colAfter <= target {
+			return -1
 		}
-		if col > pos.Column {
+		return 1
+	})
+	prevByte, prevCol := 0, 0
+	if k > 0 {
+		prevByte = stops[k-1].byteOff + 1
+		prevCol = stops[k-1].colAfter
+	}
+	if k < len(stops) {
+		tabStartCol := prevCol + (stops[k].byteOff - prevByte)
+		if pos.Column > tabStartCol {
 			return 0, false
 		}
-		if b == '\t' {
-			col += tabWidth - (col % tabWidth)
-		} else {
-			col++
-		}
+		return lineSpan.Start + prevByte + (pos.Column - prevCol), true
 	}
-	if col == pos.Column {
-		return lineSpan.End, true
+	rel := prevByte + (pos.Column - prevCol)
+	if rel > lineSpan.Len() {
+		return 0, false
 	}
-	return 0, false
+	return lineSpan.Start + rel, true
 }
 
 // RangeToSpan converts an exact 0-based Tab-8 Range into a byte Span,
@@ -232,10 +278,10 @@ func (idx *LineIndex) RangeToSpan(r Range) (Span, bool) {
 // negative columns clamp to line start, past-end-of-line columns clamp to line
 // end (before '\n'), and interior tab-stop columns snap to the '\t' byte.
 func (idx *LineIndex) ClampPosToOffset(pos Pos) int {
-	if pos.Line < 0 {
+	if idx == nil || pos.Line < 0 {
 		return 0
 	}
-	if pos.Line >= len(idx.lineStarts) {
+	if pos.Line >= idx.LineCount() {
 		return idx.srcLen
 	}
 	lineSpan, _ := idx.LineSpan(pos.Line)
@@ -243,23 +289,31 @@ func (idx *LineIndex) ClampPosToOffset(pos Pos) int {
 		return lineSpan.Start
 	}
 
-	raw, hasTab := idx.lookupTabLine(pos.Line)
+	stops, hasTab := idx.lookupTabLine(pos.Line)
 	if !hasTab {
 		return lineSpan.Start + min(pos.Column, lineSpan.Len())
 	}
 
-	col := 0
-	for i, b := range raw {
-		nextCol := col + 1
-		if b == '\t' {
-			nextCol = col + (tabWidth - (col % tabWidth))
+	k, _ := slices.BinarySearchFunc(stops, pos.Column, func(s tabStop, target int) int {
+		if s.colAfter <= target {
+			return -1
 		}
-		if pos.Column < nextCol {
-			return lineSpan.Start + i
-		}
-		col = nextCol
+		return 1
+	})
+	prevByte, prevCol := 0, 0
+	if k > 0 {
+		prevByte = stops[k-1].byteOff + 1
+		prevCol = stops[k-1].colAfter
 	}
-	return lineSpan.End
+	if k < len(stops) {
+		tabStartCol := prevCol + (stops[k].byteOff - prevByte)
+		if pos.Column > tabStartCol {
+			return lineSpan.Start + stops[k].byteOff
+		}
+		return lineSpan.Start + prevByte + (pos.Column - prevCol)
+	}
+	rel := prevByte + (pos.Column - prevCol)
+	return lineSpan.Start + min(rel, lineSpan.Len())
 }
 
 // ClampRangeToSpan converts r into a valid non-inverted byte Span via

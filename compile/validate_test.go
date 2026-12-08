@@ -7,6 +7,9 @@ import (
 
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
 
@@ -605,5 +608,59 @@ export message BadMsg {
 	if targetErrors != 12 {
 		t.Fatalf("expected 12 deterministic map-entry CodeOptionTarget diagnostics across bool/int/uint/string keys, got %d (%v)",
 			targetErrors, res.Diagnostics())
+	}
+}
+
+func TestHydrateOptionsToDynamicResilientFallback(t *testing.T) {
+	t.Parallel()
+
+	// Directly exercise hydrateOptionsToDynamic's UnmarshalResilient fallback when
+	// MessageOptions unknown wire bytes contain a malformed VERIFY UTF-8 extension
+	// alongside a valid wrong_target extension.
+	res, err := Compile([]string{"schema.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"schema.proto": []byte(`edition = "2023";
+package dynres;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string bad_utf8 = 50001;
+  int32 wrong_target = 50002 [targets = TARGET_TYPE_FIELD];
+}
+message M {}
+`),
+		}),
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile(schema.proto): %v", err)
+	}
+	df, _ := res.Set().FileByPath("schema.proto")
+	cs := &compilerState{
+		msgsDescByFull:   make(map[protoreflect.FullName]protoreflect.MessageDescriptor),
+		enumsDescByFull:  make(map[protoreflect.FullName]protoreflect.EnumDescriptor),
+		extsDescByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionDescriptor),
+		extTypesByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionType),
+		extsDescByMsgNum: make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor),
+	}
+	cs.indexBuiltFileDescriptors(df)
+
+	var unk []byte
+	unk = protowire.AppendTag(unk, 50001, protowire.BytesType)
+	unk = protowire.AppendBytes(unk, []byte{0xff, 'x'})
+	unk = protowire.AppendTag(unk, 50002, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 99)
+	mopts := &descriptorpb.MessageOptions{}
+	mopts.ProtoReflect().SetUnknown(unk)
+
+	dyn, ok := cs.hydrateOptionsToDynamic(mopts)
+	if !ok || dyn == nil {
+		t.Fatal("hydrateOptionsToDynamic returned false on malformed sibling wire")
+	}
+	wtExt := cs.lookupExtensionDescriptor("dynres.wrong_target")
+	if wtExt == nil {
+		t.Fatal("missing dynres.wrong_target extension descriptor")
+	}
+	if !dyn.Has(wtExt) || dyn.Get(wtExt).Int() != 99 {
+		t.Fatalf("expected wrong_target=99 hydrated onto dynamicpb, got has=%v val=%v", dyn.Has(wtExt), dyn.Get(wtExt))
 	}
 }

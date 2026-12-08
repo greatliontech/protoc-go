@@ -395,9 +395,11 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		descSet = buildPartialDescriptorSet(cs.filesOrder, cs.builtFiles, len(cs.customFeatureExts) == 0, buildOpts)
 	}
 
-	extResolver := cs.extResolverForOptions()
+	var extResolver protoregistry.ExtensionTypeResolver
 	if descSet != nil {
 		extResolver = descSet.Types()
+	} else {
+		extResolver = cs.snapshotExtResolver()
 	}
 
 	res := &Result{
@@ -1086,6 +1088,7 @@ func sanitizePartialFileProto(
 	// Collect visible runtime types from direct dependencies + transitive public imports.
 	outerKnownTypes := make(map[protoreflect.FullName]bool)
 	outerKnownMsgs := make(map[protoreflect.FullName]bool)
+	knownMessageSets := make(map[protoreflect.FullName]bool)
 	seenVisDep := make(map[string]bool)
 	var indexVisFile func(fd protoreflect.FileDescriptor)
 	indexVisFile = func(fd protoreflect.FileDescriptor) {
@@ -1097,6 +1100,9 @@ func sanitizePartialFileProto(
 		walkMsg = func(md protoreflect.MessageDescriptor) {
 			outerKnownTypes[md.FullName()] = true
 			outerKnownMsgs[md.FullName()] = true
+			if opts, ok := md.Options().(*descriptorpb.MessageOptions); ok && opts.GetMessageSetWireFormat() {
+				knownMessageSets[md.FullName()] = true
+			}
 			for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
 				outerKnownTypes[enums.Get(i).FullName()] = true
 			}
@@ -1164,6 +1170,9 @@ func sanitizePartialFileProto(
 			fn := joinFullName(scope, mdp.GetName())
 			localTypes[fn] = true
 			localMsgs[fn] = true
+			if mdp.GetOptions().GetMessageSetWireFormat() {
+				knownMessageSets[fn] = true
+			}
 			mdp.EnumType = sanitizeEnumList(mdp.GetEnumType(), fn)
 			mdp.NestedType = collectMsg(mdp.GetNestedType(), fn)
 			kept = append(kept, mdp)
@@ -1186,12 +1195,33 @@ func sanitizePartialFileProto(
 		fn := protoreflect.FullName(raw[1:])
 		return localMsgs[fn] || outerKnownMsgs[fn]
 	}
+	isMessageSetExtendee := func(raw string) bool {
+		if !strings.HasPrefix(raw, ".") {
+			return false
+		}
+		return knownMessageSets[protoreflect.FullName(raw[1:])]
+	}
 
 	nextSynNum := maxNormalFieldNumber
-	sanitizeField := func(fld *descriptorpb.FieldDescriptorProto) {
-		if fld.GetNumber() <= 0 || fld.GetNumber() > maxNormalFieldNumber {
-			fld.Number = proto.Int32(nextSynNum)
+	allocSynNum := func(used map[int32]bool) int32 {
+		for nextSynNum > 0 && used[nextSynNum] {
 			nextSynNum--
+		}
+		n := nextSynNum
+		if n <= 0 {
+			n = 1
+		} else {
+			nextSynNum--
+		}
+		used[n] = true
+		return n
+	}
+	sanitizeField := func(fld *descriptorpb.FieldDescriptorProto, maxValidNum int32, used map[int32]bool) {
+		num := fld.GetNumber()
+		if num <= 0 || num > maxValidNum {
+			fld.Number = proto.Int32(allocSynNum(used))
+		} else if used != nil {
+			used[num] = true
 		}
 		if fld.Type == nil || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_GROUP || fld.GetType() == descriptorpb.FieldDescriptorProto_TYPE_ENUM {
 			if !isKnownType(fld.GetTypeName()) {
@@ -1202,13 +1232,64 @@ func sanitizePartialFileProto(
 		}
 	}
 
+	extUsedNums := make(map[string]map[int32]bool)
+	recordExtNums := func(exts []*descriptorpb.FieldDescriptorProto) {
+		for _, ext := range exts {
+			if ext.GetName() == "" || !isKnownMsg(ext.GetExtendee()) {
+				continue
+			}
+			maxNum := maxNormalFieldNumber
+			if isMessageSetExtendee(ext.GetExtendee()) {
+				maxNum = maxMessageSetExclusive - 1
+			}
+			if n := ext.GetNumber(); n > 0 && n <= maxNum {
+				used := extUsedNums[ext.GetExtendee()]
+				if used == nil {
+					used = make(map[int32]bool)
+					extUsedNums[ext.GetExtendee()] = used
+				}
+				used[n] = true
+			}
+		}
+	}
+	var prescanExts func(msgs []*descriptorpb.DescriptorProto, scope protoreflect.FullName)
+	prescanExts = func(msgs []*descriptorpb.DescriptorProto, scope protoreflect.FullName) {
+		for _, mdp := range msgs {
+			fn := joinFullName(scope, mdp.GetName())
+			dotFN := "." + string(fn)
+			for _, fld := range mdp.GetField() {
+				if n := fld.GetNumber(); n > 0 && n <= maxNormalFieldNumber {
+					used := extUsedNums[dotFN]
+					if used == nil {
+						used = make(map[int32]bool)
+						extUsedNums[dotFN] = used
+					}
+					used[n] = true
+				}
+			}
+			recordExtNums(mdp.GetExtension())
+			prescanExts(mdp.GetNestedType(), fn)
+		}
+	}
+	prescanExts(fdp.GetMessageType(), pkg)
+	recordExtNums(fdp.GetExtension())
+
 	sanitizeExtensions := func(exts []*descriptorpb.FieldDescriptorProto) []*descriptorpb.FieldDescriptorProto {
 		var kept []*descriptorpb.FieldDescriptorProto
 		for _, ext := range exts {
 			if ext.GetName() == "" || !isKnownMsg(ext.GetExtendee()) {
 				continue
 			}
-			sanitizeField(ext)
+			maxNum := maxNormalFieldNumber
+			if isMessageSetExtendee(ext.GetExtendee()) {
+				maxNum = maxMessageSetExclusive - 1
+			}
+			used := extUsedNums[ext.GetExtendee()]
+			if used == nil {
+				used = make(map[int32]bool)
+				extUsedNums[ext.GetExtendee()] = used
+			}
+			sanitizeField(ext, maxNum, used)
 			kept = append(kept, ext)
 		}
 		return kept
@@ -1216,6 +1297,15 @@ func sanitizePartialFileProto(
 
 	var sanitizeMsg func(mdp *descriptorpb.DescriptorProto)
 	sanitizeMsg = func(mdp *descriptorpb.DescriptorProto) {
+		usedNums := make(map[int32]bool, len(mdp.GetField()))
+		for _, fld := range mdp.GetField() {
+			if fld.GetName() == "" {
+				continue
+			}
+			if n := fld.GetNumber(); n > 0 && n <= maxNormalFieldNumber {
+				usedNums[n] = true
+			}
+		}
 		var keptFields []*descriptorpb.FieldDescriptorProto
 		for _, fld := range mdp.GetField() {
 			if fld.GetName() == "" {
@@ -1227,7 +1317,7 @@ func sanitizePartialFileProto(
 					fld.OneofIndex = nil
 				}
 			}
-			sanitizeField(fld)
+			sanitizeField(fld, maxNormalFieldNumber, usedNums)
 			keptFields = append(keptFields, fld)
 		}
 		mdp.Field = keptFields

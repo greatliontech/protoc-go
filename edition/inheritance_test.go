@@ -328,4 +328,33 @@ func TestFeatureInheritanceAssociativityRapid(t *testing.T) {
 	if !bytes.Equal(wGotExtra, wWantExtra) {
 		t.Fatalf("Merge(parentExtra) wire mismatch vs mergeFeatureSetsRaw: got %x, want %x", wGotExtra, wWantExtra)
 	}
+
+	// Non-message FeatureSet extension must return an error in Merge and be safely
+	// ignored in GetCppStringType / SetCppStringType rather than panicking.
+	badFeatFD, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:       proto.String("bad_feat.proto"),
+		Package:    proto.String("badfeat"),
+		Syntax:     proto.String("proto2"),
+		Dependency: []string{"google/protobuf/descriptor.proto"},
+		Extension: []*descriptorpb.FieldDescriptorProto{{
+			Name:     proto.String("cpp_scalar"),
+			Number:   proto.Int32(int32(ExtNumberCpp)),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+			Extendee: proto.String(".google.protobuf.FeatureSet"),
+		}},
+	}, reg)
+	if err != nil {
+		t.Fatalf("NewFile(badFeatFD): %v", err)
+	}
+	scalarFeatExt := dynamicpb.NewExtensionType(badFeatFD.Extensions().Get(0))
+	badFS := &descriptorpb.FeatureSet{}
+	badFS.ProtoReflect().Set(scalarFeatExt.TypeDescriptor(), protoreflect.ValueOfInt32(1))
+	if _, err := res2026.Merge(badFS, childCore); err == nil {
+		t.Fatal("expected Merge to reject scalar FeatureSet extension without panicking")
+	}
+	if _, ok := GetCppStringType(badFS); ok {
+		t.Fatal("expected GetCppStringType to ignore non-message extension and return ok=false")
+	}
+	SetCppStringType(badFS, CppStringTypeView)
 }

@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,16 @@ import (
 	"strings"
 
 	"github.com/greatliontech/protoc-go/source"
+)
+
+const (
+	// maxSymlinkDirVisits bounds the total directory visits performed under
+	// symbolic links per mapping during DiscoverProtoFiles so acyclic
+	// symlink-DAG structures cannot trigger exponential traversal.
+	maxSymlinkDirVisits = 4096
+
+	// maxSymlinkDirDepth bounds nested symbolic-link directory hops per mapping.
+	maxSymlinkDirDepth = 32
 )
 
 // Mapping associates an optional canonical forward-slash virtual prefix with a
@@ -204,7 +215,7 @@ func (r *Resolver) ResolveVirtualPath(diskPath string) (string, error) {
 		}
 		return "", rawErr
 	}
-	if rawInfo.IsDir() {
+	if !rawInfo.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: %s", source.ErrNotFound, normDisk)
 	}
 
@@ -215,12 +226,19 @@ func (r *Resolver) ResolveVirtualPath(diskPath string) (string, error) {
 	if !found || !os.SameFile(rawInfo, candInfo) {
 		return "", fmt.Errorf("%w: %s", ErrUnmapped, diskPath)
 	}
-	if _, foundRead, rErr := r.readMapping(r.mappings[matchedIdx], virtualPath); rErr != nil {
+	f, foundRead, rErr := r.openMappingFile(r.mappings[matchedIdx], virtualPath)
+	if rErr != nil {
 		return "", rErr
-	} else if !foundRead {
+	}
+	if !foundRead {
 		return "", fmt.Errorf("%w: %s", source.ErrNotFound, normDisk)
 	}
+	_ = f.Close()
 	return virtualPath, nil
+}
+
+type walkBudget struct {
+	symlinkDirVisits int
 }
 
 type preparedMapping struct {
@@ -319,12 +337,13 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 			continue
 		}
 		if !pm.info.IsDir() {
-			if pm.mapping.VirtualPrefix != "" && pm.exactLinkErr == nil {
+			if pm.info.Mode().IsRegular() && pm.mapping.VirtualPrefix != "" && pm.exactLinkErr == nil {
 				consider(i, pm.mapping.VirtualPrefix)
 			}
 			continue
 		}
-		if err := r.walkMappingDir(i, pm.mapping, pm.root, "", pm.mapping.DiskPath, []os.FileInfo{pm.info}, consider); err != nil {
+		var budget walkBudget
+		if err := r.walkMappingDir(i, pm.mapping, pm.root, "", pm.mapping.DiskPath, []os.FileInfo{pm.info}, 0, false, &budget, consider); err != nil {
 			return nil, err
 		}
 	}
@@ -342,7 +361,7 @@ func (r *Resolver) probePrepared(pm preparedMapping, virtualPath string) (bool, 
 		if pm.exactLinkErr != nil {
 			return false, pm.exactLinkErr
 		}
-		if pm.missing || pm.info == nil || pm.info.IsDir() {
+		if pm.missing || pm.info == nil || !pm.info.Mode().IsRegular() {
 			return false, nil
 		}
 		return true, nil
@@ -362,7 +381,7 @@ func (r *Resolver) probePrepared(pm preparedMapping, virtualPath string) (bool, 
 			}
 			return false, sErr
 		}
-		return !info.IsDir(), nil
+		return info.Mode().IsRegular(), nil
 	}
 	full := filepath.Join(pm.mapping.DiskPath, localRel)
 	info, sErr := os.Stat(full)
@@ -372,7 +391,34 @@ func (r *Resolver) probePrepared(pm preparedMapping, virtualPath string) (bool, 
 		}
 		return false, sErr
 	}
-	return !info.IsDir(), nil
+	return info.Mode().IsRegular(), nil
+}
+
+func readDirEntries(root *os.Root, relSlashPrefix, diskDir string) ([]fs.DirEntry, error) {
+	if root == nil {
+		return os.ReadDir(diskDir)
+	}
+	localRel := "."
+	if relSlashPrefix != "" {
+		var err error
+		localRel, err = filepath.Localize(relSlashPrefix)
+		if err != nil {
+			return nil, nil
+		}
+	}
+	f, err := root.Open(localRel)
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return cmp.Compare(a.Name(), b.Name())
+	})
+	return entries, nil
 }
 
 func (r *Resolver) walkMappingDir(
@@ -382,9 +428,18 @@ func (r *Resolver) walkMappingDir(
 	relSlashPrefix string,
 	diskDir string,
 	activeDirs []os.FileInfo,
+	symlinkDepth int,
+	underSymlink bool,
+	budget *walkBudget,
 	consider func(srcIdx int, vp string),
 ) error {
-	entries, err := os.ReadDir(diskDir)
+	if underSymlink {
+		budget.symlinkDirVisits++
+		if budget.symlinkDirVisits > maxSymlinkDirVisits {
+			return fmt.Errorf("hostfs: symlink directory traversal limit (%d) exceeded under %q", maxSymlinkDirVisits, m.DiskPath)
+		}
+	}
+	entries, err := readDirEntries(root, relSlashPrefix, diskDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -396,10 +451,13 @@ func (r *Resolver) walkMappingDir(
 		if name == ".git" {
 			continue
 		}
+		entryType := entry.Type()
 		isDir := entry.IsDir()
-		isSymlink := entry.Type()&fs.ModeSymlink != 0
-		if !isDir && !isSymlink && !strings.HasSuffix(name, ".proto") {
-			continue
+		isSymlink := entryType&fs.ModeSymlink != 0
+		if !isDir && !isSymlink {
+			if !strings.HasSuffix(name, ".proto") || !entryType.IsRegular() {
+				continue
+			}
 		}
 		childRelSlash := name
 		if relSlashPrefix != "" {
@@ -407,15 +465,25 @@ func (r *Resolver) walkMappingDir(
 		}
 
 		if isDir {
-			subInfo, infoErr := entry.Info()
-			if infoErr != nil {
+			var subInfo os.FileInfo
+			var infoErr error
+			if root != nil {
+				if localRel, lErr := filepath.Localize(childRelSlash); lErr == nil {
+					subInfo, infoErr = root.Stat(localRel)
+				} else {
+					infoErr = lErr
+				}
+			} else {
+				subInfo, infoErr = entry.Info()
+			}
+			if infoErr != nil || !subInfo.IsDir() {
 				continue
 			}
 			if containsSameFile(activeDirs, subInfo) {
 				continue
 			}
 			childDisk := filepath.Join(diskDir, name)
-			if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, subInfo), consider); err != nil {
+			if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, subInfo), symlinkDepth, underSymlink, budget, consider); err != nil {
 				return err
 			}
 			continue
@@ -444,9 +512,15 @@ func (r *Resolver) walkMappingDir(
 				if containsSameFile(activeDirs, targetInfo) {
 					continue
 				}
-				if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, targetInfo), consider); err != nil {
+				if symlinkDepth+1 > maxSymlinkDirDepth {
+					return fmt.Errorf("hostfs: symlink directory depth limit (%d) exceeded under %q", maxSymlinkDirDepth, m.DiskPath)
+				}
+				if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, targetInfo), symlinkDepth+1, true, budget, consider); err != nil {
 					return err
 				}
+				continue
+			}
+			if !targetInfo.Mode().IsRegular() {
 				continue
 			}
 		}
@@ -466,12 +540,26 @@ func containsSameFile(haystack []os.FileInfo, needle os.FileInfo) bool {
 }
 
 func (r *Resolver) readMapping(m Mapping, virtualPath string) ([]byte, bool, error) {
+	f, found, err := r.openMappingFile(m, virtualPath)
+	if err != nil || !found {
+		return nil, found, err
+	}
+	defer f.Close()
+
+	data, readErr := io.ReadAll(f)
+	if readErr != nil {
+		return nil, false, fmt.Errorf("hostfs: read %q in %q: %w", virtualPath, m.DiskPath, readErr)
+	}
+	return data, true, nil
+}
+
+func (r *Resolver) openMappingFile(m Mapping, virtualPath string) (*os.File, bool, error) {
 	relSlash, exact, matched := matchVirtualPrefix(virtualPath, m.VirtualPrefix)
 	if !matched {
 		return nil, false, nil
 	}
 	if exact {
-		return r.readExactMappingFile(m.DiskPath)
+		return r.openExactMappingFile(m.DiskPath)
 	}
 	localRel, err := filepath.Localize(relSlash)
 	if err != nil {
@@ -499,6 +587,18 @@ func (r *Resolver) readMapping(m Mapping, virtualPath string) ([]byte, bool, err
 		}
 		defer root.Close()
 
+		// Pre-stat before Open so named pipes (FIFOs) never block on open.
+		preInfo, preErr := root.Stat(localRel)
+		if preErr != nil {
+			if errors.Is(preErr, fs.ErrNotExist) || isNonDirRootAncestor(root, localRel) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("hostfs: stat %q in %q: %w", virtualPath, m.DiskPath, preErr)
+		}
+		if !preInfo.Mode().IsRegular() {
+			return nil, false, nil
+		}
+
 		f, openErr := root.Open(localRel)
 		if openErr != nil {
 			if errors.Is(openErr, fs.ErrNotExist) || isNonDirRootAncestor(root, localRel) {
@@ -506,23 +606,31 @@ func (r *Resolver) readMapping(m Mapping, virtualPath string) ([]byte, bool, err
 			}
 			return nil, false, fmt.Errorf("hostfs: open %q in %q: %w", virtualPath, m.DiskPath, openErr)
 		}
-		defer f.Close()
 
 		info, infoErr := f.Stat()
 		if infoErr != nil {
+			_ = f.Close()
 			return nil, false, fmt.Errorf("hostfs: stat %q in %q: %w", virtualPath, m.DiskPath, infoErr)
 		}
-		if info.IsDir() {
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
 			return nil, false, nil
 		}
-		data, readErr := io.ReadAll(f)
-		if readErr != nil {
-			return nil, false, fmt.Errorf("hostfs: read %q in %q: %w", virtualPath, m.DiskPath, readErr)
-		}
-		return data, true, nil
+		return f, true, nil
 	}
 
 	full := filepath.Join(m.DiskPath, localRel)
+	preInfo, preErr := os.Stat(full)
+	if preErr != nil {
+		if errors.Is(preErr, fs.ErrNotExist) || isNonDirOSAncestor(m.DiskPath, localRel) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("hostfs: stat %q: %w", full, preErr)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, false, nil
+	}
+
 	f, openErr := os.Open(full)
 	if openErr != nil {
 		if errors.Is(openErr, fs.ErrNotExist) || isNonDirOSAncestor(m.DiskPath, localRel) {
@@ -530,23 +638,20 @@ func (r *Resolver) readMapping(m Mapping, virtualPath string) ([]byte, bool, err
 		}
 		return nil, false, fmt.Errorf("hostfs: open %q: %w", full, openErr)
 	}
-	defer f.Close()
 
 	info, infoErr := f.Stat()
 	if infoErr != nil {
+		_ = f.Close()
 		return nil, false, fmt.Errorf("hostfs: stat %q: %w", full, infoErr)
 	}
-	if info.IsDir() {
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
 		return nil, false, nil
 	}
-	data, readErr := io.ReadAll(f)
-	if readErr != nil {
-		return nil, false, fmt.Errorf("hostfs: read %q: %w", full, readErr)
-	}
-	return data, true, nil
+	return f, true, nil
 }
 
-func (r *Resolver) readExactMappingFile(diskFile string) ([]byte, bool, error) {
+func (r *Resolver) openExactMappingFile(diskFile string) (*os.File, bool, error) {
 	if !r.opts.AllowExternalSymlinks {
 		linfo, lErr := os.Lstat(diskFile)
 		if lErr != nil {
@@ -558,10 +663,52 @@ func (r *Resolver) readExactMappingFile(diskFile string) ([]byte, bool, error) {
 		if linfo.Mode()&fs.ModeSymlink != 0 {
 			return nil, false, fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", diskFile)
 		}
-		if linfo.IsDir() {
+		if !linfo.Mode().IsRegular() {
 			return nil, false, nil
 		}
+		parentRoot, rootErr := os.OpenRoot(filepath.Dir(diskFile))
+		if rootErr != nil {
+			if errors.Is(rootErr, fs.ErrNotExist) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("hostfs: open parent root for %q: %w", diskFile, rootErr)
+		}
+		defer parentRoot.Close()
+
+		f, err := parentRoot.Open(filepath.Base(diskFile))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("hostfs: open %q: %w", diskFile, err)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("hostfs: stat %q: %w", diskFile, err)
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, false, nil
+		}
+		if !os.SameFile(linfo, info) {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("hostfs: %q changed concurrently during confined open", diskFile)
+		}
+		return f, true, nil
 	}
+
+	preInfo, preErr := os.Stat(diskFile)
+	if preErr != nil {
+		if errors.Is(preErr, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("hostfs: stat %q: %w", diskFile, preErr)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, false, nil
+	}
+
 	f, err := os.Open(diskFile)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -569,20 +716,17 @@ func (r *Resolver) readExactMappingFile(diskFile string) ([]byte, bool, error) {
 		}
 		return nil, false, fmt.Errorf("hostfs: open %q: %w", diskFile, err)
 	}
-	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, false, fmt.Errorf("hostfs: stat %q: %w", diskFile, err)
 	}
-	if info.IsDir() {
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
 		return nil, false, nil
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, false, fmt.Errorf("hostfs: read %q: %w", diskFile, err)
-	}
-	return data, true, nil
+	return f, true, nil
 }
 
 func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os.FileInfo, bool, error) {
@@ -602,7 +746,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 			if linfo.Mode()&fs.ModeSymlink != 0 {
 				return "", nil, false, fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", m.DiskPath)
 			}
-			if linfo.IsDir() {
+			if !linfo.Mode().IsRegular() {
 				return "", nil, false, nil
 			}
 			return m.DiskPath, linfo, true, nil
@@ -614,7 +758,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 			}
 			return "", nil, false, err
 		}
-		if info.IsDir() {
+		if !info.Mode().IsRegular() {
 			return "", nil, false, nil
 		}
 		return m.DiskPath, info, true, nil
@@ -653,7 +797,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 			}
 			return "", nil, false, sErr
 		}
-		if info.IsDir() {
+		if !info.Mode().IsRegular() {
 			return "", nil, false, nil
 		}
 		return full, info, true, nil
@@ -666,7 +810,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 		}
 		return "", nil, false, sErr
 	}
-	if info.IsDir() {
+	if !info.Mode().IsRegular() {
 		return "", nil, false, nil
 	}
 	return full, info, true, nil

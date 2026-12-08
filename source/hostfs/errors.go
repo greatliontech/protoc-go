@@ -4,22 +4,23 @@
 // path resolution with shadowing detection.
 package hostfs
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
-var (
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
+const (
 	// ErrInvalidConfig indicates an invalid hostfs Mapping or empty disk path.
-	ErrInvalidConfig = errors.New("hostfs: invalid configuration")
+	ErrInvalidConfig sentinelError = "hostfs: invalid configuration"
 
 	// ErrUnmapped indicates that a host disk path does not fall under any
 	// configured include root or prefix mapping.
-	ErrUnmapped = errors.New("hostfs: disk path outside configured mappings")
+	ErrUnmapped sentinelError = "hostfs: disk path outside configured mappings"
 
 	// ErrShadowed indicates that a host disk path maps to a virtual path that is
 	// shadowed by an existing file in an earlier higher-precedence mapping.
-	ErrShadowed = errors.New("hostfs: disk path shadowed by earlier mapping")
+	ErrShadowed sentinelError = "hostfs: disk path shadowed by earlier mapping"
 )
 
 // ShadowedError reports that DiskPath maps to VirtualPath under a configured

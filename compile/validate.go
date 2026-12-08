@@ -25,23 +25,15 @@ const (
 	enumValueJSONStringFieldNo   = 1
 )
 
-var declarationNonMessageTypes = map[string]bool{
-	"double":   true,
-	"float":    true,
-	"int64":    true,
-	"uint64":   true,
-	"int32":    true,
-	"fixed32":  true,
-	"fixed64":  true,
-	"bool":     true,
-	"string":   true,
-	"bytes":    true,
-	"uint32":   true,
-	"enum":     true,
-	"sfixed32": true,
-	"sfixed64": true,
-	"sint32":   true,
-	"sint64":   true,
+func isDeclarationNonMessageType(name string) bool {
+	switch name {
+	case "double", "float", "int64", "uint64", "int32", "fixed32", "fixed64",
+		"bool", "string", "bytes", "uint32", "enum", "sfixed32", "sfixed64",
+		"sint32", "sint64":
+		return true
+	default:
+		return false
+	}
 }
 
 func scalarTypeDeclarationName(tp descriptorpb.FieldDescriptorProto_Type) string {
@@ -465,7 +457,7 @@ func (cs *compilerState) validateExtensionRangeDeclarations(low *loweredFile, lm
 			if errStr := validateDeclarationSymbol(fn); errStr != "" {
 				cs.addError(low, lxr.span, CodeExtensionDeclInvalid, errStr)
 			}
-			if !declarationNonMessageTypes[decl.GetType()] {
+			if !isDeclarationNonMessageType(decl.GetType()) {
 				if errStr := validateDeclarationSymbol(decl.GetType()); errStr != "" {
 					cs.addError(low, lxr.span, CodeExtensionDeclInvalid, errStr)
 				}
@@ -481,7 +473,7 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 	}
 	// Standard compiler mode skips declaration enforcement on extendees in
 	// google/protobuf/descriptor.proto (and the 9 *Options extendees).
-	if descriptorOptionExtendees[extendee.fullName] ||
+	if isDescriptorOptionExtendee(extendee.fullName) ||
 		(extendee.file != nil && extendee.file.lf.Path == "google/protobuf/descriptor.proto") {
 		return
 	}
@@ -520,7 +512,7 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 				actualType = scalarTypeDeclarationName(lf.proto.GetType())
 			}
 			expectedType := decl.GetType()
-			if !declarationNonMessageTypes[expectedType] && !strings.HasPrefix(expectedType, ".") {
+			if !isDeclarationNonMessageType(expectedType) && !strings.HasPrefix(expectedType, ".") {
 				expectedType = "." + expectedType
 			}
 			if expectedType != actualType {
@@ -942,12 +934,14 @@ func (cs *compilerState) hydrateOptionsToDynamic(optsMsg proto.Message) (protore
 		return nil, false
 	}
 	dyn := dynamicpb.NewMessage(md)
+	res := cs.extResolverForOptions()
 	uopts := proto.UnmarshalOptions{
 		AllowPartial: true,
-		Resolver:     cs.extResolverForOptions(),
+		Resolver:     res,
 	}
 	if err := uopts.Unmarshal(wire, dyn); err != nil {
-		return nil, false
+		dyn = dynamicpb.NewMessage(md)
+		descriptor.UnmarshalResilient(wire, dyn, res)
 	}
 	return dyn, true
 }
@@ -1316,6 +1310,26 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 		}
 	}
 
+	memberNamesByMsg := make(map[*loweredMessage]map[string]struct{})
+	siblingNamesFor := func(container *loweredMessage) map[string]struct{} {
+		if container == nil {
+			return nil
+		}
+		if names, ok := memberNamesByMsg[container]; ok {
+			return names
+		}
+		names := make(map[string]struct{}, len(container.fields)+container.realOneofCount)
+		for _, fld := range container.fields {
+			names[fld.proto.GetName()] = struct{}{}
+		}
+		oneofs := container.proto.GetOneofDecl()
+		for i := 0; i < container.realOneofCount && i < len(oneofs); i++ {
+			names[oneofs[i].GetName()] = struct{}{}
+		}
+		memberNamesByMsg[container] = names
+		return names
+	}
+
 	for _, lm := range low.allMessages {
 		if hasStyleAtLeast(lm.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
 			if reason := checkTitleCaseReason(lm.proto.GetName()); reason != "" {
@@ -1338,7 +1352,7 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 				cs.addError(low, oSpan, CodeNamingStyle, fmt.Sprintf("Oneof name %s %s%s", oName, reason, style2024OptOutSuffix))
 			}
 			if hasStyleAtLeast(ofs, edition.Style2026) {
-				cs.checkStyle2026AccessorCollision(low, oSpan, "Oneof", oName, lm)
+				cs.checkStyle2026AccessorCollision(low, oSpan, "Oneof", oName, siblingNamesFor(lm))
 			}
 		}
 	}
@@ -1356,7 +1370,7 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 			if lf.isExtension {
 				container = lf.extendeeMsg
 			}
-			cs.checkStyle2026AccessorCollision(low, lf.nameSpan, "Field", fName, container)
+			cs.checkStyle2026AccessorCollision(low, lf.nameSpan, "Field", fName, siblingNamesFor(container))
 		}
 	}
 
@@ -1396,7 +1410,7 @@ func (cs *compilerState) checkStyle2026AccessorCollision(
 	sp span.Span,
 	entityKind string,
 	name string,
-	container *loweredMessage,
+	siblingNames map[string]struct{},
 ) {
 	if name == "descriptor" {
 		cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
@@ -1405,22 +1419,13 @@ func (cs *compilerState) checkStyle2026AccessorCollision(
 		))
 		return
 	}
-	if container == nil {
+	if len(siblingNames) == 0 {
 		return
 	}
 
 	hasSiblingFieldOrOneof := func(stem string) bool {
-		for _, fld := range container.fields {
-			if fld.proto.GetName() == stem {
-				return true
-			}
-		}
-		for i := 0; i < container.realOneofCount && i < len(container.proto.GetOneofDecl()); i++ {
-			if container.proto.GetOneofDecl()[i].GetName() == stem {
-				return true
-			}
-		}
-		return false
+		_, ok := siblingNames[stem]
+		return ok
 	}
 
 	for _, pfx := range []string{"has_", "get_", "set_", "clear_"} {

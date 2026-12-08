@@ -1,10 +1,12 @@
 package compile
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
 )
 
 func TestLoadClosureReachabilityTopologicalOrderAndPublicVsOptionDeps(t *testing.T) {
@@ -151,5 +153,57 @@ func TestLoadClosureCyclesDuplicatesAndInvalidPaths(t *testing.T) {
 	}
 	if trMiss, sumMiss, okMiss := CanonicalWKT("nonexistent.proto"); okMiss || trMiss != nil || sumMiss != nil {
 		t.Fatalf("CanonicalWKT(nonexistent) = (%v, %v, %v), want nil, nil, false", trMiss, sumMiss, okMiss)
+	}
+
+	// 5. Shadowed WKT in caller resolver is opened exactly once (no double read),
+	// including when opts.Trees holds the canonical WKT pointer or resolver returns a read error.
+	openCounts := make(map[string]int)
+	shadowRes := source.ResolverFunc(func(p string) ([]byte, error) {
+		openCounts[p]++
+		switch p {
+		case "app.proto":
+			return []byte(`syntax = "proto3"; import "google/protobuf/timestamp.proto";`), nil
+		case "google/protobuf/timestamp.proto":
+			return []byte(`syntax = "proto3"; package google.protobuf; message Timestamp { int64 custom_sec = 1; }`), nil
+		default:
+			return nil, source.ErrNotFound
+		}
+	})
+	canonTS, _, _ := CanonicalWKT("google/protobuf/timestamp.proto")
+	loaded, diags := loadClosure([]string{"app.proto"}, shadowRes, closureOptions{
+		IncludeStandardImports: true,
+		Trees: map[string]*syntax.Tree{
+			"google/protobuf/timestamp.proto": canonTS,
+		},
+	})
+	if len(diags) != 0 || len(loaded.Order) != 2 {
+		t.Fatalf("loadClosure(shadowed WKT) = (%d files, %v), want (2, nil)", len(loaded.Order), diags)
+	}
+	if got := openCounts["google/protobuf/timestamp.proto"]; got != 1 {
+		t.Fatalf("shadowed WKT Open count = %d, want 1", got)
+	}
+	if loaded.ByPath["google/protobuf/timestamp.proto"].Tree == canonTS {
+		t.Fatal("shadowed WKT ignored caller override when opts.Trees held canonical WKT pointer")
+	}
+
+	errCounts := make(map[string]int)
+	errRes := source.ResolverFunc(func(p string) ([]byte, error) {
+		errCounts[p]++
+		if p == "app.proto" {
+			return []byte(`syntax = "proto3"; import "google/protobuf/timestamp.proto";`), nil
+		}
+		return nil, errors.New("disk permission denied")
+	})
+	_, errDiags := loadClosure([]string{"app.proto"}, errRes, closureOptions{
+		IncludeStandardImports: true,
+		Trees: map[string]*syntax.Tree{
+			"google/protobuf/timestamp.proto": canonTS,
+		},
+	})
+	if len(errDiags) == 0 {
+		t.Fatal("expected non-ErrNotFound probe error to surface diagnostic")
+	}
+	if got := errCounts["google/protobuf/timestamp.proto"]; got != 1 {
+		t.Fatalf("errored WKT probe Open count = %d, want 1", got)
 	}
 }

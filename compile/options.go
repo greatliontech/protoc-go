@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/edition"
@@ -48,6 +49,67 @@ func (r schemaExtResolver) FindExtensionByNumber(
 
 func (cs *compilerState) extResolverForOptions() protoregistry.ExtensionTypeResolver {
 	return schemaExtResolver{cs: cs}
+}
+
+// snapshotExtResolver is a self-contained copy of cs's extension maps that does
+// not retain a reference to *compilerState after Compile returns.
+type snapshotExtResolver struct {
+	byName   map[protoreflect.FullName]protoreflect.ExtensionType
+	byMsgNum map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType
+}
+
+func (r *snapshotExtResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	if r != nil {
+		if xt := r.byName[field]; xt != nil {
+			return xt, nil
+		}
+	}
+	return wkt.Types().FindExtensionByName(field)
+}
+
+func (r *snapshotExtResolver) FindExtensionByNumber(
+	message protoreflect.FullName,
+	field protoreflect.FieldNumber,
+) (protoreflect.ExtensionType, error) {
+	if r != nil {
+		if byNum := r.byMsgNum[message]; byNum != nil {
+			if xt := byNum[field]; xt != nil {
+				return xt, nil
+			}
+		}
+	}
+	return wkt.Types().FindExtensionByNumber(message, field)
+}
+
+func (cs *compilerState) snapshotExtResolver() protoregistry.ExtensionTypeResolver {
+	if cs == nil || (len(cs.extsDescByFull) == 0 && len(cs.extTypesByFull) == 0) {
+		return wkt.Types()
+	}
+	byName := make(map[protoreflect.FullName]protoreflect.ExtensionType, max(len(cs.extTypesByFull), len(cs.extsDescByFull)))
+	for fn, xt := range cs.extTypesByFull {
+		byName[fn] = xt
+	}
+	for fn, xd := range cs.extsDescByFull {
+		if _, ok := byName[fn]; !ok {
+			byName[fn] = descriptor.NewExtensionType(xd)
+		}
+	}
+	byMsgNum := make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType, len(cs.extsDescByMsgNum))
+	for msgName, nums := range cs.extsDescByMsgNum {
+		m := make(map[protoreflect.FieldNumber]protoreflect.ExtensionType, len(nums))
+		for num, xd := range nums {
+			if xt := byName[xd.FullName()]; xt != nil {
+				m[num] = xt
+			}
+		}
+		if len(m) > 0 {
+			byMsgNum[msgName] = m
+		}
+	}
+	return &snapshotExtResolver{
+		byName:   byName,
+		byMsgNum: byMsgNum,
+	}
 }
 
 func (cs *compilerState) lookupMessageDescriptor(fn protoreflect.FullName) protoreflect.MessageDescriptor {
@@ -407,6 +469,7 @@ func (cs *compilerState) interpretFileOptionsPass(
 			continue
 		}
 		var accumWire []byte
+		seenWire := &wireFieldNode{}
 		for _, entry := range site.entries {
 			parts := entry.proto.GetName()
 			if len(parts) == 0 {
@@ -419,7 +482,7 @@ func (cs *compilerState) interpretFileOptionsPass(
 				cs.addError(low, entry.nameView.Node().Span(), CodeOptionReservedName, "Option must not use reserved name \"uninterpreted_option\".")
 				continue
 			}
-			cs.interpretSingleOption(low, site, entry, &accumWire, repeatedCounts)
+			cs.interpretSingleOption(low, site, entry, &accumWire, seenWire, repeatedCounts)
 		}
 		if len(accumWire) > 0 {
 			if err := unmarshalOpts.Unmarshal(accumWire, site.optionsMsg); err != nil {
@@ -434,6 +497,7 @@ func (cs *compilerState) interpretSingleOption(
 	site *optionSite,
 	entry rawOptionEntry,
 	accumWire *[]byte,
+	seenWire *wireFieldNode,
 	repeatedCounts map[string]int32,
 ) {
 	parts := entry.proto.GetName()
@@ -556,7 +620,7 @@ func (cs *compilerState) interpretSingleOption(
 	}
 
 	if leafFD.Cardinality() != protoreflect.Repeated {
-		if isWireOptionAlreadySet(intermediates, leafFD, *accumWire) {
+		if seenWire.hasPath(intermediates, leafFD.Number()) {
 			cs.addError(low, nameSpan, CodeOptionDuplicate, fmt.Sprintf(
 				"Option %q was already set.",
 				debugName.String(),
@@ -586,6 +650,7 @@ func (cs *compilerState) interpretSingleOption(
 		wrapped = outer
 	}
 	*accumWire = append(*accumWire, wrapped...)
+	cs.recordWireOption(seenWire, intermediates, leafFD, leafWire)
 
 	if !site.isMapEntry {
 		srcPath := append(slices.Clone(site.optionsPath), pathUninterpretedOption, int32(entry.uninterpIndex))
@@ -599,58 +664,127 @@ func (cs *compilerState) interpretSingleOption(
 	}
 }
 
-func isWireOptionAlreadySet(
-	intermediates []protoreflect.FieldDescriptor,
-	leafFD protoreflect.FieldDescriptor,
-	wire []byte,
-) bool {
-	if len(intermediates) == 0 {
-		for len(wire) > 0 {
-			num, wtyp, tagLen := protowire.ConsumeTag(wire)
-			if tagLen < 0 {
-				break
-			}
-			if num == leafFD.Number() {
-				return true
-			}
-			valLen := protowire.ConsumeFieldValue(num, wtyp, wire[tagLen:])
-			if valLen < 0 {
-				break
-			}
-			wire = wire[tagLen+valLen:]
+type wireFieldNode struct {
+	children map[protowire.Number]*wireFieldNode
+}
+
+func (n *wireFieldNode) ensureChild(num protowire.Number) *wireFieldNode {
+	if n.children == nil {
+		n.children = make(map[protowire.Number]*wireFieldNode, 2)
+	}
+	ch := n.children[num]
+	if ch == nil {
+		ch = &wireFieldNode{}
+		n.children[num] = ch
+	}
+	return ch
+}
+
+func (n *wireFieldNode) hasPath(intermediates []protoreflect.FieldDescriptor, leafNum protowire.Number) bool {
+	cur := n
+	for _, inter := range intermediates {
+		if cur == nil || cur.children == nil {
+			return false
 		}
+		cur = cur.children[inter.Number()]
+	}
+	if cur == nil || cur.children == nil {
 		return false
 	}
+	_, ok := cur.children[leafNum]
+	return ok
+}
 
-	inter := intermediates[0]
-	rest := intermediates[1:]
+func (cs *compilerState) recordWireOption(
+	root *wireFieldNode,
+	intermediates []protoreflect.FieldDescriptor,
+	leafFD protoreflect.FieldDescriptor,
+	leafWire []byte,
+) {
+	cur := root
+	for _, inter := range intermediates {
+		cur = cur.ensureChild(inter.Number())
+	}
+	leafNode := cur.ensureChild(leafFD.Number())
+	if leafFD.Kind() != protoreflect.MessageKind && leafFD.Kind() != protoreflect.GroupKind {
+		return
+	}
+	if leafFD.Cardinality() == protoreflect.Repeated {
+		return
+	}
+	num, wtyp, tagLen := protowire.ConsumeTag(leafWire)
+	if tagLen < 0 || num != leafFD.Number() {
+		return
+	}
+	var sub []byte
+	switch {
+	case leafFD.Kind() == protoreflect.MessageKind && wtyp == protowire.BytesType:
+		var n int
+		sub, n = protowire.ConsumeBytes(leafWire[tagLen:])
+		if n < 0 {
+			return
+		}
+	case leafFD.Kind() == protoreflect.GroupKind && wtyp == protowire.StartGroupType:
+		var n int
+		sub, n = protowire.ConsumeGroup(num, leafWire[tagLen:])
+		if n < 0 {
+			return
+		}
+	default:
+		return
+	}
+	cs.recordMessageWireFields(leafNode, leafFD.Message(), sub, 0)
+}
+
+func (cs *compilerState) recordMessageWireFields(
+	node *wireFieldNode,
+	md protoreflect.MessageDescriptor,
+	wire []byte,
+	depth int,
+) {
+	if md == nil || depth > 128 {
+		return
+	}
 	for len(wire) > 0 {
 		num, wtyp, tagLen := protowire.ConsumeTag(wire)
 		if tagLen < 0 {
-			break
+			return
 		}
 		valLen := protowire.ConsumeFieldValue(num, wtyp, wire[tagLen:])
 		if valLen < 0 {
-			break
+			return
 		}
-		if num == inter.Number() {
-			if inter.Kind() == protoreflect.MessageKind && wtyp == protowire.BytesType {
+		ch := node.ensureChild(num)
+		fd := md.Fields().ByNumber(num)
+		if fd == nil {
+			if byNum := cs.extsDescByMsgNum[md.FullName()]; byNum != nil {
+				fd = byNum[num]
+			}
+		}
+		if fd != nil && fd.Cardinality() != protoreflect.Repeated {
+			switch {
+			case fd.Kind() == protoreflect.MessageKind && wtyp == protowire.BytesType:
 				if sub, n := protowire.ConsumeBytes(wire[tagLen:]); n >= 0 {
-					if isWireOptionAlreadySet(rest, leafFD, sub) {
-						return true
-					}
+					cs.recordMessageWireFields(ch, fd.Message(), sub, depth+1)
 				}
-			} else if inter.Kind() == protoreflect.GroupKind && wtyp == protowire.StartGroupType {
+			case fd.Kind() == protoreflect.GroupKind && wtyp == protowire.StartGroupType:
 				if sub, n := protowire.ConsumeGroup(num, wire[tagLen:]); n >= 0 {
-					if isWireOptionAlreadySet(rest, leafFD, sub) {
-						return true
-					}
+					cs.recordMessageWireFields(ch, fd.Message(), sub, depth+1)
 				}
 			}
 		}
 		wire = wire[tagLen+valLen:]
 	}
-	return false
+}
+
+func fieldEnforcesUTF8(fd protoreflect.FieldDescriptor) bool {
+	if xtd, ok := fd.(protoreflect.ExtensionTypeDescriptor); ok {
+		fd = xtd.Descriptor()
+	}
+	if ef, ok := fd.(interface{ EnforceUTF8() bool }); ok {
+		return ef.EnforceUTF8()
+	}
+	return fd.Syntax() == protoreflect.Proto3
 }
 
 func (cs *compilerState) encodeOptionLeafValue(
@@ -894,6 +1028,13 @@ func (cs *compilerState) encodeOptionLeafValue(
 		if uo.StringValue == nil {
 			cs.addError(low, valSpan, CodeOptionType, fmt.Sprintf(
 				"Value must be quoted string for string option %q.",
+				fd.FullName(),
+			))
+			return nil, false
+		}
+		if fd.Kind() == protoreflect.StringKind && fieldEnforcesUTF8(fd) && !utf8.Valid(uo.GetStringValue()) {
+			cs.addError(low, valSpan, CodeOptionType, fmt.Sprintf(
+				"String option %q contains invalid UTF-8.",
 				fd.FullName(),
 			))
 			return nil, false

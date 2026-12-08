@@ -41,21 +41,39 @@ const (
 	Maximum Edition = Edition2026
 )
 
-var nameByEdition = map[Edition]string{
-	Unknown:       "EDITION_UNKNOWN",
-	TestOnly1:     "EDITION_1_TEST_ONLY",
-	TestOnly2:     "EDITION_2_TEST_ONLY",
-	Legacy:        "EDITION_LEGACY",
-	Proto2:        "EDITION_PROTO2",
-	Proto3:        "EDITION_PROTO3",
-	Edition2023:   "EDITION_2023",
-	Edition2024:   "EDITION_2024",
-	Edition2026:   "EDITION_2026",
-	Unstable:      "EDITION_UNSTABLE",
-	TestOnly99997: "EDITION_99997_TEST_ONLY",
-	TestOnly99998: "EDITION_99998_TEST_ONLY",
-	TestOnly99999: "EDITION_99999_TEST_ONLY",
-	Max:           "EDITION_MAX",
+func editionName(e Edition) (string, bool) {
+	switch e {
+	case Unknown:
+		return "EDITION_UNKNOWN", true
+	case TestOnly1:
+		return "EDITION_1_TEST_ONLY", true
+	case TestOnly2:
+		return "EDITION_2_TEST_ONLY", true
+	case Legacy:
+		return "EDITION_LEGACY", true
+	case Proto2:
+		return "EDITION_PROTO2", true
+	case Proto3:
+		return "EDITION_PROTO3", true
+	case Edition2023:
+		return "EDITION_2023", true
+	case Edition2024:
+		return "EDITION_2024", true
+	case Edition2026:
+		return "EDITION_2026", true
+	case Unstable:
+		return "EDITION_UNSTABLE", true
+	case TestOnly99997:
+		return "EDITION_99997_TEST_ONLY", true
+	case TestOnly99998:
+		return "EDITION_99998_TEST_ONLY", true
+	case TestOnly99999:
+		return "EDITION_99999_TEST_ONLY", true
+	case Max:
+		return "EDITION_MAX", true
+	default:
+		return "", false
+	}
 }
 
 // FromSyntaxMode maps a parsed syntax.SyntaxMode (including ModeImplicitProto2)
@@ -80,7 +98,7 @@ func (e Edition) ToProto() descriptorpb.Edition {
 // String returns the full google.protobuf.Edition enum identifier (or decimal
 // number if e is an unknown wire value).
 func (e Edition) String() string {
-	if name, ok := nameByEdition[e]; ok {
+	if name, ok := editionName(e); ok {
 		return name
 	}
 	return strconv.Itoa(int(e))
@@ -90,7 +108,7 @@ func (e Edition) String() string {
 // (e.g. "PROTO2", "PROTO3", "2023", "2024", "2026", "UNSTABLE"), or its decimal
 // number if unknown.
 func (e Edition) ShortName() string {
-	if name, ok := nameByEdition[e]; ok {
+	if name, ok := editionName(e); ok {
 		return strings.TrimPrefix(name, "EDITION_")
 	}
 	return strconv.Itoa(int(e))

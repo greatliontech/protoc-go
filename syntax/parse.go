@@ -100,30 +100,68 @@ type Tree struct {
 }
 
 // File returns the virtual file path associated with t.
-func (t *Tree) File() string { return t.file }
+func (t *Tree) File() string {
+	if t == nil {
+		return ""
+	}
+	return t.file
+}
 
 // Mode returns the parsed (or implicit Proto2) SyntaxMode of t.
-func (t *Tree) Mode() SyntaxMode { return t.mode }
+func (t *Tree) Mode() SyntaxMode {
+	if t == nil {
+		return ModeImplicitProto2
+	}
+	return t.mode
+}
 
 // IsAggregate reports whether t was produced by ParseAggregate over a
 // standalone textformat message stream rather than Parse over a .proto file.
-func (t *Tree) IsAggregate() bool { return t.isAggregate }
+func (t *Tree) IsAggregate() bool {
+	if t == nil {
+		return false
+	}
+	return t.isAggregate
+}
 
 // Green returns the position-independent root *cst.GreenNode of t.
-func (t *Tree) Green() *cst.GreenNode { return t.green }
+func (t *Tree) Green() *cst.GreenNode {
+	if t == nil {
+		return nil
+	}
+	return t.green
+}
 
 // Root returns a Red cst.Node cursor anchored at byte offset 0 over t.Green().
-func (t *Tree) Root() cst.Node { return t.root }
+func (t *Tree) Root() cst.Node {
+	if t == nil {
+		return cst.Node{}
+	}
+	return t.root
+}
 
 // View returns the typed File view over t.Root().
-func (t *Tree) View() File { return File{raw: t.root} }
+func (t *Tree) View() File {
+	if t == nil {
+		return File{}
+	}
+	return File{raw: t.root}
+}
 
 // LineIndex returns the 0-based `\n` / Tab-8 coordinate index of t's source.
-func (t *Tree) LineIndex() *span.LineIndex { return t.lineIndex }
+func (t *Tree) LineIndex() *span.LineIndex {
+	if t == nil {
+		return nil
+	}
+	return t.lineIndex
+}
 
 // Diagnostics returns a defensive copy of all lexical and syntax diagnostics
 // sorted in deterministic source order.
 func (t *Tree) Diagnostics() []diag.Diagnostic {
+	if t == nil || len(t.diags) == 0 {
+		return nil
+	}
 	out := make([]diag.Diagnostic, len(t.diags))
 	for i, d := range t.diags {
 		out[i] = d.Clone()
@@ -134,6 +172,9 @@ func (t *Tree) Diagnostics() []diag.Diagnostic {
 // HasErrors reports whether t contains any error-severity diagnostic (including
 // interior aggregate syntax errors).
 func (t *Tree) HasErrors() bool {
+	if t == nil {
+		return false
+	}
 	for _, d := range t.diags {
 		if d.Severity == diag.SeverityError {
 			return true
@@ -1520,11 +1561,14 @@ func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
 				p.b.StartNode(cst.KindEmptyDecl)
 				p.bump()
 				p.b.FinishNode()
-			} else {
+			} else if p.atIdent("option") {
 				oMark := p.b.Mark()
 				if _, _, ok := p.parseOptionDecl(oMark); !ok {
 					p.skipStatement(before)
 				}
+			} else {
+				p.errorCurrent(CodeUnexpectedToken, "Expected \"option\" or \"}\".")
+				p.skipStatement(before)
 			}
 			if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
 				p.skipStatement(before)

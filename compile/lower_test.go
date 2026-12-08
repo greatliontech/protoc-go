@@ -392,3 +392,44 @@ extend google.protobuf.FeatureSet {
 		}
 	}
 }
+
+func TestInt32RangeIndexWideRangeParity(t *testing.T) {
+	t.Parallel()
+
+	// Build a wide range covering [1, 536870911] plus 2000 disjoint ranges and
+	// verify exact overlap parity against a brute-force reference oracle.
+	items := make([]indexedRange, 0, 2001)
+	items = append(items, indexedRange{lo: 1, hi: maxNormalFieldNumber, origIdx: 0})
+	for i := int32(1); i <= 2000; i++ {
+		lo := i * 10
+		items = append(items, indexedRange{lo: lo, hi: lo + 3, origIdx: int(i)})
+	}
+	idx := buildInt32RangeIndex(append([]indexedRange(nil), items...))
+
+	for _, q := range []struct {
+		lo, hi     int32
+		maxOrigIdx int
+	}{
+		{lo: 50, hi: 53, maxOrigIdx: 5},
+		{lo: 50, hi: 53, maxOrigIdx: -1},
+		{lo: 55, hi: 58, maxOrigIdx: -1},
+		{lo: 20000, hi: 20003, maxOrigIdx: 2000},
+		{lo: 25000, hi: 25000, maxOrigIdx: -1},
+	} {
+		got := idx.overlaps(q.lo, q.hi, q.maxOrigIdx)
+		var want []indexedRange
+		for _, it := range items {
+			if it.lo <= q.hi && it.hi >= q.lo && (q.maxOrigIdx < 0 || it.origIdx < q.maxOrigIdx) {
+				want = append(want, it)
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("overlaps(%+v) len=%d, want %d", q, len(got), len(want))
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("overlaps(%+v)[%d] = %+v, want %+v", q, i, got[i], want[i])
+			}
+		}
+	}
+}

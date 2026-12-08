@@ -372,4 +372,47 @@ func TestDynamicMessageAndTypesFullProtoreflectSurface(t *testing.T) {
 	if !extA.IsValidValue(roundVal) {
 		t.Fatalf("ValueOf(InterfaceOf(mutExt)) reported invalid")
 	}
+
+	// Non-message extension returned by a caller-supplied Resolver for a MessageSet
+	// must return an error rather than panicking inside unmarshalMessageSet/marshalMessageSet.
+	badSet, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("bad_ms.proto"),
+			Package: proto.String("badms"),
+			Syntax:  proto.String("proto2"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name:           proto.String("MS"),
+				Options:        &descriptorpb.MessageOptions{MessageSetWireFormat: proto.Bool(true)},
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(4), End: proto.Int32(1000)}},
+			}},
+			Extension: []*descriptorpb.FieldDescriptorProto{{
+				Name:     proto.String("scalar_ext"),
+				Number:   proto.Int32(100),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				Extendee: proto.String(".badms.MS"),
+			}},
+		}},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(bad_ms): %v", err)
+	}
+	msMT, err := badSet.Types().FindMessageByName("badms.MS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scalarXT, err := badSet.Types().FindExtensionByName("badms.scalar_ext")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msWire := appendMessageSetItem(nil, 100, []byte{0x08, 0x01})
+	if err := (proto.UnmarshalOptions{Resolver: badSet.Types()}).Unmarshal(msWire, msMT.New().Interface()); err == nil {
+		t.Fatal("expected unmarshalMessageSet to reject scalar extension without panicking")
+	}
+	msBadVal := msMT.New()
+	msBadVal.Set(scalarXT.TypeDescriptor(), protoreflect.ValueOfInt32(7))
+	_ = proto.Size(msBadVal.Interface())
+	if _, err := proto.Marshal(msBadVal.Interface()); err == nil {
+		t.Fatal("expected marshalMessageSet to reject scalar extension without panicking")
+	}
 }

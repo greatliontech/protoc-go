@@ -389,12 +389,21 @@ func NewBuilder(src []byte) *Builder {
 	}
 }
 
+func nextSlabCap(curCap, minNeed, floorCap int) int {
+	grown := max(curCap*2, floorCap)
+	const maxSlabCap = 16384
+	if grown > maxSlabCap {
+		grown = maxSlabCap
+	}
+	return max(minNeed, grown)
+}
+
 func (b *Builder) allocTrivia(n int) []GreenTrivia {
 	if n == 0 {
 		return nil
 	}
 	if cap(b.trivSlab)-len(b.trivSlab) < n {
-		b.trivSlab = make([]GreenTrivia, 0, max(n, 128))
+		b.trivSlab = make([]GreenTrivia, 0, nextSlabCap(cap(b.trivSlab), n, 128))
 	}
 	start := len(b.trivSlab)
 	end := start + n
@@ -404,7 +413,7 @@ func (b *Builder) allocTrivia(n int) []GreenTrivia {
 
 func (b *Builder) allocToken() *GreenToken {
 	if len(b.tokSlab) == cap(b.tokSlab) {
-		b.tokSlab = make([]GreenToken, 0, 128)
+		b.tokSlab = make([]GreenToken, 0, nextSlabCap(cap(b.tokSlab), 1, 128))
 	}
 	idx := len(b.tokSlab)
 	b.tokSlab = b.tokSlab[:idx+1]
@@ -413,7 +422,7 @@ func (b *Builder) allocToken() *GreenToken {
 
 func (b *Builder) allocNode() *GreenNode {
 	if len(b.nodeSlab) == cap(b.nodeSlab) {
-		b.nodeSlab = make([]GreenNode, 0, 64)
+		b.nodeSlab = make([]GreenNode, 0, nextSlabCap(cap(b.nodeSlab), 1, 64))
 	}
 	idx := len(b.nodeSlab)
 	b.nodeSlab = b.nodeSlab[:idx+1]
@@ -426,7 +435,7 @@ func (b *Builder) allocChildren(src []GreenElement) ([]GreenElement, []int) {
 		return nil, nil
 	}
 	if cap(b.childSlab)-len(b.childSlab) < n {
-		b.childSlab = make([]GreenElement, 0, max(n, 128))
+		b.childSlab = make([]GreenElement, 0, nextSlabCap(cap(b.childSlab), n, 128))
 	}
 	cStart := len(b.childSlab)
 	cEnd := cStart + n
@@ -435,7 +444,7 @@ func (b *Builder) allocChildren(src []GreenElement) ([]GreenElement, []int) {
 	copy(children, src)
 
 	if cap(b.offSlab)-len(b.offSlab) < n {
-		b.offSlab = make([]int, 0, max(n, 128))
+		b.offSlab = make([]int, 0, nextSlabCap(cap(b.offSlab), n, 128))
 	}
 	oStart := len(b.offSlab)
 	oEnd := oStart + n

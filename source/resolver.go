@@ -126,6 +126,18 @@ func (r *FSResolver) Open(path string) ([]byte, error) {
 	if r == nil || r.fsys == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
+	if statFS, ok := r.fsys.(fs.StatFS); ok {
+		preInfo, preErr := statFS.Stat(path)
+		if preErr != nil {
+			if errors.Is(preErr, fs.ErrNotExist) {
+				return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
+			}
+			return nil, fmt.Errorf("source: stat %q: %w", path, preErr)
+		}
+		if !preInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s is not a regular file", ErrNotFound, path)
+		}
+	}
 	f, err := r.fsys.Open(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -142,8 +154,8 @@ func (r *FSResolver) Open(path string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("source: stat %q: %w", path, err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%w: %s is a directory", ErrNotFound, path)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrNotFound, path)
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
