@@ -223,35 +223,6 @@ func hasCanonicalEnforceProtoLimitsOnlyUnknown(fs *descriptorpb.FeatureSet) bool
 	return true
 }
 
-func knownAndUnknownSize(fs *descriptorpb.FeatureSet) int {
-	sz := len(fs.ProtoReflect().GetUnknown())
-	if fs.FieldPresence != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.FieldPresence))
-	}
-	if fs.EnumType != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.EnumType))
-	}
-	if fs.RepeatedFieldEncoding != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.RepeatedFieldEncoding))
-	}
-	if fs.Utf8Validation != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.Utf8Validation))
-	}
-	if fs.MessageEncoding != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.MessageEncoding))
-	}
-	if fs.JsonFormat != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.JsonFormat))
-	}
-	if fs.EnforceNamingStyle != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.EnforceNamingStyle))
-	}
-	if fs.DefaultSymbolVisibility != nil {
-		sz += 1 + protowire.SizeVarint(uint64(*fs.DefaultSymbolVisibility))
-	}
-	return sz
-}
-
 func isCoreOnlyFeatureSet(fs *descriptorpb.FeatureSet) bool {
 	if fs == nil {
 		return true
@@ -259,7 +230,15 @@ func isCoreOnlyFeatureSet(fs *descriptorpb.FeatureSet) bool {
 	if !featureSetHasOnly8KnownFields || !hasCanonicalEnforceProtoLimitsOnlyUnknown(fs) {
 		return false
 	}
-	return proto.Size(fs) == knownAndUnknownSize(fs)
+	hasExt := false
+	fs.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if fd.IsExtension() {
+			hasExt = true
+			return false
+		}
+		return true
+	})
+	return !hasExt
 }
 
 func (r *Resolver) subsumesBaseline(parent *descriptorpb.FeatureSet) bool {
@@ -279,7 +258,6 @@ func (r *Resolver) subsumesBaseline(parent *descriptorpb.FeatureSet) bool {
 	if _, ok := GetEnforceProtoLimits(parent); !ok {
 		return false
 	}
-	expectedSize := knownAndUnknownSize(parent)
 	pm := parent.ProtoReflect()
 	for _, spec := range r.baselineExts {
 		if !pm.Has(spec.extFD) {
@@ -294,10 +272,19 @@ func (r *Resolver) subsumesBaseline(parent *descriptorpb.FeatureSet) bool {
 				return false
 			}
 		}
-		subSize := proto.Size(sub.Interface())
-		expectedSize += protowire.SizeTag(spec.extFD.Number()) + protowire.SizeBytes(subSize)
 	}
-	return expectedSize == proto.Size(parent)
+	wantExts := len(r.baselineExts)
+	extCount := 0
+	pm.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if fd.IsExtension() {
+			extCount++
+			if extCount > wantExts {
+				return false
+			}
+		}
+		return true
+	})
+	return extCount == wantExts
 }
 
 func overlayCoreFeaturesInPlace(dst, src *descriptorpb.FeatureSet) {

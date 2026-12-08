@@ -1,50 +1,59 @@
 package source
 
-import (
-	"io/fs"
-	"strings"
-)
+import "unicode/utf8"
 
 // ValidatePath checks that p is a canonical forward-slash virtual file path.
 //
-// Valid paths are non-empty, contain no NUL or backslash characters, neither
-// begin nor end with '/', contain no empty ('//'), '.', or '..' path segments,
-// and satisfy io/fs.ValidPath while additionally rejecting the root directory
-// marker ".".
+// Valid paths are non-empty, valid UTF-8, contain no NUL or backslash
+// characters, neither begin nor end with '/', contain no empty ('//'), '.', or
+// '..' path segments, and satisfy io/fs.ValidPath while additionally rejecting
+// the root directory marker ".".
 func ValidatePath(p string) error {
-	if p == "" {
+	n := len(p)
+	if n == 0 {
 		return &PathError{Path: p, Reason: "path must not be empty"}
-	}
-	if strings.IndexByte(p, 0) >= 0 {
-		return &PathError{Path: p, Reason: "path must not contain NUL bytes"}
-	}
-	if strings.IndexByte(p, '\\') >= 0 {
-		return &PathError{Path: p, Reason: "path must use forward slashes, not '\\'"}
 	}
 	if p[0] == '/' {
 		return &PathError{Path: p, Reason: "path must not start with '/'"}
 	}
-	if p[len(p)-1] == '/' {
+	if p[n-1] == '/' {
 		return &PathError{Path: p, Reason: "path must not end with '/'"}
 	}
-	rest := p
-	for {
-		seg, tail, hasMore := strings.Cut(rest, "/")
-		switch seg {
-		case "":
+	segStart := 0
+	hasNonASCII := false
+	for i := 0; i <= n; i++ {
+		if i < n {
+			b := p[i]
+			if b != '/' {
+				if b == 0 {
+					return &PathError{Path: p, Reason: "path must not contain NUL bytes"}
+				}
+				if b == '\\' {
+					return &PathError{Path: p, Reason: "path must use forward slashes, not '\\'"}
+				}
+				if b >= 0x80 {
+					hasNonASCII = true
+				}
+				continue
+			}
+		}
+		segLen := i - segStart
+		switch segLen {
+		case 0:
 			return &PathError{Path: p, Reason: "path must not contain empty '//' segments"}
-		case ".":
-			return &PathError{Path: p, Reason: "path must not contain '.' segments"}
-		case "..":
-			return &PathError{Path: p, Reason: "path must not contain '..' segments"}
+		case 1:
+			if p[segStart] == '.' {
+				return &PathError{Path: p, Reason: "path must not contain '.' segments"}
+			}
+		case 2:
+			if p[segStart] == '.' && p[segStart+1] == '.' {
+				return &PathError{Path: p, Reason: "path must not contain '..' segments"}
+			}
 		}
-		if !hasMore {
-			break
-		}
-		rest = tail
+		segStart = i + 1
 	}
-	if !fs.ValidPath(p) {
-		return &PathError{Path: p, Reason: "path rejected by io/fs.ValidPath"}
+	if hasNonASCII && !utf8.ValidString(p) {
+		return &PathError{Path: p, Reason: "path must be valid UTF-8"}
 	}
 	return nil
 }

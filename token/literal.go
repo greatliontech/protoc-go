@@ -1,9 +1,11 @@
 package token
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 )
@@ -191,6 +193,14 @@ func AppendUnescapedString(dst, raw []byte) []byte {
 		return dst
 	}
 	quote := raw[0]
+	if bytes.IndexByte(raw[1:], '\\') < 0 {
+		end := len(raw)
+		if end > 1 && raw[end-1] == quote {
+			end--
+		}
+		return append(dst, raw[1:end]...)
+	}
+	dst = slices.Grow(dst, len(raw)-1)
 	for i := 1; i < len(raw); i++ {
 		c := raw[i]
 		if c == '\\' && i+1 < len(raw) {

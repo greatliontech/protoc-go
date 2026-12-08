@@ -324,7 +324,7 @@ func (p *printer) writeNamedBlockDecl(vis cst.Token, hasVis bool, kw, name, lbra
 		p.withinToken(name)
 	}
 	p.space()
-	p.typeBody(lbrace, rbrace, bodyDeclsWriter(node))
+	p.typeBody(lbrace, rbrace, node)
 }
 
 func (p *printer) writeExtendDecl(d syntax.ExtendDecl) {
@@ -338,7 +338,7 @@ func (p *printer) writeExtendDecl(d syntax.ExtendDecl) {
 	p.space()
 	lbrace, _ := d.LBrace()
 	rbrace, _ := d.RBrace()
-	p.typeBody(lbrace, rbrace, bodyDeclsWriter(d.Node()))
+	p.typeBody(lbrace, rbrace, d.Node())
 }
 
 func (p *printer) writeMethodDecl(d syntax.MethodDecl) {
@@ -369,7 +369,7 @@ func (p *printer) writeMethodDecl(d syntax.MethodDecl) {
 	}
 	rbrace, _ := d.RBrace()
 	p.space()
-	p.typeBody(lbrace, rbrace, bodyDeclsWriter(d.Node()))
+	p.typeBody(lbrace, rbrace, d.Node())
 }
 
 func (p *printer) writeMethodType(mt syntax.MethodType) {
@@ -417,7 +417,7 @@ func (p *printer) writeGroupDecl(d syntax.GroupDecl) {
 	p.space()
 	lbrace, _ := d.LBrace()
 	rbrace, _ := d.RBrace()
-	p.typeBody(lbrace, rbrace, bodyDeclsWriter(d.Node()))
+	p.typeBody(lbrace, rbrace, d.Node())
 }
 
 func (p *printer) writeFieldDecl(d syntax.FieldDecl) {
@@ -619,25 +619,31 @@ func isBodyDeclarationKind(k cst.NodeKind) bool {
 	}
 }
 
-func bodyDeclsWriter(container cst.Node) func(*printer) {
-	var kept []cst.Node
+func hasBodyDecls(container cst.Node) bool {
 	for ch := range container.ChildNodes() {
 		if isBodyDeclarationKind(ch.Kind()) {
-			kept = append(kept, ch)
+			return true
 		}
 	}
-	if len(kept) == 0 {
-		return nil
-	}
-	return func(p *printer) {
-		for _, d := range kept {
-			p.writeDecl(d)
-		}
-	}
+	return false
 }
 
-func (p *printer) typeBody(openBrace, closeBrace cst.Token, elements func(*printer)) {
-	p.body(openBrace, "{", closeBrace, "}", elements, p.openerLine, p.closeToken)
+func (p *printer) typeBody(openBrace, closeBrace cst.Token, container cst.Node) {
+	hasDecls := hasBodyDecls(container)
+	if !hasDecls && len(p.info(openBrace).trailing) == 0 && len(p.info(closeBrace).leading) == 0 {
+		p.withinTokenWithText(openBrace, "{")
+		p.closeToken(closeBrace, "}", true)
+		return
+	}
+	p.openerLine(openBrace, "{")
+	if hasDecls {
+		for ch := range container.ChildNodes() {
+			if isBodyDeclarationKind(ch.Kind()) {
+				p.writeDecl(ch)
+			}
+		}
+	}
+	p.closeToken(closeBrace, "}", false)
 }
 
 func (p *printer) valueBody(openDelim cst.Token, openText string, closeDelim cst.Token, closeText string, elements func(*printer)) {
@@ -653,7 +659,7 @@ func (p *printer) body(
 	opening func(cst.Token, string),
 	closing func(cst.Token, string, bool),
 ) {
-	if elements == nil && !p.tokensHaveInteriorComments([]cst.Token{openDelim, closeDelim}) {
+	if elements == nil && len(p.info(openDelim).trailing) == 0 && len(p.info(closeDelim).leading) == 0 {
 		p.withinTokenWithText(openDelim, openText)
 		closing(closeDelim, closeText, true)
 		return
@@ -676,10 +682,14 @@ func directCommas(n cst.Node) []cst.Token {
 }
 
 func (p *printer) tokensOpening(n cst.Node) {
-	toks := collectNodeTokens(n)
-	for i, tok := range toks {
-		if i == 0 {
+	first := true
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			continue
+		}
+		if first {
 			p.openToken(tok, false)
+			first = false
 		} else {
 			p.withinToken(tok)
 		}

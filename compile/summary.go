@@ -3,6 +3,7 @@ package compile
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 	"math"
 	"slices"
 
@@ -321,13 +322,13 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 		})
 	}
 
-	fileOptHash := sha256.New()
+	var fileOptHash summaryHasher
 	for ch := range fv.Node().ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
 			s.hasFileOptions = true
 			s.declOrder = append(s.declOrder, declTagOption)
-			hashNodeTokens(fileOptHash, ch)
+			hashNodeTokens(&fileOptHash, ch)
 		case cst.KindEnumDecl:
 			s.declOrder = append(s.declOrder, declTagEnum)
 			en, _ := syntax.CastEnumDecl(ch)
@@ -349,7 +350,7 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 		}
 	}
 	if s.hasFileOptions {
-		copy(s.fileOptionsDigest[:], fileOptHash.Sum(nil))
+		s.fileOptionsDigest = fileOptHash.sum32()
 	}
 	s.fingerprint = computeSummaryFingerprint(s)
 	return s
@@ -361,12 +362,12 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 		st.Name = nm.Text()
 	}
 	st.Visibility = ed.Visibility()
-	enumOptHash := sha256.New()
+	var enumOptHash summaryHasher
 	for ch := range ed.Node().ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
 			st.HasOptions = true
-			hashNodeTokens(enumOptHash, ch)
+			hashNodeTokens(&enumOptHash, ch)
 		case cst.KindEnumValueDecl:
 			ev, _ := syntax.CastEnumValueDecl(ch)
 			var vst enumValueStub
@@ -381,9 +382,9 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 			}
 			if opts, ok := ev.Options(); ok {
 				vst.HasOptions = true
-				vh := sha256.New()
-				hashNodeTokens(vh, opts.Node())
-				copy(vst.OptionsDigest[:], vh.Sum(nil))
+				var vh summaryHasher
+				hashNodeTokens(&vh, opts.Node())
+				vst.OptionsDigest = vh.sum32()
 			}
 			st.Values = append(st.Values, vst)
 		case cst.KindReservedDecl:
@@ -394,7 +395,7 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 		}
 	}
 	if st.HasOptions {
-		copy(st.OptionsDigest[:], enumOptHash.Sum(nil))
+		st.OptionsDigest = enumOptHash.sum32()
 	}
 	return st
 }
@@ -439,13 +440,13 @@ func extractGroupMessageStub(gd syntax.GroupDecl, oneofIdx int32, oneofName stri
 }
 
 func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
-	msgOptHash := sha256.New()
+	var msgOptHash summaryHasher
 	for ch := range bodyNode.ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
 			st.HasOptions = true
 			st.DeclOrder = append(st.DeclOrder, declTagOption)
-			hashNodeTokens(msgOptHash, ch)
+			hashNodeTokens(&msgOptHash, ch)
 		case cst.KindFieldDecl:
 			st.DeclOrder = append(st.DeclOrder, declTagField)
 			fd, _ := syntax.CastFieldDecl(ch)
@@ -464,12 +465,12 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 			if nm, ok := od.NameToken(); ok {
 				ost.Name = nm.Text()
 			}
-			oh := sha256.New()
+			var oh summaryHasher
 			for och := range od.Node().ChildNodes() {
 				switch och.Kind() {
 				case cst.KindOptionDecl:
 					ost.HasOptions = true
-					hashNodeTokens(oh, och)
+					hashNodeTokens(&oh, och)
 				case cst.KindFieldDecl:
 					fd, _ := syntax.CastFieldDecl(och)
 					st.Fields = append(st.Fields, extractFieldStub(fd, oneofIdx, ost.Name, ""))
@@ -484,7 +485,7 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 				}
 			}
 			if ost.HasOptions {
-				copy(ost.OptionsDigest[:], oh.Sum(nil))
+				ost.OptionsDigest = oh.sum32()
 			}
 			st.Oneofs = append(st.Oneofs, ost)
 		case cst.KindMessageDecl:
@@ -507,9 +508,9 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 			var rangeDigest [32]byte
 			opts, hasOpts := xd.Options()
 			if hasOpts {
-				xh := sha256.New()
-				hashNodeTokens(xh, opts.Node())
-				copy(rangeDigest[:], xh.Sum(nil))
+				var xh summaryHasher
+				hashNodeTokens(&xh, opts.Node())
+				rangeDigest = xh.sum32()
 			}
 			for rng := range xd.Ranges() {
 				var xst extensionRangeStub
@@ -539,7 +540,7 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 		}
 	}
 	if st.HasOptions {
-		copy(st.OptionsDigest[:], msgOptHash.Sum(nil))
+		st.OptionsDigest = msgOptHash.sum32()
 	}
 }
 
@@ -600,7 +601,7 @@ func extractFieldStub(fd syntax.FieldDecl, oneofIdx int32, oneofName, extendee s
 }
 
 func extractFieldCompactOptions(opts syntax.CompactOptions, st *fieldStub) {
-	fh := sha256.New()
+	var fh summaryHasher
 	for entry := range opts.Entries() {
 		oname, ok := entry.Name()
 		if !ok {
@@ -626,11 +627,11 @@ func extractFieldCompactOptions(opts syntax.CompactOptions, st *fieldStub) {
 			}
 		default:
 			st.HasOptions = true
-			hashNodeTokens(fh, entry.Node())
+			hashNodeTokens(&fh, entry.Node())
 		}
 	}
 	if st.HasOptions {
-		copy(st.OptionsDigest[:], fh.Sum(nil))
+		st.OptionsDigest = fh.sum32()
 	}
 }
 
@@ -683,12 +684,12 @@ func extractServiceStub(sd syntax.ServiceDecl) serviceStub {
 	if nm, ok := sd.NameToken(); ok {
 		st.Name = nm.Text()
 	}
-	sh := sha256.New()
+	var sh summaryHasher
 	for ch := range sd.Node().ChildNodes() {
 		switch ch.Kind() {
 		case cst.KindOptionDecl:
 			st.HasOptions = true
-			hashNodeTokens(sh, ch)
+			hashNodeTokens(&sh, ch)
 		case cst.KindMethodDecl:
 			md, _ := syntax.CastMethodDecl(ch)
 			var mst methodStub
@@ -707,41 +708,106 @@ func extractServiceStub(sd syntax.ServiceDecl) serviceStub {
 					mst.OutputType = tr.Text()
 				}
 			}
-			mh := sha256.New()
+			var mh summaryHasher
 			for opt := range md.Options() {
 				mst.HasOptions = true
-				hashNodeTokens(mh, opt.Node())
+				hashNodeTokens(&mh, opt.Node())
 			}
 			if mst.HasOptions {
-				copy(mst.OptionsDigest[:], mh.Sum(nil))
+				mst.OptionsDigest = mh.sum32()
 			}
 			st.Methods = append(st.Methods, mst)
 		}
 	}
 	if st.HasOptions {
-		copy(st.OptionsDigest[:], sh.Sum(nil))
+		st.OptionsDigest = sh.sum32()
 	}
 	return st
 }
 
-type hashWriter interface {
-	Write([]byte) (int, error)
+type summaryHasher struct {
+	h   hash.Hash
+	buf [256]byte
+	n   int
 }
 
-func hashStr(w hashWriter, s string) {
-	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], uint32(len(s)))
-	_, _ = w.Write(b[:])
-	_, _ = w.Write([]byte(s))
+func (w *summaryHasher) flush() {
+	if w.n == 0 {
+		return
+	}
+	if w.h == nil {
+		w.h = sha256.New()
+	}
+	_, _ = w.h.Write(w.buf[:w.n])
+	w.n = 0
 }
 
-func hashU32(w hashWriter, v uint32) {
-	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], v)
-	_, _ = w.Write(b[:])
+func (w *summaryHasher) writeBytes(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if w.n+len(p) <= len(w.buf) {
+		w.n += copy(w.buf[w.n:], p)
+		return
+	}
+	w.flush()
+	if len(p) < len(w.buf) {
+		w.n = copy(w.buf[:], p)
+		return
+	}
+	if w.h == nil {
+		w.h = sha256.New()
+	}
+	_, _ = w.h.Write(p)
 }
 
-func hashBool(w hashWriter, v bool) {
+func (w *summaryHasher) writeString(s string) {
+	if len(s) == 0 {
+		return
+	}
+	if w.n+len(s) <= len(w.buf) {
+		w.n += copy(w.buf[w.n:], s)
+		return
+	}
+	for len(s) > 0 {
+		if w.n == len(w.buf) {
+			w.flush()
+		}
+		k := copy(w.buf[w.n:], s)
+		w.n += k
+		s = s[k:]
+	}
+}
+
+func (w *summaryHasher) sum32() [32]byte {
+	w.flush()
+	if w.h == nil {
+		w.h = sha256.New()
+	}
+	var sum [32]byte
+	w.h.Sum(sum[:0])
+	return sum
+}
+
+func hashStr(w *summaryHasher, s string) {
+	hashU32(w, uint32(len(s)))
+	w.writeString(s)
+}
+
+func hashBytesLenPrefixed(w *summaryHasher, p []byte) {
+	hashU32(w, uint32(len(p)))
+	w.writeBytes(p)
+}
+
+func hashU32(w *summaryHasher, v uint32) {
+	if w.n+4 > len(w.buf) {
+		w.flush()
+	}
+	binary.LittleEndian.PutUint32(w.buf[w.n:w.n+4], v)
+	w.n += 4
+}
+
+func hashBool(w *summaryHasher, v bool) {
 	if v {
 		hashU32(w, 1)
 	} else {
@@ -749,14 +815,16 @@ func hashBool(w hashWriter, v bool) {
 	}
 }
 
-func hashDeclOrder(w hashWriter, order []declKindTag) {
+func hashDeclOrder(w *summaryHasher, order []declKindTag) {
 	hashU32(w, uint32(len(order)))
 	for _, k := range order {
 		hashU32(w, uint32(k))
 	}
 }
 
-func hashNodeTokens(w hashWriter, n cst.Node) {
+func hashNodeTokens(w *summaryHasher, n cst.Node) {
+	var rawBuf [64]byte
+	var decBuf [64]byte
 	for tok := range n.Tokens() {
 		if tok.Kind() == token.KindEOF {
 			continue
@@ -765,8 +833,9 @@ func hashNodeTokens(w hashWriter, n cst.Node) {
 		if tok.Kind() == token.KindString {
 			// Hash decoded bytes per string token so quote style ('ab' vs "ab")
 			// and trivia between tokens do not perturb the option digest.
-			decoded := token.AppendUnescapedString(nil, []byte(tok.Text()))
-			hashStr(w, string(decoded))
+			raw := append(rawBuf[:0], tok.Text()...)
+			decoded := token.AppendUnescapedString(decBuf[:0], raw)
+			hashBytesLenPrefixed(w, decoded)
 		} else {
 			hashStr(w, tok.Text())
 		}
@@ -794,55 +863,53 @@ func elementTokenString(el cst.Element) string {
 }
 
 func computeSummaryFingerprint(s *FileSummary) [32]byte {
-	h := sha256.New()
-	hashStr(h, s.path)
-	hashU32(h, uint32(s.mode))
-	hashU32(h, uint32(s.edition))
-	hashBool(h, s.hasExplicitHeader)
-	hashStr(h, s.headerValue)
-	hashStr(h, s.pkg)
-	hashU32(h, uint32(len(s.imports)))
+	var h summaryHasher
+	hashStr(&h, s.path)
+	hashU32(&h, uint32(s.mode))
+	hashU32(&h, uint32(s.edition))
+	hashBool(&h, s.hasExplicitHeader)
+	hashStr(&h, s.headerValue)
+	hashStr(&h, s.pkg)
+	hashU32(&h, uint32(len(s.imports)))
 	for _, imp := range s.imports {
-		hashStr(h, imp.Path)
-		hashU32(h, uint32(imp.Modifier))
+		hashStr(&h, imp.Path)
+		hashU32(&h, uint32(imp.Modifier))
 	}
-	hashDeclOrder(h, s.declOrder)
-	hashBool(h, s.hasFileOptions)
-	_, _ = h.Write(s.fileOptionsDigest[:])
+	hashDeclOrder(&h, s.declOrder)
+	hashBool(&h, s.hasFileOptions)
+	h.writeBytes(s.fileOptionsDigest[:])
 
-	hashU32(h, uint32(len(s.enums)))
+	hashU32(&h, uint32(len(s.enums)))
 	for _, e := range s.enums {
-		hashEnumStub(h, e)
+		hashEnumStub(&h, e)
 	}
-	hashU32(h, uint32(len(s.messages)))
+	hashU32(&h, uint32(len(s.messages)))
 	for _, m := range s.messages {
-		hashMessageStub(h, m)
+		hashMessageStub(&h, m)
 	}
-	hashU32(h, uint32(len(s.extensions)))
+	hashU32(&h, uint32(len(s.extensions)))
 	for _, x := range s.extensions {
-		hashFieldStub(h, x)
+		hashFieldStub(&h, x)
 	}
-	hashU32(h, uint32(len(s.services)))
+	hashU32(&h, uint32(len(s.services)))
 	for _, svc := range s.services {
-		hashServiceStub(h, svc)
+		hashServiceStub(&h, svc)
 	}
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	return sum
+	return h.sum32()
 }
 
-func hashEnumStub(h hashWriter, e enumStub) {
+func hashEnumStub(h *summaryHasher, e enumStub) {
 	hashStr(h, e.Name)
 	hashU32(h, uint32(e.Visibility))
 	hashBool(h, e.HasOptions)
-	_, _ = h.Write(e.OptionsDigest[:])
+	h.writeBytes(e.OptionsDigest[:])
 	hashU32(h, uint32(len(e.Values)))
 	for _, v := range e.Values {
 		hashStr(h, v.Name)
 		hashU32(h, uint32(v.Number))
 		hashBool(h, v.HasNumber)
 		hashBool(h, v.HasOptions)
-		_, _ = h.Write(v.OptionsDigest[:])
+		h.writeBytes(v.OptionsDigest[:])
 	}
 	hashU32(h, uint32(len(e.ReservedRanges)))
 	for _, r := range e.ReservedRanges {
@@ -856,18 +923,18 @@ func hashEnumStub(h hashWriter, e enumStub) {
 	}
 }
 
-func hashMessageStub(h hashWriter, m messageStub) {
+func hashMessageStub(h *summaryHasher, m messageStub) {
 	hashStr(h, m.Name)
 	hashU32(h, uint32(m.Visibility))
 	hashBool(h, m.IsGroup)
 	hashDeclOrder(h, m.DeclOrder)
 	hashBool(h, m.HasOptions)
-	_, _ = h.Write(m.OptionsDigest[:])
+	h.writeBytes(m.OptionsDigest[:])
 	hashU32(h, uint32(len(m.Oneofs)))
 	for _, o := range m.Oneofs {
 		hashStr(h, o.Name)
 		hashBool(h, o.HasOptions)
-		_, _ = h.Write(o.OptionsDigest[:])
+		h.writeBytes(o.OptionsDigest[:])
 	}
 	hashU32(h, uint32(len(m.Fields)))
 	for _, f := range m.Fields {
@@ -891,7 +958,7 @@ func hashMessageStub(h hashWriter, m messageStub) {
 		hashU32(h, uint32(xr.End))
 		hashBool(h, xr.ToMax)
 		hashBool(h, xr.HasOptions)
-		_, _ = h.Write(xr.OptionsDigest[:])
+		h.writeBytes(xr.OptionsDigest[:])
 	}
 	hashU32(h, uint32(len(m.ReservedRanges)))
 	for _, rr := range m.ReservedRanges {
@@ -905,7 +972,7 @@ func hashMessageStub(h hashWriter, m messageStub) {
 	}
 }
 
-func hashFieldStub(h hashWriter, f fieldStub) {
+func hashFieldStub(h *summaryHasher, f fieldStub) {
 	hashStr(h, f.Name)
 	hashU32(h, uint32(f.Number))
 	hashBool(h, f.HasNumber)
@@ -927,13 +994,13 @@ func hashFieldStub(h hashWriter, f fieldStub) {
 		hashStr(h, f.JSONName)
 	}
 	hashBool(h, f.HasOptions)
-	_, _ = h.Write(f.OptionsDigest[:])
+	h.writeBytes(f.OptionsDigest[:])
 }
 
-func hashServiceStub(h hashWriter, svc serviceStub) {
+func hashServiceStub(h *summaryHasher, svc serviceStub) {
 	hashStr(h, svc.Name)
 	hashBool(h, svc.HasOptions)
-	_, _ = h.Write(svc.OptionsDigest[:])
+	h.writeBytes(svc.OptionsDigest[:])
 	hashU32(h, uint32(len(svc.Methods)))
 	for _, m := range svc.Methods {
 		hashStr(h, m.Name)
@@ -948,7 +1015,7 @@ func hashServiceStub(h hashWriter, svc serviceStub) {
 		}
 		hashU32(h, flags)
 		hashBool(h, m.HasOptions)
-		_, _ = h.Write(m.OptionsDigest[:])
+		h.writeBytes(m.OptionsDigest[:])
 	}
 }
 

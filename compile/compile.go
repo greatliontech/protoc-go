@@ -93,9 +93,11 @@ type CompiledFile struct {
 	tree        *syntax.Tree
 	summary     *FileSummary
 	sourceFDP   *descriptorpb.FileDescriptorProto
+	sourceSCI   *descriptorpb.SourceCodeInfo
 	extResolver protoregistry.ExtensionTypeResolver
 	runtimeOnce sync.Once
 	runtimeFDP  *descriptorpb.FileDescriptorProto
+	runtimeSCI  *descriptorpb.SourceCodeInfo
 	desc        *descriptor.File
 	refs        []protoreflect.FullName
 }
@@ -136,7 +138,9 @@ func (f *CompiledFile) SourceProto() *descriptorpb.FileDescriptorProto {
 	if f == nil || f.sourceFDP == nil {
 		return nil
 	}
-	return proto.Clone(f.sourceFDP).(*descriptorpb.FileDescriptorProto)
+	cloned := proto.Clone(f.sourceFDP).(*descriptorpb.FileDescriptorProto)
+	cloned.SourceCodeInfo = cloneSourceCodeInfo(f.sourceSCI)
+	return cloned
 }
 
 // RuntimeProto returns a defensive deep copy of f's runtime-retention
@@ -147,13 +151,121 @@ func (f *CompiledFile) RuntimeProto() *descriptorpb.FileDescriptorProto {
 	}
 	f.runtimeOnce.Do(func() {
 		if f.runtimeFDP == nil && f.sourceFDP != nil {
-			f.runtimeFDP = descriptor.StripSourceRetention(f.sourceFDP, f.extResolver)
+			src := proto.Clone(f.sourceFDP).(*descriptorpb.FileDescriptorProto)
+			src.SourceCodeInfo = cloneSourceCodeInfo(f.sourceSCI)
+			rt := descriptor.StripSourceRetention(src, f.extResolver)
+			if rt != nil {
+				f.runtimeSCI = rt.SourceCodeInfo
+				rt.SourceCodeInfo = nil
+				f.runtimeFDP = rt
+			}
 		}
 	})
 	if f.runtimeFDP == nil {
 		return nil
 	}
-	return proto.Clone(f.runtimeFDP).(*descriptorpb.FileDescriptorProto)
+	cloned := proto.Clone(f.runtimeFDP).(*descriptorpb.FileDescriptorProto)
+	cloned.SourceCodeInfo = cloneSourceCodeInfo(f.runtimeSCI)
+	return cloned
+}
+
+func cloneSourceCodeInfo(src *descriptorpb.SourceCodeInfo) *descriptorpb.SourceCodeInfo {
+	if src == nil {
+		return nil
+	}
+	sr := src.ProtoReflect()
+	if len(sr.GetUnknown()) > 0 {
+		return proto.Clone(src).(*descriptorpb.SourceCodeInfo)
+	}
+	hasExt := false
+	sr.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if fd.IsExtension() {
+			hasExt = true
+			return false
+		}
+		return true
+	})
+	if hasExt {
+		return proto.Clone(src).(*descriptorpb.SourceCodeInfo)
+	}
+	srcLocs := src.Location
+	if len(srcLocs) == 0 {
+		return &descriptorpb.SourceCodeInfo{}
+	}
+	totalInts := 0
+	totalDetached := 0
+	totalStrPtrs := 0
+	for _, loc := range srcLocs {
+		if loc == nil {
+			continue
+		}
+		if len(loc.ProtoReflect().GetUnknown()) > 0 {
+			return proto.Clone(src).(*descriptorpb.SourceCodeInfo)
+		}
+		totalInts += len(loc.Path) + len(loc.Span)
+		totalDetached += len(loc.LeadingDetachedComments)
+		if loc.LeadingComments != nil {
+			totalStrPtrs++
+		}
+		if loc.TrailingComments != nil {
+			totalStrPtrs++
+		}
+	}
+
+	locs := make([]descriptorpb.SourceCodeInfo_Location, len(srcLocs))
+	locPtrs := make([]*descriptorpb.SourceCodeInfo_Location, len(srcLocs))
+	var ints []int32
+	if totalInts > 0 {
+		ints = make([]int32, totalInts)
+	}
+	var detached []string
+	if totalDetached > 0 {
+		detached = make([]string, totalDetached)
+	}
+	var strVals []string
+	if totalStrPtrs > 0 {
+		strVals = make([]string, totalStrPtrs)
+	}
+
+	intOff := 0
+	detOff := 0
+	strOff := 0
+	for i, loc := range srcLocs {
+		dst := &locs[i]
+		locPtrs[i] = dst
+		if loc == nil {
+			continue
+		}
+		if n := len(loc.Path); n > 0 {
+			p := ints[intOff : intOff+n : intOff+n]
+			copy(p, loc.Path)
+			dst.Path = p
+			intOff += n
+		}
+		if n := len(loc.Span); n > 0 {
+			sp := ints[intOff : intOff+n : intOff+n]
+			copy(sp, loc.Span)
+			dst.Span = sp
+			intOff += n
+		}
+		if loc.LeadingComments != nil {
+			strVals[strOff] = *loc.LeadingComments
+			dst.LeadingComments = &strVals[strOff]
+			strOff++
+		}
+		if loc.TrailingComments != nil {
+			strVals[strOff] = *loc.TrailingComments
+			dst.TrailingComments = &strVals[strOff]
+			strOff++
+		}
+		if n := len(loc.LeadingDetachedComments); n > 0 {
+			d := detached[detOff : detOff+n : detOff+n]
+			copy(d, loc.LeadingDetachedComments)
+			dst.LeadingDetachedComments = d
+			detOff += n
+		}
+	}
+	return &descriptorpb.SourceCodeInfo{Location: locPtrs}
 }
 
 // Descriptor returns f's canonical-pointer *descriptor.File (may be nil in
@@ -422,12 +534,26 @@ func Compile(entries []string, opts Options) (*Result, error) {
 		if !low.fromCanonicalWKT {
 			refs = cs.syms.ReferencedSymbols(low.lf.Path)
 		}
+		var srcBody *descriptorpb.FileDescriptorProto
+		var srcSCI *descriptorpb.SourceCodeInfo
+		if low.fromCanonicalWKT && low.lf.Prebuilt == nil {
+			if entry := cs.canonicalWKTBundle().byPath[low.lf.Path]; entry != nil {
+				srcBody = entry.bodyFDP
+				srcSCI = entry.sci
+			}
+		}
+		if srcBody == nil && low.fdp != nil {
+			srcSCI = low.fdp.SourceCodeInfo
+			low.fdp.SourceCodeInfo = nil
+			srcBody = low.fdp
+		}
 		cf := &CompiledFile{
 			path:        low.lf.Path,
 			directInput: low.lf.IsDirectInput,
 			tree:        low.lf.Tree,
 			summary:     low.lf.Summary,
-			sourceFDP:   low.fdp,
+			sourceFDP:   srcBody,
+			sourceSCI:   srcSCI,
 			extResolver: extResolver,
 			desc:        df,
 			refs:        refs,
@@ -451,6 +577,8 @@ type wktExtNumEntry struct {
 
 type canonicalWKTFileEntry struct {
 	low     *loweredFile
+	bodyFDP *descriptorpb.FileDescriptorProto
+	sci     *descriptorpb.SourceCodeInfo
 	df      *descriptor.File
 	symbols []*Symbol
 	extNums []wktExtNumEntry
@@ -497,9 +625,18 @@ func buildCanonicalWKTBundle(includeSCI bool) *canonicalWKTBundle {
 		if df == nil {
 			panic(fmt.Sprintf("compile: canonical WKT bootstrap missing descriptor for %s", low.lf.Path))
 		}
+		var bodyFDP *descriptorpb.FileDescriptorProto
+		var sci *descriptorpb.SourceCodeInfo
+		if low.fdp != nil {
+			sci = low.fdp.SourceCodeInfo
+			bodyFDP = proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto)
+			bodyFDP.SourceCodeInfo = nil
+		}
 		entry := &canonicalWKTFileEntry{
-			low: low,
-			df:  df,
+			low:     low,
+			bodyFDP: bodyFDP,
+			sci:     sci,
+			df:      df,
 		}
 		for _, lf := range low.extensions {
 			num := lf.proto.GetNumber()

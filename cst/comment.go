@@ -152,11 +152,37 @@ func (c *commentCollector) maybeDetachSingleComment() {
 // into (prevTrailing, detached, nextLeading) following the exact Protocol
 // Buffers SourceCodeInfo comment attachment state machine.
 func HarvestBetween(prev Token, next Token) (prevTrailing string, detached []string, nextLeading string) {
-	var trivia []Trivia
+	hasComment := false
 	if !prev.IsZero() {
-		trivia = append(trivia, prev.TrailingSlice()...)
+		for tr := range prev.Trailing() {
+			if k := tr.Kind(); k == token.TriviaLineComment || k == token.TriviaBlockComment {
+				hasComment = true
+				break
+			}
+		}
 	}
-	trivia = append(trivia, next.LeadingSlice()...)
+	if !hasComment {
+		for tr := range next.Leading() {
+			if k := tr.Kind(); k == token.TriviaLineComment || k == token.TriviaBlockComment {
+				hasComment = true
+				break
+			}
+		}
+	}
+	if !hasComment {
+		return "", nil, ""
+	}
+
+	var triviaBuf [16]Trivia
+	trivia := triviaBuf[:0]
+	if !prev.IsZero() {
+		for tr := range prev.Trailing() {
+			trivia = append(trivia, tr)
+		}
+	}
+	for tr := range next.Leading() {
+		trivia = append(trivia, tr)
+	}
 
 	col := commentCollector{
 		canAttachToPrev: !prev.IsZero(),

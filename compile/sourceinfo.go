@@ -22,6 +22,8 @@ type sourceInfoBuilder struct {
 	idxByStart map[int]int
 	ct         *cst.CommentTracker
 	locs       []*descriptorpb.SourceCodeInfo_Location
+	intSlab    []int32
+	locSlab    []descriptorpb.SourceCodeInfo_Location
 }
 
 // buildStage1SourceCodeInfo synthesizes the Stage-1 AST pre-order
@@ -175,12 +177,42 @@ func (b *sourceInfoBuilder) emitRootLocation() {
 	})
 }
 
+func (b *sourceInfoBuilder) allocInts(n int) []int32 {
+	if len(b.intSlab) < n {
+		b.intSlab = make([]int32, max(n, 256))
+	}
+	out := b.intSlab[:n:n]
+	b.intSlab = b.intSlab[n:]
+	return out
+}
+
+func (b *sourceInfoBuilder) allocLocStruct() *descriptorpb.SourceCodeInfo_Location {
+	if len(b.locSlab) == 0 {
+		b.locSlab = make([]descriptorpb.SourceCodeInfo_Location, 64)
+	}
+	loc := &b.locSlab[0]
+	b.locSlab = b.locSlab[1:]
+	return loc
+}
+
 func (b *sourceInfoBuilder) spanFromByteSpan(s span.Span) []int32 {
 	rng, ok := b.li.SpanToRange(s)
 	if !ok {
-		return []int32{0, 0, 0}
+		return b.allocInts(3)
 	}
-	return rng.SourceCodeInfoSpan()
+	if rng.Start.Line == rng.End.Line {
+		out := b.allocInts(3)
+		out[0] = int32(rng.Start.Line)
+		out[1] = int32(rng.Start.Column)
+		out[2] = int32(rng.End.Column)
+		return out
+	}
+	out := b.allocInts(4)
+	out[0] = int32(rng.Start.Line)
+	out[1] = int32(rng.Start.Column)
+	out[2] = int32(rng.End.Line)
+	out[3] = int32(rng.End.Column)
+	return out
 }
 
 func (b *sourceInfoBuilder) spanOfNode(n cst.Node) []int32 {
@@ -194,12 +226,12 @@ func (b *sourceInfoBuilder) spanOfToken(tok cst.Token) []int32 {
 func (b *sourceInfoBuilder) allocLoc(path []int32, sp []int32) *descriptorpb.SourceCodeInfo_Location {
 	var p []int32
 	if len(path) > 0 {
-		p = slices.Clone(path)
+		p = b.allocInts(len(path))
+		copy(p, path)
 	}
-	loc := &descriptorpb.SourceCodeInfo_Location{
-		Path: p,
-		Span: sp,
-	}
+	loc := b.allocLocStruct()
+	loc.Path = p
+	loc.Span = sp
 	b.locs = append(b.locs, loc)
 	return loc
 }

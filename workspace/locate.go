@@ -920,16 +920,16 @@ func (s *Snapshot) findFallbackExtensionByName(fullName protoreflect.FullName) (
 }
 
 func (s *Snapshot) currentDeclSpans(file string, fullName protoreflect.FullName) (span.Span, span.Span, bool) {
-	decls, _, err := s.fileDeclarations(file)
-	if err != nil {
+	u, err := s.parsedUnit(file)
+	if err != nil || u == nil {
 		return span.Span{}, span.Span{}, false
 	}
-	for _, d := range decls {
-		if d.fullName == fullName {
-			return d.span, d.nameSpan, true
-		}
+	decls, indices := u.declarationIndices(fullName)
+	if len(indices) == 0 {
+		return span.Span{}, span.Span{}, false
 	}
-	return span.Span{}, span.Span{}, false
+	d := decls[indices[0]]
+	return d.span, d.nameSpan, true
 }
 
 func descriptorToSymbolKind(d protoreflect.Descriptor, fallback compile.SymbolKind) compile.SymbolKind {

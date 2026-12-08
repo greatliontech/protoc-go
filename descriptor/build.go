@@ -1651,69 +1651,104 @@ func (b *fileBuilder) crossLinkAll() error {
 	return nil
 }
 
-func hasUnknownExtensionFields(m protoreflect.Message) bool {
-	return hasUnknownExtensionFieldsDepth(m, 0)
+type unknownExtScanner struct {
+	depth int
+	found bool
+	visit func(protoreflect.FieldDescriptor, protoreflect.Value) bool
 }
 
-func hasUnknownExtensionFieldsDepth(m protoreflect.Message, depth int) bool {
-	if !m.IsValid() || depth > maxDescriptorMessageDepth {
-		return false
-	}
-	if raw := m.GetUnknown(); len(raw) > 0 {
-		extRanges := m.Descriptor().ExtensionRanges()
-		if extRanges.Len() > 0 {
-			for len(raw) > 0 {
-				num, wtyp, tagLen := protowire.ConsumeTag(raw)
-				if tagLen < 0 {
-					return true
-				}
-				if extRanges.Has(num) {
-					return true
-				}
-				valLen := protowire.ConsumeFieldValue(num, wtyp, raw[tagLen:])
-				if valLen < 0 {
-					return true
-				}
-				raw = raw[tagLen+valLen:]
-			}
+func newUnknownExtScanner() *unknownExtScanner {
+	s := &unknownExtScanner{}
+	s.visit = s.visitField
+	return s
+}
+
+func descriptorHasMessageOrGroupField(md protoreflect.MessageDescriptor) bool {
+	fields := md.Fields()
+	for i := range fields.Len() {
+		fd := fields.Get(i)
+		k := fd.Kind()
+		if fd.IsMap() {
+			k = fd.MapValue().Kind()
 		}
-	}
-	found := false
-	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
+		if k == protoreflect.MessageKind || k == protoreflect.GroupKind {
 			return true
 		}
-		switch {
-		case fd.IsMap():
-			if fd.MapValue().Kind() == protoreflect.MessageKind {
-				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
-					if hasUnknownExtensionFieldsDepth(mv.Message(), depth+1) {
-						found = true
-						return false
-					}
-					return true
-				})
+	}
+	return false
+}
+
+func (s *unknownExtScanner) has(m protoreflect.Message) bool {
+	s.depth = 0
+	s.found = false
+	return s.scan(m)
+}
+
+func (s *unknownExtScanner) scan(m protoreflect.Message) bool {
+	if !m.IsValid() || s.depth > maxDescriptorMessageDepth {
+		return false
+	}
+	md := m.Descriptor()
+	extRanges := md.ExtensionRanges()
+	if raw := m.GetUnknown(); len(raw) > 0 && extRanges.Len() > 0 {
+		for len(raw) > 0 {
+			num, wtyp, tagLen := protowire.ConsumeTag(raw)
+			if tagLen < 0 || extRanges.Has(num) {
+				return true
 			}
-		case fd.IsList():
-			list := v.List()
-			for i := range list.Len() {
-				if hasUnknownExtensionFieldsDepth(list.Get(i).Message(), depth+1) {
-					found = true
+			valLen := protowire.ConsumeFieldValue(num, wtyp, raw[tagLen:])
+			if valLen < 0 {
+				return true
+			}
+			raw = raw[tagLen+valLen:]
+		}
+	}
+	if extRanges.Len() == 0 && !descriptorHasMessageOrGroupField(md) {
+		return false
+	}
+	if _, ok := m.Interface().(*descriptorpb.UninterpretedOption); ok {
+		return false
+	}
+	s.depth++
+	m.Range(s.visit)
+	s.depth--
+	return s.found
+}
+
+func (s *unknownExtScanner) visitField(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+	if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
+		return true
+	}
+	switch {
+	case fd.IsMap():
+		if mv := fd.MapValue(); mv.Kind() == protoreflect.MessageKind || mv.Kind() == protoreflect.GroupKind {
+			v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+				if s.scan(mv.Message()) {
+					s.found = true
 					return false
 				}
-			}
-		default:
-			if hasUnknownExtensionFieldsDepth(v.Message(), depth+1) {
-				found = true
+				return true
+			})
+		}
+	case fd.IsList():
+		list := v.List()
+		for i := range list.Len() {
+			if s.scan(list.Get(i).Message()) {
+				s.found = true
+				return false
 			}
 		}
-		return !found
-	})
-	return found
+	default:
+		if s.scan(v.Message()) {
+			s.found = true
+		}
+	}
+	return !s.found
 }
 
 func (b *fileBuilder) hydrateAllOptions(resolver protoregistry.ExtensionTypeResolver) {
 	seenFeats := make(map[*descriptorpb.FeatureSet]struct{}, 4)
+	scanner := newUnknownExtScanner()
 	hydrateMsg := func(m proto.Message) {
 		if m == nil {
 			return
@@ -1724,7 +1759,7 @@ func (b *fileBuilder) hydrateAllOptions(resolver protoregistry.ExtensionTypeReso
 			}
 			seenFeats[fs] = struct{}{}
 		}
-		hydrateMessageInPlace(m, resolver)
+		hydrateMessageInPlace(m, resolver, scanner)
 	}
 
 	if b.file.opts != nil {

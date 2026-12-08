@@ -167,10 +167,12 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 		}
 
 		// Extract documentation from the defining CST!
-		if decls, defTree, tErr := s.fileDeclarations(sym.File); tErr == nil {
-			for _, d := range decls {
-				if d.fullName == sym.FullName && d.kind == sym.Kind {
-					info.Documentation = extractDeclarationDoc(defTree, d.node)
+		if u, tErr := s.parsedUnit(sym.File); tErr == nil && u != nil {
+			decls, indices := u.declarationIndices(sym.FullName)
+			for _, idx := range indices {
+				d := decls[idx]
+				if d.kind == sym.Kind {
+					info.Documentation = extractDeclarationDoc(u.tree, d.node)
 					info.Signature = fallbackCSTSignature(d)
 					break
 				}

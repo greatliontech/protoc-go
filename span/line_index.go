@@ -1,6 +1,9 @@
 package span
 
-import "slices"
+import (
+	"bytes"
+	"slices"
+)
 
 const tabWidth = 8
 
@@ -37,52 +40,59 @@ type LineIndex struct {
 func NewLineIndex(src []byte) *LineIndex {
 	hasBOM := len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF
 
-	newlines := 0
-	for _, b := range src {
-		if b == '\n' {
-			newlines++
-		}
-	}
-
+	newlines := bytes.Count(src, []byte{'\n'})
 	starts := make([]int, 1, newlines+1)
 	starts[0] = 0
 
 	var tabs []tabLine
-	lineStart := 0
-	lineNum := 0
-	col := 0
-	var lineStops []tabStop
-
-	for i, b := range src {
-		if b == '\n' {
-			if len(lineStops) > 0 {
+	if bytes.IndexByte(src, '\t') < 0 {
+		pos := 0
+		for pos < len(src) {
+			rel := bytes.IndexByte(src[pos:], '\n')
+			if rel < 0 {
+				break
+			}
+			pos += rel + 1
+			starts = append(starts, pos)
+		}
+	} else {
+		lineStart := 0
+		lineNum := 0
+		for lineStart <= len(src) {
+			rel := bytes.IndexByte(src[lineStart:], '\n')
+			var lineEnd int
+			if rel < 0 {
+				lineEnd = len(src)
+			} else {
+				lineEnd = lineStart + rel
+			}
+			line := src[lineStart:lineEnd]
+			if bytes.IndexByte(line, '\t') >= 0 {
+				var lineStops []tabStop
+				col := 0
+				for i, b := range line {
+					if b == '\t' {
+						col += tabWidth - (col % tabWidth)
+						lineStops = append(lineStops, tabStop{
+							byteOff:  i,
+							colAfter: col,
+						})
+					} else {
+						col++
+					}
+				}
 				tabs = append(tabs, tabLine{
 					line:  lineNum,
 					stops: lineStops,
 				})
-				lineStops = nil
 			}
-			lineStart = i + 1
+			if rel < 0 {
+				break
+			}
+			lineStart = lineEnd + 1
 			lineNum++
-			col = 0
 			starts = append(starts, lineStart)
-			continue
 		}
-		if b == '\t' {
-			col += tabWidth - (col % tabWidth)
-			lineStops = append(lineStops, tabStop{
-				byteOff:  i - lineStart,
-				colAfter: col,
-			})
-		} else {
-			col++
-		}
-	}
-	if len(lineStops) > 0 {
-		tabs = append(tabs, tabLine{
-			line:  lineNum,
-			stops: lineStops,
-		})
 	}
 
 	return &LineIndex{

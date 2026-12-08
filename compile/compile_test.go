@@ -916,3 +916,72 @@ service LedgerService {
 		runtime.KeepAlive(res)
 	}
 }
+
+func TestPrebuiltDescriptorAtWKTPathNotOverwrittenByCanonicalBundle(t *testing.T) {
+	t.Parallel()
+
+	// Build a custom prebuilt descriptor set containing a non-standard file at a WKT path.
+	customTSRes, err := Compile([]string{"google/protobuf/timestamp.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"google/protobuf/timestamp.proto": []byte(`edition = "2024";
+package google.protobuf;
+export message Timestamp {
+  int64 custom_epoch_millis = 42;
+}
+`),
+		}),
+		IncludeStandardImports: false,
+		IncludeImports:         true,
+		IncludeSourceInfo:      false,
+	})
+	if err != nil {
+		t.Fatalf("Compile(custom timestamp): %v", err)
+	}
+
+	appRes, err := Compile([]string{"acme/app.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/app.proto": []byte(`edition = "2024";
+package acme;
+import "google/protobuf/timestamp.proto";
+export message Event {
+  google.protobuf.Timestamp at = 1;
+}
+`),
+		}),
+		Descriptors:            customTSRes.Set(),
+		IncludeStandardImports: false,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+	})
+	if err != nil {
+		t.Fatalf("Compile(app against prebuilt WKT path): %v", err)
+	}
+
+	tsCF, ok := appRes.FileByPath("google/protobuf/timestamp.proto")
+	if !ok || tsCF == nil {
+		t.Fatalf("missing google/protobuf/timestamp.proto in result")
+	}
+	checkFDP := func(label string, fdp *descriptorpb.FileDescriptorProto) {
+		t.Helper()
+		if fdp == nil {
+			t.Fatalf("%s: nil FileDescriptorProto", label)
+		}
+		if fdp.GetEdition() != descriptorpb.Edition_EDITION_2024 {
+			t.Fatalf("%s: edition = %v, want EDITION_2024 (canonical WKT overwrote prebuilt)", label, fdp.GetEdition())
+		}
+		if len(fdp.GetMessageType()) != 1 || len(fdp.GetMessageType()[0].GetField()) != 1 ||
+			fdp.GetMessageType()[0].GetField()[0].GetName() != "custom_epoch_millis" {
+			t.Fatalf("%s: unexpected Timestamp fields %v (canonical WKT overwrote prebuilt)", label, fdp.GetMessageType())
+		}
+		if fdp.GetSourceCodeInfo() != nil {
+			t.Fatalf("%s: unexpected SourceCodeInfo from built-in WKT bundle", label)
+		}
+	}
+	checkFDP("SourceProto", tsCF.SourceProto())
+	checkFDP("RuntimeProto", tsCF.RuntimeProto())
+	for _, fdp := range appRes.DescriptorSet().GetFile() {
+		if fdp.GetName() == "google/protobuf/timestamp.proto" {
+			checkFDP("DescriptorSet", fdp)
+		}
+	}
+}

@@ -745,29 +745,6 @@ func (p *printer) hasInteriorComments(n cst.Node) bool {
 	return false
 }
 
-func (p *printer) tokensHaveInteriorComments(toks []cst.Token) bool {
-	for i, tok := range toks {
-		ti := p.info(tok)
-		if i > 0 && len(ti.leading) > 0 {
-			return true
-		}
-		if i < len(toks)-1 && len(ti.trailing) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func collectNodeTokens(n cst.Node) []cst.Token {
-	var out []cst.Token
-	for tok := range n.Tokens() {
-		if tok.Kind() != token.KindEOF {
-			out = append(out, tok)
-		}
-	}
-	return out
-}
-
 func (p *printer) emitToken(tok cst.Token, displayOverride string, trackDelim bool) {
 	s := tok.Text()
 	if displayOverride != "" {

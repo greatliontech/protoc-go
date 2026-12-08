@@ -126,8 +126,10 @@ type parsedUnit struct {
 	exactKey         bool // true when lexical/header anomalies require exact contentHash in firewall key
 	fromCanonicalWKT bool
 
-	declsOnce sync.Once
-	decls     []cstDeclEntry
+	declsOnce      sync.Once
+	decls          []cstDeclEntry
+	declIndexOnce  sync.Once
+	declByFullName map[protoreflect.FullName][]int
 }
 
 func (u *parsedUnit) declarations() []cstDeclEntry {
@@ -138,6 +140,21 @@ func (u *parsedUnit) declarations() []cstDeclEntry {
 		u.decls = indexCSTDeclarations(u.tree)
 	})
 	return u.decls
+}
+
+func (u *parsedUnit) declarationIndices(fullName protoreflect.FullName) ([]cstDeclEntry, []int) {
+	if u == nil {
+		return nil, nil
+	}
+	decls := u.declarations()
+	u.declIndexOnce.Do(func() {
+		idx := make(map[protoreflect.FullName][]int, len(decls))
+		for i, d := range decls {
+			idx[d.fullName] = append(idx[d.fullName], i)
+		}
+		u.declByFullName = idx
+	})
+	return decls, u.declByFullName[fullName]
 }
 
 var getCanonicalWKTUnits = sync.OnceValue(func() map[string]*parsedUnit {

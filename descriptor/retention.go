@@ -71,8 +71,9 @@ func HydrateOptions(
 		primary:  resolver,
 		fallback: edition.BuiltInExtensionResolver(),
 	}
+	scanner := newUnknownExtScanner()
 	hydrateMsg := func(m proto.Message) {
-		hydrateMessageInPlace(m, effResolver)
+		hydrateMessageInPlace(m, effResolver, scanner)
 	}
 	hydrateEnum := func(edp *descriptorpb.EnumDescriptorProto) {
 		if edp == nil {
@@ -168,8 +169,8 @@ func UnmarshalResilient(
 	unmarshalResilientReflect(dst.ProtoReflect(), wire, effResolver, 0)
 }
 
-func hydrateMessageInPlace(m proto.Message, resolver protoregistry.ExtensionTypeResolver) {
-	if m == nil || !hasUnknownExtensionFields(m.ProtoReflect()) {
+func hydrateMessageInPlace(m proto.Message, resolver protoregistry.ExtensionTypeResolver, scanner *unknownExtScanner) {
+	if m == nil || !scanner.has(m.ProtoReflect()) {
 		return
 	}
 	wire, err := proto.MarshalOptions{AllowPartial: true, Deterministic: true}.Marshal(m)

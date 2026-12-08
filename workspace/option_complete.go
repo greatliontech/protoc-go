@@ -1852,15 +1852,17 @@ func (s *Snapshot) descriptorDoc(d protoreflect.Descriptor, kind compile.SymbolK
 		return ""
 	}
 	defFile := d.ParentFile().Path()
-	if decls, defTree, err := s.fileDeclarations(defFile); err == nil {
+	if u, err := s.parsedUnit(defFile); err == nil && u != nil {
 		wantFull := d.FullName()
+		decls, indices := u.declarationIndices(wantFull)
 		evDesc, isEV := d.(protoreflect.EnumValueDescriptor)
-		for _, entry := range decls {
-			if entry.fullName == wantFull && entry.kind == kind {
+		for _, idx := range indices {
+			entry := decls[idx]
+			if entry.kind == kind {
 				if isEV && entry.enumParent != "" && entry.enumParent != evDesc.Parent().FullName() {
 					continue
 				}
-				if doc := extractDeclarationDoc(defTree, entry.node); doc != "" {
+				if doc := extractDeclarationDoc(u.tree, entry.node); doc != "" {
 					return doc
 				}
 				break
