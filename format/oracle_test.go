@@ -370,27 +370,3 @@ func TestOracleStandardIncludeCorpusRoundtrip(t *testing.T) {
 		})
 	}
 }
-
-func FuzzFormatIdempotenceAndCommentConservation(f *testing.F) {
-	f.Add([]byte("// Header\nedition = \"2026\";\npackage acme;\nexport message Item {\n  string id = 1; // inline\n}\n"))
-	f.Add([]byte("syntax = \"proto2\";\nmessage Legacy { optional group G = 1 { optional int32 a = 2 [default = 7]; } }\n"))
-	f.Add([]byte("edition = \"2024\";\nimport \"a.proto\";\nimport option \"b.proto\";\nmessage M { option (x) = < a: 1 >; reserved foo, bar; }\n"))
-	f.Add([]byte("syntax = \"proto3\";\nmessage M ///*\n{}\n"))
-
-	f.Fuzz(func(t *testing.T, raw []byte) {
-		if len(raw) > 8192 {
-			return
-		}
-		formatted, err := format.FormatWithOptions(raw, format.Options{File: "fuzz.proto"})
-		if err != nil {
-			return
-		}
-		again, err := format.FormatWithOptions(formatted, format.Options{File: "fuzz.proto"})
-		if err != nil || !bytes.Equal(again, formatted) {
-			t.Fatalf("Format non-idempotent: err=%v\n%s", err, firstDiff(again, formatted))
-		}
-		if a, b := extractComments(raw), extractComments(formatted); !slices.Equal(a, b) {
-			t.Fatalf("Format failed comment conservation:\nin:  %q\nout: %q", a, b)
-		}
-	})
-}

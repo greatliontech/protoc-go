@@ -555,7 +555,7 @@ func TestRootFacadeSurfaceAndPurity(t *testing.T) {
 		if base == "types.go" || base == "rapid_test.go" {
 			t.Errorf("%s violates AGENTS.md file-organization law (no grab-bag %s)", relSlash, base)
 		}
-		if base == "oracle_test.go" {
+		if base == "oracle_test.go" || base == "fuzz_test.go" {
 			return nil
 		}
 		if strings.HasSuffix(base, "_test.go") {
