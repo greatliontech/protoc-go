@@ -7,7 +7,6 @@ package testoracle
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,10 +17,14 @@ import (
 
 const moduleDeclaration = "module github.com/greatliontech/protoc-go"
 
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
 // ErrRefused marks a conformance oracle refusal (missing binary, dirty or
 // mismatched reference checkout, or version/manifest mismatch). Conformance
 // tests fail non-zero on ErrRefused rather than skipping.
-var ErrRefused = errors.New("conformance oracle refused")
+const ErrRefused sentinelError = "conformance oracle refused"
 
 // RefusedError reports why an oracle binary or reference source checkout was
 // refused, naming both the expected pin and what was observed.

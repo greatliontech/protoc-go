@@ -266,10 +266,13 @@ func (p *printer) writeArrayLiteralInArray(al syntax.ArrayLiteral, last bool) {
 }
 
 func (p *printer) compactArrayLiteral(al syntax.ArrayLiteral, items []cst.Element, inArray, endsLine bool) bool {
-	if len(items) > 1 || p.hasInteriorComments(al.Node()) {
+	if len(items) > 1 {
 		return false
 	}
 	if len(items) == 1 && isNestedAggregateOrCompoundElement(items[0]) {
+		return false
+	}
+	if p.hasInteriorComments(al.Node()) {
 		return false
 	}
 	lbrack, _ := al.LBrack()
@@ -418,7 +421,7 @@ func (p *printer) writeMessageLiteralInArray(ml syntax.MessageLiteral, last bool
 }
 
 func (p *printer) compactMessageLiteral(ml syntax.MessageLiteral, fields []syntax.MessageField, inArray, endsLine bool) bool {
-	if len(fields) > 1 || p.hasInteriorComments(ml.Node()) {
+	if len(fields) > 1 {
 		return false
 	}
 	if len(fields) == 1 {
@@ -426,6 +429,9 @@ func (p *printer) compactMessageLiteral(ml syntax.MessageLiteral, fields []synta
 		if !ok || isNestedAggregateOrCompoundElement(val) {
 			return false
 		}
+	}
+	if p.hasInteriorComments(ml.Node()) {
+		return false
 	}
 	openTok, _ := ml.OpenDelimiter()
 	closeTok, _ := ml.CloseDelimiter()
@@ -487,7 +493,11 @@ func (p *printer) writeMessageField(f syntax.MessageField) {
 }
 
 func (p *printer) compoundString(parts []cst.Token, indented, punctuated bool) {
-	p.line("")
+	if p.deferIndent {
+		p.deferIndent = false
+	} else {
+		p.line("")
+	}
 	if indented {
 		p.level++
 	}

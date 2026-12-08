@@ -59,18 +59,19 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 			Err:    ErrInvalidRequest,
 		}
 	}
-	targets := slices.Clone(opts.FilesToGenerate)
-	if len(targets) == 0 {
-		targets = res.Entries()
+	rawTargets := opts.FilesToGenerate
+	if len(rawTargets) == 0 {
+		rawTargets = res.Entries()
 	}
-	if len(targets) == 0 {
+	if len(rawTargets) == 0 {
 		return nil, &Error{
 			Reason: "FilesToGenerate must not be empty",
 			Err:    ErrInvalidRequest,
 		}
 	}
-	targetSet := make(map[string]bool, len(targets))
-	for _, t := range targets {
+	targets := make([]string, 0, len(rawTargets))
+	targetSet := make(map[string]bool, len(rawTargets))
+	for _, t := range rawTargets {
 		if err := source.ValidatePath(t); err != nil {
 			return nil, &Error{
 				File:   t,
@@ -85,7 +86,11 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 				Err:    ErrInvalidRequest,
 			}
 		}
+		if targetSet[t] {
+			continue
+		}
 		targetSet[t] = true
+		targets = append(targets, t)
 	}
 
 	req := &pluginpb.CodeGeneratorRequest{
@@ -124,11 +129,14 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 			srcProto.SourceCodeInfo = nil
 		}
 		if targetSet[path] {
-			req.SourceFileDescriptors = append(req.SourceFileDescriptors, srcProto)
 			rtProto := cf.RuntimeProto()
-			if !opts.IncludeSourceInfo && rtProto != nil {
+			if rtProto == nil {
+				return
+			}
+			if !opts.IncludeSourceInfo {
 				rtProto.SourceCodeInfo = nil
 			}
+			req.SourceFileDescriptors = append(req.SourceFileDescriptors, srcProto)
 			req.ProtoFile = append(req.ProtoFile, rtProto)
 		} else {
 			req.ProtoFile = append(req.ProtoFile, srcProto)
@@ -158,6 +166,7 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 		}
 	}
 
+	targets := make([]string, 0, len(opts.FilesToGenerate))
 	targetSet := make(map[string]bool, len(opts.FilesToGenerate))
 	for _, t := range opts.FilesToGenerate {
 		if err := source.ValidatePath(t); err != nil {
@@ -174,11 +183,15 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 				Err:    ErrInvalidRequest,
 			}
 		}
+		if targetSet[t] {
+			continue
+		}
 		targetSet[t] = true
+		targets = append(targets, t)
 	}
 
 	req := &pluginpb.CodeGeneratorRequest{
-		FileToGenerate: slices.Clone(opts.FilesToGenerate),
+		FileToGenerate: targets,
 	}
 	if opts.Parameter != "" {
 		req.Parameter = proto.String(opts.Parameter)
@@ -225,7 +238,7 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 		return nil
 	}
 
-	for _, t := range opts.FilesToGenerate {
+	for _, t := range targets {
 		fd, err := set.FindFileByPath(t)
 		if err != nil {
 			return nil, &Error{
@@ -416,6 +429,8 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		sourceOverrideByName[name] = sfdp
 	}
 
+	uniqueTargets := make([]string, 0, len(raw.GetFileToGenerate()))
+	seenTargets := make(map[string]bool, len(raw.GetFileToGenerate()))
 	for _, target := range raw.GetFileToGenerate() {
 		if err := source.ValidatePath(target); err != nil {
 			return nil, &Error{
@@ -431,6 +446,11 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 				Err:    ErrInvalidRequest,
 			}
 		}
+		if seenTargets[target] {
+			continue
+		}
+		seenTargets[target] = true
+		uniqueTargets = append(uniqueTargets, target)
 	}
 
 	baseBuildOpts := descriptor.BuildOptions{
@@ -470,9 +490,9 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		}
 	}
 
-	filesSrc := make([]*descriptor.File, 0, len(raw.GetFileToGenerate()))
-	filesRt := make([]*descriptor.File, 0, len(raw.GetFileToGenerate()))
-	for _, target := range raw.GetFileToGenerate() {
+	filesSrc := make([]*descriptor.File, 0, len(uniqueTargets))
+	filesRt := make([]*descriptor.File, 0, len(uniqueTargets))
+	for _, target := range uniqueTargets {
 		sf, sOK := sourceSet.FileByPath(target)
 		rf, rOK := runtimeSet.FileByPath(target)
 		if !sOK || !rOK {
@@ -486,8 +506,11 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		filesRt = append(filesRt, rf)
 	}
 
+	rawClone := proto.Clone(raw).(*pluginpb.CodeGeneratorRequest)
+	rawClone.FileToGenerate = uniqueTargets
+
 	return &Request{
-		raw:           proto.Clone(raw).(*pluginpb.CodeGeneratorRequest),
+		raw:           rawClone,
 		params:        ParseParameters(raw.GetParameter()),
 		runtimeSet:    runtimeSet,
 		sourceSet:     sourceSet,

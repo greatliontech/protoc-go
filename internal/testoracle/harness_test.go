@@ -547,3 +547,47 @@ exit 1
 		t.Fatalf("RunPlugins = (%v, %v), want sub/out.txt=generated", outs, err)
 	}
 }
+
+func TestNilContextGuardsAndManagedManifestRefusal(t *testing.T) {
+	t.Parallel()
+
+	pin := DefaultPin()
+	// Nil context must not panic across admission and lock helpers.
+	//nolint:staticcheck // intentionally testing nil context resilience
+	if _, err := AdmitBinary(nil, "relative/protoc", pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("AdmitBinary(nil ctx) err = %v, want ErrRefused", err)
+	}
+	//nolint:staticcheck // intentionally testing nil context resilience
+	if _, err := AdmitSource(nil, "", pin); !errors.Is(err, ErrRefused) {
+		t.Fatalf("AdmitSource(nil ctx) err = %v, want ErrRefused", err)
+	}
+	//nolint:staticcheck // intentionally testing nil context resilience
+	if err := runRetryingTextFileBusy(nil, func() error { return nil }); err != nil {
+		t.Fatalf("runRetryingTextFileBusy(nil ctx) err = %v", err)
+	}
+	lockPath := filepath.Join(t.TempDir(), "test.lock")
+	//nolint:staticcheck // intentionally testing nil context resilience
+	unlock, err := acquireFileLock(nil, lockPath)
+	if err != nil {
+		t.Fatalf("acquireFileLock(nil ctx) err = %v", err)
+	}
+	unlock()
+
+	// Managed oracle binary without a valid generation manifest must be refused by admitResolvedBinary,
+	// including when accessed through a symlink alias.
+	if runtime.GOOS != "windows" {
+		repoRoot := t.TempDir()
+		genDir := ManagedGenerationDir(repoRoot, pin)
+		binPath := writeFakeOracleScript(t, genDir, `if [ "${1:-}" = "--version" ]; then echo "`+pin.VersionLine+`"; exit 0; fi; exit 1`)
+		if _, err := admitResolvedBinary(t.Context(), repoRoot, binPath, pin); !errors.Is(err, ErrRefused) {
+			t.Fatalf("admitResolvedBinary without manifest err = %v, want ErrRefused", err)
+		}
+		symlinkBin := filepath.Join(t.TempDir(), "protoc-link")
+		if err := os.Symlink(binPath, symlinkBin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admitResolvedBinary(t.Context(), repoRoot, symlinkBin, pin); !errors.Is(err, ErrRefused) {
+			t.Fatalf("admitResolvedBinary via symlink without manifest err = %v, want ErrRefused", err)
+		}
+	}
+}

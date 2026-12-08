@@ -61,7 +61,7 @@ func TestBagNilZeroValueIsolationAndCounts(t *testing.T) {
 	if items[0].Labels[0].Message != "orig" {
 		t.Fatalf("Bag aliased caller Labels on Add: %q", items[0].Labels[0].Message)
 	}
-	// Mutate returned slice and nested Labels; Bag must remain untouched.
+	// Mutate returned slice and nested Labels. Bag must remain untouched.
 	items[0].Message = "mutated"
 	items[0].Labels[0].Message = "mutated-label"
 	fresh := b.Items()

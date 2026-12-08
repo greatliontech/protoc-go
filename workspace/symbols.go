@@ -490,7 +490,7 @@ func clampSelectionSpan(outer, sel span.Span) span.Span {
 
 // WorkspaceSymbols searches all active workspace and configured read-only
 // dependency files for declarations matching query (case-insensitive substring
-// on Name or FullName; empty query returns all symbols).
+// on Name or FullName, or all symbols when query is empty).
 func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 	if s == nil || s.ws == nil {
 		return nil, nil
@@ -1461,7 +1461,7 @@ func findCommentSelectionSpans(root cst.Node, off int) (inner, full span.Span, o
 		}
 		return span.Span{}, span.Span{}, false
 	}
-	for tok := range root.Tokens() {
+	checkToken := func(tok cst.Token) (span.Span, span.Span, bool) {
 		for tr := range tok.Leading() {
 			if inSp, fSp, found := checkTrivia(tr); found {
 				return inSp, fSp, true
@@ -1471,6 +1471,23 @@ func findCommentSelectionSpans(root cst.Node, off int) (inner, full span.Span, o
 			if inSp, fSp, found := checkTrivia(tr); found {
 				return inSp, fSp, true
 			}
+		}
+		return span.Span{}, span.Span{}, false
+	}
+	var prevTok cst.Token
+	hasPrevTok := false
+	if off > 0 {
+		if tok, ok := root.TokenAtOffset(off - 1); ok {
+			prevTok = tok
+			hasPrevTok = true
+			if inSp, fSp, found := checkToken(tok); found {
+				return inSp, fSp, true
+			}
+		}
+	}
+	if tok, ok := root.TokenAtOffset(off); ok && (!hasPrevTok || tok != prevTok) {
+		if inSp, fSp, found := checkToken(tok); found {
+			return inSp, fSp, true
 		}
 	}
 	return span.Span{}, span.Span{}, false

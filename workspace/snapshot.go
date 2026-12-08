@@ -211,6 +211,8 @@ type Workspace struct {
 	linkMisses  atomic.Uint64
 
 	roExtOnce   sync.Once
+	roExtPaths  []string
+	roExtStatic bool
 	roExtFiles  []protoreflect.FileDescriptor
 	roUnitsOnce sync.Once
 	roUnits     []*parsedUnit
@@ -302,14 +304,17 @@ func (w *Workspace) isReadOnlyPath(path string) bool {
 	return ok
 }
 
-// readOnlyExtensionFiles lazily compiles and caches the subset of configured
-// ReadOnlyFiles that declare `extend` blocks so unimported custom option
-// completions remain O(1) after the first lookup even across large dependency
-// trees.
-func (w *Workspace) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
-	if w == nil || w.baseResolver == nil || len(w.readOnlyFiles) == 0 || w.initial == nil {
+// readOnlyExtensionFiles lazily discovers configured ReadOnlyFiles that declare
+// `extend` blocks. When every transitive import is itself read-only, the linked
+// descriptors are cached once on Workspace for O(1) lookup. When a read-only
+// extension file transitively imports a non-read-only path, it compiles against
+// s (reusing the Workspace link firewall) so edits or creations of editable
+// dependencies stay live.
+func (s *Snapshot) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
+	if s == nil || s.ws == nil || s.ws.baseResolver == nil || len(s.ws.readOnlyFiles) == 0 || s.ws.initial == nil {
 		return nil
 	}
+	w := s.ws
 	w.roExtOnce.Do(func() {
 		var extPaths []string
 		for _, p := range w.readOnlyFiles {
@@ -323,26 +328,78 @@ func (w *Workspace) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
 			}
 		}
 		if len(extPaths) == 0 {
+			w.roExtStatic = true
 			return
 		}
-		res, _, err := w.initial.compileInternal(extPaths, CompileOptions{
-			IncludeImports:      true,
-			IncludeSourceInfo:   true,
-			RetainSourceOptions: true,
-			Partial:             true,
-		})
-		if err != nil || res == nil || res.Set() == nil {
-			return
-		}
-		out := make([]protoreflect.FileDescriptor, 0, len(extPaths))
-		for _, p := range extPaths {
-			if df, ok := res.Set().FileByPath(p); ok && df != nil && !df.IsPlaceholder() {
-				out = append(out, df)
+		w.roExtPaths = extPaths
+
+		// Determine whether the transitive import graph of extPaths stays strictly
+		// inside read-only files and standard WKTs.
+		static := true
+		visited := make(map[string]bool, len(extPaths))
+		var checkDeps func(p string)
+		checkDeps = func(p string) {
+			if !static || visited[p] {
+				return
+			}
+			visited[p] = true
+			if w.includeStd && wkt.Contains(p) {
+				return
+			}
+			raw, err := w.baseResolver.Open(p)
+			if err != nil {
+				return
+			}
+			u := w.getOrParse(p, raw)
+			if u == nil || u.tree == nil {
+				return
+			}
+			for imp := range u.tree.View().Imports() {
+				dep, ok := imp.UnquotedPath()
+				if !ok || dep == "" {
+					continue
+				}
+				if !w.isReadOnlyPath(dep) {
+					static = false
+					return
+				}
+				checkDeps(dep)
 			}
 		}
-		w.roExtFiles = out
+		for _, p := range extPaths {
+			checkDeps(p)
+		}
+		w.roExtStatic = static
+		if static {
+			w.roExtFiles = w.initial.compileExtensionFileDescriptors(extPaths)
+		}
 	})
-	return w.roExtFiles
+	if w.roExtStatic {
+		return w.roExtFiles
+	}
+	return s.compileExtensionFileDescriptors(w.roExtPaths)
+}
+
+func (s *Snapshot) compileExtensionFileDescriptors(extPaths []string) []protoreflect.FileDescriptor {
+	if len(extPaths) == 0 {
+		return nil
+	}
+	res, _, err := s.compileInternal(extPaths, CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil || res == nil || res.Set() == nil {
+		return nil
+	}
+	out := make([]protoreflect.FileDescriptor, 0, len(extPaths))
+	for _, p := range extPaths {
+		if df, ok := res.Set().FileByPath(p); ok && df != nil && !df.IsPlaceholder() {
+			out = append(out, df)
+		}
+	}
+	return out
 }
 
 // readOnlyUnits lazily parses and caches the declaration indexes of configured
@@ -1017,12 +1074,13 @@ func (s *Snapshot) allScanFiles(compRes *compile.Result) []string {
 // firewall-memoized descriptors and diagnostics with the snapshot's exact
 // current CSTs and FileSummaries.
 type CompileResult struct {
-	snap          *Snapshot
-	entries       []string
-	opts          CompileOptions
-	raw           *compile.Result
-	units         map[string]*parsedUnit
-	hasShiftedSCI bool
+	snap            *Snapshot
+	entries         []string
+	opts            CompileOptions
+	raw             *compile.Result
+	units           map[string]*parsedUnit
+	hasShiftedTrees bool
+	hasShiftedSCI   bool
 
 	sciOnce  sync.Once
 	freshRaw *compile.Result
@@ -1035,30 +1093,31 @@ func newCompileResult(
 	raw *compile.Result,
 	units map[string]*parsedUnit,
 ) *CompileResult {
-	shifted := false
-	if opts.IncludeSourceInfo && raw != nil {
+	shiftedTrees := false
+	if raw != nil {
 		for _, cf := range raw.Files() {
 			if u, ok := units[cf.Path()]; ok && cf.Tree() != u.tree {
-				shifted = true
+				shiftedTrees = true
 				break
 			}
 		}
 	}
 	return &CompileResult{
-		snap:          snap,
-		entries:       slices.Clone(entries),
-		opts:          opts,
-		raw:           raw,
-		units:         units,
-		hasShiftedSCI: shifted,
+		snap:            snap,
+		entries:         slices.Clone(entries),
+		opts:            opts,
+		raw:             raw,
+		units:           units,
+		hasShiftedTrees: shiftedTrees,
+		hasShiftedSCI:   opts.IncludeSourceInfo && shiftedTrees,
 	}
 }
 
-func (r *CompileResult) effectiveRaw() *compile.Result {
+func (r *CompileResult) refreshRaw() *compile.Result {
 	if r == nil || r.raw == nil {
 		return nil
 	}
-	if !r.hasShiftedSCI || r.snap == nil || r.snap.ws == nil {
+	if r.snap == nil || r.snap.ws == nil {
 		return r.raw
 	}
 	r.sciOnce.Do(func() {
@@ -1075,7 +1134,7 @@ func (r *CompileResult) effectiveRaw() *compile.Result {
 			Descriptors:             r.snap.ws.descriptors,
 			IncludeStandardImports:  r.snap.ws.includeStd,
 			IncludeImports:          r.opts.IncludeImports,
-			IncludeSourceInfo:       true,
+			IncludeSourceInfo:       r.opts.IncludeSourceInfo,
 			RetainSourceOptions:     r.opts.RetainSourceOptions,
 			RequireSyntaxIdentifier: r.snap.ws.requireSyntax,
 			AllowUnstable:           r.snap.ws.allowUnstable,
@@ -1093,7 +1152,30 @@ func (r *CompileResult) effectiveRaw() *compile.Result {
 	return r.freshRaw
 }
 
+func (r *CompileResult) effectiveRaw() *compile.Result {
+	if r == nil || r.raw == nil {
+		return nil
+	}
+	if !r.hasShiftedSCI {
+		return r.raw
+	}
+	return r.refreshRaw()
+}
+
+func (r *CompileResult) effectiveTreeRaw() *compile.Result {
+	if r == nil || r.raw == nil {
+		return nil
+	}
+	if !r.hasShiftedTrees {
+		return r.raw
+	}
+	return r.refreshRaw()
+}
+
 // DescriptorSet returns a fresh FileDescriptorSet honoring CompileOptions.
+// compileInternal records every file included in DescriptorSet inside
+// contentSensitiveFiles whenever IncludeSourceInfo is enabled, so r.raw is
+// always synchronized without triggering a cold recompile on shifted imports.
 func (r *CompileResult) DescriptorSet() *descriptorpb.FileDescriptorSet {
 	if r == nil || r.raw == nil {
 		return &descriptorpb.FileDescriptorSet{}
@@ -1129,18 +1211,20 @@ func (r *CompileResult) RuntimeProto(path string) *descriptorpb.FileDescriptorPr
 	return cf.RuntimeProto()
 }
 
-// Set returns the isolated *descriptor.Set materialized by compilation.
+// Set returns the isolated *descriptor.Set materialized by compilation,
+// synchronized to the snapshot's current syntax trees.
 func (r *CompileResult) Set() *descriptor.Set {
-	raw := r.effectiveRaw()
+	raw := r.effectiveTreeRaw()
 	if raw == nil {
 		return nil
 	}
 	return raw.Set()
 }
 
-// FileDescriptor looks up path's *descriptor.File in r.
+// FileDescriptor looks up path's *descriptor.File in r, synchronized to the
+// snapshot's current syntax trees.
 func (r *CompileResult) FileDescriptor(path string) (*descriptor.File, bool) {
-	raw := r.effectiveRaw()
+	raw := r.effectiveTreeRaw()
 	if raw == nil || raw.Set() == nil {
 		return nil, false
 	}
@@ -1179,12 +1263,14 @@ func (r *CompileResult) Summary(path string) (*compile.FileSummary, bool) {
 	return nil, false
 }
 
-// Symbols returns the compilation-local *compile.SymbolTable.
+// Symbols returns the compilation-local *compile.SymbolTable synchronized to
+// the snapshot's current syntax trees.
 func (r *CompileResult) Symbols() *compile.SymbolTable {
-	if r == nil || r.raw == nil {
+	raw := r.effectiveTreeRaw()
+	if raw == nil {
 		return nil
 	}
-	return r.raw.Symbols()
+	return raw.Symbols()
 }
 
 // Diagnostics returns a defensive copy of all diagnostics in deterministic

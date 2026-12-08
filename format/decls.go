@@ -1,7 +1,8 @@
 package format
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -100,31 +101,55 @@ func (p *printer) header() {
 		p.writePackageDecl(pkgDecl)
 	}
 
-	sort.SliceStable(imports, func(a, b int) bool {
-		ao := imports[a].Modifier() == syntax.ImportOption
-		bo := imports[b].Modifier() == syntax.ImportOption
-		if ao != bo {
-			return !ao
+	type importSortItem struct {
+		decl        syntax.ImportDecl
+		mod         syntax.ImportModifier
+		isOpt       bool
+		path        string
+		modRank     int
+		hasComments bool
+	}
+	sortItems := make([]importSortItem, len(imports))
+	for i, imp := range imports {
+		path, _ := imp.UnquotedPath()
+		mod := imp.Modifier()
+		sortItems[i] = importSortItem{
+			decl:        imp,
+			mod:         mod,
+			isOpt:       mod == syntax.ImportOption,
+			path:        path,
+			modRank:     importModifierRank(mod),
+			hasComments: p.nodeHasComments(imp.Node()),
 		}
-		ap, _ := imports[a].UnquotedPath()
-		bp, _ := imports[b].UnquotedPath()
-		if ap != bp {
-			return ap < bp
+	}
+	slices.SortStableFunc(sortItems, func(a, b importSortItem) int {
+		if a.isOpt != b.isOpt {
+			if !a.isOpt {
+				return -1
+			}
+			return 1
 		}
-		ar := importModifierRank(imports[a].Modifier())
-		br := importModifierRank(imports[b].Modifier())
-		if ar != br {
-			return ar < br
+		if c := cmp.Compare(a.path, b.path); c != 0 {
+			return c
 		}
-		return p.nodeHasComments(imports[a].Node()) && !p.nodeHasComments(imports[b].Node())
+		if c := cmp.Compare(a.modRank, b.modRank); c != 0 {
+			return c
+		}
+		if a.hasComments != b.hasComments {
+			if a.hasComments {
+				return -1
+			}
+			return 1
+		}
+		return 0
 	})
 
-	var keptImports []syntax.ImportDecl
-	for k, imp := range imports {
-		if k > 0 && sameImportKey(imp, imports[k-1]) && !p.nodeHasComments(imp.Node()) {
+	keptImports := make([]syntax.ImportDecl, 0, len(sortItems))
+	for k, item := range sortItems {
+		if k > 0 && item.mod == sortItems[k-1].mod && item.path == sortItems[k-1].path && !item.hasComments {
 			continue
 		}
-		keptImports = append(keptImports, imp)
+		keptImports = append(keptImports, item.decl)
 	}
 	if len(keptImports) > 0 {
 		if p.hasWritten {
@@ -162,15 +187,6 @@ func importModifierRank(m syntax.ImportModifier) int {
 	default:
 		return 1
 	}
-}
-
-func sameImportKey(a, b syntax.ImportDecl) bool {
-	if a.Modifier() != b.Modifier() {
-		return false
-	}
-	ap, _ := a.UnquotedPath()
-	bp, _ := b.UnquotedPath()
-	return ap == bp
 }
 
 func (p *printer) writeHeaderStringAssign(kw, eq, semi cst.Token, val syntax.StringLiteral, hasVal bool) {

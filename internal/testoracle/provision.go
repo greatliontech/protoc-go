@@ -32,14 +32,16 @@ const (
 	manifestFileName = ".manifest.sha256"
 )
 
-var strippedGitEnvKeys = []string{
-	"GIT_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-	"GIT_COMMON_DIR",
-	"GIT_PREFIX",
+func strippedGitEnvKeys() []string {
+	return []string{
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_COMMON_DIR",
+		"GIT_PREFIX",
+	}
 }
 
 // ProvisionOptions configures developer-time `.ref/protobuf` + `.ref/abseil-cpp`
@@ -96,9 +98,12 @@ func (o ProvisionOptions) normalized() (PinSpec, func(string) (string, bool), st
 // ProvisionSource ensures `<repoRoot>/.ref/protobuf` holds an unmodified
 // checkout at pin.Commit (and `<repoRoot>/.ref/abseil-cpp` holds an unmodified
 // checkout at pin.AbseilCommit when configured). Clean matching checkouts are
-// reused offline; dirty or mismatched checkouts are refused rather than
+// reused offline, while dirty or mismatched checkouts are refused rather than
 // overwritten.
 func ProvisionSource(ctx context.Context, repoRoot string, opts ProvisionOptions) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	effPin := opts.effectivePin()
 	if repoRoot == "" {
 		return "", &RefusedError{
@@ -266,6 +271,9 @@ func verifyCleanCheckout(ctx context.Context, gitPath, dir, label, wantCommit, p
 // `.ref/protoc-oracle/<generation>/bin/protoc` binary when not already present
 // and manifest-verified.
 func ProvisionProtoc(ctx context.Context, repoRoot string, opts ProvisionOptions) (AdmittedOracle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	effPin := opts.effectivePin()
 	if repoRoot == "" {
 		return AdmittedOracle{}, &RefusedError{
@@ -347,13 +355,13 @@ func ProvisionProtoc(ctx context.Context, repoRoot string, opts ProvisionOptions
 			Reason: fmt.Sprintf("cmake configure failed: %v", err),
 		}
 	}
-	if _, err := runTool(ctx, cmakePath, workDir, "--build", buildDir, "--parallel", strconv.Itoa(jobs)); err != nil {
+	if _, err := runTool(ctx, cmakePath, workDir, "--build", buildDir, "--config", "Release", "--parallel", strconv.Itoa(jobs)); err != nil {
 		return AdmittedOracle{}, &RefusedError{
 			Pin:    pin.Summary(),
 			Reason: fmt.Sprintf("cmake build failed: %v", err),
 		}
 	}
-	if _, err := runTool(ctx, cmakePath, workDir, "--install", buildDir, "--prefix", stageInstallDir); err != nil {
+	if _, err := runTool(ctx, cmakePath, workDir, "--install", buildDir, "--config", "Release", "--prefix", stageInstallDir); err != nil {
 		return AdmittedOracle{}, &RefusedError{
 			Pin:    pin.Summary(),
 			Reason: fmt.Sprintf("cmake install failed: %v", err),
@@ -568,11 +576,12 @@ func sha256File(path string) (string, error) {
 }
 
 func sanitizedToolEnv(parentEnv []string) []string {
+	stripped := strippedGitEnvKeys()
 	out := make([]string, 0, len(parentEnv)+1)
 	for _, kv := range parentEnv {
 		key, _, _ := strings.Cut(kv, "=")
 		if strings.EqualFold(key, "GIT_TERMINAL_PROMPT") ||
-			slices.ContainsFunc(strippedGitEnvKeys, func(blocked string) bool { return strings.EqualFold(key, blocked) }) {
+			slices.ContainsFunc(stripped, func(blocked string) bool { return strings.EqualFold(key, blocked) }) {
 			continue
 		}
 		out = append(out, kv)

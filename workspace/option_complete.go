@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -232,7 +233,7 @@ func (s *Snapshot) completeOptionContext(
 	var out []CompletionItem
 
 	if inFeatureSet {
-		for _, cf := range coreFeatureFields {
+		for _, cf := range coreFeatureFields() {
 			if strings.HasPrefix(cf.name, prefix) {
 				out = append(out, CompletionItem{
 					Label:       cf.name,
@@ -351,7 +352,7 @@ func (s *Snapshot) completeOptionValue(
 	// complete even on standalone or broken buffers.
 	if len(lhs) == 3 && lhs[0].Text() == "features" && lhs[1].Text() == "." {
 		featName := lhs[2].Text()
-		for _, cf := range coreFeatureFields {
+		for _, cf := range coreFeatureFields() {
 			if cf.name == featName {
 				var out []CompletionItem
 				for _, val := range cf.values {
@@ -1406,6 +1407,38 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		}
 	}
 
+	addCSTAnyDecls := func(p string, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
+		for _, d := range decls {
+			if d.kind != compile.SymbolMessage || d.node.Kind() != cst.KindMessageDecl || seen[d.fullName] {
+				continue
+			}
+			if p != filePath && !isCSTCrossFileVisible(d.node, depTree) {
+				continue
+			}
+			if !matchesAnyMsg(d.fullName) {
+				continue
+			}
+			seen[d.fullName] = true
+			label := "[" + urlDomain + string(d.fullName) + "]"
+			imp := ""
+			detail := "google.protobuf.Any payload"
+			if unimported && p != filePath {
+				imp = p
+				detail = fmt.Sprintf("google.protobuf.Any payload (import %q)", p)
+			}
+			out = append(out, CompletionItem{
+				Label:         label,
+				InsertText:    label + afterCloseBrack,
+				Kind:          CompletionOption,
+				Detail:        detail,
+				Documentation: extractDeclarationDoc(depTree, d.node),
+				Deprecated:    d.deprecated,
+				ReplaceSpan:   repSpan,
+				ImportPath:    imp,
+			})
+		}
+	}
+
 	if compRes != nil && compRes.Set() != nil {
 		for _, fd := range compRes.Set().Files() {
 			if isImported(fd.Path()) {
@@ -1418,6 +1451,11 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 			addMsgFile(fd, false)
 		}
 	}
+	for _, depPath := range slices.Sorted(maps.Keys(rtDeps)) {
+		if decls, depTree, err := s.fileDeclarations(depPath); err == nil {
+			addCSTAnyDecls(depPath, decls, depTree, false)
+		}
+	}
 	if compRes != nil && compRes.Set() != nil {
 		for _, fd := range compRes.Set().Files() {
 			p := fd.Path()
@@ -1426,8 +1464,16 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 			}
 		}
 	}
+	for _, wsPath := range s.files {
+		if isImported(wsPath) || directOptDeps[wsPath] || (!allowInternalWKT && isInternalMetadataWKT(wsPath)) {
+			continue
+		}
+		if decls, depTree, err := s.fileDeclarations(wsPath); err == nil {
+			addCSTAnyDecls(wsPath, decls, depTree, true)
+		}
+	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			p := fd.Path()
 			if !isImported(p) && s.Exists(p) && (allowInternalWKT || !isInternalMetadataWKT(p)) {
 				addMsgFile(fd, true)
@@ -1437,35 +1483,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 			if isImported(roU.path) || directOptDeps[roU.path] || !s.Exists(roU.path) || (!allowInternalWKT && isInternalMetadataWKT(roU.path)) {
 				continue
 			}
-			for _, d := range roU.declarations() {
-				if d.kind != compile.SymbolMessage || d.node.Kind() != cst.KindMessageDecl || seen[d.fullName] {
-					continue
-				}
-				if roU.path != filePath && !isCSTCrossFileVisible(d.node, roU.tree) {
-					continue
-				}
-				if !matchesAnyMsg(d.fullName) {
-					continue
-				}
-				seen[d.fullName] = true
-				label := "[" + urlDomain + string(d.fullName) + "]"
-				imp := ""
-				detail := "google.protobuf.Any payload"
-				if roU.path != filePath {
-					imp = roU.path
-					detail = fmt.Sprintf("google.protobuf.Any payload (import %q)", roU.path)
-				}
-				out = append(out, CompletionItem{
-					Label:         label,
-					InsertText:    label + afterCloseBrack,
-					Kind:          CompletionOption,
-					Detail:        detail,
-					Documentation: extractDeclarationDoc(roU.tree, d.node),
-					Deprecated:    d.deprecated,
-					ReplaceSpan:   repSpan,
-					ImportPath:    imp,
-				})
-			}
+			addCSTAnyDecls(roU.path, roU.declarations(), roU.tree, true)
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
@@ -1566,7 +1584,7 @@ func (s *Snapshot) resolveOptionExtension(
 	if !allowUnimported || s.ws == nil {
 		return nil
 	}
-	for _, roFD := range s.ws.readOnlyExtensionFiles() {
+	for _, roFD := range s.readOnlyExtensionFiles() {
 		var found protoreflect.FieldDescriptor
 		collectFileExtensions(roFD, func(xd protoreflect.FieldDescriptor, defFile string) {
 			if found != nil || !matchesTarget(xd) || !isCrossFileVisibleExtension(xd, defFile, filePath) {
@@ -1590,7 +1608,7 @@ func (s *Snapshot) findVisibleMessageDescriptor(fullName protoreflect.FullName, 
 	if s.ws == nil {
 		return nil
 	}
-	for _, roFD := range s.ws.readOnlyExtensionFiles() {
+	for _, roFD := range s.readOnlyExtensionFiles() {
 		if d := findMessageInFile(roFD, fullName); d != nil {
 			return d
 		}
@@ -1651,8 +1669,8 @@ func isCrossFileVisibleExtension(xd protoreflect.FieldDescriptor, definingFile, 
 }
 
 // completeCustomOptionExtensions collects option/aggregate extensions targeting
-// extendeeFull. Already-imported extensions are emitted with ImportPath == "";
-// unimported visible extensions from workspace files, ReadOnlyFiles, WKTs, and
+// extendeeFull. Already-imported extensions are emitted with ImportPath == "".
+// Unimported visible extensions from workspace files, ReadOnlyFiles, WKTs, and
 // pre-materialized Descriptors are emitted with ImportPath == definingFile.
 //
 // When bracketWrapMode starts with "[", candidates are wrapped as `[<name>]`
@@ -1789,7 +1807,7 @@ func (s *Snapshot) completeCustomOptionExtensions(
 		}
 	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			if !isImported(fd.Path()) && s.Exists(fd.Path()) {
 				collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
 					addExt(xd, defFile, true)
@@ -1872,18 +1890,13 @@ func parenthesizedOptionReplaceSpan(
 	repStart := openParenTok.Span().Start
 	repEnd := max(openParenTok.Span().End, offset)
 	if tree != nil {
-		seenOpen := false
 		prevEnd := openParenTok.Span().End
 		allowLeadingDot := true
 		expectIdent := true
-		for tok := range tree.Root().Tokens() {
-			if !seenOpen {
-				if tok.Span() == openParenTok.Span() {
-					seenOpen = true
-				}
-				continue
-			}
-			if tok.Kind() == token.KindEOF {
+		root := tree.Root()
+		for {
+			tok, ok := root.TokenAtOffset(prevEnd)
+			if !ok || tok.Kind() == token.KindEOF {
 				break
 			}
 			if tok.Span().Start != prevEnd {

@@ -5,16 +5,19 @@
 package format
 
 import (
-	"errors"
 	"strings"
 
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 )
 
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
 // ErrParse is matched via errors.Is when formatting refuses an input containing
 // lexical or syntax errors.
-var ErrParse = errors.New("format: input has syntax errors")
+const ErrParse sentinelError = "format: input has syntax errors"
 
 // ParseError reports structured syntax diagnostics for an input refused by
 // Format, FormatWithOptions, or FormatTree.

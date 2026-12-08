@@ -61,7 +61,7 @@ func (o *Oracle) Pin() PinSpec { return o.admitted.Pin.Clone() }
 
 // ResolveBinaryPath resolves the candidate oracle executable path without ever
 // consulting PATH. When PROTOCGO_ORACLE_PROTOC is set in lookupEnv, its value
-// must be a non-empty absolute path; otherwise ManagedProtocBinaryPath is used.
+// must be a non-empty absolute path. Otherwise ManagedProtocBinaryPath is used.
 func ResolveBinaryPath(repoRoot string, pin PinSpec, lookupEnv func(string) (string, bool)) (string, error) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
@@ -100,6 +100,9 @@ func ResolveBinaryPath(repoRoot string, pin PinSpec, lookupEnv func(string) (str
 // runs in a closed environment without PATH lookup, and reports exact
 // pin.VersionLine on `--version`.
 func AdmitBinary(ctx context.Context, binaryPath string, pin PinSpec) (AdmittedOracle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if binaryPath == "" || !filepath.IsAbs(binaryPath) {
 		return AdmittedOracle{}, &RefusedError{
 			Binary: binaryPath,
@@ -202,6 +205,9 @@ func closedOracleEnv(tempDir string) []string {
 // git checkout at pin.Commit without modifying disk or fetching over the
 // network.
 func AdmitSource(ctx context.Context, repoRoot string, pin PinSpec) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if repoRoot == "" {
 		return "", &RefusedError{
 			Pin:    pin.Summary(),
@@ -258,6 +264,38 @@ func RequireSource(tb testing.TB) string {
 	return srcDir
 }
 
+func isSameFilePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	fiA, errA := os.Stat(a)
+	if errA != nil {
+		return false
+	}
+	fiB, errB := os.Stat(b)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(fiA, fiB)
+}
+
+func admitResolvedBinary(ctx context.Context, repoRoot, binPath string, pin PinSpec) (AdmittedOracle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if repoRoot != "" {
+		if absRoot, err := filepath.Abs(repoRoot); err == nil {
+			managedBin := ManagedProtocBinaryPath(absRoot, pin)
+			if isSameFilePath(binPath, managedBin) {
+				if err := verifyGenerationManifest(ManagedGenerationDir(absRoot, pin), pin); err != nil {
+					return AdmittedOracle{}, err
+				}
+			}
+		}
+	}
+	return AdmitBinary(ctx, binPath, pin)
+}
+
 // Require resolves and admits the pinned reference `protoc` oracle for tb,
 // failing immediately with `REFUSED:` (never skipping) when unavailable or
 // mismatched.
@@ -272,7 +310,7 @@ func Require(tb testing.TB) *Oracle {
 	if err != nil {
 		tb.Fatalf("REFUSED: %v", err)
 	}
-	admitted, err := AdmitBinary(tb.Context(), binPath, pin)
+	admitted, err := admitResolvedBinary(tb.Context(), repoRoot, binPath, pin)
 	if err != nil {
 		tb.Fatalf("REFUSED: %v", err)
 	}
@@ -432,6 +470,9 @@ func (o *Oracle) execProtoc(ctx context.Context, workDir string, stdin []byte, a
 }
 
 func (o *Oracle) execProtocWithEnv(ctx context.Context, workDir string, extraEnv []string, stdin []byte, args []string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var stdout, stderr bytes.Buffer
 	runErr := runRetryingTextFileBusy(ctx, func() error {
 		stdout.Reset()
@@ -733,6 +774,9 @@ func sortedKeys[V any](m map[string]V) []string {
 // hits a transient kernel ETXTBSY race caused by a concurrent fork/exec in
 // another goroutine before its child closes O_CLOEXEC descriptors on execve.
 func runRetryingTextFileBusy(ctx context.Context, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	delay := time.Millisecond
 	for attempt := 0; ; attempt++ {
 		err := fn()

@@ -401,3 +401,81 @@ service OrderService {
 		runtime.KeepAlive(out)
 	}
 }
+
+func TestInlineBlockDelimCommentBeforeCompoundStringNoTrailingSpacesAndIdempotent(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "top-level option compound string after line comment containing block opener",
+			src: `syntax = "proto3";
+option foo = // /* comment
+  "a"
+  "b";
+`,
+		},
+		{
+			name: "nested message option compound string after line comment containing block closer",
+			src: `syntax = "proto3";
+message M {
+  option bar = // */ comment
+    "alpha"
+    "beta";
+}
+`,
+		},
+		{
+			name: "field compact option and message literal compound strings after inline block-delim comment",
+			src: `syntax = "proto2";
+message M {
+  optional string x = 1 [default = // /* keep
+    "one"
+    "two"];
+  option (ext) = {
+    s: // /* keep2
+      "three"
+      "four"
+  };
+}
+`,
+		},
+		{
+			name: "consecutive inline block-delim comments before scalar value",
+			src: `syntax = "proto3";
+message M {
+  option foo = // /* first
+    // */ second
+    "single";
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out1, err := format.Format([]byte(tc.src))
+			if err != nil {
+				t.Fatalf("Format pass 1 failed: %v", err)
+			}
+			for i, line := range strings.Split(string(out1), "\n") {
+				if strings.TrimRight(line, " \t") != line {
+					t.Fatalf("line %d has trailing whitespace %q in:\n%s", i+1, line, string(out1))
+				}
+			}
+			if strings.Contains(string(out1), "\n\n  \"") || strings.Contains(string(out1), "\n\n    \"") {
+				t.Fatalf("unexpected blank line before compound string in:\n%s", string(out1))
+			}
+			out2, err := format.Format(out1)
+			if err != nil {
+				t.Fatalf("Format pass 2 failed: %v", err)
+			}
+			if !bytes.Equal(out1, out2) {
+				t.Fatalf("not idempotent:\npass 1:\n%s\npass 2:\n%s", string(out1), string(out2))
+			}
+		})
+	}
+}

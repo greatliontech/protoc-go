@@ -205,6 +205,7 @@ type printer struct {
 	closingDelta int
 	prevIsOpener bool
 	hasWritten   bool
+	deferIndent  bool
 	pending      []comment
 }
 
@@ -236,7 +237,7 @@ func newPrinter(root cst.Node) *printer {
 					ws:   wsBuf.take(),
 				})
 			case token.TriviaBOM, token.TriviaInvalidControl:
-				// Strip leading UTF-8 BOM; invalid control runs already trigger
+				// Strip leading UTF-8 BOM. Invalid control runs already trigger
 				// lexical error diagnostics gated by FormatTree.
 			}
 		}
@@ -596,7 +597,16 @@ func (p *printer) pushDelimiter(s string) {
 	}
 }
 
+const indentSpaces = "                                                                "
+
 func (p *printer) text(s string) {
+	if p.deferIndent && s != "" {
+		p.deferIndent = false
+		if s != "\n" {
+			p.spaceWanted = false
+			p.indent(false)
+		}
+	}
 	if p.spaceWanted {
 		p.spaceWanted = false
 		first, _ := utf8.DecodeRuneInString(s)
@@ -620,8 +630,11 @@ func (p *printer) line(s string) {
 	if strings.TrimSpace(s) != "" {
 		p.indent(false)
 		p.text(s)
-	} else if p.last == 0 {
-		return
+	} else {
+		p.deferIndent = false
+		if p.last == 0 {
+			return
+		}
 	}
 	p.text("\n")
 
@@ -649,6 +662,7 @@ func (p *printer) space() {
 }
 
 func (p *printer) indent(isCloser bool) {
+	p.deferIndent = false
 	if p.last != '\n' {
 		return
 	}
@@ -656,8 +670,12 @@ func (p *printer) indent(isCloser bool) {
 	if isCloser && len(p.openers) > 0 && p.openers[len(p.openers)-1].indented {
 		lvl--
 	}
-	if lvl < 0 {
-		lvl = 0
+	if lvl <= 0 {
+		return
+	}
+	if n := lvl * 2; n <= len(indentSpaces) {
+		p.text(indentSpaces[:n])
+		return
 	}
 	p.text(strings.Repeat("  ", lvl))
 }
@@ -711,8 +729,20 @@ func (p *printer) nodeHasComments(n cst.Node) bool {
 }
 
 func (p *printer) hasInteriorComments(n cst.Node) bool {
-	toks := collectNodeTokens(n)
-	return p.tokensHaveInteriorComments(toks)
+	hasPrev := false
+	prevHasTrailing := false
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			continue
+		}
+		ti := p.info(tok)
+		if hasPrev && (prevHasTrailing || len(ti.leading) > 0) {
+			return true
+		}
+		hasPrev = true
+		prevHasTrailing = len(ti.trailing) > 0
+	}
+	return false
 }
 
 func (p *printer) tokensHaveInteriorComments(toks []cst.Token) bool {
@@ -1014,7 +1044,7 @@ func (p *printer) inlineComments(cs []comment) {
 			if strings.Contains(body, "*/") || strings.Contains(body, "/*") {
 				p.text(strings.TrimSpace(text))
 				p.line("")
-				p.indent(false)
+				p.deferIndent = true
 				continue
 			}
 			if body == "" {

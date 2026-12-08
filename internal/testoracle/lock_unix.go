@@ -13,6 +13,9 @@ import (
 )
 
 func acquireFileLock(ctx context.Context, lockPath string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

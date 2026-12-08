@@ -390,7 +390,7 @@ export message Island {
 					t.Errorf("concurrent SemanticTokens failed: %v", stErr)
 				}
 				if _, rnErr := snap.Rename("dep/base.proto", 55, "BaseRenamed"); rnErr != nil {
-					// Rename may either succeed or fail depending on offset; ensure no data race!
+					// Rename may either succeed or fail depending on offset. Ensure no data race!
 					_ = rnErr
 				}
 			}
@@ -761,7 +761,7 @@ func TestSnapshotCanonicalWKTNoFalseShiftedSCIAndTreeIdentity(t *testing.T) {
 		t.Fatalf("initial LinkMisses = %d, want 1", got)
 	}
 
-	// Materialize SourceProto and Set on the first unshifted compilation; canonical
+	// Materialize SourceProto and Set on the first unshifted compilation. Canonical
 	// WKT CST identity must match so effectiveRaw() does NOT trigger a redundant compile!
 	if sp := res1.SourceProto("acme/app.proto"); sp == nil || sp.GetSourceCodeInfo() == nil {
 		t.Fatalf("missing SourceCodeInfo on acme/app.proto")
@@ -1170,5 +1170,164 @@ func TestWorkspaceBoundedParseAndLinkLRUCaches(t *testing.T) {
 	}
 	if ws.Stats().LinkHits <= hitsBefore {
 		t.Fatalf("expected LinkHits to advance on cached recent snapshot")
+	}
+}
+
+func TestCompileResultFreshDescriptorSetAndSymbolsAfterTriviaShift(t *testing.T) {
+	t.Parallel()
+
+	depSrc := []byte("syntax = \"proto3\";\npackage acme;\nmessage Dep { int32 id = 1; }\n")
+	appSrc := []byte("syntax = \"proto3\";\npackage acme;\nimport \"acme/dep.proto\";\nmessage App { Dep dep = 1; }\n")
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/dep.proto": depSrc,
+			"acme/app.proto": appSrc,
+		}),
+		Files:                  []string{"acme/dep.proto", "acme/app.proto"},
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	optsDirectSCI := CompileOptions{IncludeImports: false, IncludeSourceInfo: true, RetainSourceOptions: true}
+	optsNoSCI := CompileOptions{IncludeImports: true, IncludeSourceInfo: false, RetainSourceOptions: true}
+
+	if _, err := ws.Snapshot().Compile([]string{"acme/app.proto"}, optsDirectSCI); err != nil {
+		t.Fatalf("initial Compile(direct SCI): %v", err)
+	}
+	if _, err := ws.Snapshot().Compile([]string{"acme/app.proto"}, optsNoSCI); err != nil {
+		t.Fatalf("initial Compile(no-SCI): %v", err)
+	}
+
+	prefix := "// added comment line 1\n// added comment line 2\n"
+	shiftedDep := append([]byte(prefix), depSrc...)
+	s2, err := ws.Snapshot().Update("acme/dep.proto", shiftedDep)
+	if err != nil {
+		t.Fatalf("Update(dep): %v", err)
+	}
+	wantDepOff := bytes.Index(shiftedDep, []byte("Dep"))
+
+	// 1. With IncludeImports: false, IncludeSourceInfo: true, trivia shift on the
+	//    imported dependency hits linkCache, hasShiftedSCI is true, and DescriptorSet()
+	//    serves the already-fresh direct file WITHOUT triggering refreshRaw().
+	hitsBefore := ws.Stats().LinkHits
+	rDirectSCI, err := s2.Compile([]string{"acme/app.proto"}, optsDirectSCI)
+	if err != nil {
+		t.Fatalf("shifted Compile(direct SCI): %v", err)
+	}
+	if ws.Stats().LinkHits <= hitsBefore || !rDirectSCI.hasShiftedSCI {
+		t.Fatalf("expected linkCache hit with hasShiftedSCI=true, got hits=%d->%d hasShiftedSCI=%v",
+			hitsBefore, ws.Stats().LinkHits, rDirectSCI.hasShiftedSCI)
+	}
+	fds := rDirectSCI.DescriptorSet()
+	if len(fds.GetFile()) != 1 || fds.GetFile()[0].GetName() != "acme/app.proto" {
+		t.Fatalf("DescriptorSet files = %v, want [acme/app.proto]", fds.GetFile())
+	}
+	if rDirectSCI.freshRaw != nil {
+		t.Fatalf("DescriptorSet() unnecessarily triggered refreshRaw() on shifted import")
+	}
+	// Accessing shifted dependency SourceProto triggers refreshRaw() and returns updated SourceCodeInfo.
+	depSP := rDirectSCI.SourceProto("acme/dep.proto")
+	var depMsgLine int32 = -1
+	for _, loc := range depSP.GetSourceCodeInfo().GetLocation() {
+		if slices.Equal(loc.GetPath(), []int32{4, 0}) {
+			depMsgLine = loc.GetSpan()[0]
+			break
+		}
+	}
+	if depMsgLine != 4 {
+		t.Fatalf("SourceProto(dep) message start line = %d, want 4", depMsgLine)
+	}
+
+	// 2. With IncludeSourceInfo: false, trivia shift hits linkCache (hasShiftedTrees=true,
+	//    hasShiftedSCI=false), and Symbols(), Set(), and FileDescriptor() ALL refresh to
+	//    the snapshot's current CST root and shifted byte spans!
+	hitsBefore = ws.Stats().LinkHits
+	rNoSCI, err := s2.Compile([]string{"acme/app.proto"}, optsNoSCI)
+	if err != nil {
+		t.Fatalf("shifted Compile(no-SCI): %v", err)
+	}
+	if ws.Stats().LinkHits <= hitsBefore || !rNoSCI.hasShiftedTrees || rNoSCI.hasShiftedSCI {
+		t.Fatalf("expected linkCache hit with hasShiftedTrees=true hasShiftedSCI=false, got trees=%v sci=%v",
+			rNoSCI.hasShiftedTrees, rNoSCI.hasShiftedSCI)
+	}
+	depTree, ok := rNoSCI.Tree("acme/dep.proto")
+	if !ok || depTree == nil {
+		t.Fatalf("missing Tree(acme/dep.proto)")
+	}
+	depFD, ok := rNoSCI.FileDescriptor("acme/dep.proto")
+	if !ok || depFD == nil {
+		t.Fatalf("missing FileDescriptor(acme/dep.proto)")
+	}
+	if depFD.Meta().Node != depTree.Root() {
+		t.Fatalf("FileDescriptor(dep).Meta().Node != shifted Tree.Root()")
+	}
+	if setFD, ok := rNoSCI.Set().FileByPath("acme/dep.proto"); !ok || setFD.Meta().Node != depTree.Root() {
+		t.Fatalf("Set().FileByPath(dep).Meta().Node != shifted Tree.Root()")
+	}
+	depMsg := depFD.Messages().ByName("Dep").(*descriptor.Message)
+	if depMsg.Meta().NameSpan.Start != wantDepOff {
+		t.Fatalf("FileDescriptor(dep) Dep NameSpan.Start = %d, want %d", depMsg.Meta().NameSpan.Start, wantDepOff)
+	}
+	symNoSCI, ok := rNoSCI.Symbols().LookupByFullName("acme.Dep")
+	if !ok || symNoSCI.NameSpan.Start != wantDepOff {
+		t.Fatalf("Symbols(no-SCI) acme.Dep NameSpan.Start = %d (ok=%v), want %d", symNoSCI.NameSpan.Start, ok, wantDepOff)
+	}
+}
+
+func TestReadOnlyExtensionFileLiveAcrossEditableDependencyUpdates(t *testing.T) {
+	t.Parallel()
+
+	roExtSrc := []byte(`syntax = "proto3";
+package ro.ext;
+import "google/protobuf/descriptor.proto";
+import "acme/cfg.proto";
+extend google.protobuf.MessageOptions {
+  acme.Cfg ro_cfg = 50123;
+}
+`)
+	cfgV1 := []byte("syntax = \"proto3\";\npackage acme;\nmessage Cfg { string alpha = 1; }\n")
+	cfgV2 := []byte("syntax = \"proto3\";\npackage acme;\nmessage Cfg { string beta_live = 1; }\n")
+	appSrc := []byte("syntax = \"proto3\";\npackage app;\nmessage M {\n  option (ro.ext.ro_cfg) = { b\n}\n")
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"ro/ext.proto":   roExtSrc,
+			"acme/cfg.proto": cfgV1,
+			"app/app.proto":  appSrc,
+		}),
+		Files:                  []string{"acme/cfg.proto", "app/app.proto"},
+		ReadOnlyFiles:          []string{"ro/ext.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	off := bytes.Index(appSrc, []byte("{ b")) + len("{ b")
+	// Trigger initial readOnlyExtensionFiles resolution on v1.
+	if _, err := ws.Snapshot().Completions("app/app.proto", off); err != nil {
+		t.Fatalf("v1 Completions: %v", err)
+	}
+
+	// Update editable dependency acme/cfg.proto to add field beta_live.
+	s2, err := ws.Snapshot().Update("acme/cfg.proto", cfgV2)
+	if err != nil {
+		t.Fatalf("Update(cfgV2): %v", err)
+	}
+	items, err := s2.Completions("app/app.proto", off)
+	if err != nil {
+		t.Fatalf("v2 Completions: %v", err)
+	}
+	found := false
+	for _, it := range items {
+		if it.Label == "beta_live" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected live field 'beta_live' from editable dependency of ReadOnlyFiles extension, got %v", items)
 	}
 }

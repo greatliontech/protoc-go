@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -28,7 +30,52 @@ const (
 	FeatureSupportsEditions uint64 = uint64(pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
 )
 
-const emptyGeneratorErrorReason = "code generator returned empty error"
+const (
+	emptyGeneratorErrorReason = "code generator returned empty error"
+	maxInsertionOutputBytes   = 64 << 20
+)
+
+func validateOutputPath(name string) error {
+	if err := source.ValidatePath(name); err != nil {
+		return err
+	}
+	rest := name
+	for {
+		seg, tail, hasMore := strings.Cut(rest, "/")
+		for i := range len(seg) {
+			b := seg[i]
+			if b < 0x20 || b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+				return fmt.Errorf("output path segment %q contains non-portable character %q", seg, b)
+			}
+		}
+		if last := seg[len(seg)-1]; last == ' ' || last == '.' {
+			return fmt.Errorf("output path segment %q must not end with space or '.'", seg)
+		}
+		if isWindowsReservedDeviceName(seg) {
+			return fmt.Errorf("output path segment %q uses a reserved device name", seg)
+		}
+		if !hasMore {
+			break
+		}
+		rest = tail
+	}
+	return nil
+}
+
+func isWindowsReservedDeviceName(seg string) bool {
+	stem, _, _ := strings.Cut(seg, ".")
+	stem = strings.TrimRight(stem, " ")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"COM¹", "COM²", "COM³",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"LPT¹", "LPT²", "LPT³":
+		return true
+	default:
+		return false
+	}
+}
 
 // Capabilities declares the feature bitmask and edition range supported by a
 // code-generator plugin. Use DefaultCapabilities() for full Proto2 through
@@ -84,17 +131,26 @@ func (g *GeneratedFile) InsertionPoint() string {
 
 // Write appends p to g, satisfying io.Writer.
 func (g *GeneratedFile) Write(p []byte) (int, error) {
+	if g == nil {
+		return 0, &Error{Reason: "nil GeneratedFile", Err: ErrInvalidResponse}
+	}
 	return g.buf.Write(p)
 }
 
 // WriteString appends s to g, satisfying io.StringWriter.
 func (g *GeneratedFile) WriteString(s string) (int, error) {
+	if g == nil {
+		return 0, &Error{Reason: "nil GeneratedFile", Err: ErrInvalidResponse}
+	}
 	return g.buf.WriteString(s)
 }
 
 // P formats each argument via fmt.Sprint with no separator and appends a
 // trailing '\n' newline.
 func (g *GeneratedFile) P(args ...any) {
+	if g == nil {
+		return
+	}
 	for _, a := range args {
 		_, _ = fmt.Fprint(&g.buf, a)
 	}
@@ -103,6 +159,9 @@ func (g *GeneratedFile) P(args ...any) {
 
 // Printf appends fmt.Sprintf(format, args...) to g without adding an implicit newline.
 func (g *GeneratedFile) Printf(format string, args ...any) {
+	if g == nil {
+		return
+	}
 	_, _ = fmt.Fprintf(&g.buf, format, args...)
 }
 
@@ -161,7 +220,7 @@ func (g *GeneratedFile) AnnotateSemantic(
 	semantic descriptorpb.GeneratedCodeInfo_Annotation_Semantic,
 	sp span.Span,
 ) {
-	if g == nil || desc == nil || desc.ParentFile() == nil || sp.Start < 0 || sp.End < sp.Start {
+	if g == nil || desc == nil || desc.ParentFile() == nil || sp.Start < 0 || sp.End < sp.Start || sp.End > math.MaxInt32 {
 		return
 	}
 	ann := &descriptorpb.GeneratedCodeInfo_Annotation{
@@ -222,7 +281,7 @@ func (r *Response) NewGeneratedFile(name string) (*GeneratedFile, error) {
 	if r == nil {
 		return nil, &Error{Reason: "nil Response", Err: ErrInvalidResponse}
 	}
-	if err := source.ValidatePath(name); err != nil {
+	if err := validateOutputPath(name); err != nil {
 		return nil, &Error{
 			File:   name,
 			Reason: err.Error(),
@@ -240,7 +299,7 @@ func (r *Response) NewInsertion(name, insertionPoint string) (*GeneratedFile, er
 	if r == nil {
 		return nil, &Error{Reason: "nil Response", Err: ErrInvalidResponse}
 	}
-	if err := source.ValidatePath(name); err != nil {
+	if err := validateOutputPath(name); err != nil {
 		return nil, &Error{
 			File:           name,
 			InsertionPoint: insertionPoint,
@@ -511,12 +570,14 @@ func (f *OutputFile) GeneratedCodeInfo() *descriptorpb.GeneratedCodeInfo {
 type OutputSet struct {
 	order  []string
 	byName map[string]*OutputFile
+	dirs   map[string]bool
 }
 
 // NewOutputSet constructs an empty *OutputSet.
 func NewOutputSet() *OutputSet {
 	return &OutputSet{
 		byName: make(map[string]*OutputFile),
+		dirs:   make(map[string]bool),
 	}
 }
 
@@ -527,6 +588,10 @@ func (s *OutputSet) Clone() *OutputSet {
 		return out
 	}
 	out.order = slices.Clone(s.order)
+	out.dirs = maps.Clone(s.dirs)
+	if out.dirs == nil {
+		out.dirs = make(map[string]bool)
+	}
 	for k, v := range s.byName {
 		var clonedInfo *descriptorpb.GeneratedCodeInfo
 		if v.info != nil {
@@ -539,6 +604,58 @@ func (s *OutputSet) Clone() *OutputSet {
 		}
 	}
 	return out
+}
+
+func (s *OutputSet) addFile(pluginName string, f *OutputFile) error {
+	if _, exists := s.byName[f.name]; exists {
+		return &Error{
+			Plugin: pluginName,
+			File:   f.name,
+			Reason: "tried to write the same file twice",
+			Err:    ErrDuplicateFile,
+		}
+	}
+	if s.dirs[f.name] {
+		return &Error{
+			Plugin: pluginName,
+			File:   f.name,
+			Reason: "output path collides with existing directory",
+			Err:    ErrInvalidResponse,
+		}
+	}
+	for idx := strings.IndexByte(f.name, '/'); idx >= 0; {
+		parent := f.name[:idx]
+		if _, exists := s.byName[parent]; exists {
+			return &Error{
+				Plugin: pluginName,
+				File:   f.name,
+				Reason: fmt.Sprintf("output path parent %q collides with existing file", parent),
+				Err:    ErrInvalidResponse,
+			}
+		}
+		next := strings.IndexByte(f.name[idx+1:], '/')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	if s.byName == nil {
+		s.byName = make(map[string]*OutputFile)
+	}
+	if s.dirs == nil {
+		s.dirs = make(map[string]bool)
+	}
+	s.order = append(s.order, f.name)
+	s.byName[f.name] = f
+	for idx := strings.IndexByte(f.name, '/'); idx >= 0; {
+		s.dirs[f.name[:idx]] = true
+		next := strings.IndexByte(f.name[idx+1:], '/')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	return nil
 }
 
 // Files returns all OutputFiles in creation order.
@@ -728,28 +845,36 @@ func ApplyResponse(
 		cur = nil
 
 		if st.insertionPoint == "" {
-			if _, exists := out.byName[st.name]; exists {
-				return &Error{
-					Plugin: pluginName,
-					File:   st.name,
-					Reason: "tried to write the same file twice",
-					Err:    ErrDuplicateFile,
-				}
-			}
 			var clonedInfo *descriptorpb.GeneratedCodeInfo
 			if st.info != nil {
 				clonedInfo = proto.Clone(st.info).(*descriptorpb.GeneratedCodeInfo)
 			}
-			out.order = append(out.order, st.name)
-			out.byName[st.name] = &OutputFile{
+			return out.addFile(pluginName, &OutputFile{
 				name:    st.name,
 				content: bytes.Clone(st.data.Bytes()),
 				info:    clonedInfo,
-			}
-			return nil
+			})
 		}
 
 		return applyInsertionStream(pluginName, out, st.name, st.insertionPoint, st.data.Bytes(), st.info)
+	}
+
+	cloneGCI := func(fileName, insPoint string, info *descriptorpb.GeneratedCodeInfo) (*descriptorpb.GeneratedCodeInfo, error) {
+		if info == nil {
+			return nil, nil
+		}
+		for _, ann := range info.GetAnnotation() {
+			if ann == nil {
+				return nil, &Error{
+					Plugin:         pluginName,
+					File:           fileName,
+					InsertionPoint: insPoint,
+					Reason:         "nil GeneratedCodeInfo.Annotation entry",
+					Err:            ErrInvalidResponse,
+				}
+			}
+		}
+		return proto.Clone(info).(*descriptorpb.GeneratedCodeInfo), nil
 	}
 
 	for _, f := range resp.GetFile() {
@@ -784,7 +909,7 @@ func ApplyResponse(
 			if err := flushCurrent(); err != nil {
 				return nil, err
 			}
-			if err := source.ValidatePath(name); err != nil {
+			if err := validateOutputPath(name); err != nil {
 				return nil, &Error{
 					Plugin:         pluginName,
 					File:           name,
@@ -793,17 +918,21 @@ func ApplyResponse(
 					Err:            ErrInvalidResponse,
 				}
 			}
+			info, err := cloneGCI(name, insPoint, f.GetGeneratedCodeInfo())
+			if err != nil {
+				return nil, err
+			}
 			cur = &activeStream{
 				name:           name,
 				insertionPoint: insPoint,
-				info:           f.GetGeneratedCodeInfo(),
+				info:           info,
 			}
 
 		case name != "":
 			if err := flushCurrent(); err != nil {
 				return nil, err
 			}
-			if err := source.ValidatePath(name); err != nil {
+			if err := validateOutputPath(name); err != nil {
 				return nil, &Error{
 					Plugin: pluginName,
 					File:   name,
@@ -811,9 +940,13 @@ func ApplyResponse(
 					Err:    ErrInvalidResponse,
 				}
 			}
+			info, err := cloneGCI(name, "", f.GetGeneratedCodeInfo())
+			if err != nil {
+				return nil, err
+			}
 			cur = &activeStream{
 				name: name,
-				info: f.GetGeneratedCodeInfo(),
+				info: info,
 			}
 
 		default:
@@ -822,6 +955,23 @@ func ApplyResponse(
 					Plugin: pluginName,
 					Reason: "first file chunk returned by plugin did not specify a file name",
 					Err:    ErrInvalidResponse,
+				}
+			}
+			if anns := f.GetGeneratedCodeInfo().GetAnnotation(); len(anns) > 0 {
+				if cur.info == nil {
+					cur.info = &descriptorpb.GeneratedCodeInfo{}
+				}
+				for _, ann := range anns {
+					if ann == nil {
+						return nil, &Error{
+							Plugin:         pluginName,
+							File:           cur.name,
+							InsertionPoint: cur.insertionPoint,
+							Reason:         "nil GeneratedCodeInfo.Annotation entry",
+							Err:            ErrInvalidResponse,
+						}
+					}
+					cur.info.Annotation = append(cur.info.Annotation, proto.Clone(ann).(*descriptorpb.GeneratedCodeInfo_Annotation))
 				}
 			}
 		}
@@ -850,6 +1000,16 @@ func applyInsertionStream(
 			InsertionPoint: insertionPoint,
 			Reason:         "tried to insert into file that does not exist",
 			Err:            ErrInsertionTarget,
+		}
+	}
+
+	if int64(len(rawData)) > maxInsertionOutputBytes {
+		return &Error{
+			Plugin:         pluginName,
+			File:           filename,
+			InsertionPoint: insertionPoint,
+			Reason:         "insertion output exceeds maximum size",
+			Err:            ErrInvalidResponse,
 		}
 	}
 
@@ -890,11 +1050,41 @@ func applyInsertionStream(
 	indent := targetFile.content[pos:indentEnd]
 
 	var spliced []byte
-	if len(indent) == 0 || len(data) == 0 {
+	dataLen := int64(len(data))
+	indentLen := int64(len(indent))
+	if indentLen == 0 || dataLen == 0 {
+		if dataLen > maxInsertionOutputBytes || int64(len(targetFile.content))+dataLen > maxInsertionOutputBytes {
+			return &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "insertion output exceeds maximum size",
+				Err:            ErrInvalidResponse,
+			}
+		}
 		spliced = data
 	} else {
-		lineCount := bytes.Count(data, []byte{'\n'})
-		spliced = make([]byte, 0, len(data)+lineCount*len(indent))
+		lineCount := int64(bytes.Count(data, []byte{'\n'}))
+		if dataLen > maxInsertionOutputBytes || lineCount > (maxInsertionOutputBytes-dataLen)/indentLen {
+			return &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "insertion output exceeds maximum size",
+				Err:            ErrInvalidResponse,
+			}
+		}
+		splicedLen := dataLen + lineCount*indentLen
+		if int64(len(targetFile.content))+splicedLen > maxInsertionOutputBytes {
+			return &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "insertion output exceeds maximum size",
+				Err:            ErrInvalidResponse,
+			}
+		}
+		spliced = make([]byte, 0, int(splicedLen))
 		dataPos := 0
 		for dataPos < len(data) {
 			spliced = append(spliced, indent...)
@@ -905,50 +1095,93 @@ func applyInsertionStream(
 		}
 	}
 
-	updated := make([]byte, 0, len(targetFile.content)+len(spliced))
-	updated = append(updated, targetFile.content[:pos]...)
-	updated = append(updated, spliced...)
-	updated = append(updated, targetFile.content[pos:]...)
-	targetFile.content = updated
+	effIndent := len(indent)
+	if len(data) == 0 {
+		effIndent = 0
+	}
 
-	// Update in-memory GeneratedCodeInfo on targetFile if either side carries annotations.
-	if targetFile.info != nil || len(infoToInsert.GetAnnotation()) > 0 {
+	var updatedInfo *descriptorpb.GeneratedCodeInfo
+	hasUpdatedInfo := targetFile.info != nil || len(infoToInsert.GetAnnotation()) > 0
+	if hasUpdatedInfo {
 		baseInfo := targetFile.info
 		if baseInfo == nil {
 			baseInfo = &descriptorpb.GeneratedCodeInfo{}
 		}
-		targetFile.info = mergeShiftedGeneratedCodeInfo(baseInfo, infoToInsert, data, pos, len(spliced), len(indent))
+		var err error
+		updatedInfo, err = mergeShiftedGeneratedCodeInfo(
+			pluginName, filename, insertionPoint,
+			baseInfo, infoToInsert, data, pos, len(spliced), effIndent,
+		)
+		if err != nil {
+			return err
+		}
 	}
 
-	// If a `<filename>.pb.meta` sidecar file exists in out, update it in place
-	// preserving wire vs textformat encoding; otherwise, when infoToInsert has
-	// annotations, create `<filename>.pb.meta` with wire-encoded shifted metadata.
+	// Update an existing `<filename>.pb.meta` sidecar in place preserving wire vs
+	// textformat encoding. Otherwise, when infoToInsert has annotations, create
+	// `<filename>.pb.meta` with wire-encoded shifted metadata.
 	metaName := filename + ".pb.meta"
-	if metaFile, hasMeta := out.byName[metaName]; hasMeta {
+	metaFile, hasMeta := out.byName[metaName]
+	var nextMetaBytes []byte
+	writeExistingMeta := false
+	createMeta := false
+	if hasMeta {
 		parsedMeta, isText, ok := parseGeneratedCodeInfoSidecar(metaFile.content)
 		if ok {
-			merged := mergeShiftedGeneratedCodeInfo(parsedMeta, infoToInsert, data, pos, len(spliced), len(indent))
+			merged, err := mergeShiftedGeneratedCodeInfo(
+				pluginName, filename, insertionPoint,
+				parsedMeta, infoToInsert, data, pos, len(spliced), effIndent,
+			)
+			if err != nil {
+				return err
+			}
 			if isText {
 				if formatted, err := (prototext.MarshalOptions{
 					Multiline: true,
 					Resolver:  new(protoregistry.Types),
 				}).Marshal(merged); err == nil {
-					metaFile.content = formatted
+					nextMetaBytes = formatted
+					writeExistingMeta = true
 				}
 			} else {
 				if wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(merged); err == nil {
-					metaFile.content = wire
+					nextMetaBytes = wire
+					writeExistingMeta = true
 				}
 			}
 		}
 	} else if len(infoToInsert.GetAnnotation()) > 0 {
-		merged := mergeShiftedGeneratedCodeInfo(&descriptorpb.GeneratedCodeInfo{}, infoToInsert, data, pos, len(spliced), len(indent))
-		if wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(merged); err == nil {
-			out.order = append(out.order, metaName)
-			out.byName[metaName] = &OutputFile{
-				name:    metaName,
-				content: wire,
+		if out.dirs[metaName] {
+			return &Error{
+				Plugin:         pluginName,
+				File:           metaName,
+				InsertionPoint: insertionPoint,
+				Reason:         "metadata sidecar path collides with existing directory",
+				Err:            ErrInvalidResponse,
 			}
+		}
+		if wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(updatedInfo); err == nil {
+			nextMetaBytes = wire
+			createMeta = true
+		}
+	}
+
+	updated := make([]byte, 0, len(targetFile.content)+len(spliced))
+	updated = append(updated, targetFile.content[:pos]...)
+	updated = append(updated, spliced...)
+	updated = append(updated, targetFile.content[pos:]...)
+	targetFile.content = updated
+	if hasUpdatedInfo {
+		targetFile.info = updatedInfo
+	}
+	if writeExistingMeta {
+		metaFile.content = nextMetaBytes
+	} else if createMeta {
+		if err := out.addFile(pluginName, &OutputFile{
+			name:    metaName,
+			content: nextMetaBytes,
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -956,6 +1189,9 @@ func applyInsertionStream(
 }
 
 func parseGeneratedCodeInfoSidecar(raw []byte) (info *descriptorpb.GeneratedCodeInfo, isText bool, ok bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return &descriptorpb.GeneratedCodeInfo{}, true, true
+	}
 	wireMsg := &descriptorpb.GeneratedCodeInfo{}
 	unmarshalWire := proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}
 	if err := unmarshalWire.Unmarshal(raw, wireMsg); err == nil && len(wireMsg.ProtoReflect().GetUnknown()) == 0 {
@@ -970,56 +1206,124 @@ func parseGeneratedCodeInfoSidecar(raw []byte) (info *descriptorpb.GeneratedCode
 }
 
 func mergeShiftedGeneratedCodeInfo(
+	pluginName string,
+	filename string,
+	insertionPoint string,
 	base *descriptorpb.GeneratedCodeInfo,
 	toInsert *descriptorpb.GeneratedCodeInfo,
 	insertionContent []byte,
 	insertionOffset int,
 	insertionLength int,
 	indentLength int,
-) *descriptorpb.GeneratedCodeInfo {
+) (*descriptorpb.GeneratedCodeInfo, error) {
 	out := &descriptorpb.GeneratedCodeInfo{}
 	crossedOffset := false
 
-	appendShiftedInserted := func() {
+	checkSpan := func(b, e int64) (int32, int32, error) {
+		if b < 0 || e < b || b > math.MaxInt32 || e > math.MaxInt32 {
+			return 0, 0, &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "GeneratedCodeInfo annotation span invalid or out of int32 range",
+				Err:            ErrInvalidResponse,
+			}
+		}
+		return int32(b), int32(e), nil
+	}
+
+	appendShiftedInserted := func() error {
 		if toInsert == nil || len(toInsert.GetAnnotation()) == 0 {
-			return
+			return nil
 		}
 		contentLimit := max(len(insertionContent)-1, 0)
 		prefix := insertionContent[:contentLimit]
 		for _, srcAnn := range toInsert.GetAnnotation() {
+			if srcAnn == nil {
+				return &Error{
+					Plugin:         pluginName,
+					File:           filename,
+					InsertionPoint: insertionPoint,
+					Reason:         "nil GeneratedCodeInfo.Annotation entry",
+					Err:            ErrInvalidResponse,
+				}
+			}
 			annBegin := int(srcAnn.GetBegin())
 			annEnd := int(srcAnn.GetEnd())
-			clampedBegin := min(max(annBegin, 0), contentLimit)
-			clampedEnd := min(max(annEnd, clampedBegin), contentLimit)
+			if annBegin < 0 || annEnd < annBegin {
+				return &Error{
+					Plugin:         pluginName,
+					File:           filename,
+					InsertionPoint: insertionPoint,
+					Reason:         "GeneratedCodeInfo annotation span invalid or out of int32 range",
+					Err:            ErrInvalidResponse,
+				}
+			}
+			clampedBegin := min(annBegin, contentLimit)
+			clampedEnd := min(annEnd, contentLimit)
 			nlBegin := bytes.Count(prefix[:clampedBegin], []byte{'\n'})
 			nlEnd := bytes.Count(prefix[:clampedEnd], []byte{'\n'})
+			b32, e32, err := checkSpan(
+				int64(annBegin)+int64(insertionOffset)+(1+int64(nlBegin))*int64(indentLength),
+				int64(annEnd)+int64(insertionOffset)+(1+int64(nlEnd))*int64(indentLength),
+			)
+			if err != nil {
+				return err
+			}
 			cloned := proto.Clone(srcAnn).(*descriptorpb.GeneratedCodeInfo_Annotation)
-			cloned.Begin = proto.Int32(int32(annBegin + insertionOffset + (1+nlBegin)*indentLength))
-			cloned.End = proto.Int32(int32(annEnd + insertionOffset + (1+nlEnd)*indentLength))
+			cloned.Begin = proto.Int32(b32)
+			cloned.End = proto.Int32(e32)
 			out.Annotation = append(out.Annotation, cloned)
 		}
+		return nil
 	}
 
 	for _, srcAnn := range base.GetAnnotation() {
-		b := int(srcAnn.GetBegin())
-		e := int(srcAnn.GetEnd())
-		if b >= insertionOffset && !crossedOffset {
-			crossedOffset = true
-			appendShiftedInserted()
+		if srcAnn == nil {
+			return nil, &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "nil GeneratedCodeInfo.Annotation entry",
+				Err:            ErrInvalidResponse,
+			}
 		}
-		if b >= insertionOffset {
-			b += insertionLength
-			e += insertionLength
-		} else if e > insertionOffset {
-			e += insertionLength
+		b := int64(srcAnn.GetBegin())
+		e := int64(srcAnn.GetEnd())
+		if b < 0 || e < b {
+			return nil, &Error{
+				Plugin:         pluginName,
+				File:           filename,
+				InsertionPoint: insertionPoint,
+				Reason:         "GeneratedCodeInfo annotation span invalid or out of int32 range",
+				Err:            ErrInvalidResponse,
+			}
+		}
+		if b >= int64(insertionOffset) && !crossedOffset {
+			crossedOffset = true
+			if err := appendShiftedInserted(); err != nil {
+				return nil, err
+			}
+		}
+		if b >= int64(insertionOffset) {
+			b += int64(insertionLength)
+			e += int64(insertionLength)
+		} else if e > int64(insertionOffset) {
+			e += int64(insertionLength)
+		}
+		b32, e32, err := checkSpan(b, e)
+		if err != nil {
+			return nil, err
 		}
 		cloned := proto.Clone(srcAnn).(*descriptorpb.GeneratedCodeInfo_Annotation)
-		cloned.Begin = proto.Int32(int32(b))
-		cloned.End = proto.Int32(int32(e))
+		cloned.Begin = proto.Int32(b32)
+		cloned.End = proto.Int32(e32)
 		out.Annotation = append(out.Annotation, cloned)
 	}
 	if !crossedOffset {
-		appendShiftedInserted()
+		if err := appendShiftedInserted(); err != nil {
+			return nil, err
+		}
 	}
-	return out
+	return out, nil
 }

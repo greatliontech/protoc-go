@@ -42,7 +42,7 @@ func (s Severity) String() string {
 type Code string
 
 // Label attaches a secondary explanatory note to a Span (optionally in another
-// File during cross-file semantic linking; an empty File refers to the
+// File during cross-file semantic linking, where an empty File refers to the
 // enclosing Diagnostic.File).
 type Label struct {
 	File    string

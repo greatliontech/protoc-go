@@ -3,33 +3,34 @@
 // protocol-free language-intelligence queries over byte offsets and spans.
 package workspace
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
-var (
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
+const (
 	// ErrAlreadyExists is returned by Snapshot.Create when the target path
 	// already exists in the snapshot.
-	ErrAlreadyExists = errors.New("workspace: file already exists")
+	ErrAlreadyExists sentinelError = "workspace: file already exists"
 
 	// ErrReadOnly is returned by Snapshot.Rename, Snapshot.Create, or
 	// Snapshot.Delete when an operation attempts to modify a read-only
 	// dependency or embedded well-known type.
-	ErrReadOnly = errors.New("workspace: target file is read-only")
+	ErrReadOnly sentinelError = "workspace: target file is read-only"
 
 	// ErrInvalidName is returned by Snapshot.Rename when the replacement
 	// identifier or package name is not lexically valid.
-	ErrInvalidName = errors.New("workspace: invalid replacement identifier")
+	ErrInvalidName sentinelError = "workspace: invalid replacement identifier"
 
 	// ErrRenameTarget is returned by Snapshot.Rename when the cursor does not
 	// point at a renameable declaration, reference, or package header.
-	ErrRenameTarget = errors.New("workspace: no renameable symbol at offset")
+	ErrRenameTarget sentinelError = "workspace: no renameable symbol at offset"
 
 	// ErrRenameConflict is returned by Snapshot.Rename when renaming would
 	// collide with an existing declaration, reserved name, C++ sibling enum
 	// value, or inner-scope shadow.
-	ErrRenameConflict = errors.New("workspace: rename causes a symbol collision")
+	ErrRenameConflict sentinelError = "workspace: rename causes a symbol collision"
 )
 
 // RenameError describes a structured failure while planning a cross-file rename.

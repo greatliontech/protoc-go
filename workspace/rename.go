@@ -539,20 +539,25 @@ func (s *Snapshot) planPackageRename(originPath string, oldPkg protoreflect.Full
 	return plan, nil
 }
 
-var forbiddenTypeDeclNames = map[string]bool{
+func isForbiddenTypeDeclName(name string) bool {
+	switch name {
 	// Built-in scalar and compound field type names
-	"bool": true, "bytes": true, "double": true, "fixed32": true, "fixed64": true,
-	"float": true, "int32": true, "int64": true, "sfixed32": true, "sfixed64": true,
-	"sint32": true, "sint64": true, "string": true, "uint32": true, "uint64": true,
-	"group": true, "map": true,
-	// Protocol Buffers statement, declaration, modifier, and literal keywords
-	"syntax": true, "edition": true, "import": true, "weak": true, "public": true,
-	"package": true, "option": true, "inf": true, "nan": true, "true": true, "false": true,
-	"max": true, "to": true, "message": true, "enum": true, "service": true,
-	"rpc": true, "returns": true, "stream": true, "oneof": true,
-	"extensions": true, "extend": true, "reserved": true,
-	"optional": true, "repeated": true, "required": true,
-	"export": true, "local": true,
+	case "bool", "bytes", "double", "fixed32", "fixed64",
+		"float", "int32", "int64", "sfixed32", "sfixed64",
+		"sint32", "sint64", "string", "uint32", "uint64",
+		"group", "map",
+		// Protocol Buffers statement, declaration, modifier, and literal keywords
+		"syntax", "edition", "import", "weak", "public",
+		"package", "option", "inf", "nan", "true", "false",
+		"max", "to", "message", "enum", "service",
+		"rpc", "returns", "stream", "oneof",
+		"extensions", "extend", "reserved",
+		"optional", "repeated", "required",
+		"export", "local":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName string) (*RenamePlan, error) {
@@ -573,7 +578,7 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 		}
 	}
 	if (sym.Kind == compile.SymbolMessage || sym.Kind == compile.SymbolEnum || sym.Kind == compile.SymbolService) &&
-		forbiddenTypeDeclNames[newName] {
+		isForbiddenTypeDeclName(newName) {
 		return nil, &RenameError{
 			Path:   originPath,
 			Target: string(sym.FullName),
@@ -614,7 +619,8 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 	if allRes != nil && allRes.Symbols() != nil {
 		if isGroupDecl {
 			for _, checkFull := range []protoreflect.FullName{newGroupMsgFull, newGroupFldFull} {
-				if existing, ok := allRes.Symbols().LookupByFullName(checkFull); ok && existing.NameSpan != sym.NameSpan {
+				if existing, ok := allRes.Symbols().LookupByFullName(checkFull); ok &&
+					existing.FullName != msgFull && existing.FullName != fldFull {
 					return nil, &RenameError{
 						Path:   sym.File,
 						Target: string(sym.FullName),

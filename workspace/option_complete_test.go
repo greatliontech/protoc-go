@@ -1067,3 +1067,101 @@ export message Holder {
 		t.Fatalf("expected relative [Container.nested_ext], got %v", aggRelItems)
 	}
 }
+
+func TestAnyTypeURLCompletesFromEditableWorkspaceCSTFallback(t *testing.T) {
+	t.Parallel()
+
+	optSrc := []byte(`edition = "2024";
+package acme.opt;
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/any.proto";
+export message Spec {
+  google.protobuf.Any payload = 1;
+}
+extend google.protobuf.MessageOptions {
+  Spec spec = 50200;
+}
+`)
+	// Intentionally broken editable workspace file whose message is still parseable via CST.
+	brokenEditableSrc := []byte(`edition = "2024";
+package acme.broken;
+export message DraftPayload {
+  string id = 1;
+}
+local message SecretPayload {
+  string hidden = 1;
+}
+message Incomplete {
+  string broken_field =
+`)
+	callerSrc := []byte(`edition = "2024";
+package acme.use;
+import "acme/opt.proto";
+export message Use {
+  option (acme.opt.spec) = {
+    payload: {
+      [type.googleapis.com/acme.broken.
+    }
+  };
+}
+`)
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/opt.proto":    optSrc,
+			"acme/broken.proto": brokenEditableSrc,
+			"acme/use.proto":    callerSrc,
+		}),
+		Files:                  []string{"acme/opt.proto", "acme/broken.proto", "acme/use.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	off := strings.Index(string(callerSrc), "[type.googleapis.com/acme.broken.") + len("[type.googleapis.com/acme.broken.")
+	items, err := ws.Snapshot().Completions("acme/use.proto", off)
+	if err != nil {
+		t.Fatalf("Completions: %v", err)
+	}
+	foundDraft := false
+	foundSecret := false
+	for _, it := range items {
+		if it.Label == "[type.googleapis.com/acme.broken.DraftPayload]" {
+			foundDraft = true
+			if it.ImportPath != "acme/broken.proto" {
+				t.Fatalf("DraftPayload ImportPath = %q, want acme/broken.proto", it.ImportPath)
+			}
+		}
+		if it.Label == "[type.googleapis.com/acme.broken.SecretPayload]" {
+			foundSecret = true
+		}
+	}
+	if !foundDraft {
+		t.Fatalf("expected CST fallback Any completion for DraftPayload, got %v", items)
+	}
+	if foundSecret {
+		t.Fatalf("local message SecretPayload leaked into cross-file Any completions: %v", items)
+	}
+
+	// Verify parenthesizedOptionReplaceSpan replaces the full contiguous `(acme.opt.spec)` span.
+	optOff := strings.Index(string(callerSrc), "(acme.opt") + len("(acme")
+	optItems, err := ws.Snapshot().Completions("acme/use.proto", optOff)
+	if err != nil {
+		t.Fatalf("Completions(parenthesized): %v", err)
+	}
+	wantStart := strings.Index(string(callerSrc), "(acme.opt.spec)")
+	wantEnd := wantStart + len("(acme.opt.spec)")
+	foundSpec := false
+	for _, it := range optItems {
+		if it.Label == "(acme.opt.spec)" {
+			foundSpec = true
+			if it.ReplaceSpan.Start != wantStart || it.ReplaceSpan.End != wantEnd {
+				t.Fatalf("(acme.opt.spec) ReplaceSpan = %+v, want [%d, %d)", it.ReplaceSpan, wantStart, wantEnd)
+			}
+		}
+	}
+	if !foundSpec {
+		t.Fatalf("expected (acme.opt.spec) completion, got %v", optItems)
+	}
+}

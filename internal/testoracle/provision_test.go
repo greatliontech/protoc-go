@@ -67,7 +67,7 @@ func TestSanitizedToolEnvStripsAmbientGitHooksVars(t *testing.T) {
 	got := sanitizedToolEnv(raw)
 	for _, kv := range got {
 		key, val, _ := strings.Cut(kv, "=")
-		for _, forbidden := range strippedGitEnvKeys {
+		for _, forbidden := range strippedGitEnvKeys() {
 			if strings.EqualFold(key, forbidden) {
 				t.Fatalf("sanitizedToolEnv leaked %s in %q", forbidden, kv)
 			}
@@ -203,6 +203,7 @@ mode="configure"
 build_dir=""
 prefix=""
 src_dir=""
+config=""
 has_absl_dir=0
 prev=""
 for arg in "$@"; do
@@ -211,10 +212,11 @@ for arg in "$@"; do
     -B) build_dir="$arg"; prev=""; continue ;;
     --build) mode="build"; build_dir="$arg"; prev=""; continue ;;
     --install) mode="install"; build_dir="$arg"; prev=""; continue ;;
+    --config) config="$arg"; prev=""; continue ;;
     --prefix) prefix="$arg"; prev=""; continue ;;
   esac
   case "$arg" in
-    -S|-B|--build|--install|--prefix) prev="$arg" ;;
+    -S|-B|--build|--install|--config|--prefix) prev="$arg" ;;
     -DCMAKE_INSTALL_PREFIX=*) prefix="${arg#-DCMAKE_INSTALL_PREFIX=}" ;;
     -DFETCHCONTENT_SOURCE_DIR_ABSL=*) has_absl_dir=1 ;;
   esac
@@ -229,10 +231,18 @@ if [ "$mode" = "configure" ]; then
   exit 0
 fi
 if [ "$mode" = "build" ]; then
+  if [ "$config" != "Release" ]; then
+    echo "missing --config Release on --build" >&2
+    exit 3
+  fi
   touch "$build_dir/built.ok"
   exit 0
 fi
 if [ "$mode" = "install" ]; then
+  if [ "$config" != "Release" ]; then
+    echo "missing --config Release on --install" >&2
+    exit 4
+  fi
   src_dir="$(cat "$build_dir/src_dir.txt")"
   mkdir -p "$prefix/bin" "$prefix/include/google/protobuf"
   cp "$src_dir/src/google/protobuf/descriptor.proto" "$prefix/include/google/protobuf/descriptor.proto"

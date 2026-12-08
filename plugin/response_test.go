@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -14,7 +15,9 @@ import (
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/pluginpb"
 	"pgregory.net/rapid"
@@ -681,5 +684,400 @@ func TestResponseGeneratedFileAndOutputFileAccessors(t *testing.T) {
 	}
 	if outSet.Files()[0].Name() != "gen/out.txt" {
 		t.Fatalf("OutputFile.Name() = %q, want gen/out.txt", outSet.Files()[0].Name())
+	}
+}
+
+func TestApplyResponseHardeningPathsCollisionsContinuationSidecarsAndBounds(t *testing.T) {
+	t.Parallel()
+
+	// 1. Nil *GeneratedFile receiver methods do not panic.
+	var nilGF *GeneratedFile
+	if _, err := nilGF.Write([]byte("x")); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("nil Write err = %v, want ErrInvalidResponse", err)
+	}
+	if _, err := nilGF.WriteString("x"); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("nil WriteString err = %v, want ErrInvalidResponse", err)
+	}
+	nilGF.P("safe")
+	nilGF.Printf("%s", "safe")
+
+	// 2. Non-portable output paths (drive letters, ADS, trailing dot/space, Windows devices).
+	badPaths := []string{
+		"C:/out.go",
+		"sub/file.go:stream",
+		"sub/trailing ",
+		"sub/trailing.",
+		"dir./file.go",
+		"CON",
+		"sub/nul.pb.go",
+		"sub/COM1.go",
+		"sub/lpt9.txt",
+		"sub/CON .go",
+		"sub/out\n.go",
+		"sub/file\x1b.go",
+		"sub/a<b.go",
+		"sub/a>b.go",
+		"sub/a*b.go",
+		"sub/a?b.go",
+		"sub/a|b.go",
+		`sub/a"b.go`,
+	}
+	resp := NewResponse(DefaultCapabilities())
+	for _, p := range badPaths {
+		if _, err := resp.NewGeneratedFile(p); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("NewGeneratedFile(%q) err = %v, want ErrInvalidResponse", p, err)
+		}
+		if _, err := resp.NewInsertion(p, "hook"); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("NewInsertion(%q) err = %v, want ErrInvalidResponse", p, err)
+		}
+		if _, err := ApplyResponse("bad-path", nil, nil, &pluginpb.CodeGeneratorResponse{
+			File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String(p), Content: proto.String("x")}},
+		}); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("ApplyResponse(%q) err = %v, want ErrInvalidResponse", p, err)
+		}
+	}
+
+	// 3. File-vs-directory prefix collisions rejected cleanly without mutating base.
+	baseWithFile, err := ApplyResponse("base", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("pkg/item"), Content: proto.String("hello\n")}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(baseWithFile): %v", err)
+	}
+	if _, err := ApplyResponse("collide-child", nil, baseWithFile, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("pkg/item/child.go"), Content: proto.String("x")}},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("file-as-parent collision err = %v, want ErrInvalidResponse", err)
+	}
+	if _, err := ApplyResponse("collide-dir", nil, baseWithFile, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("pkg"), Content: proto.String("x")}},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("dir-as-file collision err = %v, want ErrInvalidResponse", err)
+	}
+	if len(baseWithFile.Files()) != 1 {
+		t.Fatalf("base OutputSet mutated on collision error")
+	}
+
+	// 4. Unnamed continuation chunks merge GeneratedCodeInfo without mutating caller input.
+	contInput := &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{
+				Name:    proto.String("stream.txt"),
+				Content: proto.String("first "),
+				GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+					Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+						SourceFile: proto.String("a.proto"),
+						Begin:      proto.Int32(0),
+						End:        proto.Int32(5),
+					}},
+				},
+			},
+			{
+				Content: proto.String("second"),
+				GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+					Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+						SourceFile: proto.String("a.proto"),
+						Begin:      proto.Int32(6),
+						End:        proto.Int32(12),
+					}},
+				},
+			},
+		},
+	}
+	streamOut, err := ApplyResponse("stream", nil, nil, contInput)
+	if err != nil {
+		t.Fatalf("ApplyResponse(continuation annotations): %v", err)
+	}
+	if len(contInput.File[0].GetGeneratedCodeInfo().GetAnnotation()) != 1 {
+		t.Fatalf("ApplyResponse mutated caller input GeneratedCodeInfo slice")
+	}
+	sf, _ := streamOut.File("stream.txt")
+	if got := len(sf.GeneratedCodeInfo().GetAnnotation()); got != 2 {
+		t.Fatalf("continuation merged annotation count = %d, want 2", got)
+	}
+
+	// 5. Inserting into an annotated base file without a pre-existing .pb.meta creates
+	//    .pb.meta preserving BOTH shifted base annotations and inserted annotations.
+	baseAnnResp := &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:    proto.String("gen.txt"),
+			Content: proto.String("  // " + InsertionPointMarker("hook") + "\ntail\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(int32(len("  // " + InsertionPointMarker("hook") + "\n"))),
+					End:        proto.Int32(int32(len("  // " + InsertionPointMarker("hook") + "\ntail"))),
+				}},
+			},
+		}},
+	}
+	baseAnnOut, err := ApplyResponse("base-ann", nil, nil, baseAnnResp)
+	if err != nil {
+		t.Fatalf("ApplyResponse(base-ann): %v", err)
+	}
+	afterAnnIns, err := ApplyResponse("ins-ann", nil, baseAnnOut, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("gen.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String("added\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(0),
+					End:        proto.Int32(5),
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(ins-ann): %v", err)
+	}
+	genTxt, _ := afterAnnIns.File("gen.txt")
+	genMeta, ok := afterAnnIns.File("gen.txt.pb.meta")
+	if !ok {
+		t.Fatalf("expected gen.txt.pb.meta to be created")
+	}
+	decodedMeta := &descriptorpb.GeneratedCodeInfo{}
+	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(genMeta.Bytes(), decodedMeta); err != nil {
+		t.Fatalf("Unmarshal(gen.txt.pb.meta): %v", err)
+	}
+	if len(decodedMeta.GetAnnotation()) != 2 {
+		t.Fatalf("created .pb.meta lost base annotation: got %v", decodedMeta)
+	}
+	if !proto.Equal(decodedMeta, genTxt.GeneratedCodeInfo()) {
+		t.Fatalf("created .pb.meta != in-memory GeneratedCodeInfo")
+	}
+	if got := genTxt.String()[decodedMeta.Annotation[0].GetBegin():decodedMeta.Annotation[0].GetEnd()]; got != "added" {
+		t.Fatalf("inserted annotation slice = %q, want %q", got, "added")
+	}
+	if got := genTxt.String()[decodedMeta.Annotation[1].GetBegin():decodedMeta.Annotation[1].GetEnd()]; got != "tail" {
+		t.Fatalf("base annotation slice = %q, want %q", got, "tail")
+	}
+
+	// 6. Empty 0-byte .pb.meta sidecar stays textformat when updated by an insertion.
+	emptySidecarBase, err := ApplyResponse("empty-sidecar", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("e.txt"), Content: proto.String("  // " + InsertionPointMarker("hook") + "\n")},
+			{Name: proto.String("e.txt.pb.meta"), Content: proto.String("")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(empty-sidecar): %v", err)
+	}
+	afterEmptySidecarIns, err := ApplyResponse("ins-empty-sidecar", nil, emptySidecarBase, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("e.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String("tok\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(0),
+					End:        proto.Int32(3),
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(ins-empty-sidecar): %v", err)
+	}
+	eMeta, _ := afterEmptySidecarIns.File("e.txt.pb.meta")
+	txtGCI := &descriptorpb.GeneratedCodeInfo{}
+	if err := (prototext.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(eMeta.Bytes(), txtGCI); err != nil {
+		t.Fatalf("empty .pb.meta was rewritten as binary instead of textformat: %v (raw=%q)", err, eMeta.String())
+	}
+	if len(txtGCI.GetAnnotation()) != 1 {
+		t.Fatalf("textformat .pb.meta annotation count = %d, want 1", len(txtGCI.GetAnnotation()))
+	}
+
+	// 7. Empty insertion into indented marker must not add indent offset to annotations.
+	afterEmptyIns, err := ApplyResponse("empty-ins", nil, emptySidecarBase, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("e.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String(""),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(0),
+					End:        proto.Int32(0),
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(empty-ins): %v", err)
+	}
+	eOut, _ := afterEmptyIns.File("e.txt")
+	if ann := eOut.GeneratedCodeInfo().GetAnnotation()[0]; ann.GetBegin() != 0 || ann.GetEnd() != 0 {
+		t.Fatalf("empty insertion falsely shifted annotation by indent: begin=%d end=%d", ann.GetBegin(), ann.GetEnd())
+	}
+
+	// 8. Indent-amplification OOM DoS is rejected before allocating.
+	ampBase, err := ApplyResponse("amp-base", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:    proto.String("amp.txt"),
+			Content: proto.String(strings.Repeat(" ", 64*1024) + "// " + InsertionPointMarker("hook") + "\n"),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(amp-base): %v", err)
+	}
+	if _, err := ApplyResponse("amp-ins", nil, ampBase, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("amp.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String(strings.Repeat("\n", 2048)),
+		}},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("indent amplification err = %v, want ErrInvalidResponse", err)
+	}
+
+	// 9. Shifted GeneratedCodeInfo int32 overflow, nil annotation, negative/inverted spans,
+	//    and .pb.meta sidecar-vs-directory collision are rejected cleanly.
+	invalidAnnCases := []struct {
+		name string
+		base *OutputSet
+		resp *pluginpb.CodeGeneratorResponse
+	}{
+		{
+			name: "int32 overflow on inserted annotation",
+			base: emptySidecarBase,
+			resp: &pluginpb.CodeGeneratorResponse{
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("e.txt"),
+					InsertionPoint: proto.String("hook"),
+					Content:        proto.String("x\n"),
+					GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+							SourceFile: proto.String("a.proto"),
+							Begin:      proto.Int32(math.MaxInt32),
+							End:        proto.Int32(math.MaxInt32),
+						}},
+					},
+				}},
+			},
+		},
+		{
+			name: "nil annotation in continuation chunk",
+			base: nil,
+			resp: &pluginpb.CodeGeneratorResponse{
+				File: []*pluginpb.CodeGeneratorResponse_File{
+					{Name: proto.String("nilcont.txt"), Content: proto.String("a")},
+					{Content: proto.String("b"), GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{nil},
+					}},
+				},
+			},
+		},
+		{
+			name: "nil annotation in insertion",
+			base: emptySidecarBase,
+			resp: &pluginpb.CodeGeneratorResponse{
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("e.txt"),
+					InsertionPoint: proto.String("hook"),
+					Content:        proto.String("x\n"),
+					GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{nil},
+					},
+				}},
+			},
+		},
+		{
+			name: "negative pre-shift begin on inserted annotation",
+			base: emptySidecarBase,
+			resp: &pluginpb.CodeGeneratorResponse{
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("e.txt"),
+					InsertionPoint: proto.String("hook"),
+					Content:        proto.String("xyz\n"),
+					GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+							SourceFile: proto.String("a.proto"),
+							Begin:      proto.Int32(-1),
+							End:        proto.Int32(2),
+						}},
+					},
+				}},
+			},
+		},
+		{
+			name: "inverted pre-shift span on inserted annotation",
+			base: emptySidecarBase,
+			resp: &pluginpb.CodeGeneratorResponse{
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("e.txt"),
+					InsertionPoint: proto.String("hook"),
+					Content:        proto.String("xyz\n"),
+					GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+							SourceFile: proto.String("a.proto"),
+							Begin:      proto.Int32(3),
+							End:        proto.Int32(1),
+						}},
+					},
+				}},
+			},
+		},
+	}
+	for _, tc := range invalidAnnCases {
+		if _, err := ApplyResponse("invalid-ann", nil, tc.base, tc.resp); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("%s: err = %v, want ErrInvalidResponse", tc.name, err)
+		}
+	}
+
+	// Base file with inverted or nil annotation rejected during insertion shifting.
+	badBaseAnn, err := ApplyResponse("bad-base-ann", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:    proto.String("bad.txt"),
+			Content: proto.String("// " + InsertionPointMarker("hook") + "\ntail\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(10),
+					End:        proto.Int32(-5),
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(bad-base-ann): %v", err)
+	}
+	if _, err := ApplyResponse("ins-bad-base", nil, badBaseAnn, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("bad.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String("added\n"),
+		}},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("inverted base annotation err = %v, want ErrInvalidResponse", err)
+	}
+
+	// Sidecar `.pb.meta` path colliding with an existing directory is rejected cleanly.
+	metaDirBase, err := ApplyResponse("meta-dir-base", nil, nil, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("col.txt"), Content: proto.String("// " + InsertionPointMarker("hook") + "\n")},
+			{Name: proto.String("col.txt.pb.meta/nested.txt"), Content: proto.String("occupies dir\n")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyResponse(meta-dir-base): %v", err)
+	}
+	if _, err := ApplyResponse("ins-meta-dir", nil, metaDirBase, &pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("col.txt"),
+			InsertionPoint: proto.String("hook"),
+			Content:        proto.String("tok\n"),
+			GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+				Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+					SourceFile: proto.String("a.proto"),
+					Begin:      proto.Int32(0),
+					End:        proto.Int32(3),
+				}},
+			},
+		}},
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("sidecar-vs-directory collision err = %v, want ErrInvalidResponse", err)
 	}
 }

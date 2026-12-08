@@ -4,42 +4,43 @@
 // and byte slices.
 package plugin
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
-var (
+type sentinelError string
+
+func (e sentinelError) Error() string { return string(e) }
+
+const (
 	// ErrInvalidRequest indicates a nil or malformed CodeGeneratorRequest.
-	ErrInvalidRequest = errors.New("plugin: invalid CodeGeneratorRequest")
+	ErrInvalidRequest sentinelError = "plugin: invalid CodeGeneratorRequest"
 
 	// ErrInvalidResponse indicates a nil or structurally invalid CodeGeneratorResponse.
-	ErrInvalidResponse = errors.New("plugin: invalid CodeGeneratorResponse")
+	ErrInvalidResponse sentinelError = "plugin: invalid CodeGeneratorResponse"
 
 	// ErrUnsupportedFeature indicates that generated targets require a capability
 	// flag (such as FEATURE_PROTO3_OPTIONAL or FEATURE_SUPPORTS_EDITIONS) not
 	// advertised in CodeGeneratorResponse.supported_features.
-	ErrUnsupportedFeature = errors.New("plugin: unsupported feature")
+	ErrUnsupportedFeature sentinelError = "plugin: unsupported feature"
 
 	// ErrUnsupportedEdition indicates that a generated Editions target falls
 	// outside the plugin's advertised [minimum_edition, maximum_edition] range.
-	ErrUnsupportedEdition = errors.New("plugin: unsupported edition")
+	ErrUnsupportedEdition sentinelError = "plugin: unsupported edition"
 
 	// ErrDuplicateFile indicates that a CodeGeneratorResponse attempted to open
 	// and write the same non-insertion output file more than once.
-	ErrDuplicateFile = errors.New("plugin: duplicate generated file")
+	ErrDuplicateFile sentinelError = "plugin: duplicate generated file"
 
 	// ErrInsertionTarget indicates an insertion chunk targeting an output file
 	// that has not been created yet.
-	ErrInsertionTarget = errors.New("plugin: insertion target file does not exist")
+	ErrInsertionTarget sentinelError = "plugin: insertion target file does not exist"
 
 	// ErrInsertionPoint indicates that the requested @@protoc_insertion_point(NAME)
 	// marker does not appear in the target output file.
-	ErrInsertionPoint = errors.New("plugin: insertion point not found")
+	ErrInsertionPoint sentinelError = "plugin: insertion point not found"
 
 	// ErrGeneratorFailure indicates that CodeGeneratorResponse.error reported a
 	// generator-level failure.
-	ErrGeneratorFailure = errors.New("plugin: code generator reported error")
+	ErrGeneratorFailure sentinelError = "plugin: code generator reported error"
 )
 
 // Error describes a structured plugin protocol, capability, or insertion error.

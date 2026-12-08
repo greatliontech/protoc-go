@@ -613,3 +613,46 @@ service Service%02d {
 		runtime.KeepAlive(toks)
 	}
 }
+
+func TestSelectionRangesCommentBoundaryLookup(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("/*first*//*second*/\nsyntax = \"proto3\";\nmessage M {} // tail\n")
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"a.proto": src}),
+		Files:                  []string{"a.proto"},
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	boundaryOff := len("/*first*/")
+	tailEndOff := len(src) - 1 // right before final '\n', end of "// tail"
+
+	ranges, err := snap.SelectionRanges("a.proto", []int{0, 4, boundaryOff, tailEndOff})
+	if err != nil {
+		t.Fatalf("SelectionRanges: %v", err)
+	}
+	if len(ranges) != 4 {
+		t.Fatalf("len(ranges) = %d, want 4", len(ranges))
+	}
+	// Offset 0: start of /*first*/ -> full comment span [0, 9).
+	if got := ranges[0][0]; got.Start != 0 || got.End != len("/*first*/") {
+		t.Fatalf("offset 0 innermost span = %+v, want [0, %d)", got, len("/*first*/"))
+	}
+	// Offset 4: interior of /*first*/ -> inner text [2, 7) then full [0, 9).
+	if got := ranges[1][0]; got.Start != 2 || got.End != len("/*first") {
+		t.Fatalf("offset 4 innermost span = %+v, want [2, %d)", got, len("/*first"))
+	}
+	// Exact boundary between /*first*/ and /*second*/ picks /*first*/ consistently.
+	if got := ranges[2][0]; got.Start != 0 || got.End != len("/*first*/") {
+		t.Fatalf("boundary offset innermost span = %+v, want [0, %d)", got, len("/*first*/"))
+	}
+	// End of trailing comment "// tail" resolves to comment inner/full span.
+	tailStart := len("/*first*//*second*/\nsyntax = \"proto3\";\nmessage M {} ")
+	if got := ranges[3][0]; got.Start != tailStart+2 || got.End != tailEndOff {
+		t.Fatalf("tail end innermost span = %+v, want [%d, %d)", got, tailStart+2, tailEndOff)
+	}
+}

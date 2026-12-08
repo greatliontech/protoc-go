@@ -756,3 +756,66 @@ export message Order {
 		runtime.KeepAlive(plan)
 	}
 }
+
+func TestRenameGroupDeclAfterTriviaShiftNoFalseSelfCollision(t *testing.T) {
+	t.Parallel()
+
+	origSrc := []byte(`syntax = "proto2";
+package acme.grp;
+
+message Outer {
+  optional group Item = 1 {
+    optional string name = 2;
+  }
+  optional string sibling = 3;
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/grp.proto": origSrc,
+		}),
+		Files:                  []string{"acme/grp.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Warm the exact partial linkCache entry used by planSymbolRename so the
+	// shifted snapshot hits linkCache with stale pre-shift Symbol.NameSpans!
+	origOff := bytes.Index(origSrc, []byte("Item = 1")) + 1
+	if _, err := ws.Snapshot().References("acme/grp.proto", origOff, true); err != nil {
+		t.Fatalf("initial References: %v", err)
+	}
+
+	// Prepend a trivia comment so every declaration NameSpan shifts while hitting linkCache.
+	shiftedSrc := append([]byte("// shifted trivia header\n\n"), origSrc...)
+	sShifted, err := ws.Snapshot().Update("acme/grp.proto", shiftedSrc)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	grpOff := bytes.Index(shiftedSrc, []byte("Item = 1")) + 1
+	hitsBefore := ws.Stats().LinkHits
+
+	// Case-only rename `Item` -> `ITEM` keeps the lowercased field name `item`
+	// (`newGroupFldFull == fldFull`), exercising the self-collision check against
+	// cached pre-shift NameSpans.
+	plan, err := sShifted.Rename("acme/grp.proto", grpOff, "ITEM")
+	if err != nil {
+		t.Fatalf("Rename group after trivia shift failed: %v", err)
+	}
+	if ws.Stats().LinkHits <= hitsBefore {
+		t.Fatalf("expected Rename after trivia shift to hit partial linkCache (hitsBefore=%d, now=%d)", hitsBefore, ws.Stats().LinkHits)
+	}
+	edited, err := ApplyEdits(shiftedSrc, plan.Changes["acme/grp.proto"])
+	if err != nil {
+		t.Fatalf("ApplyEdits: %v", err)
+	}
+	if !bytes.Contains(edited, []byte("optional group ITEM = 1")) {
+		t.Fatalf("unexpected edited group source:\n%s", string(edited))
+	}
+
+	// Renaming to collide with an unrelated sibling field must still return ErrRenameConflict.
+	if _, err := sShifted.Rename("acme/grp.proto", grpOff, "Sibling"); !errors.Is(err, ErrRenameConflict) {
+		t.Fatalf("expected ErrRenameConflict when group collides with sibling field, got %v", err)
+	}
+}

@@ -568,3 +568,56 @@ func BenchmarkBuildRequestMultiPlugin(b *testing.B) {
 		}
 	}
 }
+
+func TestBuildAndNewRequestDeduplicatesFilesToGenerate(t *testing.T) {
+	t.Parallel()
+
+	cRes, err := compile.Compile([]string{"a.proto", "b.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a.proto": []byte("syntax = \"proto3\";\npackage acme;\nmessage A { int32 x = 1; }\n"),
+			"b.proto": []byte("syntax = \"proto3\";\npackage acme;\nimport \"a.proto\";\nmessage B { A a = 1; }\n"),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	dups := []string{"b.proto", "a.proto", "b.proto", "a.proto"}
+	want := []string{"b.proto", "a.proto"}
+
+	rawFromCompile, err := BuildRequest(cRes, RequestOptions{FilesToGenerate: dups})
+	if err != nil {
+		t.Fatalf("BuildRequest: %v", err)
+	}
+	if !slices.Equal(rawFromCompile.GetFileToGenerate(), want) {
+		t.Fatalf("BuildRequest FileToGenerate = %v, want %v", rawFromCompile.GetFileToGenerate(), want)
+	}
+
+	rawFromSet, err := BuildRequestFromSet(cRes.Set(), RequestOptions{FilesToGenerate: dups})
+	if err != nil {
+		t.Fatalf("BuildRequestFromSet: %v", err)
+	}
+	if !slices.Equal(rawFromSet.GetFileToGenerate(), want) {
+		t.Fatalf("BuildRequestFromSet FileToGenerate = %v, want %v", rawFromSet.GetFileToGenerate(), want)
+	}
+
+	rawWithDups := proto.Clone(rawFromCompile).(*pluginpb.CodeGeneratorRequest)
+	rawWithDups.FileToGenerate = dups
+	hydrated, err := NewRequest(rawWithDups, DefaultHydrateOptions())
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if !slices.Equal(hydrated.Proto().GetFileToGenerate(), want) {
+		t.Fatalf("NewRequest Proto().FileToGenerate = %v, want %v", hydrated.Proto().GetFileToGenerate(), want)
+	}
+	if len(hydrated.FilesToGenerate()) != 2 || hydrated.FilesToGenerate()[0].Path() != "b.proto" || hydrated.FilesToGenerate()[1].Path() != "a.proto" {
+		t.Fatalf("NewRequest FilesToGenerate() = %v, want [b.proto a.proto]", hydrated.FilesToGenerate())
+	}
+	if len(hydrated.RuntimeFilesToGenerate()) != 2 || hydrated.RuntimeFilesToGenerate()[0].Path() != "b.proto" || hydrated.RuntimeFilesToGenerate()[1].Path() != "a.proto" {
+		t.Fatalf("NewRequest RuntimeFilesToGenerate() = %v, want [b.proto a.proto]", hydrated.RuntimeFilesToGenerate())
+	}
+}

@@ -78,31 +78,39 @@ type CompletionItem struct {
 	ImportPath    string
 }
 
-var allScalarTypeNames = []string{
-	"bool", "bytes", "double", "fixed32", "fixed64",
-	"float", "int32", "int64", "sfixed32", "sfixed64",
-	"sint32", "sint64", "string", "uint32", "uint64",
-}
-
-var mapKeyScalarTypeNames = []string{
-	"bool", "fixed32", "fixed64", "int32", "int64",
-	"sfixed32", "sfixed64", "sint32", "sint64",
-	"string", "uint32", "uint64",
-}
-
-var coreFeatureFields = []struct {
+type coreFeatureField struct {
 	name   string
 	values []string
-}{
-	{"field_presence", []string{"EXPLICIT", "IMPLICIT", "LEGACY_REQUIRED"}},
-	{"enum_type", []string{"OPEN", "CLOSED"}},
-	{"repeated_field_encoding", []string{"PACKED", "EXPANDED"}},
-	{"utf8_validation", []string{"VERIFY", "NONE"}},
-	{"message_encoding", []string{"LENGTH_PREFIXED", "DELIMITED"}},
-	{"json_format", []string{"ALLOW", "LEGACY_BEST_EFFORT"}},
-	{"enforce_naming_style", []string{"STYLE2026", "STYLE2024", "STYLE_LEGACY"}},
-	{"default_symbol_visibility", []string{"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT"}},
-	{"enforce_proto_limits", []string{"PROTO_LIMITS2026", "LEGACY_NO_EXPLICIT_LIMITS"}},
+}
+
+func allScalarTypeNames() []string {
+	return []string{
+		"bool", "bytes", "double", "fixed32", "fixed64",
+		"float", "int32", "int64", "sfixed32", "sfixed64",
+		"sint32", "sint64", "string", "uint32", "uint64",
+	}
+}
+
+func mapKeyScalarTypeNames() []string {
+	return []string{
+		"bool", "fixed32", "fixed64", "int32", "int64",
+		"sfixed32", "sfixed64", "sint32", "sint64",
+		"string", "uint32", "uint64",
+	}
+}
+
+func coreFeatureFields() []coreFeatureField {
+	return []coreFeatureField{
+		{"field_presence", []string{"EXPLICIT", "IMPLICIT", "LEGACY_REQUIRED"}},
+		{"enum_type", []string{"OPEN", "CLOSED"}},
+		{"repeated_field_encoding", []string{"PACKED", "EXPANDED"}},
+		{"utf8_validation", []string{"VERIFY", "NONE"}},
+		{"message_encoding", []string{"LENGTH_PREFIXED", "DELIMITED"}},
+		{"json_format", []string{"ALLOW", "LEGACY_BEST_EFFORT"}},
+		{"enforce_naming_style", []string{"STYLE2026", "STYLE2024", "STYLE_LEGACY"}},
+		{"default_symbol_visibility", []string{"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT"}},
+		{"enforce_proto_limits", []string{"PROTO_LIMITS2026", "LEGACY_NO_EXPLICIT_LIMITS"}},
+	}
 }
 
 // Completions computes context-aware completion candidates at byte offset in
@@ -822,11 +830,16 @@ func nodeHasUnclosedDelimiter(n cst.Node) bool {
 	return openBraces > 0 || openBrackets > 0
 }
 
-var nonFieldStarterKeywords = map[string]bool{
-	"syntax": true, "edition": true, "import": true, "package": true,
-	"option": true, "message": true, "enum": true, "service": true,
-	"rpc": true, "oneof": true, "extensions": true, "extend": true,
-	"reserved": true, "group": true, "export": true, "local": true,
+func isNonFieldStarterKeyword(kw string) bool {
+	switch kw {
+	case "syntax", "edition", "import", "package",
+		"option", "message", "enum", "service",
+		"rpc", "oneof", "extensions", "extend",
+		"reserved", "group", "export", "local":
+		return true
+	default:
+		return false
+	}
 }
 
 func matchUntaggedFieldLineSpan(lineBytes []byte, lineBaseOffset int) (span.Span, bool) {
@@ -887,7 +900,7 @@ func matchUntaggedFieldLineSpan(lineBytes []byte, lineBaseOffset int) (span.Span
 	} else {
 		if toks[i].kind == token.KindSymbol && toks[i].text == "." {
 			i++
-		} else if toks[i].kind == token.KindIdent && nonFieldStarterKeywords[toks[i].text] {
+		} else if toks[i].kind == token.KindIdent && isNonFieldStarterKeyword(toks[i].text) {
 			return span.Span{}, false
 		}
 		if i >= len(toks) || toks[i].kind != token.KindIdent {
@@ -1063,11 +1076,11 @@ func (s *Snapshot) completeSpecialTypeContext(
 			if commaIdx < 0 {
 				// Map key type: strictly the 12 allowed scalar key types!
 				prefix, repSpan := typedQualifiedPrefix(stmtToks[2:], offset)
-				return buildScalarCompletions(mapKeyScalarTypeNames, prefix, repSpan), true
+				return buildScalarCompletions(mapKeyScalarTypeNames(), prefix, repSpan), true
 			}
 			// Map value type: all scalars + visible messages & enums!
 			prefix, repSpan := typedQualifiedPrefix(stmtToks[commaIdx+1:], offset)
-			items := buildScalarCompletions(allScalarTypeNames, prefix, repSpan)
+			items := buildScalarCompletions(allScalarTypeNames(), prefix, repSpan)
 			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, false, compRes)...)
 			sortCompletionItems(items)
 			return items, true
@@ -1181,7 +1194,7 @@ func (s *Snapshot) completeMessageOrOneofBody(
 
 	var items []CompletionItem
 	if !hasDot {
-		items = append(items, buildScalarCompletions(allScalarTypeNames, prefix, repSpan)...)
+		items = append(items, buildScalarCompletions(allScalarTypeNames(), prefix, repSpan)...)
 		if !hadLabel {
 			var kws []string
 			switch blockKind {
@@ -1487,7 +1500,7 @@ func (s *Snapshot) visibleTypeCompletions(
 		}
 	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			p := fd.Path()
 			if !rtDeps[p] && !directOptDeps[p] && s.Exists(p) && (allowInternalWKT || !isInternalMetadataWKT(p)) {
 				walkFile(fd, true)
@@ -2479,7 +2492,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 		}
 	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			if s.Exists(fd.Path()) {
 				walkFile(fd)
 			}
@@ -2561,7 +2574,7 @@ func (s *Snapshot) collectMatchingMessageSetImports(
 		}
 	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			if s.Exists(fd.Path()) {
 				walkFile(fd)
 			}
@@ -2607,7 +2620,7 @@ func (s *Snapshot) collectMatchingExtensionImports(
 		}
 	}
 	if s.ws != nil {
-		for _, fd := range s.ws.readOnlyExtensionFiles() {
+		for _, fd := range s.readOnlyExtensionFiles() {
 			if s.Exists(fd.Path()) {
 				collectFileExtensions(fd, checkExt)
 			}
