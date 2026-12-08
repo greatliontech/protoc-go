@@ -277,19 +277,27 @@ func TestInternalPackageConfinement(t *testing.T) {
 func TestAmbientOSIOConfinement(t *testing.T) {
 	t.Parallel()
 
-	structural.NoImport(t, modulePrefix+"/...", "net", "net/http")
+	// No package anywhere in the module may transitively import net/http.
+	structural.NoImport(t, modulePrefix+"/...", "net/http")
 
 	root, err := testoracle.RepoRoot()
 	if err != nil {
 		t.Fatalf("RepoRoot() error: %v", err)
 	}
 
+	nonOraclePkgs := make(map[string]struct{})
 	fset := token.NewFileSet()
 	err = walkProductionGoFiles(root, func(relSlash string, fullPath string) error {
-		if strings.HasPrefix(relSlash, "internal/testoracle/") {
-			return nil
-		}
+		isTestOracle := strings.HasPrefix(relSlash, "internal/testoracle/")
 		isHostFS := strings.HasPrefix(relSlash, "source/hostfs/")
+		if !isTestOracle {
+			dir := path.Dir(relSlash)
+			if dir == "." {
+				nonOraclePkgs[modulePrefix] = struct{}{}
+			} else {
+				nonOraclePkgs[modulePrefix+"/"+dir] = struct{}{}
+			}
+		}
 		fileAST, parseErr := parser.ParseFile(fset, fullPath, nil, parser.ImportsOnly)
 		if parseErr != nil {
 			t.Errorf("parsing %s: %v", relSlash, parseErr)
@@ -299,6 +307,15 @@ func TestAmbientOSIOConfinement(t *testing.T) {
 			impPath, unqErr := strconv.Unquote(imp.Path.Value)
 			if unqErr != nil {
 				t.Errorf("unquoting import %s in %s: %v", imp.Path.Value, relSlash, unqErr)
+				continue
+			}
+			if isTestOracle {
+				// internal/testoracle is exempted from ambient OS I/O confinement and
+				// transitively pulls net on Windows via golang.org/x/sys/windows, but
+				// must never directly import net or net/http.
+				if impPath == "net" || impPath == "net/http" {
+					t.Errorf("%s directly imports %q", relSlash, impPath)
+				}
 				continue
 			}
 			if !isForbiddenAmbientImport(impPath) {
@@ -313,6 +330,17 @@ func TestAmbientOSIOConfinement(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("scanning production Go files: %v", err)
+	}
+	if len(nonOraclePkgs) == 0 {
+		t.Fatalf("discovered zero non-oracle production packages")
+	}
+	pkgs := make([]string, 0, len(nonOraclePkgs))
+	for pkg := range nonOraclePkgs {
+		pkgs = append(pkgs, pkg)
+	}
+	slices.Sort(pkgs)
+	for _, pkg := range pkgs {
+		structural.NoImport(t, pkg, "net")
 	}
 }
 

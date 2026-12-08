@@ -60,6 +60,7 @@ invocations {
     packages: "./..."
     race: true
     args: "-test.timeout=5m"
+    bracket_paths: ".gitattributes"
     bracket_paths: ".github"
     bracket_paths: ".gitignore"
     bracket_paths: ".semrel.yaml"

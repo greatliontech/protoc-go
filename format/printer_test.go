@@ -36,6 +36,9 @@ func loadGoldenPairs(t *testing.T) map[string][2][]byte {
 		if err != nil {
 			t.Fatalf("reading %s: %v", goldenPath, err)
 		}
+		// Canonical formatter output always uses LF endings, even on Windows
+		// checkouts with core.autocrlf enabled.
+		want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 		out[protoPath] = [2][]byte{in, want}
 	}
 	if len(out) < 5 {
