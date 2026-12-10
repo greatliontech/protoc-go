@@ -804,10 +804,7 @@ func (p *printer) openTokenWithMode(tok cst.Token, displayOverride string, compa
 	}
 	p.indent(trackDelim && tok.Kind() == token.KindSymbol && isCloserText(s))
 	p.emitToken(tok, displayOverride, trackDelim)
-	prevInline := p.inline
-	p.inline = true
 	p.inlineComments(ti.trailing)
-	p.inline = prevInline
 }
 
 func (p *printer) withinToken(tok cst.Token) {
@@ -832,24 +829,20 @@ func (p *printer) withinTokenWithText(tok cst.Token, displayOverride string) {
 }
 
 func (p *printer) withinScalarToken(tok cst.Token) {
+	prevInline := p.inline
+	defer func() { p.inline = prevInline }()
 	defer p.setPrevToken(tok, "", false)
 
 	ti := p.info(tok)
 	wantSpace := p.spaceWanted
 	p.spaceWanted = false
-
-	prevInline := p.inline
-	p.inline = true
 	p.leadIn(ti)
 	p.inline = false
-
 	if wantSpace {
 		p.space()
 	}
 	p.emitToken(tok, "", false)
-	p.inline = true
 	p.inlineComments(ti.trailing)
-	p.inline = prevInline
 }
 
 func (p *printer) leadIn(ti tokInfo) {
@@ -933,22 +926,19 @@ func (p *printer) endTokenWithText(tok cst.Token, displayOverride string) {
 }
 
 func (p *printer) endScalarToken(tok cst.Token) {
+	prevInline := p.inline
+	defer func() { p.inline = prevInline }()
 	defer p.setPrevToken(tok, "", false)
 
 	ti := p.info(tok)
 	wantSpace := p.spaceWanted
 	p.spaceWanted = false
-
-	prevInline := p.inline
-	p.inline = true
 	p.leadIn(ti)
 	p.inline = false
-
 	if wantSpace {
 		p.space()
 	}
 	p.emitToken(tok, "", false)
-	p.inline = prevInline
 	p.endComments(ti.trailing)
 }
 
@@ -1011,6 +1001,12 @@ func (p *printer) ownLinesMaybeCompact(cs []comment, compact bool) {
 }
 
 func (p *printer) inlineComments(cs []comment) {
+	if len(cs) == 0 {
+		return
+	}
+	prevInline := p.inline
+	p.inline = true
+	defer func() { p.inline = prevInline }()
 	for k, c := range cs {
 		if k > 0 || c.ws != "" || p.last == ';' || p.last == '}' {
 			p.space()
@@ -1018,7 +1014,7 @@ func (p *printer) inlineComments(cs []comment) {
 		text := c.text
 		if strings.HasPrefix(text, "//") {
 			body := strings.TrimSpace(strings.TrimPrefix(text, "//"))
-			if strings.Contains(body, "*/") || strings.Contains(body, "/*") {
+			if strings.Contains(body, "*/") || strings.Contains(body, "/*") || isDirectiveLineComment(body) {
 				p.text(strings.TrimSpace(text))
 				p.line("")
 				p.deferIndent = true
@@ -1053,6 +1049,66 @@ func (p *printer) endComments(cs []comment) {
 	if len(cs) > 1 {
 		p.pending = append(p.pending, cs[1:]...)
 	}
+}
+
+// isDirectiveLineComment reports whether the trimmed body of a // comment
+// starts with a tool-directive token of two or more colon-separated segments
+// (such as "pb:ignore", "buf:lint:ignore", "protolint:disable", or a malformed
+// single-trailing-colon variant "pb:ignore:"): segment 0 matches
+// [A-Za-z][A-Za-z0-9_-]*, each subsequent segment matches
+// [A-Za-z0-9_][A-Za-z0-9_-]*, and at most one trailing ':' is allowed.
+// Converting such comments into /* ... */ block comments breaks line-comment
+// directive parsers, so the printer preserves them as // comments.
+func isDirectiveLineComment(body string) bool {
+	if body == "" {
+		return false
+	}
+	tok := body
+	if i := strings.IndexFunc(body, unicode.IsSpace); i >= 0 {
+		tok = body[:i]
+	}
+	tok = strings.TrimSuffix(tok, ":")
+	segIdx := 0
+	for {
+		colon := strings.IndexByte(tok, ':')
+		seg := tok
+		if colon >= 0 {
+			seg = tok[:colon]
+		}
+		if len(seg) == 0 {
+			return false
+		}
+		if segIdx == 0 {
+			if !isASCIIAlpha(seg[0]) {
+				return false
+			}
+		} else if !isASCIIAlphaNum(seg[0]) && seg[0] != '_' {
+			return false
+		}
+		for i := 1; i < len(seg); i++ {
+			if !isDirectiveIdentByte(seg[i]) {
+				return false
+			}
+		}
+		segIdx++
+		if colon < 0 {
+			break
+		}
+		tok = tok[colon+1:]
+	}
+	return segIdx >= 2
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return isASCIIAlpha(b) || (b >= '0' && b <= '9')
+}
+
+func isDirectiveIdentByte(b byte) bool {
+	return isASCIIAlphaNum(b) || b == '_' || b == '-'
 }
 
 func (p *printer) writeCommentBlock(text string) {

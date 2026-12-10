@@ -90,6 +90,188 @@ func TestEncodingBOMEmptyAndComments(t *testing.T) {
 			want: "syntax = \"proto3\";\n\nmessage A ///* nested open\n{}\n",
 		},
 		{
+			name: "inline_directive_line_comments_preserved",
+			in: "edition = \"2024\";\n" +
+				"export // pb:ignore MESSAGE_PASCAL_CASE\nmessage bad_msg {\n" +
+				"  string bad_Field = 1 // pb:ignore FIELD_LOWER_SNAKE_CASE\n" +
+				"    [deprecated = true];\n" +
+				"  int32 other = 2 // buf:lint:ignore FIELD_LOWER_SNAKE_CASE\n" +
+				"    [deprecated = true];\n" +
+				"  int32 plain = 3 // note: keep inline\n" +
+				"    [deprecated = true];\n" +
+				"  int32 url = 4 // https://example.com\n" +
+				"    [deprecated = true];\n" +
+				"  int32 ratio = 5 // 1:2\n" +
+				"    [deprecated = true];\n" +
+				"}\n",
+			want: "edition = \"2024\";\n\n" +
+				"export // pb:ignore MESSAGE_PASCAL_CASE\n" +
+				"message bad_msg {\n" +
+				"  string bad_Field = 1 // pb:ignore FIELD_LOWER_SNAKE_CASE\n" +
+				"  [deprecated = true];\n" +
+				"  int32 other = 2 // buf:lint:ignore FIELD_LOWER_SNAKE_CASE\n" +
+				"  [deprecated = true];\n" +
+				"  int32 plain = 3 /* note: keep inline */ [deprecated = true];\n" +
+				"  int32 url = 4 /* https://example.com */ [deprecated = true];\n" +
+				"  int32 ratio = 5 /* 1:2 */ [deprecated = true];\n" +
+				"}\n",
+		},
+		{
+			name: "inline_directive_line_comments_inside_options_and_chained",
+			in: "syntax = \"proto3\";\n" +
+				"option foo = // pb:ignore OPT_RULE\n" +
+				"  \"a\"\n" +
+				"  \"b\";\n" +
+				"message M {\n" +
+				"  string opt_key = 1 [deprecated // pb:ignore OPT_KEY\n" +
+				"    = true];\n" +
+				"  string opt_val = 2 [deprecated = // pb:ignore OPT_VAL\n" +
+				"    true];\n" +
+				"  string opt_comma = 3 [deprecated = true // pb:ignore OPT_COMMA\n" +
+				"    , json_name = \"x\"];\n" +
+				"  string opt_ext = 4 [( // pb:ignore OPT_EXT\n" +
+				"    acme.opt) = true];\n" +
+				"  string y = 5 // pb:ignore A\n" +
+				"    // pb:ignore B\n" +
+				"    [deprecated = true];\n" +
+				"  string mixed1 = 6 // pb:ignore A\n" +
+				"    // regular note\n" +
+				"    [deprecated = true];\n" +
+				"  string mixed2 = 7 // regular note\n" +
+				"    // pb:ignore B\n" +
+				"    [deprecated = true];\n" +
+				"  string z = 8 // pb:ignore:\n" +
+				"    [deprecated = true];\n" +
+				"}\n",
+			want: "syntax = \"proto3\";\n\n" +
+				"option foo = // pb:ignore OPT_RULE\n" +
+				"  \"a\"\n" +
+				"  \"b\";\n\n" +
+				"message M {\n" +
+				"  string opt_key = 1 [\n" +
+				"    deprecated // pb:ignore OPT_KEY\n" +
+				"    = true\n" +
+				"  ];\n" +
+				"  string opt_val = 2 [\n" +
+				"    deprecated = // pb:ignore OPT_VAL\n" +
+				"    true\n" +
+				"  ];\n" +
+				"  string opt_comma = 3 [\n" +
+				"    deprecated = true // pb:ignore OPT_COMMA\n" +
+				"    ,\n" +
+				"    json_name = \"x\"\n" +
+				"  ];\n" +
+				"  string opt_ext = 4 [\n" +
+				"    (// pb:ignore OPT_EXT\n" +
+				"      acme.opt) = true\n" +
+				"  ];\n" +
+				"  string y = 5 // pb:ignore A\n" +
+				"  // pb:ignore B\n" +
+				"  [deprecated = true];\n" +
+				"  string mixed1 = 6 // pb:ignore A\n" +
+				"  /* regular note */ [deprecated = true];\n" +
+				"  string mixed2 = 7 /* regular note */ // pb:ignore B\n" +
+				"  [deprecated = true];\n" +
+				"  string z = 8 // pb:ignore:\n" +
+				"  [deprecated = true];\n" +
+				"}\n",
+		},
+		{
+			name: "inline_directive_line_comments_edge_boundaries",
+			in: "edition = \"2024\";\n" +
+				"export// pb:ignore MESSAGE_PASCAL_CASE\nmessage M {\n" +
+				"  string a = 1 /* pre */ // pb:ignore FOO\n" +
+				"    [deprecated = true];\n" +
+				"  string b = 2 // :leading-colon\n" +
+				"    [deprecated = true];\n" +
+				"  string c = 3 // pb:\n" +
+				"    [deprecated = true];\n" +
+				"  string d = 4 // a:b/c\n" +
+				"    [deprecated = true];\n" +
+				"  string e = 5 // a-1_2:b_3-4:c\n" +
+				"    [deprecated = true];\n" +
+				"  string f = 6 // a$b:c\n" +
+				"    [deprecated = true];\n" +
+				"  string g = 7 // a:_b\n" +
+				"    [deprecated = true];\n" +
+				"  string h = 8 // a:1\n" +
+				"    [deprecated = true];\n" +
+				"  string i = 9 //pb:ignore NOSPACE\n" +
+				"    [deprecated = true];\n" +
+				"  string j = 10 //\tpb:ignore\tTAB\r\n" +
+				"    [deprecated = true];\n" +
+				"  string k = 11 // a:b::c\n" +
+				"    [deprecated = true];\n" +
+				"  string l = 12 // a:b::\n" +
+				"    [deprecated = true];\n" +
+				"  string m = 13 // a:b:-c\n" +
+				"    [deprecated = true];\n" +
+				"  string n = 14 // std::string\n" +
+				"    [deprecated = true];\n" +
+				"  string o = 15 // a:-b\n" +
+				"    [deprecated = true];\n" +
+				"  string p = 16 // α:b\n" +
+				"    [deprecated = true];\n" +
+				"  string q = 17 // a:β\n" +
+				"    [deprecated = true];\n" +
+				"  string r = 18 // AZ-09:az-09\n" +
+				"    [deprecated = true];\n" +
+				"  string s = 19 // Z:0\n" +
+				"    [deprecated = true];\n" +
+				"  string t = 20 // a:9\n" +
+				"    [deprecated = true];\n" +
+				"  string u = 21 // _a:b\n" +
+				"    [deprecated = true];\n" +
+				"  string v = 22 // -a:b\n" +
+				"    [deprecated = true];\n" +
+				"  string w = 23 // pb:ignore\u00A0NBSP\n" +
+				"    [deprecated = true];\n" +
+				"}\n" +
+				"export\n" +
+				"// pb:ignore LEAD_IN\n" +
+				"// regular lead-in\n" +
+				"message LeadIn {}\n",
+			want: "edition = \"2024\";\n\n" +
+				"export// pb:ignore MESSAGE_PASCAL_CASE\n" +
+				"message M {\n" +
+				"  string a = 1 /* pre */ // pb:ignore FOO\n" +
+				"  [deprecated = true];\n" +
+				"  string b = 2 /* :leading-colon */ [deprecated = true];\n" +
+				"  string c = 3 /* pb: */ [deprecated = true];\n" +
+				"  string d = 4 /* a:b/c */ [deprecated = true];\n" +
+				"  string e = 5 // a-1_2:b_3-4:c\n" +
+				"  [deprecated = true];\n" +
+				"  string f = 6 /* a$b:c */ [deprecated = true];\n" +
+				"  string g = 7 // a:_b\n" +
+				"  [deprecated = true];\n" +
+				"  string h = 8 // a:1\n" +
+				"  [deprecated = true];\n" +
+				"  string i = 9 //pb:ignore NOSPACE\n" +
+				"  [deprecated = true];\n" +
+				"  string j = 10 //\tpb:ignore\tTAB\n" +
+				"  [deprecated = true];\n" +
+				"  string k = 11 /* a:b::c */ [deprecated = true];\n" +
+				"  string l = 12 /* a:b:: */ [deprecated = true];\n" +
+				"  string m = 13 /* a:b:-c */ [deprecated = true];\n" +
+				"  string n = 14 /* std::string */ [deprecated = true];\n" +
+				"  string o = 15 /* a:-b */ [deprecated = true];\n" +
+				"  string p = 16 /* α:b */ [deprecated = true];\n" +
+				"  string q = 17 /* a:β */ [deprecated = true];\n" +
+				"  string r = 18 // AZ-09:az-09\n" +
+				"  [deprecated = true];\n" +
+				"  string s = 19 // Z:0\n" +
+				"  [deprecated = true];\n" +
+				"  string t = 20 // a:9\n" +
+				"  [deprecated = true];\n" +
+				"  string u = 21 /* _a:b */ [deprecated = true];\n" +
+				"  string v = 22 /* -a:b */ [deprecated = true];\n" +
+				"  string w = 23 // pb:ignore\u00A0NBSP\n" +
+				"  [deprecated = true];\n" +
+				"}\n" +
+				"export // pb:ignore LEAD_IN\n" +
+				"/* regular lead-in */ message LeadIn {}\n",
+		},
+		{
 			name: "lone_cr_inside_comment_normalized",
 			in:   "syntax = \"proto3\";\n// foo\rbar\r\nmessage A {}\n",
 			want: "syntax = \"proto3\";\n\n// foo bar\nmessage A {}\n",

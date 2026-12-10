@@ -16,6 +16,7 @@ func FuzzFormatIdempotenceAndCommentConservation(f *testing.F) {
 	f.Add([]byte("edition = \"2024\";\nimport \"a.proto\";\nimport option \"b.proto\";\nmessage M { option (x) = < a: 1 >; reserved foo, bar; }\n"))
 	f.Add([]byte("syntax = \"proto3\";\nmessage M ///*\n{}\n"))
 	f.Add([]byte("syntax = \"proto3\";\noption foo = // /* comment\n  \"a\"\n  \"b\";\n"))
+	f.Add([]byte("edition = \"2024\";\nexport // pb:ignore MESSAGE_PASCAL_CASE\nmessage bad_msg { string x = 1 // pb:ignore FIELD_LOWER_SNAKE_CASE\n [deprecated = true]; }\n"))
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if len(raw) > 8192 {

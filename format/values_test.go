@@ -57,6 +57,21 @@ message M {
     default = - /* keep2 */
   ];
   optional MyEnum b = 2 [default = (];
+  optional MyEnum b2 = 7 [
+    default = (
+    // pb:ignore SYM_DEF_PAREN
+    , deprecated = true
+  ];
+  optional MyEnum b3 = 8 [
+    default = [
+    // pb:ignore SYM_DEF_BRACK
+    , deprecated = true
+  ];
+  optional MyEnum b4 = 9 [
+    default = <
+    // pb:ignore SYM_DEF_ANGLE
+    , deprecated = true
+  ];
   optional MyEnum c = 3 [default = )];
   optional MyEnum d = 4 [default = >];
   optional int32 clean_indent = 5;
@@ -74,6 +89,21 @@ message M {
     default = - /* keep2 */
   ];
   optional MyEnum b = 2 [default = (];
+  optional MyEnum b2 = 7 [
+    default = (// pb:ignore SYM_DEF_PAREN
+    ,
+    deprecated = true
+  ];
+  optional MyEnum b3 = 8 [
+    default = [// pb:ignore SYM_DEF_BRACK
+    ,
+    deprecated = true
+  ];
+  optional MyEnum b4 = 9 [
+    default = <// pb:ignore SYM_DEF_ANGLE
+    ,
+    deprecated = true
+  ];
   optional MyEnum c = 3 [default = )];
   optional MyEnum d = 4 [default = >];
   optional int32 clean_indent = 5;
@@ -205,15 +235,19 @@ func drawSyntheticProtoFile(rt *rapid.T) string {
 			return " "
 		}
 		commentIdx++
-		switch rapid.IntRange(0, 3).Draw(rt, "mid_kind") {
+		switch rapid.IntRange(0, 5).Draw(rt, "mid_kind") {
 		case 0:
 			return fmt.Sprintf("// mc%d\n", commentIdx)
 		case 1:
 			return fmt.Sprintf(" // mc%d\n", commentIdx)
 		case 2:
 			return fmt.Sprintf("/* mb%d */\n", commentIdx)
-		default:
+		case 3:
 			return fmt.Sprintf(" /* mb%d */ ", commentIdx)
+		case 4:
+			return fmt.Sprintf("// pb:ignore D%d\n", commentIdx)
+		default:
+			return fmt.Sprintf(" // pb:ignore D%d\n", commentIdx)
 		}
 	}
 	maybeDualTrailing := func() string {
@@ -293,8 +327,12 @@ func drawSyntheticProtoFile(rt *rapid.T) string {
 	}
 	b.WriteString(fmt.Sprintf("  %sint32 id = 1 [\n    ("+nextInlineTransition()+"gen.f) = %d,\n    deprecated = false\n  ];\n", lbl, rapid.IntRange(-10, 10).Draw(rt, "f_opt")))
 	if edition == "proto2" && rapid.Bool().Draw(rt, "sym_default") {
-		symDef := rapid.SampledFrom([]string{"-", "(", ")", ">", "VAL"}).Draw(rt, "sym_def_tok")
-		b.WriteString(fmt.Sprintf("  optional MyType u = 2 [default = %s];\n", symDef))
+		symDef := rapid.SampledFrom([]string{"-", "(", ")", "[", "<", ">", "VAL"}).Draw(rt, "sym_def_tok")
+		if rapid.Bool().Draw(rt, "sym_default_multi") {
+			b.WriteString(fmt.Sprintf("  optional MyType u = 2 [default = %s%s, deprecated = true];\n", symDef, nextInlineTransition()))
+		} else {
+			b.WriteString(fmt.Sprintf("  optional MyType u = 2 [default = %s];\n", symDef))
+		}
 	}
 	if isEditions {
 		b.WriteString("  reserved old_id, legacy_tag;\n")
