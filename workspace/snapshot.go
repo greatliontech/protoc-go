@@ -126,10 +126,33 @@ type parsedUnit struct {
 	exactKey         bool // true when lexical/header anomalies require exact contentHash in firewall key
 	fromCanonicalWKT bool
 
+	layoutOnce     sync.Once
+	layout         cursorTreeLayout
 	declsOnce      sync.Once
 	decls          []cstDeclEntry
 	declIndexOnce  sync.Once
 	declByFullName map[protoreflect.FullName][]int
+}
+
+func (u *parsedUnit) cursorLayout() cursorTreeLayout {
+	if u == nil {
+		return cursorTreeLayout{}
+	}
+	u.layoutOnce.Do(func() {
+		u.layout = buildCursorTreeLayout(u.tree)
+	})
+	return u.layout
+}
+
+func (u *parsedUnit) structTree() *syntax.Tree {
+	if u == nil {
+		return nil
+	}
+	l := u.cursorLayout()
+	if l.structTree != nil {
+		return l.structTree
+	}
+	return u.tree
 }
 
 func (u *parsedUnit) declarations() []cstDeclEntry {
@@ -137,7 +160,7 @@ func (u *parsedUnit) declarations() []cstDeclEntry {
 		return nil
 	}
 	u.declsOnce.Do(func() {
-		u.decls = indexCSTDeclarations(u.tree)
+		u.decls = indexCSTDeclarationsWithLayout(u.cursorLayout())
 	})
 	return u.decls
 }
@@ -371,17 +394,16 @@ func (s *Snapshot) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
 			if u == nil || u.tree == nil {
 				return
 			}
-			for imp := range u.tree.View().Imports() {
-				dep, ok := imp.UnquotedPath()
-				if !ok || dep == "" {
-					continue
+			forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
+				if !static || !imp.hasPath || imp.unquotedPath == "" {
+					return
 				}
-				if !w.isReadOnlyPath(dep) {
+				if !w.isReadOnlyPath(imp.unquotedPath) {
 					static = false
 					return
 				}
-				checkDeps(dep)
-			}
+				checkDeps(imp.unquotedPath)
+			})
 		}
 		for _, p := range extPaths {
 			checkDeps(p)
@@ -926,7 +948,7 @@ func (s *Snapshot) fileDeclarations(path string) ([]cstDeclEntry, *syntax.Tree, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return u.declarations(), u.tree, nil
+	return u.declarations(), u.structTree(), nil
 }
 
 // Summary returns the memoized trivia-insensitive *compile.FileSummary for path in s.

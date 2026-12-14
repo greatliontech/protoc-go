@@ -82,6 +82,28 @@ func FuzzWorkspaceEditorQueries(f *testing.F) {
 		}
 		for _, it := range items {
 			checkSpan("Completion.ReplaceSpan", it.ReplaceSpan)
+			if (it.Kind == workspace.CompletionKeyword) != (it.KeywordRole != workspace.KeywordNone) {
+				t.Fatalf("CompletionKeyword role mismatch: %+v", it)
+			}
+		}
+
+		if tag, ok, err := snap.NextMessageFieldNumber("fuzz.proto", off); err != nil {
+			t.Fatalf("NextMessageFieldNumber(%d) error: %v", off, err)
+		} else if ok && (tag < 1 || (tag >= 19000 && tag <= 19999)) {
+			t.Fatalf("NextMessageFieldNumber(%d) returned invalid tag %d", off, tag)
+		}
+
+		if _, err := snap.SuggestedImportsInSpan("fuzz.proto", span.Span{Start: off, End: min(len(raw), off+8)}); err != nil {
+			t.Fatalf("SuggestedImportsInSpan(%d) error: %v", off, err)
+		}
+
+		if ed, already, ok, err := snap.PlanImportEdit("fuzz.proto", "google/protobuf/timestamp.proto"); err != nil {
+			t.Fatalf("PlanImportEdit error: %v", err)
+		} else if ok && !already {
+			checkSpan("PlanImportEdit.Span", ed.Span)
+			if _, applyErr := workspace.ApplyEdits(raw, []workspace.TextEdit{ed}); applyErr != nil {
+				t.Fatalf("ApplyEdits(PlanImportEdit) failed: %v", applyErr)
+			}
 		}
 
 		docSyms, err := snap.DocumentSymbols("fuzz.proto")

@@ -515,7 +515,7 @@ export message Order {
   Mon
   Pag
   NestedCur
-  acme.secret.
+  acme.secret.;
   acme.dep.
   
 }
@@ -569,7 +569,8 @@ extend FieldOpt
 		t.Fatalf("expected LOCAL_ALL file symbols to be hidden across files, got %v (err=%v)", secretItems, err)
 	}
 
-	// Trailing dot followed by newline + spaces must have cursor-containing ReplaceSpan!
+	// Trailing dot followed by newline + spaces must preserve the qualified prefix,
+	// exclude scalars/keywords, and produce a cursor-containing ReplaceSpan that round-trips cleanly!
 	afterDotNewlineOff := strings.Index(typeCompSrc, "  acme.dep.\n  ") + len("  acme.dep.\n  ")
 	nlItems, err := sComp.Completions("acme/app/service.proto", afterDotNewlineOff)
 	if err != nil {
@@ -579,6 +580,23 @@ extend FieldOpt
 		if afterDotNewlineOff < it.ReplaceSpan.Start || afterDotNewlineOff > it.ReplaceSpan.End {
 			t.Fatalf("ReplaceSpan %+v does not contain offset %d after dot+newline", it.ReplaceSpan, afterDotNewlineOff)
 		}
+		if it.Kind == CompletionScalarType || it.Kind == CompletionKeyword {
+			t.Fatalf("trailing dot + newline leaked non-qualified item %+v", it)
+		}
+	}
+	// Create an `acme.dep` symbol and verify ApplyEdits after `acme.dep.\n  ` does not duplicate `acme.dep.`.
+	sWithDep, _ := sComp.Create("acme/dep/model.proto", []byte("edition = \"2024\";\npackage acme.dep;\nexport message Widget { string id = 1; }\n"))
+	nlDepItems, err := sWithDep.Completions("acme/app/service.proto", afterDotNewlineOff)
+	if err != nil {
+		t.Fatalf("Completions(with acme.dep.Widget): %v", err)
+	}
+	widgetItem, ok := findItem(nlDepItems, "acme.dep.Widget")
+	if !ok {
+		t.Fatalf("expected acme.dep.Widget after 'acme.dep.\\n  ', got %+v", nlDepItems)
+	}
+	patchedDotNL, err := ApplyEdits([]byte(typeCompSrc), []TextEdit{{Span: widgetItem.ReplaceSpan, NewText: widgetItem.InsertText}})
+	if err != nil || strings.Contains(string(patchedDotNL), "acme.dep.\n  acme.dep.") || !strings.Contains(string(patchedDotNL), "  acme.dep.Widget\n") {
+		t.Fatalf("ApplyEdits after dot+newline duplicated prefix:\n%s (err=%v)", string(patchedDotNL), err)
 	}
 
 	extTargetOff := strings.Index(typeCompSrc, "extend FieldOpt") + len("extend FieldOpt")

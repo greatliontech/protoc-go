@@ -246,3 +246,80 @@ func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestHoverMarkdownKindScopedFeaturesAndWireDetails(t *testing.T) {
+	t.Parallel()
+
+	src := []byte(`edition = "2024";
+package acme.hover;
+
+export enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_FAST = 1;
+}
+
+export message Packet {
+  string label = 1;
+  repeated int32 packed_vals = 2;
+  repeated int32 expanded_vals = 3 [features.repeated_field_encoding = EXPANDED];
+}
+
+service Relay {
+  rpc Send(Packet) returns (Packet);
+}
+`)
+	ws, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"acme/packet.proto": src}),
+		Files:                  []string{"acme/packet.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snap := ws.Snapshot()
+
+	hoverMDAt := func(needle string) string {
+		t.Helper()
+		idx := bytes.Index(src, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		h, hErr := snap.Hover("acme/packet.proto", idx+1)
+		if hErr != nil || h == nil {
+			t.Fatalf("Hover(%s) = (%v, %v)", needle, h, hErr)
+		}
+		return h.Markdown()
+	}
+
+	// Enum hover shows `enum_type=` and omits field-only `repeated_field_encoding` / `utf8_validation`.
+	enumMD := hoverMDAt("Mode {")
+	if !strings.Contains(enumMD, "`enum_type=") || strings.Contains(enumMD, "utf8_validation=") || strings.Contains(enumMD, "repeated_field_encoding=") {
+		t.Fatalf("unexpected Enum hover Markdown:\n%s", enumMD)
+	}
+
+	// Message hover shows `message_encoding=` / `json_format=` and omits `enum_type=` / `utf8_validation=`.
+	msgMD := hoverMDAt("Packet {")
+	if !strings.Contains(msgMD, "`message_encoding=") || !strings.Contains(msgMD, "`json_format=") || strings.Contains(msgMD, "enum_type=") || strings.Contains(msgMD, "utf8_validation=") {
+		t.Fatalf("unexpected Message hover Markdown:\n%s", msgMD)
+	}
+
+	// Field hover shows wire tag/kind/cardinality, `packed = true` only when packed, and field features (`field_presence=`).
+	packedMD := hoverMDAt("packed_vals = 2")
+	if !strings.Contains(packedMD, "tag `2`") || !strings.Contains(packedMD, "`packed = true`") || !strings.Contains(packedMD, "`field_presence=EXPLICIT`") || strings.Contains(packedMD, "enum_type=") {
+		t.Fatalf("unexpected packed field hover Markdown:\n%s", packedMD)
+	}
+	expandedMD := hoverMDAt("expanded_vals = 3")
+	if !strings.Contains(expandedMD, "tag `3`") || strings.Contains(expandedMD, "packed = true") || !strings.Contains(expandedMD, "`repeated_field_encoding=EXPANDED`") {
+		t.Fatalf("unexpected expanded field hover Markdown:\n%s", expandedMD)
+	}
+
+	// EnumValue and Service hovers omit irrelevant FeatureSet summaries while EnumValue preserves `value=1`.
+	evMD := hoverMDAt("MODE_FAST = 1")
+	if !strings.Contains(evMD, "`value=1`") || strings.Contains(evMD, "Features:") {
+		t.Fatalf("unexpected EnumValue hover Markdown:\n%s", evMD)
+	}
+	svcMD := hoverMDAt("Relay {")
+	if strings.Contains(svcMD, "Features:") {
+		t.Fatalf("unexpected Service hover Markdown:\n%s", svcMD)
+	}
+}

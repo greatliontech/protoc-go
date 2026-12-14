@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/greatliontech/protoc-go/compile"
@@ -63,6 +61,55 @@ func (k CompletionKind) String() string {
 	}
 }
 
+// KeywordRole classifies the grammatical slot of a CompletionKeyword candidate
+// so callers (such as snippet engines) never need to match human-facing Detail
+// strings. It is KeywordNone for all non-keyword CompletionItem values.
+type KeywordRole uint8
+
+const (
+	KeywordNone KeywordRole = iota
+	KeywordTopLevel
+	KeywordDeclaration
+	KeywordVisibilityDeclaration
+	KeywordMessageMember
+	KeywordEnumMember
+	KeywordServiceMember
+	KeywordMethodMember
+	KeywordImportModifier
+	KeywordStreamModifier
+	KeywordBoolLiteral
+)
+
+// String returns a short identifier for r.
+func (r KeywordRole) String() string {
+	switch r {
+	case KeywordNone:
+		return "none"
+	case KeywordTopLevel:
+		return "top_level"
+	case KeywordDeclaration:
+		return "declaration"
+	case KeywordVisibilityDeclaration:
+		return "visibility_declaration"
+	case KeywordMessageMember:
+		return "message_member"
+	case KeywordEnumMember:
+		return "enum_member"
+	case KeywordServiceMember:
+		return "service_member"
+	case KeywordMethodMember:
+		return "method_member"
+	case KeywordImportModifier:
+		return "import_modifier"
+	case KeywordStreamModifier:
+		return "stream_modifier"
+	case KeywordBoolLiteral:
+		return "bool_literal"
+	default:
+		return "unknown"
+	}
+}
+
 // CompletionItem represents a protocol-free completion candidate and its byte
 // replacement span in the target buffer. When ImportPath is non-empty,
 // accepting the candidate requires adding `import "<ImportPath>";` to the
@@ -71,6 +118,7 @@ type CompletionItem struct {
 	Label         string
 	InsertText    string
 	Kind          CompletionKind
+	KeywordRole   KeywordRole
 	Detail        string
 	Documentation string
 	Deprecated    bool
@@ -131,123 +179,190 @@ func (s *Snapshot) Completions(path string, offset int) ([]CompletionItem, error
 	}
 
 	compRes, _, _ := s.compileFilePartial(path)
-	tokensBefore := collectTokensBeforeOffset(u.tree, offset)
-	stmtToks := trimLeadingBrokenLineTokens(u.tree, sliceCurrentStatementTokens(tokensBefore), offset)
-	blockKind, blockNode := enclosingBlockAtOffset(u.tree, offset)
+	ctx := analyzeCursorWithLayout(u.cursorLayout(), offset)
+	if ctx.inComment {
+		return nil, nil
+	}
 
-	// 1. Inside or immediately after `import [public|weak|option] "..."`!
-	if items, handled := s.completeImportContext(path, u, offset, stmtToks); handled {
+	// 1. Inside or immediately after `import [public|weak|option] "..."`.
+	if items, handled := s.completeImportContext(path, u, ctx); handled {
 		return items, nil
 	}
 
-	// 1b. Inside a `{ ... }` or `< ... >` textformat aggregate option literal!
-	if items, handled := s.completeOptionAggregateContext(path, u, offset, compRes); handled {
+	// 1b. Inside a `{ ... }` or `< ... >` textformat aggregate option literal.
+	if items, handled := s.completeOptionAggregateContext(path, u, ctx.offset, compRes); handled {
 		return items, nil
 	}
 
-	// 2. Inside compact options `[...]` or `option ...` statement!
-	if optTarget, inBrack, optTokens, ok := detectOptionContext(blockKind, tokensBefore, stmtToks, offset); ok {
-		return s.completeOptionContext(path, u.tree, offset, optTarget, inBrack, optTokens, compRes), nil
+	// 2. Inside compact options `[...]` or `option ...` statement.
+	if optTarget, inBrack, optTokens, ok := detectOptionContext(ctx); ok {
+		return s.completeOptionContext(path, u.tree, ctx.cursorContainment, ctx.offset, optTarget, inBrack, optTokens, compRes), nil
 	}
 
-	// 3. Field or enum value number assignment (`<type> <name> = <cursor>` or `<ENUM_VAL> = <cursor>`)!
-	if items, handled := completeNumberAssignment(blockKind, blockNode, stmtToks, offset); handled {
+	// 3. Field or enum value number assignment (`<type> <name> = <cursor>` or `<ENUM_VAL> = <cursor>`).
+	if items, handled := completeNumberAssignment(ctx); handled {
 		return items, nil
 	}
 
-	// 4. `map<K, V>`, `extend <Type>`, or `rpc Name(<In>) returns (<Out>)` type contexts!
-	if items, handled := s.completeSpecialTypeContext(path, u.tree, offset, blockKind, tokensBefore, stmtToks, compRes); handled {
+	// 4. `map<K, V>`, `extend <Type>`, or `rpc Name(<In>) returns (<Out>)` type contexts.
+	if items, handled := s.completeSpecialTypeContext(path, ctx, compRes); handled {
 		return items, nil
 	}
 
-	// 5. Enclosing block declarations / field types / keywords!
-	switch blockKind {
-	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl:
-		return s.completeMessageOrOneofBody(path, u.tree, offset, blockKind, stmtToks, compRes), nil
+	// 5. Enclosing block declarations / field types / keywords.
+	switch ctx.blockKind {
+	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl, cst.KindExtendDecl:
+		return s.completeMessageOrOneofBody(path, ctx, compRes), nil
 	case cst.KindEnumDecl:
-		return completeEnumBody(offset, stmtToks), nil
+		return completeEnumBody(ctx), nil
 	case cst.KindServiceDecl:
-		return completeServiceBody(offset, stmtToks), nil
-	case cst.KindExtendDecl:
-		return s.completeMessageOrOneofBody(path, u.tree, offset, cst.KindExtendDecl, stmtToks, compRes), nil
+		return completeServiceBody(ctx), nil
+	case cst.KindMethodDecl:
+		return completeMethodBody(ctx), nil
+	case cst.KindFile:
+		return completeFileTopLevel(ctx), nil
 	default:
-		return completeFileTopLevel(u.tree, offset, stmtToks), nil
+		return nil, nil
 	}
 }
 
 func (s *Snapshot) completeImportContext(
 	selfPath string,
 	u *parsedUnit,
-	offset int,
-	stmtToks []cst.Token,
+	ctx cursorContext,
 ) ([]CompletionItem, bool) {
-	// Check if cursor is inside a string token on an `import` statement (including an unclosed string literal!).
-	if len(stmtToks) == 0 || stmtToks[0].Kind() != token.KindIdent || stmtToks[0].Text() != "import" {
-		// Also check if offset is inside the very token covering offset when it is a string token of `import`!
+	if ctx.blockKind != cst.KindFile {
+		return nil, false
+	}
+	offset := ctx.offset
+	mode := syntax.ModeProto2
+	if u.tree != nil {
+		mode = u.tree.Mode()
+	}
+	if len(ctx.completedToks) == 0 || ctx.completedToks[0].Kind() != token.KindIdent || ctx.completedToks[0].Text() != "import" {
 		tokAt, ok := u.tree.Root().TokenAtOffset(offset)
-		if !ok || tokAt.Kind() != token.KindString {
+		if !ok || tokAt.Kind() != token.KindString || offset <= tokAt.Span().Start {
 			return nil, false
 		}
 		inImport := false
-		for anc := range tokAncestorChain(tokAt) {
-			if anc.Kind() == cst.KindImportDecl {
+		forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
+			if !inImport && imp.hasPath && containsSpan(imp.pathSpan, tokAt.Span()) {
 				inImport = true
-				break
 			}
-		}
+		})
 		if !inImport {
 			return nil, false
 		}
 		return s.buildImportItemsForStringToken(selfPath, tokAt, offset), true
 	}
 
-	// Check if offset is inside a string literal token at the end of `stmtToks` or covering `offset`.
-	if tokAt, ok := u.tree.Root().TokenAtOffset(offset); ok && tokAt.Kind() == token.KindString && offset >= tokAt.Span().Start && offset <= tokAt.Span().End {
+	if tokAt, ok := u.tree.Root().TokenAtOffset(offset); ok && tokAt.Kind() == token.KindString && offset > tokAt.Span().Start && offset <= tokAt.Span().End {
 		return s.buildImportItemsForStringToken(selfPath, tokAt, offset), true
 	}
-	last := stmtToks[len(stmtToks)-1]
-	if last.Kind() == token.KindString && offset >= last.Span().Start && offset <= last.Span().End {
-		return s.buildImportItemsForStringToken(selfPath, last, offset), true
+
+	buildQuotedPathItems := func(repSpan span.Span) []CompletionItem {
+		var out []CompletionItem
+		for _, vp := range s.visibleSlice() {
+			if vp == selfPath {
+				continue
+			}
+			out = append(out, CompletionItem{
+				Label:       vp,
+				InsertText:  "\"" + vp + "\";",
+				Kind:        CompletionImportPath,
+				Detail:      importDetail(s, vp),
+				ReplaceSpan: repSpan,
+			})
+		}
+		return out
 	}
 
-	// Bare `import ` or `import public ` or `import option ` before quote!
-	replaceSpan := span.Span{Start: offset, End: offset}
-	var prefix string
-	if len(stmtToks) == 2 && stmtToks[1].Kind() == token.KindIdent && offset <= stmtToks[1].Span().End {
-		prefix = stmtToks[1].Text()
-		replaceSpan = stmtToks[1].Span()
+	trailingImportReplaceSpan := func() span.Span {
+		end := offset
+		impStart := ctx.completedToks[0].Span().Start
+		forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
+			if imp.declSpan.Start != impStart {
+				return
+			}
+			if imp.modifier != syntax.ImportNone && len(ctx.completedToks) < 2 {
+				return
+			}
+			if imp.hasPath && imp.pathSpan.Start >= offset {
+				end = max(end, imp.declSpan.End)
+			}
+		})
+		return span.Span{Start: offset, End: end}
+	}
+
+	allowedMods := []string{"public", "weak"}
+	if mode.AtLeastEdition2024() {
+		allowedMods = []string{"public", "option"}
+	}
+	buildModItems := func(prefix string, repSpan span.Span) []CompletionItem {
 		var modItems []CompletionItem
-		for _, mod := range []string{"public", "option", "weak"} {
+		for _, mod := range allowedMods {
 			if strings.HasPrefix(mod, prefix) {
 				modItems = append(modItems, CompletionItem{
 					Label:       mod,
 					InsertText:  mod,
 					Kind:        CompletionKeyword,
+					KeywordRole: KeywordImportModifier,
 					Detail:      "import modifier",
-					ReplaceSpan: replaceSpan,
+					ReplaceSpan: repSpan,
 				})
 			}
 		}
-		if len(modItems) > 0 {
-			return modItems, true
-		}
+		return modItems
 	}
 
-	var out []CompletionItem
-	for _, vp := range s.visibleSlice() {
-		if vp == selfPath {
-			continue
+	rest := ctx.stmtToks[1:]
+	switch len(rest) {
+	case 0:
+		if u.tree != nil {
+			if tokAt, ok := u.tree.Root().TokenAtOffset(offset); ok && tokAt.Span().Start == offset {
+				if tokAt.Kind() == token.KindIdent {
+					return buildModItems("", tokAt.Span()), true
+				}
+				if tokAt.Kind() == token.KindString {
+					return buildQuotedPathItems(trailingImportReplaceSpan()), true
+				}
+			}
 		}
-		q := fmt.Sprintf("%q;", vp)
-		out = append(out, CompletionItem{
-			Label:       vp,
-			InsertText:  q,
-			Kind:        CompletionImportPath,
-			Detail:      importDetail(s, vp),
-			ReplaceSpan: replaceSpan,
-		})
+		out := buildModItems("", span.Span{Start: offset, End: offset})
+		out = append(out, buildQuotedPathItems(trailingImportReplaceSpan())...)
+		return out, true
+
+	case 1:
+		t1 := rest[0]
+		switch t1.Kind() {
+		case token.KindString:
+			if offset <= t1.Span().End {
+				return s.buildImportItemsForStringToken(selfPath, t1, offset), true
+			}
+			return nil, true
+		case token.KindIdent:
+			if offset <= t1.Span().End {
+				prefix := t1.Text()[:offset-t1.Span().Start]
+				return buildModItems(prefix, t1.Span()), true
+			}
+			if isValidImportModifier(t1.Text(), mode) {
+				return buildQuotedPathItems(trailingImportReplaceSpan()), true
+			}
+			return nil, true
+		default:
+			return nil, true
+		}
+
+	case 2:
+		if rest[0].Kind() == token.KindIdent && isValidImportModifier(rest[0].Text(), mode) &&
+			rest[1].Kind() == token.KindString && offset <= rest[1].Span().End {
+			return s.buildImportItemsForStringToken(selfPath, rest[1], offset), true
+		}
+		return nil, true
+
+	default:
+		return nil, true
 	}
-	return out, true
 }
 
 func (s *Snapshot) buildImportItemsForStringToken(selfPath string, strTok cst.Token, offset int) []CompletionItem {
@@ -293,772 +408,25 @@ func importDetail(s *Snapshot, p string) string {
 	return "workspace file"
 }
 
-func completeNumberAssignment(
-	blockKind cst.NodeKind,
-	blockNode cst.Node,
-	stmtToks []cst.Token,
-	offset int,
-) ([]CompletionItem, bool) {
-	if len(stmtToks) < 2 {
-		return nil, false
-	}
-	// Do not intercept `option ... =`!
-	if stmtToks[0].Kind() == token.KindIdent && (stmtToks[0].Text() == "option" || stmtToks[0].Text() == "syntax" || stmtToks[0].Text() == "edition") {
-		return nil, false
-	}
-	// Find `=` outside `[...]`!
-	eqIdx := -1
-	for i, t := range stmtToks {
-		if t.Kind() == token.KindSymbol && t.Text() == "[" {
-			break
-		}
-		if t.Kind() == token.KindSymbol && t.Text() == "=" {
-			eqIdx = i
-			break
-		}
-	}
-	if eqIdx < 0 {
-		return nil, false
-	}
-	afterEq := stmtToks[eqIdx+1:]
-	// If `[` already opened after `=`, `detectOptionContext` already handled it.
-	if len(afterEq) > 1 {
-		return nil, false
-	}
-	prefix := ""
-	repSpan := span.Span{Start: offset, End: offset}
-	if len(afterEq) == 1 {
-		if offset > afterEq[0].Span().End {
-			return nil, true
-		}
-		if afterEq[0].Kind() == token.KindInt || afterEq[0].Kind() == token.KindIdent {
-			prefix = afterEq[0].Text()[:offset-afterEq[0].Span().Start]
-			repSpan = afterEq[0].Span()
-		}
-	}
-
-	switch blockKind {
-	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl:
-		msgNode := blockNode
-		if blockKind == cst.KindOneofDecl {
-			if p, ok := blockNode.Parent(); ok {
-				msgNode = p
-			}
-		}
-		nextNum, ok := nextAvailableMessageFieldNumber(msgNode)
-		if !ok {
-			return nil, true
-		}
-		numStr := strconv.Itoa(int(nextNum))
-		if !strings.HasPrefix(numStr, prefix) {
-			return nil, true
-		}
-		return []CompletionItem{{
-			Label:       numStr,
-			InsertText:  numStr,
-			Kind:        CompletionFieldNumber,
-			Detail:      "next available field number",
-			ReplaceSpan: repSpan,
-		}}, true
-
-	case cst.KindEnumDecl:
-		nextNum, detail, ok := nextAvailableEnumValueNumber(blockNode)
-		if !ok {
-			return nil, true
-		}
-		numStr := strconv.Itoa(int(nextNum))
-		if !strings.HasPrefix(numStr, prefix) {
-			return nil, true
-		}
-		return []CompletionItem{{
-			Label:       numStr,
-			InsertText:  numStr,
-			Kind:        CompletionFieldNumber,
-			Detail:      detail,
-			ReplaceSpan: repSpan,
-		}}, true
-	}
-	return nil, false
-}
-
-type int64Range struct {
-	start int64
-	end   int64
-}
-
-const (
-	firstImplReservedFieldTag int64 = 19000
-	lastImplReservedFieldTag  int64 = 19999
-	maxMessageFieldTag        int64 = 536870911
-)
-
-// FieldNumberSuggestion describes an allocated message field number and the
-// byte TextEdit for an incomplete, invalid, duplicate, or existing field/group
-// declaration on the line containing a cursor offset.
-type FieldNumberSuggestion struct {
-	Number        int32
-	Edit          TextEdit
-	NeedsQuickFix bool
-}
-
-// SuggestFieldNumber inspects the message or group enclosing offset in path and
-// suggests the next available field number (`maxUsed + 1`, skipping reserved
-// and extension ranges and 19000..19999) for an untagged, invalid/duplicate, or
-// existing field or group declaration on that line.
-func (s *Snapshot) SuggestFieldNumber(path string, offset int) (FieldNumberSuggestion, bool, error) {
-	if err := source.ValidatePath(path); err != nil {
-		return FieldNumberSuggestion{}, false, err
-	}
-	u, err := s.parsedUnit(path)
-	if err != nil {
-		return FieldNumberSuggestion{}, false, err
-	}
-	sug, ok := suggestFieldNumber(path, u.src, u.tree, offset)
-	return sug, ok, nil
-}
-
-// SuggestFieldNumberInSource inspects src at byte offset without requiring a
-// Workspace or Snapshot, returning a FieldNumberSuggestion when offset lies on
-// a field or group declaration line inside a message or group body.
-func SuggestFieldNumberInSource(file string, src []byte, offset int) (FieldNumberSuggestion, bool) {
-	tree := syntax.Parse(src, syntax.Options{File: file})
-	return suggestFieldNumber(file, src, tree, offset)
-}
-
-func findNextUnblockedInt64(start, limit int64, used map[int64]bool, blocked []int64Range) (int32, bool) {
-	cand := start
-	for cand <= limit {
-		advanced := false
-		for _, br := range blocked {
-			if cand >= br.start && cand <= br.end {
-				if br.end >= limit {
-					return 0, false
-				}
-				cand = br.end + 1
-				advanced = true
-				break
-			}
-		}
-		if advanced {
-			continue
-		}
-		if used[cand] {
-			if cand == limit {
-				return 0, false
-			}
-			cand++
-			continue
-		}
-		return int32(cand), true
-	}
-	return 0, false
-}
-
-func collectMessageFieldNumberState(msgNode cst.Node) (used map[int64]bool, tagCounts map[uint64]int, blocked []int64Range, maxValidUsed int64) {
-	used = make(map[int64]bool)
-	tagCounts = make(map[uint64]int)
-	blocked = []int64Range{{start: firstImplReservedFieldTag, end: lastImplReservedFieldTag}}
-
-	for ch := range msgNode.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
-			for rng := range rd.Ranges() {
-				s, sOK := parseElemInt32(rng.StartElement)
-				if !sOK {
-					continue
-				}
-				e := int64(s)
-				if rng.IsMax() {
-					e = maxMessageFieldTag
-				} else if parsedEnd, eOK := parseElemInt32(rng.EndElement); eOK {
-					e = int64(parsedEnd)
-				}
-				if e >= int64(s) {
-					blocked = append(blocked, int64Range{start: int64(s), end: e})
-				}
-			}
-		case cst.KindExtensionsDecl:
-			xd, _ := syntax.CastExtensionsDecl(ch)
-			for rng := range xd.Ranges() {
-				if st, ok := rng.StartToken(); ok {
-					if sv, sOK := parseProtoPositiveInt32Token(st); sOK {
-						ev := int64(sv)
-						if rng.IsMax() {
-							ev = maxMessageFieldTag
-						} else if et, eOK := rng.EndToken(); eOK {
-							if parsedE, peOK := parseProtoPositiveInt32Token(et); peOK {
-								ev = int64(parsedE)
-							}
-						}
-						if ev >= int64(sv) {
-							blocked = append(blocked, int64Range{start: int64(sv), end: ev})
-						}
-					}
-				}
-			}
-		}
-	}
-	slices.SortFunc(blocked, func(a, b int64Range) int { return cmp.Compare(a.start, b.start) })
-
-	isBlocked := func(v int64) bool {
-		for _, br := range blocked {
-			if v >= br.start && v <= br.end {
-				return true
-			}
-		}
-		return false
-	}
-
-	recordTok := func(tok cst.Token, ok bool) {
-		if !ok || tok.Kind() != token.KindInt {
-			return
-		}
-		u, uOK := token.ParseUintLiteral(tok.Text(), math.MaxUint64)
-		if !uOK {
-			return
-		}
-		tagCounts[u]++
-		if u > 0 && u <= uint64(maxMessageFieldTag) {
-			v := int64(u)
-			used[v] = true
-			if !isBlocked(v) && v > maxValidUsed {
-				maxValidUsed = v
-			}
-		}
-	}
-
-	for ch := range msgNode.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			tok, ok := fd.TagToken()
-			recordTok(tok, ok)
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			tok, ok := gd.TagToken()
-			recordTok(tok, ok)
-		case cst.KindOneofDecl:
-			for och := range ch.ChildNodes() {
-				switch och.Kind() {
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					tok, ok := fd.TagToken()
-					recordTok(tok, ok)
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					tok, ok := gd.TagToken()
-					recordTok(tok, ok)
-				}
-			}
-		}
-	}
-	return used, tagCounts, blocked, maxValidUsed
-}
-
-func nextAvailableMessageFieldNumber(msgNode cst.Node) (int32, bool) {
-	used, _, blocked, _ := collectMessageFieldNumberState(msgNode)
-	return findNextUnblockedInt64(1, maxMessageFieldTag, used, blocked)
-}
-
-func suggestFieldNumber(file string, src []byte, tree *syntax.Tree, offset int) (FieldNumberSuggestion, bool) {
-	if tree == nil {
-		return FieldNumberSuggestion{}, false
-	}
-	offset = min(max(0, offset), len(src))
-	li := tree.LineIndex()
-	pos, ok := li.OffsetToPos(offset)
-	if !ok {
-		return FieldNumberSuggestion{}, false
-	}
-	line0 := pos.Line
-	lineSpan, ok := li.LineSpan(line0)
-	if !ok {
-		return FieldNumberSuggestion{}, false
-	}
-	lineEnd := lineSpan.End
-	if lineEnd > lineSpan.Start && src[lineEnd-1] == '\r' {
-		lineEnd--
-	}
-
-	targetMsg := innermostMessageBodyContaining(tree.Root(), offset)
-	if targetMsg.IsZero() {
-		blanked := slices.Clone(src)
-		for i := lineSpan.Start; i < lineEnd; i++ {
-			blanked[i] = ' '
-		}
-		altTree := syntax.Parse(blanked, syntax.Options{File: file})
-		targetMsg = innermostMessageBodyContaining(altTree.Root(), offset)
-	}
-	if targetMsg.IsZero() {
-		return FieldNumberSuggestion{}, false
-	}
-
-	used, tagCounts, blocked, maxValidUsed := collectMessageFieldNumberState(targetMsg)
-	var nextNum int32
-	foundNext := false
-	if maxValidUsed < maxMessageFieldTag {
-		nextNum, foundNext = findNextUnblockedInt64(maxValidUsed+1, maxMessageFieldTag, used, blocked)
-	}
-	if !foundNext {
-		nextNum, foundNext = findNextUnblockedInt64(1, maxMessageFieldTag, used, blocked)
-	}
-	if !foundNext {
-		return FieldNumberSuggestion{}, false
-	}
-
-	isBlocked := func(v int64) bool {
-		for _, br := range blocked {
-			if v >= br.start && v <= br.end {
-				return true
-			}
-		}
-		return false
-	}
-
-	// 1. Check existing tagged field/group declarations on `line0` inside `targetMsg`.
-	if curTargetMsg := innermostMessageBodyContaining(tree.Root(), offset); !curTargetMsg.IsZero() {
-		type taggedCand struct {
-			tok      cst.Token
-			declSpan span.Span
-		}
-		var cands []taggedCand
-		groupHdrSpan := func(n cst.Node, gd syntax.GroupDecl) span.Span {
-			sp := n.Span()
-			if lb, hasLB := gd.LBrace(); hasLB {
-				sp.End = lb.Span().Start
-			}
-			return sp
-		}
-		for ch := range curTargetMsg.ChildNodes() {
-			switch ch.Kind() {
-			case cst.KindFieldDecl:
-				fd, _ := syntax.CastFieldDecl(ch)
-				if tok, tOK := fd.TagToken(); tOK {
-					cands = append(cands, taggedCand{tok: tok, declSpan: ch.Span()})
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				if tok, tOK := gd.TagToken(); tOK {
-					cands = append(cands, taggedCand{tok: tok, declSpan: groupHdrSpan(ch, gd)})
-				}
-			case cst.KindOneofDecl:
-				for och := range ch.ChildNodes() {
-					switch och.Kind() {
-					case cst.KindFieldDecl:
-						fd, _ := syntax.CastFieldDecl(och)
-						if tok, tOK := fd.TagToken(); tOK {
-							cands = append(cands, taggedCand{tok: tok, declSpan: och.Span()})
-						}
-					case cst.KindGroupDecl:
-						gd, _ := syntax.CastGroupDecl(och)
-						if tok, tOK := gd.TagToken(); tOK {
-							cands = append(cands, taggedCand{tok: tok, declSpan: groupHdrSpan(och, gd)})
-						}
-					}
-				}
-			}
-		}
-
-		var chosenTok cst.Token
-		foundTagged := false
-		matchedCursor := false
-		for _, c := range cands {
-			tPos, pOK := li.OffsetToPos(c.tok.Span().Start)
-			if !pOK || tPos.Line != line0 {
-				continue
-			}
-			inDecl := c.declSpan.Start <= offset && offset <= c.declSpan.End
-			if !foundTagged || (inDecl && !matchedCursor) {
-				chosenTok = c.tok
-				foundTagged = true
-				matchedCursor = inDecl
-			}
-		}
-		if foundTagged {
-			u, uOK := token.ParseUintLiteral(chosenTok.Text(), math.MaxUint64)
-			needsQF := !uOK ||
-				u == 0 ||
-				u > uint64(maxMessageFieldTag) ||
-				tagCounts[u] > 1 ||
-				isBlocked(int64(u))
-			return FieldNumberSuggestion{
-				Number: nextNum,
-				Edit: TextEdit{
-					Span:    chosenTok.Span(),
-					NewText: strconv.Itoa(int(nextNum)),
-				},
-				NeedsQuickFix: needsQF,
-			}, true
-		}
-	}
-
-	// 2. Check incomplete untagged field declaration on `line0` via lexical tokens.
-	if editSpan, okUntagged := matchUntaggedFieldLineSpan(src[lineSpan.Start:lineEnd], lineSpan.Start); okUntagged {
-		return FieldNumberSuggestion{
-			Number: nextNum,
-			Edit: TextEdit{
-				Span:    editSpan,
-				NewText: fmt.Sprintf(" = %d;", nextNum),
-			},
-			NeedsQuickFix: true,
-		}, true
-	}
-	return FieldNumberSuggestion{}, false
-}
-
-func innermostMessageBodyContaining(root cst.Node, offset int) cst.Node {
-	var best cst.Node
-	var walk func(parent cst.Node)
-	walk = func(parent cst.Node) {
-		for ch := range parent.ChildNodes() {
-			switch ch.Kind() {
-			case cst.KindMessageDecl, cst.KindGroupDecl:
-				if ch.Kind() == cst.KindGroupDecl {
-					for sub := range ch.ChildNodes() {
-						if sub.Kind() != cst.KindCompactOptions {
-							continue
-						}
-						sp := sub.Span()
-						if nodeHasUnclosedDelimiter(sub) {
-							sp.End = sub.FullSpan().End
-						}
-						if sp.Start <= offset && offset <= sp.End {
-							best = cst.Node{}
-							return
-						}
-					}
-				}
-				lb, hasLB := findChildSymbol(ch, "{")
-				if !hasLB {
-					continue
-				}
-				bodyStart := lb.Span().End
-				bodyEnd := ch.FullSpan().End
-				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-					bodyEnd = rb.Span().Start
-				}
-				if bodyStart <= offset && offset <= bodyEnd {
-					best = ch
-					walk(ch)
-					return
-				}
-			case cst.KindExtendDecl:
-				lb, hasLB := findChildSymbol(ch, "{")
-				if !hasLB {
-					sp := ch.FullSpan()
-					if sp.Start <= offset && offset <= sp.End {
-						best = cst.Node{}
-						return
-					}
-					continue
-				}
-				bodyStart := lb.Span().End
-				bodyEnd := ch.FullSpan().End
-				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-					bodyEnd = rb.Span().Start
-				}
-				if ch.Span().Start <= offset && offset < bodyStart {
-					best = cst.Node{}
-					return
-				}
-				if bodyStart <= offset && offset <= bodyEnd {
-					best = cst.Node{}
-					walk(ch)
-					return
-				}
-			case cst.KindOneofDecl:
-				lb, hasLB := findChildSymbol(ch, "{")
-				if !hasLB {
-					continue
-				}
-				bodyStart := lb.Span().End
-				bodyEnd := ch.FullSpan().End
-				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-					bodyEnd = rb.Span().Start
-				}
-				if bodyStart <= offset && offset <= bodyEnd {
-					walk(ch)
-					return
-				}
-			case cst.KindFieldDecl:
-				sp := ch.FullSpan()
-				if sp.Start <= offset && offset <= sp.End {
-					walk(ch)
-					return
-				}
-			case cst.KindEnumDecl, cst.KindServiceDecl, cst.KindOptionDecl,
-				cst.KindCompactOptions, cst.KindExtensionsDecl, cst.KindReservedDecl,
-				cst.KindMessageLiteral:
-				sp := ch.Span()
-				if nodeHasUnclosedDelimiter(ch) {
-					sp.End = ch.FullSpan().End
-				}
-				if sp.Start <= offset && offset <= sp.End {
-					best = cst.Node{}
-					return
-				}
-			}
-		}
-	}
-	walk(root)
-	return best
-}
-
-func nodeHasUnclosedDelimiter(n cst.Node) bool {
-	openBraces := 0
-	openBrackets := 0
-	for tok := range n.Tokens() {
-		if tok.Kind() != token.KindSymbol {
-			continue
-		}
-		switch tok.Text() {
-		case "{":
-			openBraces++
-		case "}":
-			if openBraces > 0 {
-				openBraces--
-			}
-		case "[":
-			openBrackets++
-		case "]":
-			if openBrackets > 0 {
-				openBrackets--
-			}
-		}
-	}
-	return openBraces > 0 || openBrackets > 0
-}
-
-func isNonFieldStarterKeyword(kw string) bool {
-	switch kw {
-	case "syntax", "edition", "import", "package",
-		"option", "message", "enum", "service",
-		"rpc", "oneof", "extensions", "extend",
-		"reserved", "group", "export", "local":
-		return true
-	default:
-		return false
-	}
-}
-
-func matchUntaggedFieldLineSpan(lineBytes []byte, lineBaseOffset int) (span.Span, bool) {
-	lx := token.NewLexer(lineBytes, token.DefaultOptions())
-	type rawTok struct {
-		kind token.Kind
-		text string
-		sp   span.Span
-	}
-	var toks []rawTok
-	for {
-		rt := lx.Next()
-		if rt.Kind == token.KindEOF {
-			break
-		}
-		toks = append(toks, rawTok{
-			kind: rt.Kind,
-			text: string(lineBytes[rt.Span.Start:rt.Span.End]),
-			sp:   span.Span{Start: lineBaseOffset + rt.Span.Start, End: lineBaseOffset + rt.Span.End},
-		})
-	}
-	if len(toks) < 2 {
-		return span.Span{}, false
-	}
-
-	i := 0
-	if toks[i].kind == token.KindIdent && (toks[i].text == "optional" || toks[i].text == "repeated" || toks[i].text == "required") {
-		i++
-		if i >= len(toks) {
-			return span.Span{}, false
-		}
-	}
-
-	if toks[i].kind == token.KindIdent && toks[i].text == "map" && i+1 < len(toks) && toks[i+1].kind == token.KindSymbol && toks[i+1].text == "<" {
-		i += 2
-		if i >= len(toks) || toks[i].kind != token.KindIdent {
-			return span.Span{}, false
-		}
-		i++
-		if i >= len(toks) || toks[i].kind != token.KindSymbol || toks[i].text != "," {
-			return span.Span{}, false
-		}
-		i++
-		if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." {
-			i++
-		}
-		if i >= len(toks) || toks[i].kind != token.KindIdent {
-			return span.Span{}, false
-		}
-		i++
-		for i+1 < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." && toks[i+1].kind == token.KindIdent {
-			i += 2
-		}
-		if i >= len(toks) || toks[i].kind != token.KindSymbol || toks[i].text != ">" {
-			return span.Span{}, false
-		}
-		i++
-	} else {
-		if toks[i].kind == token.KindSymbol && toks[i].text == "." {
-			i++
-		} else if toks[i].kind == token.KindIdent && isNonFieldStarterKeyword(toks[i].text) {
-			return span.Span{}, false
-		}
-		if i >= len(toks) || toks[i].kind != token.KindIdent {
-			return span.Span{}, false
-		}
-		i++
-		for i+1 < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "." && toks[i+1].kind == token.KindIdent {
-			i += 2
-		}
-	}
-
-	if i >= len(toks) || toks[i].kind != token.KindIdent {
-		return span.Span{}, false
-	}
-	nameEnd := toks[i].sp.End
-	tailEnd := nameEnd
-	i++
-
-	if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == "=" {
-		tailEnd = toks[i].sp.End
-		i++
-		if i < len(toks) && toks[i].kind == token.KindInt && toks[i].text == "0" {
-			tailEnd = toks[i].sp.End
-			i++
-		}
-	}
-	if i < len(toks) && toks[i].kind == token.KindSymbol && toks[i].text == ";" {
-		tailEnd = toks[i].sp.End
-		i++
-	}
-	if i != len(toks) {
-		return span.Span{}, false
-	}
-	return span.Span{Start: nameEnd, End: tailEnd}, true
-}
-
-func nextAvailableEnumValueNumber(enumNode cst.Node) (int32, string, bool) {
-	hasAny := false
-	var maxVal int64
-	used := make(map[int64]bool)
-	var blocked []int64Range
-
-	for ch := range enumNode.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindEnumValueDecl:
-			ev, _ := syntax.CastEnumValueDecl(ch)
-			if v, ok := parseElemInt32(ev.NumberElement); ok {
-				v64 := int64(v)
-				used[v64] = true
-				if !hasAny || v64 > maxVal {
-					maxVal = v64
-					hasAny = true
-				}
-			}
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
-			for rng := range rd.Ranges() {
-				s, sOK := parseElemInt32(rng.StartElement)
-				if !sOK {
-					continue
-				}
-				e := int64(s)
-				if rng.IsMax() {
-					e = math.MaxInt32
-				} else if pe, eOK := parseElemInt32(rng.EndElement); eOK {
-					e = int64(pe)
-				}
-				if e >= int64(s) {
-					blocked = append(blocked, int64Range{start: int64(s), end: e})
-				}
-			}
-		}
-	}
-	slices.SortFunc(blocked, func(a, b int64Range) int { return cmp.Compare(a.start, b.start) })
-
-	if !hasAny {
-		if v, ok := findNextUnblockedInt64(0, 0, used, blocked); ok {
-			return v, "first enum value (0 required for open enums)", true
-		}
-		if v, ok := findNextUnblockedInt64(1, math.MaxInt32, used, blocked); ok {
-			return v, "next available enum value", true
-		}
-		if v, ok := findNextUnblockedInt64(math.MinInt32, -1, used, blocked); ok {
-			return v, "next available enum value", true
-		}
-		return 0, "", false
-	}
-	if maxVal < math.MaxInt32 {
-		if v, ok := findNextUnblockedInt64(maxVal+1, math.MaxInt32, used, blocked); ok {
-			return v, "next available enum value", true
-		}
-	}
-	if v, ok := findNextUnblockedInt64(0, math.MaxInt32, used, blocked); ok {
-		return v, "next available enum value", true
-	}
-	if v, ok := findNextUnblockedInt64(math.MinInt32, -1, used, blocked); ok {
-		return v, "next available enum value", true
-	}
-	return 0, "", false
-}
-
-func parseProtoPositiveInt32Token(tok cst.Token) (int32, bool) {
-	if tok.Kind() != token.KindInt {
-		return 0, false
-	}
-	u, ok := token.ParseUintLiteral(tok.Text(), math.MaxInt32)
-	if !ok || u == 0 {
-		return 0, false
-	}
-	return int32(u), true
-}
-
-func parseElemInt32(fn func() (cst.Element, bool)) (int32, bool) {
-	el, ok := fn()
-	if !ok {
-		return 0, false
-	}
-	if tok, tOK := el.AsToken(); tOK && tok.Kind() == token.KindInt {
-		u, uOK := token.ParseUintLiteral(tok.Text(), math.MaxInt32)
-		if !uOK {
-			return 0, false
-		}
-		return int32(u), true
-	}
-	if nd, nOK := el.AsNode(); nOK && nd.Kind() == cst.KindSignedNumber {
-		sn, _ := syntax.CastSignedNumber(nd)
-		_, neg := sn.Minus()
-		if lit, lOK := sn.Literal(); lOK && lit.Kind() == token.KindInt {
-			var maxMag uint64 = math.MaxInt32
-			if neg {
-				maxMag = 1 << 31
-			}
-			u, uOK := token.ParseUintLiteral(lit.Text(), maxMag)
-			if !uOK {
-				return 0, false
-			}
-			if neg {
-				return int32(-int64(u)), true
-			}
-			return int32(u), true
-		}
-	}
-	return 0, false
-}
-
 func (s *Snapshot) completeSpecialTypeContext(
 	filePath string,
-	tree *syntax.Tree,
-	offset int,
-	blockKind cst.NodeKind,
-	allBefore []cst.Token,
-	stmtToks []cst.Token,
+	ctx cursorContext,
 	compRes *compile.Result,
 ) ([]CompletionItem, bool) {
-	enclosingScope := enclosingScopeAtOffset(tree, offset)
+	enclosingScope := ctx.lexicalScope
+	stmtToks := ctx.stmtToks
+	offset := ctx.offset
+	var mode syntax.SyntaxMode
+	if ctx.tree != nil {
+		mode = ctx.tree.Mode()
+	}
+	forbidScalarOnly := func(cand string) bool {
+		return isScalarOrGroupToken(mode, firstIdentSegment(cand))
+	}
 
-	// 1. `map<<key>, <val>>`: check unclosed `<` after `map` in stmtToks!
-	if len(stmtToks) >= 2 && stmtToks[0].Text() == "map" && stmtToks[1].Text() == "<" {
+	// 1. `map<<key>, <val>>`: check unclosed `<` after `map` inside a message or group body.
+	if (ctx.blockKind == cst.KindMessageDecl || ctx.blockKind == cst.KindGroupDecl) &&
+		len(ctx.completedToks) >= 2 && ctx.completedToks[0].Text() == "map" && ctx.completedToks[1].Text() == "<" {
 		closedAngle := false
 		commaIdx := -1
 		for i := 2; i < len(stmtToks); i++ {
@@ -1074,64 +442,75 @@ func (s *Snapshot) completeSpecialTypeContext(
 		}
 		if !closedAngle {
 			if commaIdx < 0 {
-				// Map key type: strictly the 12 allowed scalar key types!
-				prefix, repSpan := typedQualifiedPrefix(stmtToks[2:], offset)
+				prefix, repSpan, ok := parseTypeRefPrefixSlot(ctx.tree, stmtToks[2:], offset)
+				if !ok {
+					return nil, true
+				}
 				return buildScalarCompletions(mapKeyScalarTypeNames(), prefix, repSpan), true
 			}
-			// Map value type: all scalars + visible messages & enums!
-			prefix, repSpan := typedQualifiedPrefix(stmtToks[commaIdx+1:], offset)
+			prefix, repSpan, ok := parseTypeRefPrefixSlot(ctx.tree, stmtToks[commaIdx+1:], offset)
+			if !ok {
+				return nil, true
+			}
 			items := buildScalarCompletions(allScalarTypeNames(), prefix, repSpan)
-			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, false, compRes)...)
+			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, forbidScalarOnly, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
 	}
 
-	// 2. `extend <Extendee>` before `{`!
-	if len(stmtToks) >= 1 && stmtToks[0].Text() == "extend" {
-		prefix, repSpan := typedQualifiedPrefix(stmtToks[1:], offset)
-		items := s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, true, compRes)
+	// 2. `extend <Extendee>` before `{` at file, message, or group scope once `extend` keyword is completed.
+	if (ctx.blockKind == cst.KindFile || ctx.blockKind == cst.KindMessageDecl || ctx.blockKind == cst.KindGroupDecl) &&
+		len(ctx.completedToks) >= 1 && ctx.completedToks[0].Kind() == token.KindIdent && ctx.completedToks[0].Text() == "extend" {
+		prefix, repSpan, ok := parseTypeRefPrefixSlot(ctx.tree, stmtToks[1:], offset)
+		if !ok {
+			return nil, true
+		}
+		items := s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, false, true, forbidScalarOnly, compRes)
 		sortCompletionItems(items)
 		return items, true
 	}
 
-	// 3. `rpc Name([stream] <Input>) returns ([stream] <Output>)`!
-	rpcToks := stmtToks
-	if blockKind == cst.KindMethodDecl {
-		// Inside method `{ ... }` options block — handled by completeServiceBody/option detection.
-		return nil, false
-	}
-	if len(rpcToks) == 0 && len(allBefore) > 0 {
-		rpcToks = stmtToks
-	}
-	if len(rpcToks) >= 2 && rpcToks[0].Text() == "rpc" {
-		// Find last unclosed `(` in rpcToks!
+	// 3. `rpc Name([stream] <Input>) returns ([stream] <Output>)` inside a service body.
+	if ctx.blockKind == cst.KindServiceDecl && len(ctx.completedToks) >= 2 && ctx.completedToks[0].Text() == "rpc" {
 		openParen := -1
-		for i := 1; i < len(rpcToks); i++ {
-			if rpcToks[i].Kind() == token.KindSymbol && rpcToks[i].Text() == "(" {
+		for i := 1; i < len(stmtToks); i++ {
+			if stmtToks[i].Kind() == token.KindSymbol && stmtToks[i].Text() == "(" {
 				openParen = i
-			} else if rpcToks[i].Kind() == token.KindSymbol && rpcToks[i].Text() == ")" {
+			} else if stmtToks[i].Kind() == token.KindSymbol && stmtToks[i].Text() == ")" {
 				openParen = -1
 			}
 		}
 		if openParen >= 0 {
-			inside := rpcToks[openParen+1:]
-			hasStream := len(inside) > 0 && inside[0].Text() == "stream"
-			if hasStream {
+			inside := stmtToks[openParen+1:]
+			completedInside := ctx.completedToks[openParen+1:]
+			hasCompletedStream := len(completedInside) > 0 && completedInside[0].Kind() == token.KindIdent && completedInside[0].Text() == "stream"
+			if hasCompletedStream {
 				inside = inside[1:]
 			}
-			prefix, repSpan := typedQualifiedPrefix(inside, offset)
+			prefix, repSpan, ok := parseTypeRefPrefixSlot(ctx.tree, inside, offset)
+			if !ok {
+				return nil, true
+			}
 			var items []CompletionItem
-			if !hasStream && !strings.Contains(prefix, ".") && strings.HasPrefix("stream", prefix) {
+			if !hasCompletedStream && !strings.Contains(prefix, ".") && strings.HasPrefix("stream", prefix) {
 				items = append(items, CompletionItem{
 					Label:       "stream",
 					InsertText:  "stream ",
 					Kind:        CompletionKeyword,
+					KeywordRole: KeywordStreamModifier,
 					Detail:      "streaming RPC modifier",
 					ReplaceSpan: repSpan,
 				})
 			}
-			items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, false, false, compRes)...)
+			forbidMethodType := func(cand string) bool {
+				first := firstIdentSegment(cand)
+				if !hasCompletedStream && first == "stream" {
+					return true
+				}
+				return isScalarOrGroupToken(mode, first)
+			}
+			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, false, false, forbidMethodType, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
@@ -1142,27 +521,23 @@ func (s *Snapshot) completeSpecialTypeContext(
 
 func (s *Snapshot) completeMessageOrOneofBody(
 	filePath string,
-	tree *syntax.Tree,
-	offset int,
-	blockKind cst.NodeKind,
-	stmtToks []cst.Token,
+	ctx cursorContext,
 	compRes *compile.Result,
 ) []CompletionItem {
-	enclosingScope := enclosingScopeAtOffset(tree, offset)
-
-	// Strip optional leading field label (`optional`, `repeated`, `required`) if present!
-	typeToks := stmtToks
+	enclosingScope := ctx.lexicalScope
+	typeToks := ctx.stmtToks
 	hadLabel := false
-	if len(typeToks) > 0 && typeToks[0].Kind() == token.KindIdent {
-		switch typeToks[0].Text() {
+	if len(ctx.completedToks) > 0 && ctx.completedToks[0].Kind() == token.KindIdent {
+		switch ctx.completedToks[0].Text() {
 		case "optional", "repeated", "required":
-			if offset > typeToks[0].Span().End {
-				typeToks = typeToks[1:]
-				hadLabel = true
-			}
+			typeToks = ctx.stmtToks[1:]
+			hadLabel = true
 		case "export", "local":
-			if offset > typeToks[0].Span().End {
-				prefix, repSpan := typedQualifiedPrefix(typeToks[1:], offset)
+			if ctx.allowsVisibility && !stmtFirstIdentFollowedByDot(ctx.tree, ctx.stmtToks) {
+				prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks[1:], ctx.offset)
+				if !ok {
+					return nil
+				}
 				var items []CompletionItem
 				for _, kw := range []string{"message", "enum"} {
 					if strings.HasPrefix(kw, prefix) {
@@ -1170,6 +545,7 @@ func (s *Snapshot) completeMessageOrOneofBody(
 							Label:       kw,
 							InsertText:  kw + " ",
 							Kind:        CompletionKeyword,
+							KeywordRole: KeywordVisibilityDeclaration,
 							Detail:      "visibility-annotated declaration",
 							ReplaceSpan: repSpan,
 						})
@@ -1178,57 +554,102 @@ func (s *Snapshot) completeMessageOrOneofBody(
 				return items
 			}
 		case "message", "enum", "oneof", "reserved", "extensions":
-			if offset > typeToks[0].Span().End {
+			if (ctx.blockKind == cst.KindMessageDecl || ctx.blockKind == cst.KindGroupDecl) &&
+				!stmtFirstIdentFollowedByDot(ctx.tree, ctx.stmtToks) {
 				return nil
 			}
 		}
 	}
 
-	// Check if user already finished typing `<type> <field_name>` (e.g. non-dot ident followed by second ident)!
-	if isPastTypePosition(typeToks, offset) {
+	prefix, repSpan, ok := parseTypeRefPrefixSlot(ctx.tree, typeToks, ctx.offset)
+	if !ok {
 		return nil
 	}
-
-	prefix, repSpan := typedQualifiedPrefix(typeToks, offset)
 	hasDot := strings.Contains(prefix, ".")
 
+	isProto2 := ctx.tree != nil && ctx.tree.Mode().IsProto2()
 	var items []CompletionItem
 	if !hasDot {
 		items = append(items, buildScalarCompletions(allScalarTypeNames(), prefix, repSpan)...)
-		if !hadLabel {
-			var kws []string
-			switch blockKind {
+		var kws []string
+		if hadLabel {
+			if isProto2 {
+				kws = []string{"group"}
+			}
+		} else {
+			switch ctx.blockKind {
 			case cst.KindOneofDecl:
 				kws = []string{"option"}
+				if isProto2 {
+					kws = append(kws, "group")
+				}
 			case cst.KindExtendDecl:
 				kws = []string{"optional", "repeated"}
 			default:
-				kws = []string{"optional", "repeated", "required", "map", "oneof", "message", "enum", "reserved", "extensions", "extend", "option", "export", "local"}
-			}
-			for _, kw := range kws {
-				if strings.HasPrefix(kw, prefix) {
-					items = append(items, CompletionItem{
-						Label:       kw,
-						InsertText:  kw,
-						Kind:        CompletionKeyword,
-						Detail:      "keyword",
-						ReplaceSpan: repSpan,
-					})
+				kws = []string{"optional", "repeated", "required", "map", "oneof", "message", "enum", "reserved", "extensions", "extend", "option"}
+				if ctx.allowsVisibility {
+					kws = append(kws, "export", "local")
 				}
+			}
+		}
+		for _, kw := range kws {
+			if strings.HasPrefix(kw, prefix) {
+				items = append(items, CompletionItem{
+					Label:       kw,
+					InsertText:  kw,
+					Kind:        CompletionKeyword,
+					KeywordRole: KeywordMessageMember,
+					Detail:      "keyword",
+					ReplaceSpan: repSpan,
+				})
 			}
 		}
 	}
 
-	items = append(items, s.visibleTypeCompletions(filePath, tree, enclosingScope, prefix, repSpan, true, false, compRes)...)
+	var mode syntax.SyntaxMode
+	if ctx.tree != nil {
+		mode = ctx.tree.Mode()
+	}
+	forbidBare := func(cand string) bool {
+		first := firstIdentSegment(cand)
+		if isScalarOrGroupToken(mode, first) {
+			return true
+		}
+		if first == "map" && strings.Contains(cand, ".") {
+			return true
+		}
+		if hadLabel {
+			return false
+		}
+		if isFieldLabelKeyword(first) {
+			return true
+		}
+		switch ctx.blockKind {
+		case cst.KindOneofDecl:
+			return first == "option"
+		case cst.KindExtendDecl:
+			return false
+		default:
+			switch first {
+			case "message", "enum", "oneof", "reserved", "extensions", "extend", "option":
+				return true
+			case "export", "local":
+				return ctx.allowsVisibility
+			}
+			return false
+		}
+	}
+
+	items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, forbidBare, compRes)...)
 	sortCompletionItems(items)
 	return items
 }
 
-func completeEnumBody(offset int, stmtToks []cst.Token) []CompletionItem {
-	if len(stmtToks) > 1 {
+func completeEnumBody(ctx cursorContext) []CompletionItem {
+	prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks, ctx.offset)
+	if !ok {
 		return nil
 	}
-	prefix, repSpan := typedQualifiedPrefix(stmtToks, offset)
 	var out []CompletionItem
 	for _, kw := range []string{"option", "reserved"} {
 		if strings.HasPrefix(kw, prefix) {
@@ -1236,6 +657,7 @@ func completeEnumBody(offset int, stmtToks []cst.Token) []CompletionItem {
 				Label:       kw,
 				InsertText:  kw,
 				Kind:        CompletionKeyword,
+				KeywordRole: KeywordEnumMember,
 				Detail:      "enum keyword",
 				ReplaceSpan: repSpan,
 			})
@@ -1244,11 +666,11 @@ func completeEnumBody(offset int, stmtToks []cst.Token) []CompletionItem {
 	return out
 }
 
-func completeServiceBody(offset int, stmtToks []cst.Token) []CompletionItem {
-	if len(stmtToks) > 1 {
+func completeServiceBody(ctx cursorContext) []CompletionItem {
+	prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks, ctx.offset)
+	if !ok {
 		return nil
 	}
-	prefix, repSpan := typedQualifiedPrefix(stmtToks, offset)
 	var out []CompletionItem
 	for _, kw := range []string{"rpc", "option"} {
 		if strings.HasPrefix(kw, prefix) {
@@ -1256,6 +678,7 @@ func completeServiceBody(offset int, stmtToks []cst.Token) []CompletionItem {
 				Label:       kw,
 				InsertText:  kw,
 				Kind:        CompletionKeyword,
+				KeywordRole: KeywordServiceMember,
 				Detail:      "service keyword",
 				ReplaceSpan: repSpan,
 			})
@@ -1264,10 +687,29 @@ func completeServiceBody(offset int, stmtToks []cst.Token) []CompletionItem {
 	return out
 }
 
-func completeFileTopLevel(tree *syntax.Tree, offset int, stmtToks []cst.Token) []CompletionItem {
-	if len(stmtToks) > 0 && offset > stmtToks[0].Span().End {
-		if stmtToks[0].Text() == "export" || stmtToks[0].Text() == "local" {
-			prefix, repSpan := typedQualifiedPrefix(stmtToks[1:], offset)
+func completeMethodBody(ctx cursorContext) []CompletionItem {
+	prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks, ctx.offset)
+	if !ok || !strings.HasPrefix("option", prefix) {
+		return nil
+	}
+	return []CompletionItem{{
+		Label:       "option",
+		InsertText:  "option",
+		Kind:        CompletionKeyword,
+		KeywordRole: KeywordMethodMember,
+		Detail:      "method keyword",
+		ReplaceSpan: repSpan,
+	}}
+}
+
+func completeFileTopLevel(ctx cursorContext) []CompletionItem {
+	if len(ctx.completedToks) > 0 {
+		if ctx.allowsVisibility && len(ctx.completedToks) == 1 && ctx.completedToks[0].Kind() == token.KindIdent &&
+			(ctx.completedToks[0].Text() == "export" || ctx.completedToks[0].Text() == "local") {
+			prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks[1:], ctx.offset)
+			if !ok {
+				return nil
+			}
 			var items []CompletionItem
 			for _, kw := range []string{"message", "enum"} {
 				if strings.HasPrefix(kw, prefix) {
@@ -1275,6 +717,7 @@ func completeFileTopLevel(tree *syntax.Tree, offset int, stmtToks []cst.Token) [
 						Label:       kw,
 						InsertText:  kw + " ",
 						Kind:        CompletionKeyword,
+						KeywordRole: KeywordDeclaration,
 						Detail:      "declaration",
 						ReplaceSpan: repSpan,
 					})
@@ -1284,14 +727,25 @@ func completeFileTopLevel(tree *syntax.Tree, offset int, stmtToks []cst.Token) [
 		}
 		return nil
 	}
-	prefix, repSpan := typedQualifiedPrefix(stmtToks, offset)
-	kws := []string{"syntax", "edition", "package", "import", "option", "message", "enum", "service", "extend", "export", "local"}
-	if tree != nil {
-		if _, hasSyn := tree.View().Syntax(); hasSyn {
-			kws = []string{"package", "import", "option", "message", "enum", "service", "extend"}
-		} else if _, hasEd := tree.View().Edition(); hasEd {
-			kws = []string{"package", "import", "option", "message", "enum", "service", "extend", "export", "local"}
+	prefix, repSpan, ok := parseSingleIdentPrefixSlot(ctx.tree, ctx.stmtToks, ctx.offset)
+	if !ok {
+		return nil
+	}
+	var kws []string
+	if ctx.tree != nil {
+		syn, okSyn := ctx.tree.View().Syntax()
+		ed, okEd := ctx.tree.View().Edition()
+		hasSyn := okSyn && syn.Node().Span().Start != repSpan.Start
+		hasEd := okEd && ed.Node().Span().Start != repSpan.Start
+		if !hasSyn && !hasEd {
+			kws = append(kws, "syntax", "edition")
 		}
+	} else {
+		kws = append(kws, "syntax", "edition")
+	}
+	kws = append(kws, "package", "import", "option", "message", "enum", "service", "extend")
+	if ctx.allowsVisibility {
+		kws = append(kws, "export", "local")
 	}
 	var out []CompletionItem
 	for _, kw := range kws {
@@ -1300,6 +754,7 @@ func completeFileTopLevel(tree *syntax.Tree, offset int, stmtToks []cst.Token) [
 				Label:       kw,
 				InsertText:  kw,
 				Kind:        CompletionKeyword,
+				KeywordRole: KeywordTopLevel,
 				Detail:      "keyword",
 				ReplaceSpan: repSpan,
 			})
@@ -1316,6 +771,7 @@ func (s *Snapshot) visibleTypeCompletions(
 	repSpan span.Span,
 	includeEnums bool,
 	isExtendee bool,
+	forbidBare func(string) bool,
 	compRes *compile.Result,
 ) []CompletionItem {
 	rtDeps, _ := computeCSTImportClosures(filePath, tree, s)
@@ -1358,10 +814,10 @@ func (s *Snapshot) visibleTypeCompletions(
 		default:
 			return
 		}
-		if !isExportedCrossFile || seen[d.FullName()] {
+		if !isExportedCrossFile || seen[d.FullName()] || !s.isValidPartialTypeDescriptor(defFile, d.FullName(), symKind) {
 			return
 		}
-		cand, ok := matchTypeCandidate(d.FullName(), enclosingScope, typedPrefix)
+		cand, ok := matchTypeCandidate(d.FullName(), enclosingScope, typedPrefix, forbidBare)
 		if !ok {
 			return
 		}
@@ -1435,7 +891,7 @@ func (s *Snapshot) visibleTypeCompletions(
 			if depPath != filePath && !isCSTCrossFileVisible(d.node, depTree) {
 				continue
 			}
-			cand, ok := matchTypeCandidate(d.fullName, enclosingScope, typedPrefix)
+			cand, ok := matchTypeCandidate(d.fullName, enclosingScope, typedPrefix, forbidBare)
 			if !ok {
 				continue
 			}
@@ -1530,6 +986,23 @@ func isInternalMetadataWKT(path string) bool {
 	return strings.HasPrefix(path, "google/protobuf/") && strings.HasSuffix(path, "_features.proto")
 }
 
+func (s *Snapshot) isValidPartialTypeDescriptor(defFile string, fullName protoreflect.FullName, kind compile.SymbolKind) bool {
+	if s == nil {
+		return true
+	}
+	u, err := s.parsedUnit(defFile)
+	if err != nil || u == nil || u.tree == nil || len(u.tree.Diagnostics()) == 0 {
+		return true
+	}
+	decls, indices := u.declarationIndices(fullName)
+	for _, idx := range indices {
+		if decls[idx].kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func hasExplicitProtoMetaPrefix(typedPrefix string) bool {
 	clean := strings.TrimPrefix(typedPrefix, ".")
 	return strings.HasPrefix(clean, "google.protobuf") || strings.HasPrefix(clean, "pb.")
@@ -1540,13 +1013,11 @@ func directOptionImports(tree *syntax.Tree) map[string]bool {
 	if tree == nil {
 		return out
 	}
-	for imp := range tree.View().Imports() {
-		if imp.Modifier() == syntax.ImportOption {
-			if target, ok := imp.UnquotedPath(); ok && target != "" {
-				out[target] = true
-			}
+	forEachEffectiveImport(tree, func(imp effectiveImportDecl) {
+		if imp.modifier == syntax.ImportOption && imp.hasPath && imp.unquotedPath != "" {
+			out[imp.unquotedPath] = true
 		}
-	}
+	})
 	return out
 }
 
@@ -1654,7 +1125,32 @@ func cstFileDefaultSymbolVisibility(tree *syntax.Tree) string {
 	return last
 }
 
-func matchTypeCandidate(fullName, enclosingScope protoreflect.FullName, typedPrefix string) (string, bool) {
+func firstIdentSegment(s string) string {
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func isScalarOrGroupToken(mode syntax.SyntaxMode, seg string) bool {
+	if _, ok := syntax.LookupScalar(seg); ok {
+		return true
+	}
+	_, repl, ok := syntax.LookupScalarForMode(seg, mode)
+	return ok || repl != ""
+}
+
+func matchTypeCandidate(fullName, enclosingScope protoreflect.FullName, typedPrefix string, forbidUnrooted func(string) bool) (string, bool) {
+	qualifyIfForbidden := func(cand string) string {
+		if forbidUnrooted == nil || strings.HasPrefix(cand, ".") || !forbidUnrooted(cand) {
+			return cand
+		}
+		full := string(fullName)
+		if !forbidUnrooted(full) {
+			return full
+		}
+		return "." + full
+	}
 	if strings.HasPrefix(typedPrefix, ".") {
 		rooted := "." + string(fullName)
 		if strings.HasPrefix(rooted, typedPrefix) {
@@ -1662,27 +1158,29 @@ func matchTypeCandidate(fullName, enclosingScope protoreflect.FullName, typedPre
 		}
 		return "", false
 	}
+	rawFull := string(fullName)
+	rawRel := formatRelativeSymbolName(fullName, enclosingScope)
+	fullCand := qualifyIfForbidden(rawFull)
+	relCand := qualifyIfForbidden(rawRel)
 	if strings.Contains(typedPrefix, ".") {
 		// User typed a qualified prefix like `acme.v1.` or `Outer.`: match either
-		// fullName (`acme.v1.User`) or relative suffix from enclosingScope (`Outer.Inner`).
-		if strings.HasPrefix(string(fullName), typedPrefix) {
-			return string(fullName), true
+		// rawFull (`acme.v1.User`) or relative suffix from enclosingScope (`Outer.Inner`).
+		if strings.HasPrefix(rawFull, typedPrefix) {
+			return fullCand, true
 		}
-		rel := formatRelativeSymbolName(fullName, enclosingScope)
-		if strings.HasPrefix(rel, typedPrefix) {
-			return rel, true
+		if strings.HasPrefix(rawRel, typedPrefix) {
+			return relCand, true
 		}
 		return "", false
 	}
-	rel := formatRelativeSymbolName(fullName, enclosingScope)
-	if strings.HasPrefix(rel, typedPrefix) {
-		return rel, true
+	if strings.HasPrefix(rawRel, typedPrefix) {
+		return relCand, true
 	}
-	if strings.HasPrefix(string(fullName), typedPrefix) {
-		return string(fullName), true
+	if strings.HasPrefix(rawFull, typedPrefix) {
+		return fullCand, true
 	}
 	if typedPrefix != "" && strings.HasPrefix(string(fullName.Name()), typedPrefix) {
-		return rel, true
+		return relCand, true
 	}
 	return "", false
 }
@@ -1713,348 +1211,6 @@ func buildScalarCompletions(names []string, prefix string, repSpan span.Span) []
 		}
 	}
 	return out
-}
-
-func collectTokensBeforeOffset(tree *syntax.Tree, offset int) []cst.Token {
-	if tree == nil {
-		return nil
-	}
-	var out []cst.Token
-	for tok := range tree.Root().Tokens() {
-		if tok.Kind() == token.KindEOF {
-			break
-		}
-		if tok.Span().Start >= offset {
-			break
-		}
-		out = append(out, tok)
-	}
-	return out
-}
-
-func sliceCurrentStatementTokens(before []cst.Token) []cst.Token {
-	brackDepth := 0
-	braceDepth := 0
-	for i := len(before) - 1; i >= 0; i-- {
-		t := before[i]
-		if t.Kind() != token.KindSymbol {
-			continue
-		}
-		switch t.Text() {
-		case "]":
-			brackDepth++
-		case "[":
-			if brackDepth > 0 {
-				brackDepth--
-			}
-		case "}":
-			if brackDepth > 0 {
-				braceDepth++
-			} else if openIdx := findMatchingAggregateOpenBrace(before, i); openIdx >= 0 {
-				i = openIdx
-			} else {
-				return before[i+1:]
-			}
-		case "{":
-			if brackDepth > 0 && braceDepth > 0 {
-				braceDepth--
-			} else if brackDepth == 0 {
-				return before[i+1:]
-			}
-		case ";":
-			if brackDepth == 0 && braceDepth == 0 {
-				return before[i+1:]
-			}
-		}
-	}
-	return before
-}
-
-// trimLeadingBrokenLineTokens drops tokens from an earlier unterminated line
-// (missing `;`) at delimiter depth 0 (`(...)`, `[...]`, `{...}`, `map<...>`)
-// when neither the token ending the prior line nor the token starting the next
-// line continues the same statement across the line break.
-func trimLeadingBrokenLineTokens(tree *syntax.Tree, stmtToks []cst.Token, offset int) []cst.Token {
-	if tree == nil || len(stmtToks) == 0 {
-		return stmtToks
-	}
-	li := tree.LineIndex()
-	curPos, ok := li.OffsetToPos(offset)
-	if !ok {
-		return stmtToks
-	}
-
-	startIdx := 0
-	parenDepth := 0
-	brackDepth := 0
-	braceDepth := 0
-	angleDepth := 0
-
-	updateDepth := func(idx int, tok cst.Token) {
-		if tok.Kind() != token.KindSymbol {
-			return
-		}
-		switch tok.Text() {
-		case "(":
-			parenDepth++
-		case ")":
-			if parenDepth > 0 {
-				parenDepth--
-			}
-		case "[":
-			brackDepth++
-		case "]":
-			if brackDepth > 0 {
-				brackDepth--
-			}
-		case "{":
-			braceDepth++
-		case "}":
-			if braceDepth > 0 {
-				braceDepth--
-			}
-		case "<":
-			if angleDepth > 0 || (idx > startIdx && (stmtToks[idx-1].Text() == "map" || stmtToks[idx-1].Text() == "=")) {
-				angleDepth++
-			}
-		case ">":
-			if angleDepth > 0 {
-				angleDepth--
-			}
-		}
-	}
-
-	prevEndPos, pOK := li.OffsetToPos(max(stmtToks[0].Span().Start, stmtToks[0].Span().End-1))
-	prevEndLine := 0
-	if pOK {
-		prevEndLine = prevEndPos.Line
-	}
-	updateDepth(0, stmtToks[0])
-
-	for i := 1; i < len(stmtToks); i++ {
-		tok := stmtToks[i]
-		tp, tOK := li.OffsetToPos(tok.Span().Start)
-		tokLine := prevEndLine
-		if tOK {
-			tokLine = tp.Line
-		}
-		if tokLine > prevEndLine && parenDepth == 0 && brackDepth == 0 && braceDepth == 0 && angleDepth == 0 {
-			if !isStatementContinuationStarter(stmtToks, startIdx, i-1) && !isLineContinuationFollower(tok) {
-				startIdx = i
-			}
-		}
-		ep, eOK := li.OffsetToPos(max(tok.Span().Start, tok.Span().End-1))
-		if eOK {
-			prevEndLine = ep.Line
-		} else {
-			prevEndLine = tokLine
-		}
-		updateDepth(i, tok)
-	}
-
-	if curPos.Line > prevEndLine && parenDepth == 0 && brackDepth == 0 && braceDepth == 0 && angleDepth == 0 {
-		if !isStatementContinuationStarter(stmtToks, startIdx, len(stmtToks)-1) {
-			return nil
-		}
-	}
-	return stmtToks[startIdx:]
-}
-
-func isStatementContinuationStarter(stmtToks []cst.Token, startIdx, idx int) bool {
-	tok := stmtToks[idx]
-	if tok.Kind() == token.KindSymbol {
-		switch tok.Text() {
-		case ".", "<", ",", "(", "[", "=":
-			return true
-		}
-		return false
-	}
-	if tok.Kind() != token.KindIdent {
-		return false
-	}
-	firstTxt := stmtToks[startIdx].Text()
-	if idx == startIdx {
-		switch tok.Text() {
-		case "syntax", "edition", "package", "import", "option",
-			"optional", "repeated", "required", "export", "local",
-			"message", "enum", "service", "oneof", "extend",
-			"extensions", "reserved", "rpc":
-			return true
-		}
-		return false
-	}
-	switch tok.Text() {
-	case "public", "weak", "option":
-		return firstTxt == "import"
-	case "message", "enum":
-		return idx == startIdx+1 && (firstTxt == "export" || firstTxt == "local")
-	case "group":
-		return idx == startIdx+1 && (firstTxt == "optional" || firstTxt == "repeated" || firstTxt == "required")
-	case "returns", "stream":
-		return firstTxt == "rpc"
-	case "to":
-		return firstTxt == "reserved" || firstTxt == "extensions"
-	}
-	return false
-}
-
-func isLineContinuationFollower(tok cst.Token) bool {
-	if tok.Kind() == token.KindSymbol {
-		switch tok.Text() {
-		case "=", "[", "(", ".", ",", ">", "{":
-			return true
-		}
-		return false
-	}
-	if tok.Kind() == token.KindIdent {
-		return tok.Text() == "returns" || tok.Text() == "to"
-	}
-	return false
-}
-
-// findMatchingAggregateOpenBrace checks whether before[closeIdx] (`}`) closes an
-// option aggregate `{ ... }` value preceded by `=`, returning the index of `{`
-// when it does and -1 when `}` closes a declaration block (`message`, `enum`, etc.).
-func findMatchingAggregateOpenBrace(before []cst.Token, closeIdx int) int {
-	depth := 1
-	for j := closeIdx - 1; j >= 0; j-- {
-		if before[j].Kind() != token.KindSymbol {
-			continue
-		}
-		switch before[j].Text() {
-		case "}":
-			depth++
-		case "{":
-			depth--
-			if depth == 0 {
-				if j > 0 && before[j-1].Kind() == token.KindSymbol && before[j-1].Text() == "=" {
-					return j
-				}
-				return -1
-			}
-		}
-	}
-	return -1
-}
-
-func enclosingBlockAtOffset(tree *syntax.Tree, offset int) (cst.NodeKind, cst.Node) {
-	if tree == nil {
-		return cst.KindFile, cst.Node{}
-	}
-	root := tree.Root()
-	bestKind := cst.KindFile
-	bestNode := root
-
-	var walk func(n cst.Node, limitEnd int)
-	walk = func(n cst.Node, limitEnd int) {
-		fs := n.FullSpan()
-		if offset < fs.Start {
-			return
-		}
-		effectiveEnd := fs.End
-		childBound := limitEnd
-		switch n.Kind() {
-		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl, cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl, cst.KindMethodDecl:
-			lbrace, hasOpen := findChildSymbol(n, "{")
-			if hasOpen {
-				rbrace, hasClose := findLastChildSymbol(n, "}")
-				if !hasClose {
-					effectiveEnd = max(effectiveEnd, limitEnd)
-					if offset >= lbrace.Span().End && offset <= effectiveEnd {
-						bestKind = n.Kind()
-						bestNode = n
-					}
-				} else {
-					childBound = rbrace.Span().Start
-					if offset >= lbrace.Span().End && offset <= rbrace.Span().Start {
-						bestKind = n.Kind()
-						bestNode = n
-					}
-				}
-			}
-		}
-		if offset > effectiveEnd {
-			return
-		}
-		children := slices.Collect(n.ChildNodes())
-		for i, ch := range children {
-			cLimit := childBound
-			if i+1 < len(children) {
-				cLimit = children[i+1].FullSpan().Start
-			}
-			walk(ch, cLimit)
-		}
-	}
-	walk(root, root.FullSpan().End)
-	return bestKind, bestNode
-}
-
-func typedQualifiedPrefix(toks []cst.Token, offset int) (string, span.Span) {
-	if len(toks) == 0 {
-		return "", span.Span{Start: offset, End: offset}
-	}
-	last := toks[len(toks)-1]
-	if offset > last.Span().End {
-		return "", span.Span{Start: offset, End: offset}
-	}
-
-	startIdx := len(toks)
-	for i := len(toks) - 1; i >= 0; i-- {
-		t := toks[i]
-		if t.Kind() == token.KindIdent || (t.Kind() == token.KindSymbol && t.Text() == ".") {
-			startIdx = i
-			continue
-		}
-		break
-	}
-	if startIdx >= len(toks) {
-		return "", span.Span{Start: offset, End: offset}
-	}
-	chain := toks[startIdx:]
-	repStart := chain[0].Span().Start
-	repEnd := min(chain[len(chain)-1].Span().End, offset)
-	var b strings.Builder
-	for _, t := range chain {
-		sp := t.Span()
-		if sp.End <= offset {
-			b.WriteString(t.Text())
-		} else if sp.Start < offset {
-			b.WriteString(t.Text()[:offset-sp.Start])
-		}
-	}
-	return b.String(), span.Span{Start: repStart, End: repEnd}
-}
-
-func isPastTypePosition(typeToks []cst.Token, offset int) bool {
-	if len(typeToks) == 0 {
-		return false
-	}
-	// Consume a single `[.]ident{.ident}` chain from the front of typeToks.
-	i := 0
-	if typeToks[i].Kind() == token.KindSymbol && typeToks[i].Text() == "." {
-		i++
-	}
-	for i < len(typeToks) && typeToks[i].Kind() == token.KindIdent {
-		i++
-		if i < len(typeToks) && typeToks[i].Kind() == token.KindSymbol && typeToks[i].Text() == "." {
-			i++
-		} else {
-			break
-		}
-	}
-	if i == 0 {
-		return false
-	}
-	lastTypeTok := typeToks[i-1]
-	// If the chain ends with `.`, the user is STILL typing a qualified type (`acme.v1.`)!
-	if lastTypeTok.Kind() == token.KindSymbol && lastTypeTok.Text() == "." {
-		return false
-	}
-	// If offset is still on or attached to `lastTypeTok`, still in type position!
-	if offset <= lastTypeTok.Span().End {
-		return false
-	}
-	return true
 }
 
 func sortCompletionItems(items []CompletionItem) {
@@ -2092,13 +1248,53 @@ func (s *Snapshot) SuggestedImports(path string, offset int) ([]string, error) {
 		return nil, err
 	}
 	offset = min(max(0, offset), len(u.src))
+	layout := u.cursorLayout()
+	root := layout.treeAtOffset(offset).Root()
 
-	tok, hasTok := cursorTokenAt(u.tree.Root(), offset)
-	if !hasTok || tok.Kind() == token.KindEOF {
+	var toks []cst.Token
+	if rawTok, ok := root.TokenAtOffset(offset); ok && rawTok.Kind() != token.KindEOF &&
+		offset == rawTok.Span().Start && (rawTok.Text() == "(" || rawTok.Text() == "[") {
+		toks = append(toks, rawTok)
+	}
+	if tok, hasTok := cursorTokenAt(root, offset); hasTok && tok.Kind() != token.KindEOF {
+		if len(toks) == 0 || toks[0].Span() != tok.Span() {
+			toks = append(toks, tok)
+		}
+	}
+	if len(toks) == 0 {
 		return nil, nil
 	}
+	return s.suggestImportsAtTokens(path, u, toks), nil
+}
 
+// SuggestedImportsInSpan returns sorted, deduplicated visible .proto import
+// paths that would resolve any unresolved type reference, custom option
+// extension, or bracketed aggregate extension / `google.protobuf.Any` payload
+// overlapping sp in path. When sp is empty (`sp.End <= sp.Start`), it behaves
+// identically to SuggestedImports at `sp.Start`.
+func (s *Snapshot) SuggestedImportsInSpan(path string, sp span.Span) ([]string, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
+	}
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	start := min(max(0, sp.Start), len(u.src))
+	end := min(max(start, sp.End), len(u.src))
+	if start == end {
+		return s.SuggestedImports(path, start)
+	}
+	toks := u.cursorLayout().tokensOverlappingSpan(start, end)
+	if len(toks) == 0 {
+		return nil, nil
+	}
+	return s.suggestImportsAtTokens(path, u, toks), nil
+}
+
+func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst.Token) []string {
 	compRes, _, _ := s.compileFilePartial(path)
+	layout := u.cursorLayout()
 	rtDeps, optDeps := computeCSTImportClosures(path, u.tree, s)
 	directOptDeps := directOptionImports(u.tree)
 	visiblePaths := s.visibleSlice()
@@ -2107,122 +1303,223 @@ func (s *Snapshot) SuggestedImports(path string, offset int) ([]string, error) {
 		return ok
 	}
 
-	for anc := range tokAncestorChain(tok) {
-		switch anc.Kind() {
-		case cst.KindTypeRef:
-			tr, _ := syntax.CastTypeRef(anc)
-			if _, isSc := tr.Scalar(u.tree.Mode()); isSc {
-				return nil, nil
-			}
-			rawRef := tr.Text()
-			if rawRef == "" {
-				return nil, nil
-			}
-			allowEnums := true
-			lookupMode := compile.LookupTypes
-			enclosingScope := enclosingScopeAtOffset(u.tree, anc.Span().Start)
-			if p, pOK := anc.Parent(); pOK {
-				switch p.Kind() {
-				case cst.KindExtendDecl:
-					allowEnums = false
-					lookupMode = compile.LookupAll
-				case cst.KindMethodType:
-					allowEnums = false
-					lookupMode = compile.LookupAll
-					if svcScope, ok := enclosingServiceScopeAtOffset(u.tree, anc.Span().Start); ok {
-						enclosingScope = svcScope
+	suggestOptionPart := func(ownerNode cst.Node, part syntax.OptionNamePart) []string {
+		if !part.IsExtension() || part.Text() == "" || ownerNode.IsZero() {
+			return nil
+		}
+		optionsMsgFull, oname, anchor, ok := extractOptionOwnerInfo(layout, ownerNode, part.Node().Span().Start)
+		if !ok {
+			return nil
+		}
+		targetExtendee := s.resolveExtendeeBeforeOptionPart(path, u.tree, anchor, optionsMsgFull, oname, part.Node().Span(), compRes)
+		if targetExtendee == "" {
+			return nil
+		}
+		if s.resolveOptionExtension(path, u.tree, anchor, nil, targetExtendee, part.Text(), false, compRes) != nil {
+			return nil
+		}
+		anchorScope := firstScopeFromAnchor(anchor)
+		return s.collectMatchingExtensionImports(path, part.Text(), anchorScope, targetExtendee, rtDeps, optDeps, isVisiblePath, compRes)
+	}
+
+	suggestOptionOwnerExtensions := func(ownerNode cst.Node, maxEnd int) []string {
+		var out []string
+		for ch := range ownerNode.ChildNodes() {
+			if ch.Kind() == cst.KindOptionName {
+				oname, _ := syntax.CastOptionName(ch)
+				for part := range oname.Parts() {
+					if part.Node().Span().End <= maxEnd {
+						out = append(out, suggestOptionPart(ownerNode, part)...)
 					}
 				}
 			}
-			if compRes != nil && compRes.Symbols() != nil {
-				res := compRes.Symbols().Resolve(path, rtDeps, optDeps, rawRef, scopeAnchorFor(enclosingScope, ""), lookupMode, false)
-				if res.Status == compile.LookupOK && res.Symbol != nil &&
-					(res.Symbol.Kind == compile.SymbolMessage || (allowEnums && res.Symbol.Kind == compile.SymbolEnum)) {
-					return nil, nil
-				}
-			}
-			return s.collectMatchingRuntimeTypeImports(path, rawRef, enclosingScope, allowEnums, lookupMode, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes), nil
+		}
+		return out
+	}
 
-		case cst.KindOptionNamePart:
-			part, _ := syntax.CastOptionNamePart(anc)
-			if !part.IsExtension() || part.Text() == "" {
-				continue
+	findOptionOwner := func(n cst.Node) cst.Node {
+		for cur := n; !cur.IsZero(); {
+			if cur.Kind() == cst.KindOptionDecl || cur.Kind() == cst.KindOptionAssign {
+				return cur
 			}
-			var ownerNode cst.Node
-			for oAnc := range tokAncestorChain(tok) {
-				if oAnc.Kind() == cst.KindOptionDecl || oAnc.Kind() == cst.KindOptionAssign {
-					ownerNode = oAnc
-					break
-				}
-			}
-			if ownerNode.IsZero() {
-				return nil, nil
-			}
-			optionsMsgFull, oname, anchor, ok := extractOptionOwnerInfo(u.tree, ownerNode, anc.Span().Start)
+			p, ok := cur.Parent()
 			if !ok {
-				return nil, nil
+				break
 			}
-			targetExtendee := s.resolveExtendeeBeforeOptionPart(path, u.tree, anchor, optionsMsgFull, oname, part.Node().Span(), compRes)
-			if targetExtendee == "" {
-				return nil, nil
-			}
-			if s.resolveOptionExtension(path, u.tree, anchor, nil, targetExtendee, part.Text(), false, compRes) != nil {
-				return nil, nil
-			}
-			anchorScope := firstScopeFromAnchor(anchor)
-			return s.collectMatchingExtensionImports(path, part.Text(), anchorScope, targetExtendee, rtDeps, optDeps, isVisiblePath, compRes), nil
+			cur = p
+		}
+		return cst.Node{}
+	}
 
-		case cst.KindMessageFieldName:
-			fname, _ := syntax.CastMessageFieldName(anc)
-			if !fname.IsBracketed() {
-				continue
-			}
-			curMD := s.resolveEnclosingAggregateDescriptor(path, u.tree, anc, compRes)
-			if curMD == nil {
-				return nil, nil
-			}
-			urlPrefix, fullType := fname.SplitBracketed()
-			if urlPrefix != "" {
-				if curMD.FullName() != "google.protobuf.Any" ||
-					(urlPrefix != "type.googleapis.com/" && urlPrefix != "type.googleprod.com/") {
-					return nil, nil
+	type visitedNodeKey struct {
+		kind cst.NodeKind
+		span span.Span
+	}
+	visited := make(map[visitedNodeKey]bool)
+	var combined []string
+
+	suggestForToken := func(tok cst.Token) []string {
+		maxEnd := layout.maxEndForOffset(tok.Span().Start)
+		for anc := range tokAncestorChain(tok) {
+			vk := visitedNodeKey{kind: anc.Kind(), span: anc.Span()}
+			switch anc.Kind() {
+			case cst.KindTypeRef:
+				if anc.Span().End > maxEnd {
+					return nil
 				}
-				cleanType := strings.TrimPrefix(fullType, ".")
-				if cleanType == "" {
-					return nil, nil
+				if visited[vk] {
+					return nil
 				}
-				if compRes != nil && compRes.Symbols() != nil {
-					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, "."+cleanType, "", compile.LookupAll, false)
-					if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
-						return nil, nil
-					}
+				visited[vk] = true
+				tr, _ := syntax.CastTypeRef(anc)
+				if _, isSc := tr.Scalar(u.tree.Mode()); isSc {
+					return nil
 				}
-				return s.collectMatchingRuntimeTypeImports(path, "."+cleanType, "", false, compile.LookupAll, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes), nil
-			}
-			if fullType == "" {
-				return nil, nil
-			}
-			if s.resolveOptionExtension(path, u.tree, curMD.FullName(), curMD, curMD.FullName(), fullType, false, compRes) != nil {
-				return nil, nil
-			}
-			cands := s.collectMatchingExtensionImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, isVisiblePath, compRes)
-			if descriptor.IsMessageSetDescriptor(curMD) {
-				if compRes != nil && compRes.Symbols() != nil {
-					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
-					if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
-						if isMessageSetExtensionMessage(s.findMessageDescriptor(res.Symbol.FullName, compRes), curMD.FullName()) {
-							return nil, nil
+				rawRef := tr.Text()
+				if rawRef == "" {
+					return nil
+				}
+				allowEnums := true
+				lookupMode := compile.LookupTypes
+				cont := resolveCursorContainmentWithLayout(layout, anc.Span().Start)
+				enclosingScope := cont.lexicalScope
+				if p, pOK := anc.Parent(); pOK {
+					switch p.Kind() {
+					case cst.KindExtendDecl:
+						allowEnums = false
+						lookupMode = compile.LookupAll
+					case cst.KindMethodType:
+						allowEnums = false
+						lookupMode = compile.LookupAll
+						if cont.hasServiceScope {
+							enclosingScope = cont.serviceScope
 						}
 					}
 				}
-				cands = append(cands, s.collectMatchingMessageSetImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)...)
-				slices.Sort(cands)
-				cands = slices.Compact(cands)
+				if compRes != nil && compRes.Symbols() != nil {
+					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, rawRef, scopeAnchorFor(enclosingScope, ""), lookupMode, false)
+					if res.Status == compile.LookupOK && res.Symbol != nil &&
+						(res.Symbol.Kind == compile.SymbolMessage || (allowEnums && res.Symbol.Kind == compile.SymbolEnum)) {
+						return nil
+					}
+				}
+				return s.collectMatchingRuntimeTypeImports(path, rawRef, enclosingScope, allowEnums, lookupMode, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)
+
+			case cst.KindOptionNamePart:
+				if anc.Span().End > maxEnd {
+					return nil
+				}
+				part, _ := syntax.CastOptionNamePart(anc)
+				if !part.IsExtension() || part.Text() == "" {
+					continue
+				}
+				if visited[vk] {
+					return nil
+				}
+				visited[vk] = true
+				return suggestOptionPart(findOptionOwner(anc), part)
+
+			case cst.KindOptionName:
+				if visited[vk] {
+					return nil
+				}
+				visited[vk] = true
+				owner := findOptionOwner(anc)
+				oname, _ := syntax.CastOptionName(anc)
+				var out []string
+				for part := range oname.Parts() {
+					if part.Node().Span().End <= maxEnd {
+						out = append(out, suggestOptionPart(owner, part)...)
+					}
+				}
+				return out
+
+			case cst.KindOptionDecl, cst.KindOptionAssign:
+				if visited[vk] {
+					return nil
+				}
+				visited[vk] = true
+				return suggestOptionOwnerExtensions(anc, maxEnd)
+
+			case cst.KindCompactOptions:
+				if tok.Kind() != token.KindSymbol || tok.Text() != "[" || anc.Span().End > maxEnd {
+					return nil
+				}
+				if visited[vk] {
+					return nil
+				}
+				visited[vk] = true
+				var out []string
+				for ch := range anc.ChildNodes() {
+					if ch.Kind() == cst.KindOptionAssign {
+						out = append(out, suggestOptionOwnerExtensions(ch, maxEnd)...)
+					}
+				}
+				return out
+
+			case cst.KindMessageFieldName:
+				if anc.Span().End > maxEnd {
+					return nil
+				}
+				fname, _ := syntax.CastMessageFieldName(anc)
+				if !fname.IsBracketed() {
+					continue
+				}
+				if visited[vk] {
+					return nil
+				}
+				visited[vk] = true
+				urlPrefix, fullType := fname.SplitBracketed()
+				curMD := s.resolveEnclosingAggregateDescriptor(path, layout, anc, compRes)
+				if urlPrefix != "" {
+					if (urlPrefix != "type.googleapis.com/" && urlPrefix != "type.googleprod.com/") ||
+						(curMD != nil && curMD.FullName() != "google.protobuf.Any") {
+						return nil
+					}
+					cleanType := strings.TrimPrefix(fullType, ".")
+					if cleanType == "" {
+						return nil
+					}
+					if compRes != nil && compRes.Symbols() != nil {
+						res := compRes.Symbols().Resolve(path, rtDeps, optDeps, "."+cleanType, "", compile.LookupAll, false)
+						if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
+							return nil
+						}
+					}
+					return s.collectMatchingRuntimeTypeImports(path, "."+cleanType, "", false, compile.LookupAll, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)
+				}
+				if curMD == nil || fullType == "" {
+					return nil
+				}
+				if s.resolveOptionExtension(path, u.tree, curMD.FullName(), curMD, curMD.FullName(), fullType, false, compRes) != nil {
+					return nil
+				}
+				cands := s.collectMatchingExtensionImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, isVisiblePath, compRes)
+				if descriptor.IsMessageSetDescriptor(curMD) {
+					if compRes != nil && compRes.Symbols() != nil {
+						res := compRes.Symbols().Resolve(path, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
+						if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
+							if isMessageSetExtensionMessage(s.findMessageDescriptor(res.Symbol.FullName, compRes), curMD.FullName()) {
+								return nil
+							}
+						}
+					}
+					cands = append(cands, s.collectMatchingMessageSetImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)...)
+				}
+				return cands
 			}
-			return cands, nil
 		}
+		return nil
 	}
-	return nil, nil
+
+	for _, tok := range toks {
+		combined = append(combined, suggestForToken(tok)...)
+	}
+	if len(combined) == 0 {
+		return nil
+	}
+	slices.Sort(combined)
+	return slices.Compact(combined)
 }
 
 func (s *Snapshot) resolveExtendeeBeforeOptionPart(
@@ -2283,10 +1580,14 @@ func (s *Snapshot) resolveExtendeeBeforeOptionPart(
 
 func (s *Snapshot) resolveEnclosingAggregateDescriptor(
 	filePath string,
-	tree *syntax.Tree,
+	layout cursorTreeLayout,
 	fnameNode cst.Node,
 	compRes *compile.Result,
 ) protoreflect.MessageDescriptor {
+	tree := layout.origTree
+	if tree == nil {
+		return nil
+	}
 	var mlChain []syntax.MessageLiteral
 	var ownerNode cst.Node
 	for cur, ok := fnameNode.Parent(); ok; cur, ok = cur.Parent() {
@@ -2302,7 +1603,7 @@ func (s *Snapshot) resolveEnclosingAggregateDescriptor(
 		return nil
 	}
 	slices.Reverse(mlChain)
-	optionsMsgFull, oname, anchor, hasOpt := extractOptionOwnerInfo(tree, ownerNode, fnameNode.Span().Start)
+	optionsMsgFull, oname, anchor, hasOpt := extractOptionOwnerInfo(layout, ownerNode, fnameNode.Span().Start)
 	if !hasOpt {
 		return nil
 	}
@@ -2409,6 +1710,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 ) []string {
 	var out []string
 	checkDesc := func(d protoreflect.Descriptor, defFile string) {
+		var symKind compile.SymbolKind
 		switch x := d.(type) {
 		case protoreflect.MessageDescriptor:
 			if x.IsMapEntry() {
@@ -2417,6 +1719,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 			if dm, ok := x.(*descriptor.Message); ok && dm.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
 				return
 			}
+			symKind = compile.SymbolMessage
 		case protoreflect.EnumDescriptor:
 			if !allowEnums {
 				return
@@ -2424,7 +1727,11 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 			if de, ok := x.(*descriptor.Enum); ok && de.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
 				return
 			}
+			symKind = compile.SymbolEnum
 		default:
+			return
+		}
+		if !s.isValidPartialTypeDescriptor(defFile, d.FullName(), symKind) {
 			return
 		}
 		if willResolveInScope(d.FullName(), enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {

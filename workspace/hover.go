@@ -46,7 +46,14 @@ func (h *HoverInfo) Markdown() string {
 		}
 		b.WriteString("*Deprecated*")
 	}
-	if h.WireInfo != "" {
+	if fld, ok := h.Descriptor.(protoreflect.FieldDescriptor); ok {
+		if wireLine := formatFieldWireMarkdown(fld); wireLine != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(wireLine)
+		}
+	} else if h.WireInfo != "" {
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
@@ -55,13 +62,11 @@ func (h *HoverInfo) Markdown() string {
 		b.WriteString("`")
 	}
 	if h.Features != nil {
-		if featLine := formatHoverFeatureSummary(h.Features); featLine != "" {
+		if featLine := formatHoverFeaturesMarkdown(h.Features, h.Kind, h.Descriptor); featLine != "" {
 			if b.Len() > 0 {
 				b.WriteString("\n\n")
 			}
-			b.WriteString("Features: `")
 			b.WriteString(featLine)
-			b.WriteString("`")
 		}
 	}
 	if doc := strings.TrimSpace(h.Documentation); doc != "" {
@@ -166,14 +171,15 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 			Kind:     sym.Kind,
 		}
 
-		// Extract documentation from the defining CST!
+		// Extract documentation and CST-fallback deprecation from the defining CST!
 		if u, tErr := s.parsedUnit(sym.File); tErr == nil && u != nil {
 			decls, indices := u.declarationIndices(sym.FullName)
 			for _, idx := range indices {
 				d := decls[idx]
 				if d.kind == sym.Kind {
-					info.Documentation = extractDeclarationDoc(u.tree, d.node)
+					info.Documentation = extractDeclarationDoc(u.structTree(), d.node)
 					info.Signature = fallbackCSTSignature(d)
+					info.Deprecated = d.deprecated
 					break
 				}
 			}
@@ -182,7 +188,7 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 		// Populate rich protoreflect signature, wire info, and resolved FeatureSet when materialized!
 		if desc := s.findReflectDescriptor(sym.FullName, sym.EnumParent, sym.Kind, compRes); desc != nil {
 			info.Descriptor = desc
-			info.Deprecated = s.isSymbolOrGroupDeprecated(sym, sym.FullName, sym.EnumParent, sym.Kind, compRes)
+			info.Deprecated = info.Deprecated || s.isSymbolOrGroupDeprecated(sym, sym.FullName, sym.EnumParent, sym.Kind, compRes)
 			sig, wire, feats := describeReflectSymbol(desc)
 			if sig != "" {
 				info.Signature = sig
@@ -469,27 +475,73 @@ func wireTypeLabel(k protoreflect.Kind) string {
 	}
 }
 
-func formatHoverFeatureSummary(fs *descriptorpb.FeatureSet) string {
-	if fs == nil {
+func formatFieldWireMarkdown(fld protoreflect.FieldDescriptor) string {
+	if fld == nil {
 		return ""
 	}
-	var parts []string
-	if fs.FieldPresence != nil {
-		parts = append(parts, fmt.Sprintf("field_presence=%s", fs.GetFieldPresence()))
+	packed := ""
+	if fld.IsList() && fld.IsPacked() {
+		packed = " (`packed = true`, wire `LEN`)"
 	}
-	if fs.EnumType != nil {
-		parts = append(parts, fmt.Sprintf("enum_type=%s", fs.GetEnumType()))
+	return fmt.Sprintf("**Wire:** tag `%d`, kind `%s` (wire `%s`), cardinality `%s`%s",
+		fld.Number(), fld.Kind().String(), protoWireEncodingName(fld.Kind()), fld.Cardinality().String(), packed)
+}
+
+func protoWireEncodingName(k protoreflect.Kind) string {
+	switch k {
+	case protoreflect.BoolKind, protoreflect.EnumKind,
+		protoreflect.Int32Kind, protoreflect.Int64Kind,
+		protoreflect.Uint32Kind, protoreflect.Uint64Kind,
+		protoreflect.Sint32Kind, protoreflect.Sint64Kind:
+		return "VARINT"
+	case protoreflect.Fixed64Kind, protoreflect.Sfixed64Kind, protoreflect.DoubleKind:
+		return "I64"
+	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
+		return "I32"
+	case protoreflect.GroupKind:
+		return "SGROUP/EGROUP"
+	default:
+		return "LEN"
 	}
-	if fs.RepeatedFieldEncoding != nil {
-		parts = append(parts, fmt.Sprintf("repeated=%s", fs.GetRepeatedFieldEncoding()))
+}
+
+func formatHoverFeaturesMarkdown(fs *descriptorpb.FeatureSet, kind compile.SymbolKind, desc protoreflect.Descriptor) string {
+	if fs == nil || kind.IsPackage() {
+		return ""
 	}
-	if fs.Utf8Validation != nil {
-		parts = append(parts, fmt.Sprintf("utf8=%s", fs.GetUtf8Validation()))
+	var pairs []string
+	addIf := func(cond bool, key, val string) {
+		if cond {
+			pairs = append(pairs, fmt.Sprintf("`%s=%s`", key, val))
+		}
 	}
-	if fs.MessageEncoding != nil {
-		parts = append(parts, fmt.Sprintf("encoding=%s", fs.GetMessageEncoding()))
+	switch kind {
+	case compile.SymbolField, compile.SymbolExtension:
+		addIf(fs.FieldPresence != nil, "field_presence", fs.GetFieldPresence().String())
+		addIf(fs.RepeatedFieldEncoding != nil, "repeated_field_encoding", fs.GetRepeatedFieldEncoding().String())
+		addIf(fs.Utf8Validation != nil, "utf8_validation", fs.GetUtf8Validation().String())
+		addIf(fs.MessageEncoding != nil, "message_encoding", fs.GetMessageEncoding().String())
+	case compile.SymbolEnum:
+		addIf(fs.EnumType != nil, "enum_type", fs.GetEnumType().String())
+	case compile.SymbolMessage:
+		addIf(fs.MessageEncoding != nil, "message_encoding", fs.GetMessageEncoding().String())
+		addIf(fs.JsonFormat != nil, "json_format", fs.GetJsonFormat().String())
+	default:
+		if _, isFile := desc.(protoreflect.FileDescriptor); isFile {
+			addIf(fs.FieldPresence != nil, "field_presence", fs.GetFieldPresence().String())
+			addIf(fs.EnumType != nil, "enum_type", fs.GetEnumType().String())
+			addIf(fs.RepeatedFieldEncoding != nil, "repeated_field_encoding", fs.GetRepeatedFieldEncoding().String())
+			addIf(fs.Utf8Validation != nil, "utf8_validation", fs.GetUtf8Validation().String())
+			addIf(fs.MessageEncoding != nil, "message_encoding", fs.GetMessageEncoding().String())
+			addIf(fs.JsonFormat != nil, "json_format", fs.GetJsonFormat().String())
+		} else {
+			return ""
+		}
 	}
-	return strings.Join(parts, ", ")
+	if len(pairs) == 0 {
+		return ""
+	}
+	return "**Features:** " + strings.Join(pairs, ", ")
 }
 
 func fallbackCSTSignature(d cstDeclEntry) string {

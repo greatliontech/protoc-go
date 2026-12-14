@@ -18,11 +18,9 @@ import (
 )
 
 func detectOptionContext(
-	blockKind cst.NodeKind,
-	allBefore []cst.Token,
-	stmtToks []cst.Token,
-	_ int,
+	ctx cursorContext,
 ) (optionsMsgFull protoreflect.FullName, inBrackets bool, optTokens []cst.Token, ok bool) {
+	stmtToks := ctx.stmtToks
 	// Case A: Unclosed `[` compact options list in the current statement.
 	brackDepth := 0
 	lastOpenIdx := -1
@@ -56,6 +54,10 @@ func detectOptionContext(
 		}
 	}
 	if brackDepth == 1 && braceDepth == 0 && lastOpenIdx >= 0 {
+		target, okCarrier := compactOptionTargetMessage(ctx, stmtToks[:lastOpenIdx])
+		if !okCarrier {
+			return "", false, nil, false
+		}
 		// Slice after the last top-level `,` inside `[...`.
 		entryToks := stmtToks[lastOpenIdx+1:]
 		parenDepth := 0
@@ -91,43 +93,101 @@ func detectOptionContext(
 				}
 			}
 		}
-		target := protoreflect.FullName("google.protobuf.FieldOptions")
-		if blockKind == cst.KindEnumDecl {
-			target = "google.protobuf.EnumValueOptions"
-		} else if len(stmtToks) > 0 && stmtToks[0].Text() == "extensions" {
-			target = "google.protobuf.ExtensionRangeOptions"
-		}
 		return target, true, entryToks, true
 	}
 
-	// Case B: `option ...` statement.
-	if len(stmtToks) > 0 && stmtToks[0].Kind() == token.KindIdent && stmtToks[0].Text() == "option" {
-		_ = allBefore
-		return blockOptionsMessageName(blockKind), false, stmtToks[1:], true
+	// Case B: `option ...` statement once the leading `option` keyword is completed in an option-bearing block.
+	if len(ctx.completedToks) > 0 && ctx.completedToks[0].Kind() == token.KindIdent && ctx.completedToks[0].Text() == "option" {
+		target, hasOptBlock := blockOptionsMessageName(ctx.blockKind)
+		if !hasOptBlock {
+			return "", false, nil, false
+		}
+		return target, false, stmtToks[1:], true
 	}
 	return "", false, nil, false
 }
 
-func blockOptionsMessageName(blockKind cst.NodeKind) protoreflect.FullName {
-	switch blockKind {
-	case cst.KindMessageDecl, cst.KindGroupDecl:
-		return "google.protobuf.MessageOptions"
-	case cst.KindOneofDecl:
-		return "google.protobuf.OneofOptions"
+func compactOptionTargetMessage(ctx cursorContext, stmtPrefix []cst.Token) (protoreflect.FullName, bool) {
+	// If an earlier broken line left an unclosed `(`, isolate the tokens after the
+	// last unmatched `(` so a subsequent declaration line (`string id = 1 [(];`) recovers.
+	var openParens []int
+	for i, t := range stmtPrefix {
+		if t.Kind() == token.KindSymbol {
+			switch t.Text() {
+			case "(":
+				openParens = append(openParens, i)
+			case ")":
+				if len(openParens) > 0 {
+					openParens = openParens[:len(openParens)-1]
+				}
+			}
+		}
+	}
+	if len(openParens) > 0 {
+		stmtPrefix = stmtPrefix[openParens[len(openParens)-1]+1:]
+	}
+
+	switch ctx.blockKind {
 	case cst.KindEnumDecl:
-		return "google.protobuf.EnumOptions"
-	case cst.KindServiceDecl:
-		return "google.protobuf.ServiceOptions"
-	case cst.KindMethodDecl:
-		return "google.protobuf.MethodOptions"
+		if len(stmtPrefix) >= 2 &&
+			stmtPrefix[0].Kind() == token.KindIdent &&
+			stmtPrefix[0].Text() != "option" &&
+			stmtPrefix[0].Text() != "reserved" &&
+			stmtPrefix[1].Kind() == token.KindSymbol &&
+			stmtPrefix[1].Text() == "=" {
+			return "google.protobuf.EnumValueOptions", true
+		}
+		return "", false
+
+	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl, cst.KindExtendDecl:
+		if (ctx.blockKind == cst.KindMessageDecl || ctx.blockKind == cst.KindGroupDecl) &&
+			len(stmtPrefix) >= 2 && stmtPrefix[0].Kind() == token.KindIdent && stmtPrefix[0].Text() == "extensions" {
+			return "google.protobuf.ExtensionRangeOptions", true
+		}
+		eqIdx := -1
+		for i, t := range stmtPrefix {
+			if t.Kind() == token.KindSymbol && t.Text() == "=" {
+				eqIdx = i
+				break
+			}
+		}
+		var mode syntax.SyntaxMode
+		if ctx.tree != nil {
+			mode = ctx.tree.Mode()
+		}
+		if eqIdx >= 2 && isValidFieldAssignmentLHS(stmtPrefix[:eqIdx], ctx.blockKind, mode) {
+			return "google.protobuf.FieldOptions", true
+		}
+		return "", false
+
 	default:
-		return "google.protobuf.FileOptions"
+		return "", false
+	}
+}
+
+func blockOptionsMessageName(blockKind cst.NodeKind) (protoreflect.FullName, bool) {
+	switch blockKind {
+	case cst.KindFile:
+		return "google.protobuf.FileOptions", true
+	case cst.KindMessageDecl, cst.KindGroupDecl:
+		return "google.protobuf.MessageOptions", true
+	case cst.KindOneofDecl:
+		return "google.protobuf.OneofOptions", true
+	case cst.KindEnumDecl:
+		return "google.protobuf.EnumOptions", true
+	case cst.KindServiceDecl:
+		return "google.protobuf.ServiceOptions", true
+	case cst.KindMethodDecl:
+		return "google.protobuf.MethodOptions", true
+	default:
+		return "", false
 	}
 }
 
 func (s *Snapshot) completeOptionContext(
 	filePath string,
 	tree *syntax.Tree,
+	cont cursorContainment,
 	offset int,
 	optionsMsgFull protoreflect.FullName,
 	inBrackets bool,
@@ -144,10 +204,10 @@ func (s *Snapshot) completeOptionContext(
 	if eqIdx >= 0 {
 		lhs := optToks[:eqIdx]
 		rhs := optToks[eqIdx+1:]
-		return s.completeOptionValue(filePath, tree, offset, optionsMsgFull, lhs, rhs, compRes)
+		return s.completeOptionValue(filePath, tree, cont, offset, optionsMsgFull, lhs, rhs, compRes)
 	}
 
-	enclosingScope, anchor := optionLookupScopeAndAnchor(tree, optionsMsgFull, offset)
+	enclosingScope, anchor := optionLookupScopeAndAnchor(cont, optionsMsgFull)
 	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
 	curMsgFull := optionsMsgFull
 	atRoot := true
@@ -167,7 +227,10 @@ func (s *Snapshot) completeOptionContext(
 			if closeIdx < 0 {
 				// Cursor sits inside an unclosed `(<ext>` segment at the current step.
 				afterParen := optToks[i+1:]
-				prefix, repSpan := parenthesizedOptionReplaceSpan(tree, t, afterParen, offset)
+				prefix, repSpan, ok := parenthesizedOptionReplaceSpan(tree, t, afterParen, offset)
+				if !ok {
+					return nil
+				}
 				var out []CompletionItem
 				if atRoot && i == 0 && len(afterParen) == 0 {
 					out = append(out, s.completeRootOptionFields(optionsMsgFull, inBrackets, prefix, repSpan, compRes)...)
@@ -179,11 +242,11 @@ func (s *Snapshot) completeOptionContext(
 				return out
 			}
 			if closeIdx+1 < len(optToks) && optToks[closeIdx+1].Kind() == token.KindSymbol && optToks[closeIdx+1].Text() == "." {
-				var extRaw strings.Builder
-				for _, et := range optToks[i+1 : closeIdx] {
-					extRaw.WriteString(et.Text())
+				extRaw, okExt := formatValidParenExtensionChain(optToks[i+1 : closeIdx])
+				if !okExt {
+					return nil
 				}
-				extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extRaw.String(), true, compRes)
+				extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
 				if extFD == nil || extFD.Message() == nil || extFD.Cardinality() == protoreflect.Repeated {
 					return nil
 				}
@@ -229,7 +292,22 @@ func (s *Snapshot) completeOptionContext(
 	}
 
 	remToks := optToks[i:]
-	prefix, repSpan := typedQualifiedPrefix(remToks, offset)
+	var prefix string
+	var repSpan span.Span
+	var ok bool
+	if len(remToks) == 0 && tree != nil {
+		if tokAt, okAt := tree.Root().TokenAtOffset(offset); okAt &&
+			tokAt.Kind() == token.KindSymbol && tokAt.Text() == "(" && tokAt.Span().Start == offset {
+			prefix, repSpan, ok = parenthesizedOptionReplaceSpan(tree, tokAt, nil, offset)
+		} else {
+			prefix, repSpan, ok = parseQualifiedPrefixSlot(tree, remToks, offset)
+		}
+	} else {
+		prefix, repSpan, ok = parseQualifiedPrefixSlot(tree, remToks, offset)
+	}
+	if !ok {
+		return nil
+	}
 	var out []CompletionItem
 
 	if inFeatureSet {
@@ -340,13 +418,17 @@ func (s *Snapshot) completeRootOptionFields(
 func (s *Snapshot) completeOptionValue(
 	filePath string,
 	tree *syntax.Tree,
+	cont cursorContainment,
 	offset int,
 	optionsMsgFull protoreflect.FullName,
 	lhs []cst.Token,
 	rhs []cst.Token,
 	compRes *compile.Result,
 ) []CompletionItem {
-	prefix, repSpan := typedQualifiedPrefix(rhs, offset)
+	prefix, repSpan, ok := parseQualifiedPrefixSlot(tree, rhs, offset)
+	if !ok {
+		return nil
+	}
 
 	// Fast path for `features.<core_field> = <cursor>` so edition feature values
 	// complete even on standalone or broken buffers.
@@ -371,32 +453,50 @@ func (s *Snapshot) completeOptionValue(
 		}
 	}
 
-	_, anchor := optionLookupScopeAndAnchor(tree, optionsMsgFull, offset)
+	_, anchor := optionLookupScopeAndAnchor(cont, optionsMsgFull)
 	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
 	curMsgFull := optionsMsgFull
 	var leafFD protoreflect.FieldDescriptor
 	isFeatureChain := len(lhs) >= 2 && lhs[0].Text() == "features" && lhs[1].Text() == "."
 	atRoot := true
+	expectStep := true
 
 	for i := 0; i < len(lhs); i++ {
 		t := lhs[i]
-		if t.Kind() == token.KindSymbol && t.Text() == "." {
-			continue
+		if !expectStep {
+			if t.Kind() == token.KindSymbol && t.Text() == "." {
+				expectStep = true
+				continue
+			}
+			leafFD = nil
+			break
 		}
 		if t.Kind() == token.KindSymbol && t.Text() == "(" {
 			if !atRoot && curMsg == nil {
 				leafFD = nil
 				break
 			}
-			var extBuilder strings.Builder
-			i++
-			for i < len(lhs) && !(lhs[i].Kind() == token.KindSymbol && lhs[i].Text() == ")") {
-				extBuilder.WriteString(lhs[i].Text())
-				i++
+			closeIdx := -1
+			for j := i + 1; j < len(lhs); j++ {
+				if lhs[j].Kind() == token.KindSymbol && lhs[j].Text() == ")" {
+					closeIdx = j
+					break
+				}
 			}
-			extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extBuilder.String(), true, compRes)
+			if closeIdx < 0 {
+				leafFD = nil
+				break
+			}
+			extRaw, okExt := formatValidParenExtensionChain(lhs[i+1 : closeIdx])
+			if !okExt {
+				leafFD = nil
+				break
+			}
+			extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
 			leafFD = extFD
 			atRoot = false
+			expectStep = false
+			i = closeIdx
 			if extFD != nil && extFD.Message() != nil && extFD.Cardinality() != protoreflect.Repeated {
 				curMsg = extFD.Message()
 				curMsgFull = curMsg.FullName()
@@ -406,7 +506,7 @@ func (s *Snapshot) completeOptionValue(
 			}
 			continue
 		}
-		if curMsg == nil {
+		if t.Kind() != token.KindIdent || curMsg == nil {
 			leafFD = nil
 			break
 		}
@@ -416,6 +516,7 @@ func (s *Snapshot) completeOptionValue(
 		}
 		leafFD = fd
 		atRoot = false
+		expectStep = false
 		if fd != nil && fd.Message() != nil && fd.Cardinality() != protoreflect.Repeated {
 			curMsg = fd.Message()
 			curMsgFull = curMsg.FullName()
@@ -423,6 +524,9 @@ func (s *Snapshot) completeOptionValue(
 			curMsg = nil
 			curMsgFull = ""
 		}
+	}
+	if expectStep {
+		leafFD = nil
 	}
 
 	if leafFD == nil {
@@ -450,6 +554,7 @@ func (s *Snapshot) completeScalarOrMessageOptionValue(
 					Label:       bVal,
 					InsertText:  bVal,
 					Kind:        CompletionKeyword,
+					KeywordRole: KeywordBoolLiteral,
 					Detail:      "bool",
 					ReplaceSpan: repSpan,
 				})
@@ -514,15 +619,34 @@ func (s *Snapshot) completeOptionAggregateContext(
 	offset int,
 	compRes *compile.Result,
 ) ([]CompletionItem, bool) {
+	items, ok := s.completeAggregateAtOffset(filePath, u, offset, true, compRes)
+	if ok {
+		sortCompletionItems(items)
+	}
+	return items, ok
+}
+
+func (s *Snapshot) completeAggregateAtOffset(
+	filePath string,
+	u *parsedUnit,
+	offset int,
+	allowReparse bool,
+	compRes *compile.Result,
+) ([]CompletionItem, bool) {
 	if u == nil || u.tree == nil {
 		return nil, false
 	}
-	outerML, ownerNode, outerEnd, ok := findEnclosingOuterMessageLiteral(u.tree.Root(), len(u.src), offset)
+	layout := u.cursorLayout()
+	activeTree := layout.treeAtOffset(offset)
+	if activeTree == nil {
+		return nil, false
+	}
+	outerML, ownerNode, outerEnd, ok := findEnclosingOuterMessageLiteral(activeTree.Root(), len(u.src), offset)
 	if !ok {
 		return nil, false
 	}
 
-	optionsMsgFull, oname, anchor, hasOpt := extractOptionOwnerInfo(u.tree, ownerNode, offset)
+	optionsMsgFull, oname, anchor, hasOpt := extractOptionOwnerInfo(layout, ownerNode, offset)
 	if !hasOpt {
 		return nil, true
 	}
@@ -532,8 +656,7 @@ func (s *Snapshot) completeOptionAggregateContext(
 	}
 	// Note: inside `{ ... }` of a map field (`map<K, V>`), `leafFD.Message()` is the
 	// synthetic MapEntry message (`key`, `value`), which completes naturally!
-	items := s.completeInsideMessageLiteral(filePath, u, outerML, leafFD.Message(), outerEnd, offset, true, compRes)
-	sortCompletionItems(items)
+	items := s.completeInsideMessageLiteral(filePath, u, activeTree, outerML, leafFD.Message(), outerEnd, offset, allowReparse, compRes)
 	return items, true
 }
 
@@ -581,7 +704,7 @@ func findEnclosingOuterMessageLiteral(root cst.Node, srcLen int, offset int) (sy
 	return foundML, foundOwner, foundEnd, ok
 }
 
-func extractOptionOwnerInfo(tree *syntax.Tree, ownerNode cst.Node, offset int) (protoreflect.FullName, syntax.OptionName, protoreflect.FullName, bool) {
+func extractOptionOwnerInfo(layout cursorTreeLayout, ownerNode cst.Node, offset int) (protoreflect.FullName, syntax.OptionName, protoreflect.FullName, bool) {
 	switch ownerNode.Kind() {
 	case cst.KindOptionDecl:
 		od, _ := syntax.CastOptionDecl(ownerNode)
@@ -593,8 +716,11 @@ func extractOptionOwnerInfo(tree *syntax.Tree, ownerNode cst.Node, offset int) (
 		if p, pOK := ownerNode.Parent(); pOK {
 			parentKind = p.Kind()
 		}
-		target := blockOptionsMessageName(parentKind)
-		_, anchor := optionLookupScopeAndAnchor(tree, target, offset)
+		target, hasOptBlock := blockOptionsMessageName(parentKind)
+		if !hasOptBlock {
+			return "", syntax.OptionName{}, "", false
+		}
+		_, anchor := optionLookupScopeAndAnchor(resolveCursorContainmentWithLayout(layout, offset), target)
 		return target, oname, anchor, true
 
 	case cst.KindOptionAssign:
@@ -614,7 +740,7 @@ func extractOptionOwnerInfo(tree *syntax.Tree, ownerNode cst.Node, offset int) (
 				}
 			}
 		}
-		_, anchor := optionLookupScopeAndAnchor(tree, target, offset)
+		_, anchor := optionLookupScopeAndAnchor(resolveCursorContainmentWithLayout(layout, offset), target)
 		return target, oname, anchor, true
 	}
 	return "", syntax.OptionName{}, "", false
@@ -684,6 +810,7 @@ func (s *Snapshot) resolveOptionNameDescriptor(
 func (s *Snapshot) completeInsideMessageLiteral(
 	filePath string,
 	u *parsedUnit,
+	activeTree *syntax.Tree,
 	curML syntax.MessageLiteral,
 	curMD protoreflect.MessageDescriptor,
 	innerEnd int,
@@ -694,43 +821,80 @@ func (s *Snapshot) completeInsideMessageLiteral(
 	if curMD == nil {
 		return nil
 	}
+	if activeTree == nil {
+		activeTree = u.tree
+	}
 
 	childNodes := slices.Collect(curML.Node().ChildNodes())
 	for idx, ch := range childNodes {
 		nextStart := innerEnd
+		hasNextChild := false
 		for j := idx + 1; j < len(childNodes); j++ {
-			if childNodes[j].Kind() == cst.KindMessageField || childNodes[j].Kind() == cst.KindMessageFieldName {
+			k := childNodes[j].Kind()
+			if k == cst.KindMessageField || k == cst.KindMessageFieldName || k == cst.KindError {
 				nextStart = childNodes[j].Span().Start
+				hasNextChild = true
 				break
 			}
 		}
 
-		// Handle an unclosed `[<cursor>` key recovered directly under KindMessageLiteral.
+		// Handle an unclosed or invalid `[<cursor>` key recovered directly under KindMessageLiteral.
 		if ch.Kind() == cst.KindMessageFieldName {
 			fname, _ := syntax.CastMessageFieldName(ch)
 			if lb, hasLB := fname.LBrack(); hasLB {
 				rb, hasRB := fname.RBrack()
-				cleanRB := isCleanBracketedFieldName(fname, lb, rb, hasRB, u.src)
-				bEnd := unclosedBracketKeyEnd(u.src, lb.Span().End, nextStart, offset)
+				cleanRB := isCleanBracketedFieldName(fname, lb, rb, hasRB)
+				bEnd := unclosedBracketKeyEnd(activeTree, lb, nextStart, offset)
 				if cleanRB {
 					bEnd = rb.Span().Start
 				}
-				if offset >= lb.Span().End && offset <= bEnd {
+				if offset >= lb.Span().Start && offset <= bEnd {
 					sibML := curML
 					if !cleanRB && allowReparse {
 						if reML, _, ok := reparseMessageLiteralWithoutSpan(u, curML, span.Span{Start: lb.Span().Start, End: bEnd}); ok {
 							sibML = reML
 						}
 					}
-					return s.completeBracketedAggregateKey(filePath, u, sibML, curMD, cst.Node{}, fname, lb, rb, cleanRB, bEnd, true, offset, compRes)
+					appendColon := bracketKeyNeedsColon(activeTree, lb, rb, cleanRB, bEnd, false, false)
+					return s.completeBracketedAggregateKey(filePath, u, activeTree, sibML, curMD, cst.Node{}, fname, lb, rb, cleanRB, bEnd, appendColon, offset, compRes)
 				}
 				if !cleanRB && allowReparse && offset > bEnd && offset <= innerEnd {
-					if reML, reUnit, ok := reparseMessageLiteralWithoutSpan(u, curML, span.Span{Start: lb.Span().Start, End: bEnd}); ok {
-						return s.completeInsideMessageLiteral(filePath, reUnit, reML, curMD, innerEnd, offset, false, compRes)
+					if _, reUnit, ok := reparseMessageLiteralWithoutSpan(u, curML, span.Span{Start: lb.Span().Start, End: bEnd}); ok {
+						items, _ := s.completeAggregateAtOffset(filePath, reUnit, offset, false, compRes)
+						return items
 					}
 				}
 			}
 			continue
+		}
+
+		if ch.Kind() == cst.KindError {
+			errSpan := ch.Span()
+			if offset < errSpan.Start {
+				break
+			}
+			errEnd := errSpan.End
+			if nodeHasUnclosedDelimiter(ch) {
+				errEnd = max(errEnd, nextStart)
+			}
+			if offset <= errEnd {
+				return nil
+			}
+			// Past the recovered error node: allow fresh field-key completion only after a
+			// field separator/closing brace or on a subsequent line.
+			if lastSep, hasSep := findLastChildSymbol(ch, ","); hasSep && lastSep.Span().End == errSpan.End {
+				continue
+			}
+			if lastSemi, hasSemi := findLastChildSymbol(ch, ";"); hasSemi && lastSemi.Span().End == errSpan.End {
+				continue
+			}
+			if lastBrace, hasBrace := findLastChildSymbol(ch, "}"); hasBrace && lastBrace.Span().End == errSpan.End {
+				continue
+			}
+			if errSpan.End <= offset && offset <= len(u.src) && bytes.IndexByte(u.src[errSpan.End:offset], '\n') >= 0 {
+				continue
+			}
+			return nil
 		}
 
 		if ch.Kind() != cst.KindMessageField {
@@ -753,12 +917,12 @@ func (s *Snapshot) completeInsideMessageLiteral(
 			if fname.IsBracketed() {
 				if lb, hasLB := fname.LBrack(); hasLB {
 					rb, hasRB := fname.RBrack()
-					cleanRB := isCleanBracketedFieldName(fname, lb, rb, hasRB, u.src)
-					bEnd := unclosedBracketKeyEnd(u.src, lb.Span().End, nextStart, offset)
+					cleanRB := isCleanBracketedFieldName(fname, lb, rb, hasRB)
+					bEnd := unclosedBracketKeyEnd(activeTree, lb, nextStart, offset)
 					if cleanRB {
 						bEnd = rb.Span().Start
 					}
-					if offset >= lb.Span().End && offset <= bEnd {
+					if offset >= lb.Span().Start && offset <= bEnd {
 						sibML := curML
 						activeNode := mf.Node()
 						if !cleanRB && allowReparse {
@@ -767,12 +931,13 @@ func (s *Snapshot) completeInsideMessageLiteral(
 								activeNode = cst.Node{}
 							}
 						}
-						appendColon := !cleanRB || (!hasColon && !hasVal)
-						return s.completeBracketedAggregateKey(filePath, u, sibML, curMD, activeNode, fname, lb, rb, cleanRB, bEnd, appendColon, offset, compRes)
+						appendColon := bracketKeyNeedsColon(activeTree, lb, rb, cleanRB, bEnd, hasColon, hasVal)
+						return s.completeBracketedAggregateKey(filePath, u, activeTree, sibML, curMD, activeNode, fname, lb, rb, cleanRB, bEnd, appendColon, offset, compRes)
 					}
 					if !cleanRB && allowReparse && offset > bEnd && offset <= innerEnd {
-						if reML, reUnit, ok := reparseMessageLiteralWithoutSpan(u, curML, span.Span{Start: lb.Span().Start, End: bEnd}); ok {
-							return s.completeInsideMessageLiteral(filePath, reUnit, reML, curMD, innerEnd, offset, false, compRes)
+						if _, reUnit, ok := reparseMessageLiteralWithoutSpan(u, curML, span.Span{Start: lb.Span().Start, End: bEnd}); ok {
+							items, _ := s.completeAggregateAtOffset(filePath, reUnit, offset, false, compRes)
+							return items
 						}
 					}
 				}
@@ -809,7 +974,7 @@ func (s *Snapshot) completeInsideMessageLiteral(
 						if subMD == nil {
 							return nil
 						}
-						return s.completeInsideMessageLiteral(filePath, u, subML, subMD, subEnd, offset, allowReparse, compRes)
+						return s.completeInsideMessageLiteral(filePath, u, activeTree, subML, subMD, subEnd, offset, allowReparse, compRes)
 					}
 					if hasSubClose && offset >= subClose.Span().End {
 						continue
@@ -825,7 +990,7 @@ func (s *Snapshot) completeInsideMessageLiteral(
 						arrEnd = rb.Span().Start
 					}
 					if hasLB && offset >= lb.Span().End && offset <= arrEnd {
-						return s.completeInsideArrayLiteral(filePath, u, arr, fd, subMD, arrEnd, offset, allowReparse, compRes)
+						return s.completeInsideArrayLiteral(filePath, u, activeTree, arr, fd, subMD, arrEnd, offset, allowReparse, compRes)
 					}
 					if hasRB && offset >= rb.Span().End {
 						continue
@@ -858,6 +1023,10 @@ func (s *Snapshot) completeInsideMessageLiteral(
 			}
 		}
 
+		if hasNextChild && offset >= nextStart {
+			continue
+		}
+
 		if hasColon && offset >= colon.Span().End {
 			return s.completeAggregateFieldValue(fd, subMD, isDirectMsg, "", span.Span{Start: offset, End: offset}, false)
 		}
@@ -878,8 +1047,119 @@ func (s *Snapshot) completeInsideMessageLiteral(
 	return s.completeMessageLiteralFieldKeys(filePath, u.tree, curML, curMD, cst.Node{}, "", span.Span{Start: offset, End: offset}, true, compRes)
 }
 
-func isCleanBracketedFieldName(fname syntax.MessageFieldName, lb, rb cst.Token, hasRB bool, src []byte) bool {
-	if !hasRB || rb.Span().Start < lb.Span().End || rb.Span().Start > len(src) {
+func formatValidParenExtensionChain(toks []cst.Token) (string, bool) {
+	if len(toks) == 0 {
+		return "", false
+	}
+	expectIdent := true
+	var b strings.Builder
+	for i, t := range toks {
+		if i == 0 && t.Kind() == token.KindSymbol && t.Text() == "." {
+			b.WriteByte('.')
+			continue
+		}
+		if expectIdent {
+			if t.Kind() != token.KindIdent {
+				return "", false
+			}
+			b.WriteString(t.Text())
+			expectIdent = false
+		} else {
+			if t.Kind() != token.KindSymbol || t.Text() != "." {
+				return "", false
+			}
+			b.WriteByte('.')
+			expectIdent = true
+		}
+	}
+	if expectIdent {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func isBracketKeyByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '.' || b == '/' || b == '-' || b == '~' || b == '%'
+}
+
+func bracketKeyPrefixLen(s string) int {
+	for i := 0; i < len(s); i++ {
+		if !isBracketKeyByte(s[i]) {
+			return i
+		}
+	}
+	return len(s)
+}
+
+func isValidBracketKeyToken(tok cst.Token) bool {
+	if tok.Kind() == token.KindIdent {
+		return true
+	}
+	if tok.Kind() == token.KindURLChars {
+		txt := tok.Text()
+		return len(txt) > 0 && bracketKeyPrefixLen(txt) == len(txt)
+	}
+	return tok.Kind() == token.KindSymbol && (tok.Text() == "." || tok.Text() == "/")
+}
+
+func hasBracketSegmentBoundaryJoiner(prevText, curText string) bool {
+	return strings.HasSuffix(prevText, ".") ||
+		strings.HasSuffix(prevText, "/") ||
+		strings.HasPrefix(curText, ".") ||
+		strings.HasPrefix(curText, "/")
+}
+
+func bracketKeyNeedsColon(tree *syntax.Tree, lb, rb cst.Token, cleanRB bool, bEnd int, hasColon, hasVal bool) bool {
+	if !cleanRB {
+		if tree != nil {
+			li := tree.LineIndex()
+			if lbPos, okPos := li.OffsetToPos(lb.Span().Start); okPos {
+				for tok := range tree.Root().Tokens() {
+					if tok.Kind() == token.KindEOF {
+						break
+					}
+					sp := tok.Span()
+					if sp.End <= bEnd {
+						continue
+					}
+					if tp, pOK := li.OffsetToPos(max(sp.Start, bEnd)); pOK && tp.Line == lbPos.Line {
+						if sp.Start < bEnd {
+							// `bEnd` split inside a `KindURLChars` token at `tok.Text()[bEnd-sp.Start]`.
+							ch := tok.Text()[bEnd-sp.Start]
+							return ch != ':' && ch != '{' && ch != '<'
+						}
+						if tok.Kind() == token.KindSymbol {
+							switch tok.Text() {
+							case ":", "{", "<":
+								return false
+							}
+						}
+					}
+					break
+				}
+			}
+		}
+		return true
+	}
+	if hasColon || hasVal {
+		return false
+	}
+	if tree != nil {
+		if nextTok, ok := nextTokenAfter(tree.Root(), rb); ok && nextTok.Kind() == token.KindSymbol {
+			switch nextTok.Text() {
+			case ":", "{", "<", "[":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isCleanBracketedFieldName(fname syntax.MessageFieldName, lb, rb cst.Token, hasRB bool) bool {
+	if !hasRB || rb.Span().Start < lb.Span().End {
 		return false
 	}
 	for ch := range fname.Node().ChildNodes() {
@@ -887,42 +1167,121 @@ func isCleanBracketedFieldName(fname syntax.MessageFieldName, lb, rb cst.Token, 
 			return false
 		}
 	}
-	return bytes.IndexByte(src[lb.Span().End:rb.Span().Start], '\n') < 0
+	prevText := ""
+	for tok := range fname.Node().Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		sp := tok.Span()
+		if sp.End <= lb.Span().End || sp.Start >= rb.Span().Start {
+			continue
+		}
+		if !isValidBracketKeyToken(tok) {
+			return false
+		}
+		curText := tok.Text()
+		if prevText != "" && !hasBracketSegmentBoundaryJoiner(prevText, curText) {
+			return false
+		}
+		prevText = curText
+	}
+	return true
 }
 
-func isBracketKeyByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') ||
-		(b >= 'A' && b <= 'Z') ||
-		(b >= '0' && b <= '9') ||
-		b == '_' || b == '.' || b == '/'
-}
+func unclosedBracketKeyEnd(tree *syntax.Tree, lb cst.Token, limit int, offset int) int {
+	lbEnd := lb.Span().End
+	if tree == nil {
+		return lbEnd
+	}
+	li := tree.LineIndex()
+	lbPos, hasPos := li.OffsetToPos(lb.Span().Start)
+	if !hasPos {
+		return lbEnd
+	}
 
-func unclosedBracketKeyEnd(src []byte, lbEnd int, limit int, offset int) int {
-	limit = min(limit, len(src))
-	wsEnd := lbEnd
-	for wsEnd < limit && (src[wsEnd] == ' ' || src[wsEnd] == '\t') {
-		wsEnd++
-	}
-	tokEnd := wsEnd
-	for tokEnd < limit && isBracketKeyByte(src[tokEnd]) {
-		tokEnd++
-	}
-	if wsEnd > lbEnd && tokEnd > wsEnd {
-		afterTok := tokEnd
-		for afterTok < limit && (src[afterTok] == ' ' || src[afterTok] == '\t') {
-			afterTok++
+	var keySpans []span.Span
+	firstKeyText := ""
+	var nextByteAfterKey byte
+	hasNextAfterKey := false
+	prevText := ""
+	stopLimit := limit
+
+	for tok := range tree.Root().Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
 		}
-		if afterTok < len(src) && src[afterTok] == ':' {
-			tokEnd = wsEnd
+		sp := tok.Span()
+		if sp.End <= lbEnd {
+			continue
+		}
+		if sp.Start >= limit {
+			break
+		}
+		tp, pOK := li.OffsetToPos(sp.Start)
+		if !pOK || tp.Line != lbPos.Line {
+			break
+		}
+
+		txt := tok.Text()
+		validLen := 0
+		switch tok.Kind() {
+		case token.KindIdent:
+			validLen = len(txt)
+		case token.KindSymbol:
+			if txt == "." || txt == "/" {
+				validLen = len(txt)
+			}
+		case token.KindURLChars:
+			validLen = bracketKeyPrefixLen(txt)
+		}
+
+		if validLen == 0 {
+			stopLimit = min(stopLimit, sp.Start)
+			if len(txt) > 0 {
+				nextByteAfterKey = txt[0]
+				hasNextAfterKey = true
+			}
+			break
+		}
+
+		partText := txt[:validLen]
+		if prevText != "" && !hasBracketSegmentBoundaryJoiner(prevText, partText) {
+			stopLimit = min(stopLimit, sp.Start)
+			break
+		}
+		if len(keySpans) == 0 {
+			firstKeyText = partText
+		}
+		prevText = partText
+		keySpans = append(keySpans, span.Span{Start: sp.Start, End: sp.Start + validLen})
+
+		if validLen < len(txt) {
+			stopLimit = min(stopLimit, sp.Start+validLen)
+			nextByteAfterKey = txt[validLen]
+			hasNextAfterKey = true
+			break
 		}
 	}
-	if offset <= wsEnd {
-		return max(lbEnd, offset)
+
+	sameLineFloor := lbEnd
+	if curPos, cOK := li.OffsetToPos(offset); cOK && curPos.Line == lbPos.Line {
+		sameLineFloor = max(lbEnd, min(offset, stopLimit))
 	}
-	if tokEnd > wsEnd {
-		return tokEnd
+
+	if len(keySpans) == 0 {
+		return sameLineFloor
 	}
-	return lbEnd
+	// If horizontal whitespace separated `[` from a bare `ident:` or `ident {` field key on
+	// the same line (`[ covering: []`), do not consume `covering` into the unclosed `[` key.
+	if len(keySpans) == 1 && keySpans[0].Start > lbEnd &&
+		!strings.ContainsAny(firstKeyText, "./-~%") &&
+		hasNextAfterKey && (nextByteAfterKey == ':' || nextByteAfterKey == '{' || nextByteAfterKey == '<') {
+		if offset <= keySpans[0].Start {
+			return sameLineFloor
+		}
+		return lbEnd
+	}
+	return max(sameLineFloor, keySpans[len(keySpans)-1].End)
 }
 
 func reparseMessageLiteralWithoutSpan(u *parsedUnit, targetML syntax.MessageLiteral, blank span.Span) (syntax.MessageLiteral, *parsedUnit, bool) {
@@ -936,7 +1295,12 @@ func reparseMessageLiteralWithoutSpan(u *parsedUnit, targetML syntax.MessageLite
 		}
 	}
 	reTree := syntax.Parse(cloned, syntax.Options{File: u.path})
+	reUnit := &parsedUnit{path: u.path, src: cloned, tree: reTree}
 	wantStart := targetML.Node().Span().Start
+	searchTree := reUnit.cursorLayout().treeAtOffset(wantStart)
+	if searchTree == nil {
+		return syntax.MessageLiteral{}, nil, false
+	}
 	var found syntax.MessageLiteral
 	var ok bool
 	var walk func(n cst.Node)
@@ -956,16 +1320,17 @@ func reparseMessageLiteralWithoutSpan(u *parsedUnit, targetML syntax.MessageLite
 			}
 		}
 	}
-	walk(reTree.Root())
+	walk(searchTree.Root())
 	if !ok {
 		return syntax.MessageLiteral{}, nil, false
 	}
-	return found, &parsedUnit{path: u.path, src: cloned, tree: reTree}, true
+	return found, reUnit, true
 }
 
 func (s *Snapshot) completeInsideArrayLiteral(
 	filePath string,
 	u *parsedUnit,
+	activeTree *syntax.Tree,
 	arr syntax.ArrayLiteral,
 	fd protoreflect.FieldDescriptor,
 	subMD protoreflect.MessageDescriptor,
@@ -974,13 +1339,92 @@ func (s *Snapshot) completeInsideArrayLiteral(
 	allowReparse bool,
 	compRes *compile.Result,
 ) []CompletionItem {
-	elems := slices.Collect(arr.Elements())
-	for i, el := range elems {
-		elNext := arrEnd
-		if i+1 < len(elems) {
-			elNext = elems[i+1].Span().Start
+	rawChildren := slices.Collect(arr.Node().Children())
+	expectElem := true
+	seenOpenBrack := false
+
+	for i, el := range rawChildren {
+		if tok, isTok := el.AsToken(); isTok && tok.Kind() == token.KindSymbol {
+			if !seenOpenBrack && tok.Text() == "[" {
+				seenOpenBrack = true
+				continue
+			}
+			if tok.Text() == "]" && tok.Span().Start >= arrEnd {
+				break
+			}
+			if tok.Text() == "," {
+				if offset < tok.Span().End {
+					if expectElem {
+						return s.completeAggregateElementValue(fd, "", span.Span{Start: offset, End: offset})
+					}
+					return nil
+				}
+				expectElem = true
+				continue
+			}
 		}
+
+		elNext := arrEnd
+		if i+1 < len(rawChildren) {
+			elNext = min(arrEnd, rawChildren[i+1].Span().Start)
+		}
+
 		if nd, isNode := el.AsNode(); isNode {
+			if nd.Kind() == cst.KindError {
+				braceDepth := 0
+				brackDepth := 0
+				for tok := range nd.Tokens() {
+					if tok.Kind() == token.KindEOF {
+						break
+					}
+					tsp := tok.Span()
+					if offset < tsp.Start {
+						if braceDepth == 0 && brackDepth == 0 && expectElem {
+							return s.completeAggregateElementValue(fd, "", span.Span{Start: offset, End: offset})
+						}
+						return nil
+					}
+					if offset <= tsp.End {
+						if braceDepth == 0 && brackDepth == 0 && expectElem && tok.Kind() == token.KindIdent {
+							prefix := tok.Text()[:offset-tsp.Start]
+							return s.completeAggregateElementValue(fd, prefix, tsp)
+						}
+						return nil
+					}
+					if tok.Kind() == token.KindSymbol {
+						switch tok.Text() {
+						case "{", "<":
+							braceDepth++
+						case "}", ">":
+							if braceDepth > 0 {
+								braceDepth--
+							}
+						case "[":
+							brackDepth++
+						case "]":
+							if brackDepth > 0 {
+								brackDepth--
+							}
+						case ",":
+							if braceDepth == 0 && brackDepth == 0 {
+								expectElem = true
+								continue
+							}
+						}
+					}
+					if braceDepth == 0 && brackDepth == 0 {
+						expectElem = false
+					}
+				}
+				continue
+			}
+
+			if offset < nd.Span().Start {
+				if expectElem {
+					return s.completeAggregateElementValue(fd, "", span.Span{Start: offset, End: offset})
+				}
+				return nil
+			}
 			if nd.Kind() == cst.KindMessageLiteral {
 				subML, _ := syntax.CastMessageLiteral(nd)
 				subOpen, hasSubOpen := subML.OpenDelimiter()
@@ -993,27 +1437,41 @@ func (s *Snapshot) completeInsideArrayLiteral(
 					if subMD == nil {
 						return nil
 					}
-					return s.completeInsideMessageLiteral(filePath, u, subML, subMD, subEnd, offset, allowReparse, compRes)
+					return s.completeInsideMessageLiteral(filePath, u, activeTree, subML, subMD, subEnd, offset, allowReparse, compRes)
 				}
 				if hasSubClose && offset >= subClose.Span().End {
+					expectElem = false
 					continue
 				}
 				return nil
 			}
-			if offset <= nd.Span().End && offset >= nd.Span().Start {
+			if offset <= nd.Span().End {
 				return nil
 			}
+			expectElem = false
 			continue
 		}
+
 		if tok, isTok := el.AsToken(); isTok {
-			if offset >= tok.Span().Start && offset <= tok.Span().End {
-				if tok.Kind() == token.KindIdent {
+			if offset < tok.Span().Start {
+				if expectElem {
+					return s.completeAggregateElementValue(fd, "", span.Span{Start: offset, End: offset})
+				}
+				return nil
+			}
+			if offset <= tok.Span().End {
+				if expectElem && tok.Kind() == token.KindIdent {
 					prefix := tok.Text()[:offset-tok.Span().Start]
 					return s.completeAggregateElementValue(fd, prefix, tok.Span())
 				}
 				return nil
 			}
+			expectElem = false
 		}
+	}
+
+	if !expectElem {
+		return nil
 	}
 	return s.completeAggregateElementValue(fd, "", span.Span{Start: offset, End: offset})
 }
@@ -1276,6 +1734,7 @@ func (s *Snapshot) completeMessageLiteralFieldKeys(
 func (s *Snapshot) completeBracketedAggregateKey(
 	filePath string,
 	u *parsedUnit,
+	activeTree *syntax.Tree,
 	curML syntax.MessageLiteral,
 	curMD protoreflect.MessageDescriptor,
 	activeFieldNode cst.Node,
@@ -1288,17 +1747,58 @@ func (s *Snapshot) completeBracketedAggregateKey(
 	offset int,
 	compRes *compile.Result,
 ) []CompletionItem {
+	if activeTree == nil {
+		activeTree = u.tree
+	}
 	repStart := lb.Span().Start
 	repEnd := max(max(lb.Span().End, offset), bEnd)
 	if cleanRB {
 		repEnd = max(repEnd, rb.Span().End)
 	}
-	rawInside := ""
-	if offset > lb.Span().End && offset <= len(u.src) {
-		rawInside = strings.TrimSpace(string(u.src[lb.Span().End:offset]))
+	var rawBuilder strings.Builder
+	if activeTree != nil && offset > lb.Span().End {
+		bound := min(bEnd, offset)
+		for tok := range activeTree.Root().Tokens() {
+			if tok.Kind() == token.KindEOF {
+				break
+			}
+			sp := tok.Span()
+			if sp.End <= lb.Span().End {
+				continue
+			}
+			if sp.Start >= bound {
+				break
+			}
+			txt := tok.Text()
+			validLen := 0
+			switch tok.Kind() {
+			case token.KindIdent:
+				validLen = len(txt)
+			case token.KindSymbol:
+				if txt == "." || txt == "/" {
+					validLen = len(txt)
+				}
+			case token.KindURLChars:
+				validLen = bracketKeyPrefixLen(txt)
+			}
+			if validLen == 0 {
+				break
+			}
+			take := min(validLen, bound-sp.Start)
+			if take > 0 {
+				rawBuilder.WriteString(txt[:take])
+			}
+			if validLen < len(txt) {
+				break
+			}
+		}
 	}
+	rawInside := rawBuilder.String()
 	_ = fname
 	repSpan := span.Span{Start: repStart, End: repEnd}
+	if offset == lb.Span().Start {
+		return s.completeMessageLiteralFieldKeys(filePath, u.tree, curML, curMD, activeFieldNode, "", repSpan, appendColon, compRes)
+	}
 	suffix := ""
 	if appendColon {
 		suffix = ": "
@@ -1367,7 +1867,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		}
 		var walk func(md protoreflect.MessageDescriptor)
 		walk = func(md protoreflect.MessageDescriptor) {
-			if md.IsMapEntry() {
+			if md.IsMapEntry() || !s.isValidPartialTypeDescriptor(defFile, md.FullName(), compile.SymbolMessage) {
 				return
 			}
 			isVisible := true
@@ -1887,46 +2387,91 @@ func parenthesizedOptionReplaceSpan(
 	openParenTok cst.Token,
 	afterParen []cst.Token,
 	offset int,
-) (string, span.Span) {
-	prefix, _ := typedQualifiedPrefix(afterParen, offset)
+) (string, span.Span, bool) {
+	prefix, subSpan, ok := parseQualifiedPrefixSlotWithFollowers(tree, afterParen, offset, true)
+	if !ok {
+		return "", span.Span{}, false
+	}
 	repStart := openParenTok.Span().Start
 	repEnd := max(openParenTok.Span().End, offset)
-	if tree != nil {
-		prevEnd := openParenTok.Span().End
-		allowLeadingDot := true
-		expectIdent := true
-		root := tree.Root()
-		for {
-			tok, ok := root.TokenAtOffset(prevEnd)
-			if !ok || tok.Kind() == token.KindEOF {
-				break
-			}
-			if tok.Span().Start != prevEnd {
-				break
-			}
-			if tok.Kind() == token.KindSymbol && tok.Text() == ")" {
-				repEnd = max(repEnd, tok.Span().End)
-				break
-			}
-			if tok.Kind() == token.KindSymbol && tok.Text() == "." {
-				if !allowLeadingDot && expectIdent {
-					break
-				}
-				allowLeadingDot = false
-				expectIdent = true
-				prevEnd = tok.Span().End
-				repEnd = max(repEnd, prevEnd)
-				continue
-			}
-			if tok.Kind() == token.KindIdent && expectIdent {
-				allowLeadingDot = false
-				expectIdent = false
-				prevEnd = tok.Span().End
-				repEnd = max(repEnd, prevEnd)
-				continue
-			}
+	if len(afterParen) > 0 {
+		repEnd = max(repEnd, subSpan.End)
+	}
+	if tree == nil {
+		return prefix, span.Span{Start: repStart, End: repEnd}, true
+	}
+
+	root := tree.Root()
+	li := tree.LineIndex()
+	curTok := openParenTok
+	allowLeadingDot := true
+	expectIdent := true
+	if len(afterParen) > 0 {
+		curTok = afterParen[len(afterParen)-1]
+		allowLeadingDot = false
+		expectIdent = curTok.Kind() == token.KindSymbol && curTok.Text() == "."
+	}
+	anchorPos, hasAnchorPos := li.OffsetToPos(curTok.Span().Start)
+
+	var sameLineExtra []cst.Token
+	sameLineActive := hasAnchorPos
+	stoppedAtSameLineIdent := false
+
+	for {
+		tok, hasNext := nextTokenAfter(root, curTok)
+		if !hasNext {
 			break
 		}
+		if tok.Kind() == token.KindSymbol && tok.Text() == ")" {
+			// Every token between `(` and `)` forms `[.] ident { . ident } [.]`, so `)`
+			// closes this parenthesized option across any whitespace, comments, or newlines.
+			return prefix, span.Span{Start: repStart, End: max(repEnd, tok.Span().End)}, true
+		}
+		onAnchorLine := false
+		if sameLineActive {
+			if tp, pOK := li.OffsetToPos(tok.Span().Start); pOK && tp.Line == anchorPos.Line {
+				onAnchorLine = true
+			} else {
+				sameLineActive = false
+			}
+		}
+		if tok.Kind() == token.KindSymbol && tok.Text() == "." {
+			if !allowLeadingDot && expectIdent {
+				break
+			}
+			allowLeadingDot = false
+			expectIdent = true
+			curTok = tok
+			if onAnchorLine {
+				sameLineExtra = append(sameLineExtra, tok)
+			}
+			continue
+		}
+		if tok.Kind() == token.KindIdent && expectIdent {
+			allowLeadingDot = false
+			expectIdent = false
+			curTok = tok
+			if onAnchorLine {
+				sameLineExtra = append(sameLineExtra, tok)
+			}
+			continue
+		}
+		if onAnchorLine && tok.Kind() == token.KindIdent {
+			stoppedAtSameLineIdent = true
+		}
+		break
 	}
-	return prefix, span.Span{Start: repStart, End: repEnd}
+
+	// Unclosed `(`: include same-line `[.] ident { . ident } [.]` tokens unless cursor
+	// sits before a space-separated field starter (`[( |string name = 2; }`).
+	if len(sameLineExtra) > 0 {
+		isBrokenFieldStarter := len(afterParen) == 0 &&
+			len(sameLineExtra) == 1 &&
+			sameLineExtra[0].Span().Start > openParenTok.Span().End &&
+			stoppedAtSameLineIdent
+		if !isBrokenFieldStarter {
+			repEnd = max(repEnd, sameLineExtra[len(sameLineExtra)-1].Span().End)
+		}
+	}
+	return prefix, span.Span{Start: repStart, End: repEnd}, true
 }
