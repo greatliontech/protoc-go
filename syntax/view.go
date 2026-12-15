@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"iter"
+	"math"
 	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
@@ -1875,3 +1876,61 @@ func (v ErrorNode) Node() cst.Node { return v.raw }
 
 // IsZero reports whether v is the zero view.
 func (v ErrorNode) IsZero() bool { return v.raw.IsZero() }
+
+// ParseSignedInt32Element parses a CST integer token or SignedNumber element
+// into a signed 32-bit integer (`[-2147483648, 2147483647]`), returning false
+// on non-integer elements, incomplete hex prefixes (`0x`/`0X`), or overflow.
+func ParseSignedInt32Element(el cst.Element) (int32, bool) {
+	v, ok := ParseSignedInt64Element(el)
+	if !ok || v < math.MinInt32 || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int32(v), true
+}
+
+// ParseSignedInt64Element parses a CST integer token or SignedNumber element
+// into a signed 64-bit integer (`[-9223372036854775808, 9223372036854775807]`),
+// returning false on non-integer elements, incomplete hex prefixes (`0x`/`0X`),
+// or overflow.
+func ParseSignedInt64Element(el cst.Element) (int64, bool) {
+	neg := false
+	var tok cst.Token
+	if t, ok := el.AsToken(); ok {
+		tok = t
+	} else if nd, nOK := el.AsNode(); nOK {
+		sn, sOK := CastSignedNumber(nd)
+		if !sOK {
+			return 0, false
+		}
+		_, neg = sn.Minus()
+		var lOK bool
+		tok, lOK = sn.Literal()
+		if !lOK {
+			return 0, false
+		}
+	} else {
+		return 0, false
+	}
+	if tok.Kind() != token.KindInt {
+		return 0, false
+	}
+	raw := tok.Text()
+	if raw == "" || raw == "0x" || raw == "0X" {
+		return 0, false
+	}
+	var maxMag uint64 = math.MaxInt64
+	if neg {
+		maxMag = 1 << 63
+	}
+	u, ok := token.ParseUintLiteral(raw, maxMag)
+	if !ok {
+		return 0, false
+	}
+	if neg {
+		if u == 1<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(u), true
+	}
+	return int64(u), true
+}

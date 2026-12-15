@@ -236,7 +236,7 @@ func canInsertAtLineStartBeforeToken(tree *syntax.Tree, raw []byte, bomEnd, ls, 
 		return false
 	}
 	for i := ls; i < tokStart; i++ {
-		if raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' {
+		if !token.IsHorizontalWhitespace(raw[i]) {
 			return false
 		}
 	}

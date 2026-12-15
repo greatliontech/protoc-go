@@ -400,3 +400,49 @@ func LookupScalarForMode(ident string, mode SyntaxMode) (scalar ScalarType, unst
 		return ScalarNone, "", false
 	}
 }
+
+// IsMapKey reports whether s is a valid Protocol Buffers map key scalar type.
+func (s ScalarType) IsMapKey() bool {
+	switch s {
+	case ScalarInt32, ScalarInt64, ScalarUint32, ScalarUint64,
+		ScalarSint32, ScalarSint64, ScalarFixed32, ScalarFixed64,
+		ScalarSfixed32, ScalarSfixed64, ScalarBool, ScalarString:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsScalarTypeName reports whether ident is one of the 15 standard non-group
+// Protocol Buffers scalar field type keywords.
+func IsScalarTypeName(ident string) bool {
+	sc, ok := LookupScalar(ident)
+	return ok && sc != ScalarGroup
+}
+
+// IsMapKeyScalarTypeName reports whether ident is one of the 12 standard
+// Protocol Buffers map key scalar type keywords.
+func IsMapKeyScalarTypeName(ident string) bool {
+	sc, ok := LookupScalar(ident)
+	return ok && sc.IsMapKey()
+}
+
+// ScalarTypeNames returns the 15 standard non-group scalar field type keywords
+// in sorted lexical order.
+func ScalarTypeNames() []string {
+	return []string{
+		"bool", "bytes", "double", "fixed32", "fixed64",
+		"float", "int32", "int64", "sfixed32", "sfixed64",
+		"sint32", "sint64", "string", "uint32", "uint64",
+	}
+}
+
+// MapKeyScalarTypeNames returns the 12 standard map key scalar type keywords
+// in sorted lexical order.
+func MapKeyScalarTypeNames() []string {
+	return []string{
+		"bool", "fixed32", "fixed64", "int32", "int64",
+		"sfixed32", "sfixed64", "sint32", "sint64",
+		"string", "uint32", "uint64",
+	}
+}

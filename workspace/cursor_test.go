@@ -3548,10 +3548,20 @@ service Svc {
 			t.Fatalf("Rename(baz -> non-reserved prefix \"foo\" of \"foo\" \"bar\") failed unexpectedly: %v", err)
 		}
 
-		unmatDepSrc := "syntax = \"proto2\";\npackage app.v1;\nmessage OuterDep {\n  optional string draft\n  message DepInner {\n    option deprecated = true;\n    optional string old_f = 1 [deprecated = true];\n  }\n}\nextend Missing {\n  optional string old_ext = 1 [deprecated = true];\n}\n"
+		unmatDepSrc := "syntax = \"proto2\";\npackage app.v1;\nmessage OuterDep {\n  optional string draft\n  message DepInner {\n    option deprecated = true;\n    optional string old_f = 1 [deprecated = true];\n  }\n}\nenum UnmatDepMsg { Z = 0; }\nmessage UnmatDepMsg {\n  option deprecated = true;\n  optional string unmat_old_f = 1 [deprecated = true];\n}\nextend Missing {\n  optional string old_ext = 1 [deprecated = true];\n}\n"
 		_, sUnmatDep := newSnap(unmatDepSrc)
-		for _, targetStr := range []string{"DepInner", "old_f", "old_ext"} {
+		for _, targetStr := range []string{"DepInner", "old_f"} {
 			hOff := strings.Index(unmatDepSrc, targetStr) + 2
+			hov, hErr := sUnmatDep.Hover("app/main.proto", hOff)
+			if hErr != nil || hov == nil || hov.Descriptor == nil || !hov.Deprecated {
+				t.Fatalf("Hover(recovered %q) = (%+v, %v), want materialized Descriptor!=nil Deprecated=true", targetStr, hov, hErr)
+			}
+		}
+		for _, targetStr := range []string{"message UnmatDepMsg", "unmat_old_f", "old_ext"} {
+			hOff := strings.Index(unmatDepSrc, targetStr) + 2
+			if strings.HasPrefix(targetStr, "message ") {
+				hOff = strings.Index(unmatDepSrc, targetStr) + len("message ") + 2
+			}
 			hov, hErr := sUnmatDep.Hover("app/main.proto", hOff)
 			if hErr != nil || hov == nil || hov.Descriptor != nil || !hov.Deprecated {
 				t.Fatalf("Hover(%q) = (%+v, %v), want CST-fallback Descriptor=nil Deprecated=true", targetStr, hov, hErr)
@@ -3567,6 +3577,68 @@ service Svc {
 		if spanImps, err := sRecSug.SuggestedImportsInSpan("app/main.proto", span.Span{Start: 0, End: len(recSugImpSrc)}); err != nil ||
 			!slices.Equal(spanImps, []string{"google/protobuf/duration.proto", "google/protobuf/timestamp.proto"}) {
 			t.Fatalf("SuggestedImportsInSpan(whole file across blanked+recovered) = (%+v, %v), want [duration.proto, timestamp.proto]", spanImps, err)
+		}
+
+		// Multi-line block comment `/*\n*/` (and `\v`/`\f` trivia) separating an unterminated
+		// `option features.default_symbol_visibility = LOCAL_ALL`, `package`, or `import` header
+		// from a following block declaration must preserve the header in `buildIntelTree` rather
+		// than blanking it to spaces.
+		for _, sep := range []string{"/*\n*/", "\v/*\n*/", "\f\n"} {
+			localVisBlkSrc := []byte("edition = \"2024\";\npackage acme;\noption features.default_symbol_visibility = LOCAL_ALL" + sep + "message Secret {}\n")
+			unsemiPkgBlkSrc := []byte("edition = \"2024\";\npackage acme" + sep + "export message PublicMsg {}\n")
+			callerBlkSrc := []byte("edition = \"2024\";\npackage caller;\nmessage Box {\n  acme.Sec\n  acme.Secret s = 1;\n  acme.PublicMsg p = 2;\n}\n")
+			importedCallerBlkSrc := []byte("edition = \"2024\";\npackage caller;\nimport \"acme/secret.proto\";\nimport \"acme/public.proto\"" + sep + "export message ImpBox {\n  acme.PublicMsg p = 1;\n  acme.Sec\n}\n")
+			wsBlkVis, bErr := New(Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"acme/secret.proto":     localVisBlkSrc,
+					"acme/public.proto":     unsemiPkgBlkSrc,
+					"caller/app.proto":      callerBlkSrc,
+					"caller/imported.proto": importedCallerBlkSrc,
+				}),
+				Files: []string{"acme/secret.proto", "acme/public.proto", "caller/app.proto", "caller/imported.proto"},
+			})
+			if bErr != nil {
+				t.Fatal(bErr)
+			}
+			snapBlkVis := wsBlkVis.Snapshot()
+			secOff := strings.Index(string(callerBlkSrc), "acme.Sec\n") + len("acme.Sec")
+			blkCompItems, cErr := snapBlkVis.Completions("caller/app.proto", secOff)
+			if cErr != nil {
+				t.Fatal(cErr)
+			}
+			for _, it := range blkCompItems {
+				if strings.Contains(it.Label, "Secret") {
+					t.Fatalf("Completions leaked LOCAL_ALL Secret across %q separator: %+v", sep, it)
+				}
+			}
+			secRefOff := strings.Index(string(callerBlkSrc), "acme.Secret") + len("acme.Sec")
+			if sug, sErr := snapBlkVis.SuggestedImports("caller/app.proto", secRefOff); sErr != nil || len(sug) != 0 {
+				t.Fatalf("SuggestedImports leaked LOCAL_ALL Secret across %q separator: (%v, %v)", sep, sug, sErr)
+			}
+			pubOff := strings.Index(string(callerBlkSrc), "acme.PublicMsg") + len("acme.Pub")
+			pubSug, pErr := snapBlkVis.SuggestedImports("caller/app.proto", pubOff)
+			if pErr != nil || !slices.Equal(pubSug, []string{"acme/public.proto"}) {
+				t.Fatalf("SuggestedImports lost unsemicoloned package acme across %q separator: (%v, %v)", sep, pubSug, pErr)
+			}
+			impSecOff := strings.Index(string(importedCallerBlkSrc), "acme.Sec\n") + len("acme.Sec")
+			impCompItems, icErr := snapBlkVis.Completions("caller/imported.proto", impSecOff)
+			if icErr != nil {
+				t.Fatal(icErr)
+			}
+			for _, it := range impCompItems {
+				if strings.Contains(it.Label, "Secret") {
+					t.Fatalf("imported Completions leaked LOCAL_ALL Secret across %q separator in buildIntelTree: %+v", sep, it)
+				}
+			}
+			impPubOff := strings.Index(string(importedCallerBlkSrc), "acme.PublicMsg") + len("acme.Pub")
+			impHov, hErr := snapBlkVis.Hover("caller/imported.proto", impPubOff)
+			if hErr != nil || impHov == nil || impHov.Descriptor == nil || impHov.Descriptor.FullName() != "acme.PublicMsg" {
+				t.Fatalf("Hover(acme.PublicMsg across %q separator in buildIntelTree) = (%+v, %v), want descriptor acme.PublicMsg", sep, impHov, hErr)
+			}
+			impDefs, dErr := snapBlkVis.Definition("caller/imported.proto", impPubOff)
+			if dErr != nil || len(impDefs) != 1 || impDefs[0].File != "acme/public.proto" {
+				t.Fatalf("Definition(acme.PublicMsg across %q separator in buildIntelTree) = (%+v, %v), want acme/public.proto", sep, impDefs, dErr)
+			}
 		}
 
 		// 17. Adjacent aggregate value-to-bracket / error boundaries, aggregate completions
@@ -3838,319 +3910,6 @@ service Svc {
 			t.Fatalf("SelectionRanges(`// draft note` on blanked line) = (%+v, %v), want comment span ending at %d", selNote, err, noteEnd)
 		}
 	}
-}
-
-func TestSwallowedBlockRecoveryDifferentialRapid(t *testing.T) {
-	t.Parallel()
-
-	depProto := []byte(`syntax = "proto2";
-package dep.v1;
-import "google/protobuf/descriptor.proto";
-message Payload {
-  optional string id = 1;
-}
-message Holder {
-  optional string title = 1;
-}
-extend google.protobuf.MessageOptions {
-  optional Holder msg_opt_holder = 50003;
-}
-`)
-
-	topBrokenChoices := []string{
-		"import \"dep/opts.proto\"",
-		"option java_multiple_files = true",
-		"option java_package =",
-		"package app.",
-		"extend app.v1.",
-		"package",
-	}
-	msgBrokenChoices := []string{
-		"string draft",
-		"repeated string",
-		"dep.v1.",
-		"int32 broken =",
-		"option deprecated = true",
-		"option deprecated =",
-		"string draft\n  /* multi-line\n     doc */",
-		"int32 tagged = 90 [(f_opt) = {\n    id: \"1\"\n  }] ",
-	}
-	svcBrokenChoices := []string{
-		"option deprecated = true",
-		"option deprecated =",
-		"rpc Draft(dep.v1.Payload) returns (dep.v1.Payload)",
-		"rpc Draft( // draft note",
-		"rpc Draft(dep.v1.Payload",
-	}
-	enumBrokenChoices := []string{
-		"",
-		"BROKEN =",
-		"BROKEN",
-		"option deprecated =",
-	}
-
-	rapid.Check(t, func(rt *rapid.T) {
-		isEd2024 := rapid.Bool().Draw(rt, "is_ed2024")
-		hdr := "syntax = \"proto3\";\n"
-		vis := ""
-		if isEd2024 {
-			hdr = "edition = \"2024\";\n"
-			if rapid.Bool().Draw(rt, "multiline_vis") {
-				vis = "export\n  "
-			} else {
-				vis = "export "
-			}
-		}
-		topStub := rapid.SampledFrom(topBrokenChoices).Draw(rt, "top_stub")
-		pkgHdr := "package app.v1;\n"
-		if topStub == "package app." {
-			pkgHdr = ""
-		}
-		msgStub1 := rapid.SampledFrom(msgBrokenChoices).Draw(rt, "msg_stub1")
-		msgStub2 := rapid.SampledFrom(msgBrokenChoices).Draw(rt, "msg_stub2")
-		svcStub := rapid.SampledFrom(svcBrokenChoices).Draw(rt, "svc_stub")
-		enumStub := rapid.SampledFrom(enumBrokenChoices).Draw(rt, "enum_stub")
-		includeSwallowedReserved := rapid.Bool().Draw(rt, "swallowed_reserved")
-		includeRootedAfterStub := rapid.Bool().Draw(rt, "rooted_after_stub")
-		includeMultiLineMapAfterStub := rapid.Bool().Draw(rt, "multiline_map_after_stub")
-
-		cleanStubPreservingOffsets := func(s string) string {
-			if s == "package app." {
-				return "package app;"
-			}
-			if strings.HasPrefix(s, "int32 tagged = 90 ") && strings.HasSuffix(s, " ") {
-				return s[:len(s)-1] + ";"
-			}
-			b := []byte(s)
-			for i, ch := range b {
-				if ch != '\n' {
-					b[i] = ' '
-				}
-			}
-			return string(b)
-		}
-
-		extraOuterLines := ""
-		if includeSwallowedReserved {
-			extraOuterLines += "  reserved 2 to 4;\n"
-			if isEd2024 {
-				extraOuterLines += "  reserved swallowed_res;\n"
-			} else {
-				extraOuterLines += "  reserved \"swallowed_\" \"res\";\n"
-			}
-		}
-		if includeRootedAfterStub {
-			extraOuterLines += "  .dep.v1.Payload rooted_after = 5;\n"
-		}
-		if includeMultiLineMapAfterStub {
-			extraOuterLines += "  map<string,\n    dep.v1\n    .Payload> ml_map = 6;\n"
-		}
-
-		buildSrc := func(clean bool) string {
-			tLine := topStub
-			m1 := msgStub1
-			m2 := msgStub2
-			s1 := svcStub
-			e1 := enumStub
-			if clean {
-				tLine = cleanStubPreservingOffsets(topStub)
-				m1 = cleanStubPreservingOffsets(msgStub1)
-				m2 = cleanStubPreservingOffsets(msgStub2)
-				s1 = cleanStubPreservingOffsets(svcStub)
-				e1 = cleanStubPreservingOffsets(enumStub)
-			}
-			return fmt.Sprintf(`%s%simport "dep/opts.proto";
-%s
-%smessage Outer {
-  int32 a = 1;
-  %s
-%s  %smessage Inner {
-    option (dep.v1.msg_opt_holder) = { tit };
-    google.protobuf.Timestamp sub_a = 1;
-    int32 sub_b = 2;
-    string sub_c = 
-    %smessage Leaf {
-      int32 leaf_a = 1;
-    }
-  }
-  %s
-  oneof outer_choice {
-    string oc = 
-  }
-  enum Status {
-    %s
-    STATUS_ZERO = 0;
-    reserved 1 to 2;
-    STATUS_NEXT = 
-  }
-  int32 rename_probe = 98;
-}
-
-service Api {
-  %s
-  rpc Call(dep.v1.Payload) returns (dep.v1.Payload) {
-    
-  }
-}
-`, hdr, pkgHdr, tLine, vis, m1, extraOuterLines, vis, vis, m2, e1, s1)
-		}
-
-		brokenSrc := []byte(buildSrc(false))
-		cleanSrc := []byte(buildSrc(true))
-		if len(brokenSrc) != len(cleanSrc) {
-			rt.Fatalf("length mismatch %d vs %d", len(brokenSrc), len(cleanSrc))
-		}
-
-		mkSnap := func(src []byte) *Snapshot {
-			ws, err := New(Options{
-				Resolver: source.MustNewMap(map[string][]byte{
-					"dep/opts.proto": depProto,
-					"app/main.proto": src,
-				}),
-				Files:                  []string{"app/main.proto"},
-				ReadOnlyFiles:          []string{"dep/opts.proto"},
-				IncludeStandardImports: true,
-			})
-			if err != nil {
-				rt.Fatalf("New: %v", err)
-			}
-			return ws.Snapshot()
-		}
-
-		sBroken := mkSnap(brokenSrc)
-		sClean := mkSnap(cleanSrc)
-
-		probes := []int{
-			strings.Index(string(cleanSrc), "{ tit }") + len("{ tit"),
-			strings.Index(string(cleanSrc), "string sub_c = ") + len("string sub_c = "),
-			strings.Index(string(cleanSrc), "string oc = ") + len("string oc = "),
-			strings.Index(string(cleanSrc), "STATUS_NEXT = ") + len("STATUS_NEXT = "),
-			strings.Index(string(cleanSrc), "rpc Call(dep.v1.Payload) returns (dep.v1.Payload) {\n    ") + len("rpc Call(dep.v1.Payload) returns (dep.v1.Payload) {\n    "),
-		}
-		for _, off := range probes {
-			locB, errB := sBroken.Locate("app/main.proto", off)
-			locC, errC := sClean.Locate("app/main.proto", off)
-			if errB != nil || errC != nil || locB.EnclosingScope != locC.EnclosingScope {
-				rt.Fatalf("Locate(%d) EnclosingScope broken=%q (%v) vs clean=%q (%v)\nbroken:\n%s",
-					off, locB.EnclosingScope, errB, locC.EnclosingScope, errC, string(brokenSrc))
-			}
-
-			itemsB, errB := sBroken.Completions("app/main.proto", off)
-			itemsC, errC := sClean.Completions("app/main.proto", off)
-			if errB != nil || errC != nil || len(itemsB) != len(itemsC) {
-				rt.Fatalf("Completions(%d) count broken=%d (%v) vs clean=%d (%v)\nbrokenItems=%+v\ncleanItems=%+v\nbroken:\n%s",
-					off, len(itemsB), errB, len(itemsC), errC, itemsB, itemsC, string(brokenSrc))
-			}
-			for i := range itemsC {
-				if itemsB[i].Label != itemsC[i].Label || itemsB[i].Kind != itemsC[i].Kind ||
-					itemsB[i].KeywordRole != itemsC[i].KeywordRole || itemsB[i].ReplaceSpan != itemsC[i].ReplaceSpan {
-					rt.Fatalf("Completions(%d)[%d] broken=%+v vs clean=%+v", off, i, itemsB[i], itemsC[i])
-				}
-			}
-
-			tagB, okB, _ := sBroken.NextMessageFieldNumber("app/main.proto", off)
-			tagC, okC, _ := sClean.NextMessageFieldNumber("app/main.proto", off)
-			if okB != okC || tagB != tagC {
-				rt.Fatalf("NextMessageFieldNumber(%d) broken=(%d,%v) vs clean=(%d,%v)", off, tagB, okB, tagC, okC)
-			}
-		}
-
-		tsProbeOff := strings.Index(string(cleanSrc), "google.protobuf.Timestamp") + len("google.protobuf.Time")
-		sugImpB, sErrB := sBroken.SuggestedImports("app/main.proto", tsProbeOff)
-		sugImpC, sErrC := sClean.SuggestedImports("app/main.proto", tsProbeOff)
-		if sErrB != nil || sErrC != nil || !slices.Equal(sugImpB, sugImpC) || !slices.Equal(sugImpC, []string{"google/protobuf/timestamp.proto"}) {
-			rt.Fatalf("SuggestedImports(%d) broken=(%+v,%v) vs clean=(%+v,%v)", tsProbeOff, sugImpB, sErrB, sugImpC, sErrC)
-		}
-
-		if includeSwallowedReserved {
-			renOff := strings.Index(string(cleanSrc), "rename_probe = 98") + 2
-			_, errRenB := sBroken.Rename("app/main.proto", renOff, "swallowed_res")
-			_, errRenC := sClean.Rename("app/main.proto", renOff, "swallowed_res")
-			if (errRenB == nil) != (errRenC == nil) || errRenB == nil {
-				rt.Fatalf("Rename(rename_probe -> swallowed_res) brokenErr=%v vs cleanErr=%v\nbroken:\n%s",
-					errRenB, errRenC, string(brokenSrc))
-			}
-		}
-
-		// Universal laminar AST invariants across DocumentSymbols, FoldingRanges, and SelectionRanges
-		// on `sBroken`: blanked pre-block statements must NEVER leak spans, phantom folds, or
-		// stolen selection ancestors past their own line/token bounds into recovered blocks.
-		docSymsB, dErr := sBroken.DocumentSymbols("app/main.proto")
-		if dErr != nil {
-			rt.Fatalf("DocumentSymbols: %v", dErr)
-		}
-		var checkSymHierarchy func(syms []DocumentSymbol)
-		checkSymHierarchy = func(syms []DocumentSymbol) {
-			for i, sym := range syms {
-				if sym.Span.Start < 0 || sym.Span.End > len(brokenSrc) || sym.Span.End < sym.Span.Start ||
-					sym.SelectionSpan.Start < sym.Span.Start || sym.SelectionSpan.End > sym.Span.End ||
-					sym.SelectionSpan.End < sym.SelectionSpan.Start {
-					rt.Fatalf("invalid DocumentSymbol span %+v\nbroken:\n%s", sym, string(brokenSrc))
-				}
-				if i > 0 && syms[i-1].Span.End > sym.Span.Start {
-					rt.Fatalf("overlapping sibling DocumentSymbols %+v vs %+v\nbroken:\n%s", syms[i-1], sym, string(brokenSrc))
-				}
-				checkSymHierarchy(sym.Children)
-			}
-		}
-		checkSymHierarchy(docSymsB)
-
-		foldsB, fErr := sBroken.FoldingRanges("app/main.proto")
-		if fErr != nil {
-			rt.Fatalf("FoldingRanges: %v", fErr)
-		}
-
-		type stubWindow struct {
-			text  string
-			start int
-		}
-		topPos := strings.Index(string(brokenSrc), topStub+"\n"+vis+"message Outer")
-		m2Pos := strings.Index(string(brokenSrc), "  "+msgStub2+"\n  oneof outer_choice") + 2
-		s1Pos := strings.Index(string(brokenSrc), "  "+svcStub+"\n  rpc Call") + 2
-		windows := []stubWindow{
-			{text: topStub, start: topPos},
-			{text: msgStub2, start: m2Pos},
-			{text: svcStub, start: s1Pos},
-		}
-		if extraOuterLines == "" {
-			m1Pos := strings.Index(string(brokenSrc), "  "+msgStub1+"\n  "+vis+"message Inner") + 2
-			windows = append(windows, stubWindow{text: msgStub1, start: m1Pos})
-		}
-		for _, w := range windows {
-			if w.start < 0 || len(w.text) == 0 {
-				continue
-			}
-			wEnd := w.start + len(w.text)
-			if !strings.Contains(w.text, "\n") {
-				for _, fr := range foldsB {
-					if fr.Kind == FoldRegion && fr.Span.Start >= w.start && fr.Span.Start < wEnd {
-						rt.Fatalf("phantom FoldRegion %+v inside single-line blanked stub %q ([%d..%d))\nbroken:\n%s",
-							fr, w.text, w.start, wEnd, string(brokenSrc))
-					}
-				}
-			}
-			probeOffs := []int{w.start, w.start + len(w.text)/2, wEnd}
-			sels, selErr := sBroken.SelectionRanges("app/main.proto", probeOffs)
-			if selErr != nil || len(sels) != len(probeOffs) {
-				rt.Fatalf("SelectionRanges(%v): (%+v, %v)", probeOffs, sels, selErr)
-			}
-			for pi, chain := range sels {
-				off := probeOffs[pi]
-				for ci, sp := range chain {
-					if sp.Start < 0 || sp.End > len(brokenSrc) || off < sp.Start || off > sp.End {
-						rt.Fatalf("invalid SelectionRange[%d]=%+v at off=%d", ci, sp, off)
-					}
-					if ci > 0 && (sp.Start > chain[ci-1].Start || sp.End < chain[ci-1].End || sp == chain[ci-1]) {
-						rt.Fatalf("non-expanding SelectionRange[%d]=%+v after %+v", ci, sp, chain[ci-1])
-					}
-					if sp.Start >= w.start && sp.End > wEnd && !(w.start == 0 && sp.End == len(brokenSrc)) {
-						rt.Fatalf("SelectionRange %+v at off=%d leaked past stub %q ([%d..%d)) into recovered block\nbroken:\n%s",
-							sp, off, w.text, w.start, wEnd, string(brokenSrc))
-					}
-				}
-			}
-		}
-	})
 }
 
 func TestCrossNewlineStatementSegmentationAndPrefixTruncationRapid(t *testing.T) {

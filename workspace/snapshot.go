@@ -128,6 +128,9 @@ type parsedUnit struct {
 
 	layoutOnce     sync.Once
 	layout         cursorTreeLayout
+	intelOnce      sync.Once
+	intelTr        *syntax.Tree
+	intelSum       *compile.FileSummary
 	declsOnce      sync.Once
 	decls          []cstDeclEntry
 	declIndexOnce  sync.Once
@@ -144,15 +147,26 @@ func (u *parsedUnit) cursorLayout() cursorTreeLayout {
 	return u.layout
 }
 
-func (u *parsedUnit) structTree() *syntax.Tree {
+func (u *parsedUnit) intelTreeAndSummary(requireSyntax bool) (*syntax.Tree, *compile.FileSummary) {
 	if u == nil {
-		return nil
+		return nil, nil
 	}
-	l := u.cursorLayout()
-	if l.structTree != nil {
-		return l.structTree
-	}
-	return u.tree
+	u.intelOnce.Do(func() {
+		layout := u.cursorLayout()
+		if len(layout.blanked) == 0 && (u.tree == nil || len(u.tree.Diagnostics()) == 0) {
+			u.intelTr = u.tree
+			u.intelSum = u.summary
+			return
+		}
+		u.intelTr = buildIntelTree(layout, requireSyntax)
+		if u.intelTr == nil || u.intelTr == u.tree {
+			u.intelTr = u.tree
+			u.intelSum = u.summary
+			return
+		}
+		u.intelSum = compile.ExtractSummary(u.intelTr)
+	})
+	return u.intelTr, u.intelSum
 }
 
 func (u *parsedUnit) declarations() []cstDeclEntry {
@@ -179,6 +193,67 @@ func (u *parsedUnit) declarationIndices(fullName protoreflect.FullName) ([]cstDe
 	})
 	return decls, u.declByFullName[fullName]
 }
+
+func (u *parsedUnit) matchDeclaration(
+	fullName protoreflect.FullName,
+	kind compile.SymbolKind,
+	enumParent protoreflect.FullName,
+	nameSpan span.Span,
+) (cstDeclEntry, bool) {
+	decls, indices := u.declarationIndices(fullName)
+	if len(indices) == 0 {
+		return cstDeclEntry{}, false
+	}
+	if nameSpan != (span.Span{}) {
+		for _, idx := range indices {
+			d := decls[idx]
+			if d.nameSpan == nameSpan &&
+				(kind == 0 || d.kind == kind) &&
+				(enumParent == "" || d.enumParent == enumParent) {
+				return d, true
+			}
+		}
+	}
+	if enumParent != "" {
+		for _, idx := range indices {
+			d := decls[idx]
+			if (kind == 0 || d.kind == kind) && d.enumParent == enumParent {
+				return d, true
+			}
+		}
+		return cstDeclEntry{}, false
+	}
+	for _, idx := range indices {
+		d := decls[idx]
+		if kind == 0 || d.kind == kind {
+			return d, true
+		}
+	}
+	return cstDeclEntry{}, false
+}
+
+type canonicalWKTPkgSet struct {
+	exactOrPrefix map[protoreflect.FullName]bool
+	fullPkgs      map[protoreflect.FullName]bool
+}
+
+var getCanonicalWKTPkgs = sync.OnceValue(func() canonicalWKTPkgSet {
+	s := canonicalWKTPkgSet{
+		exactOrPrefix: make(map[protoreflect.FullName]bool),
+		fullPkgs:      make(map[protoreflect.FullName]bool),
+	}
+	for _, df := range wkt.DescriptorSet().Files() {
+		pkg := df.Package()
+		if pkg == "" {
+			continue
+		}
+		s.fullPkgs[pkg] = true
+		for p := pkg; p != ""; p = p.Parent() {
+			s.exactOrPrefix[p] = true
+		}
+	}
+	return s
+})
 
 var getCanonicalWKTUnits = sync.OnceValue(func() map[string]*parsedUnit {
 	paths := wkt.Paths()
@@ -423,7 +498,7 @@ func (s *Snapshot) compileExtensionFileDescriptors(extPaths []string) []protoref
 	if len(extPaths) == 0 {
 		return nil
 	}
-	res, _, err := s.compileInternal(extPaths, CompileOptions{
+	res, _, err := s.compileIntelInternal(extPaths, CompileOptions{
 		IncludeImports:      true,
 		IncludeSourceInfo:   true,
 		RetainSourceOptions: true,
@@ -948,7 +1023,7 @@ func (s *Snapshot) fileDeclarations(path string) ([]cstDeclEntry, *syntax.Tree, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return u.declarations(), u.structTree(), nil
+	return u.declarations(), u.tree, nil
 }
 
 // Summary returns the memoized trivia-insensitive *compile.FileSummary for path in s.
@@ -1400,6 +1475,21 @@ func (s *Snapshot) compileInternal(
 	entries []string,
 	opts CompileOptions,
 ) (*compile.Result, map[string]*parsedUnit, error) {
+	return s.compileInternalWithMode(entries, opts, false)
+}
+
+func (s *Snapshot) compileIntelInternal(
+	entries []string,
+	opts CompileOptions,
+) (*compile.Result, map[string]*parsedUnit, error) {
+	return s.compileInternalWithMode(entries, opts, true)
+}
+
+func (s *Snapshot) compileInternalWithMode(
+	entries []string,
+	opts CompileOptions,
+	useIntelTrees bool,
+) (*compile.Result, map[string]*parsedUnit, error) {
 	units := make(map[string]*parsedUnit, len(entries)*2)
 	trees := make(map[string]*syntax.Tree, len(entries)*2)
 	summaries := make(map[string]*compile.FileSummary, len(entries)*2)
@@ -1427,6 +1517,7 @@ func (s *Snapshot) compileInternal(
 	writeBool(opts.IncludeSourceInfo)
 	writeBool(opts.RetainSourceOptions)
 	writeBool(opts.Partial)
+	writeBool(useIntelTrees)
 
 	var countBuf [4]byte
 	binary.LittleEndian.PutUint32(countBuf[:], uint32(len(entries)))
@@ -1470,14 +1561,18 @@ func (s *Snapshot) compileInternal(
 			return
 		}
 		units[p] = u
+		tr, sum := u.tree, u.summary
+		if useIntelTrees {
+			tr, sum = u.intelTreeAndSummary(s.ws.requireSyntax)
+		}
 		if !u.fromCanonicalWKT || slices.Contains(entries, p) {
-			trees[p] = u.tree
-			summaries[p] = u.summary
+			trees[p] = tr
+			summaries[p] = sum
 		}
 
 		_, _ = h.Write([]byte{0x01})
 		writeStr(p)
-		fp := u.summary.Fingerprint()
+		fp := sum.Fingerprint()
 		_, _ = h.Write(fp[:])
 		if u.exactKey {
 			_, _ = h.Write([]byte{0x02})
@@ -1486,7 +1581,7 @@ func (s *Snapshot) compileInternal(
 			_, _ = h.Write([]byte{0x00})
 		}
 
-		for _, imp := range u.summary.Imports() {
+		for _, imp := range sum.Imports() {
 			visit(imp.Path)
 		}
 	}

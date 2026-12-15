@@ -1,11 +1,13 @@
+// Pass 1 lowers lossless CSTs into Stage-1 FileDescriptorProto skeletons,
+// populates the compilation-local SymbolTable, synthesizes MapEntry messages
+// and proto3_optional oneofs, and encodes raw UninterpretedOption entries.
+
 package compile
 
 import (
-	"cmp"
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
@@ -32,34 +34,6 @@ const (
 	maxEnumValueFullNameBytes  int   = 65535
 	maxNestedMessageDeclLevels int   = 31
 )
-
-func isAllowedMapKeyScalar(sc syntax.ScalarType) bool {
-	switch sc {
-	case syntax.ScalarInt32, syntax.ScalarInt64, syntax.ScalarUint32, syntax.ScalarUint64,
-		syntax.ScalarSint32, syntax.ScalarSint64, syntax.ScalarFixed32, syntax.ScalarFixed64,
-		syntax.ScalarSfixed32, syntax.ScalarSfixed64, syntax.ScalarBool, syntax.ScalarString:
-		return true
-	default:
-		return false
-	}
-}
-
-func isDescriptorOptionExtendee(fn protoreflect.FullName) bool {
-	switch fn {
-	case "google.protobuf.FileOptions",
-		"google.protobuf.MessageOptions",
-		"google.protobuf.FieldOptions",
-		"google.protobuf.OneofOptions",
-		"google.protobuf.EnumOptions",
-		"google.protobuf.EnumValueOptions",
-		"google.protobuf.ServiceOptions",
-		"google.protobuf.MethodOptions",
-		"google.protobuf.ExtensionRangeOptions":
-		return true
-	default:
-		return false
-	}
-}
 
 type rawOptionEntry struct {
 	proto         *descriptorpb.UninterpretedOption
@@ -92,6 +66,7 @@ type loweredField struct {
 	hasExplicitOpt   bool
 	inRealOneof      bool
 	hasValidTag      bool
+	registeredSym    bool
 	typeRefSpan      span.Span
 	extendeeSpan     span.Span
 	tagSpan          span.Span
@@ -113,6 +88,7 @@ type loweredEnumValue struct {
 	span             span.Span
 	nameSpan         span.Span
 	numSpan          span.Span
+	hasValidNum      bool
 	authoredFeatures *descriptorpb.FeatureSet
 	resolvedFeatures *descriptorpb.FeatureSet
 }
@@ -128,7 +104,6 @@ type loweredEnum struct {
 	resRangeSpans    []span.Span
 	resRangeValid    []bool
 	resNameSpans     []span.Span
-	explicitAliasOn  bool
 	effectiveVis     descriptorpb.SymbolVisibility
 	authoredFeatures *descriptorpb.FeatureSet
 	resolvedFeatures *descriptorpb.FeatureSet
@@ -196,29 +171,30 @@ type loweredService struct {
 }
 
 type loweredFile struct {
-	lf               *loadedFile
-	ed               edition.Edition
-	pkg              protoreflect.FullName
-	pkgSpan          span.Span
-	importSpans      map[string]span.Span
-	fdp              *descriptorpb.FileDescriptorProto
-	ann              *descriptor.SourceAnnotations
-	enums            []*loweredEnum
-	messages         []*loweredMessage // top-level messages (including top-level extend groups)
-	allMessages      []*loweredMessage
-	allEnums         []*loweredEnum
-	allFields        []*loweredField
-	extensions       []*loweredField // top-level + nested extensions
-	services         []*loweredService
-	optionSites      []*optionSite
-	interpretedPaths map[string][]int32
-	authoredFeatures *descriptorpb.FeatureSet
-	resolvedFeatures *descriptorpb.FeatureSet
-	hadError         bool
-	fromCanonicalWKT bool
-	prebuiltHadSCI   bool
-	builtExact       bool
-	wktExtNums       []wktExtNumEntry
+	lf                       *loadedFile
+	ed                       edition.Edition
+	pkg                      protoreflect.FullName
+	pkgSpan                  span.Span
+	importSpans              map[string]span.Span
+	fdp                      *descriptorpb.FileDescriptorProto
+	ann                      *descriptor.SourceAnnotations
+	enums                    []*loweredEnum
+	messages                 []*loweredMessage // top-level messages (including top-level extend groups)
+	allMessages              []*loweredMessage
+	allEnums                 []*loweredEnum
+	allFields                []*loweredField
+	extensions               []*loweredField // top-level + nested extensions
+	services                 []*loweredService
+	optionSites              []*optionSite
+	pass2OverwrittenFeatures map[*optionSite]*descriptorpb.FeatureSet
+	interpretedPaths         map[string][]int32
+	authoredFeatures         *descriptorpb.FeatureSet
+	resolvedFeatures         *descriptorpb.FeatureSet
+	hadError                 bool
+	fromCanonicalWKT         bool
+	prebuiltHadSCI           bool
+	builtExact               bool
+	wktExtNums               []wktExtNumEntry
 }
 
 type lowerConfig struct {
@@ -230,24 +206,31 @@ type lowerConfig struct {
 	descriptors         *descriptor.Set
 }
 
+type fileFullKey struct {
+	file     string
+	fullName protoreflect.FullName
+}
+
 type compilerState struct {
-	closure           *closure
-	syms              *SymbolTable
-	bag               *diag.Bag
-	cfg               lowerConfig
-	fileHadLoadError  map[string]bool
-	filesByPath       map[string]*loweredFile
-	filesOrder        []*loweredFile
-	msgsByFull        map[protoreflect.FullName]*loweredMessage
-	enumsByFull       map[protoreflect.FullName]*loweredEnum
-	schemaProtoReg    *protoregistry.Files
-	builtFiles        map[string]*descriptor.File
-	msgsDescByFull    map[protoreflect.FullName]protoreflect.MessageDescriptor
-	enumsDescByFull   map[protoreflect.FullName]protoreflect.EnumDescriptor
-	extsDescByFull    map[protoreflect.FullName]protoreflect.ExtensionDescriptor
-	extTypesByFull    map[protoreflect.FullName]protoreflect.ExtensionType
-	extsDescByMsgNum  map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor
-	customFeatureExts []protoreflect.ExtensionDescriptor
+	closure                 *closure
+	syms                    *SymbolTable
+	bag                     *diag.Bag
+	cfg                     lowerConfig
+	fileHadLoadError        map[string]bool
+	filesByPath             map[string]*loweredFile
+	filesOrder              []*loweredFile
+	msgsByFull              map[protoreflect.FullName]*loweredMessage
+	enumsByFull             map[protoreflect.FullName]*loweredEnum
+	msgsByFileFull          map[fileFullKey]*loweredMessage
+	enumsByFileFull         map[fileFullKey]*loweredEnum
+	schemaProtoReg          *protoregistry.Files
+	builtFiles              map[string]*descriptor.File
+	msgsDescByFull          map[protoreflect.FullName]protoreflect.MessageDescriptor
+	enumsDescByFull         map[protoreflect.FullName]protoreflect.EnumDescriptor
+	extsDescByFull          map[protoreflect.FullName]protoreflect.ExtensionDescriptor
+	extTypesByFull          map[protoreflect.FullName]protoreflect.ExtensionType
+	extsDescByMsgNum        map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor
+	customFeatureExtsByFile map[string][]protoreflect.ExtensionDescriptor
 }
 
 func newCompilerState(closure *closure, cfg lowerConfig, initDiags []diag.Diagnostic) *compilerState {
@@ -259,27 +242,80 @@ func newCompilerState(closure *closure, cfg lowerConfig, initDiags []diag.Diagno
 			loadErrs[d.File] = true
 		}
 	}
+	syms := newSymbolTable()
+	syms.resilient = cfg.resilient
 	return &compilerState{
-		closure:          closure,
-		syms:             newSymbolTable(),
-		bag:              bag,
-		cfg:              cfg,
-		fileHadLoadError: loadErrs,
-		filesByPath:      make(map[string]*loweredFile, len(closure.Order)),
-		msgsByFull:       make(map[protoreflect.FullName]*loweredMessage),
-		enumsByFull:      make(map[protoreflect.FullName]*loweredEnum),
-		schemaProtoReg:   new(protoregistry.Files),
-		builtFiles:       make(map[string]*descriptor.File, len(closure.Order)),
-		msgsDescByFull:   make(map[protoreflect.FullName]protoreflect.MessageDescriptor),
-		enumsDescByFull:  make(map[protoreflect.FullName]protoreflect.EnumDescriptor),
-		extsDescByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionDescriptor),
-		extTypesByFull:   make(map[protoreflect.FullName]protoreflect.ExtensionType),
-		extsDescByMsgNum: make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor),
+		closure:                 closure,
+		syms:                    syms,
+		bag:                     bag,
+		cfg:                     cfg,
+		fileHadLoadError:        loadErrs,
+		filesByPath:             make(map[string]*loweredFile, len(closure.Order)),
+		msgsByFull:              make(map[protoreflect.FullName]*loweredMessage),
+		enumsByFull:             make(map[protoreflect.FullName]*loweredEnum),
+		msgsByFileFull:          make(map[fileFullKey]*loweredMessage),
+		enumsByFileFull:         make(map[fileFullKey]*loweredEnum),
+		schemaProtoReg:          new(protoregistry.Files),
+		builtFiles:              make(map[string]*descriptor.File, len(closure.Order)),
+		msgsDescByFull:          make(map[protoreflect.FullName]protoreflect.MessageDescriptor),
+		enumsDescByFull:         make(map[protoreflect.FullName]protoreflect.EnumDescriptor),
+		extsDescByFull:          make(map[protoreflect.FullName]protoreflect.ExtensionDescriptor),
+		extTypesByFull:          make(map[protoreflect.FullName]protoreflect.ExtensionType),
+		extsDescByMsgNum:        make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionDescriptor),
+		customFeatureExtsByFile: make(map[string][]protoreflect.ExtensionDescriptor),
 	}
 }
 
+func (cs *compilerState) recordLoweredMessage(file string, fn protoreflect.FullName, lm *loweredMessage, primary bool) {
+	if lm == nil || fn == "" {
+		return
+	}
+	if primary {
+		cs.msgsByFull[fn] = lm
+	}
+	if file != "" {
+		k := fileFullKey{file: file, fullName: fn}
+		if _, exists := cs.msgsByFileFull[k]; !exists {
+			cs.msgsByFileFull[k] = lm
+		}
+	}
+}
+
+func (cs *compilerState) recordLoweredEnum(file string, fn protoreflect.FullName, le *loweredEnum, primary bool) {
+	if le == nil || fn == "" {
+		return
+	}
+	if primary {
+		cs.enumsByFull[fn] = le
+	}
+	if file != "" {
+		k := fileFullKey{file: file, fullName: fn}
+		if _, exists := cs.enumsByFileFull[k]; !exists {
+			cs.enumsByFileFull[k] = le
+		}
+	}
+}
+
+func (cs *compilerState) lookupLoweredMessage(file string, fn protoreflect.FullName) *loweredMessage {
+	if file != "" {
+		if lm := cs.msgsByFileFull[fileFullKey{file: file, fullName: fn}]; lm != nil {
+			return lm
+		}
+	}
+	return cs.msgsByFull[fn]
+}
+
+func (cs *compilerState) lookupLoweredEnum(file string, fn protoreflect.FullName) *loweredEnum {
+	if file != "" {
+		if le := cs.enumsByFileFull[fileFullKey{file: file, fullName: fn}]; le != nil {
+			return le
+		}
+	}
+	return cs.enumsByFull[fn]
+}
+
 func (cs *compilerState) lowerAndLinkAll() {
-	// Pass A: Lower AST into FileDescriptorProto skeletons & register all symbols.
+	// Pass 1: Lower CST into FileDescriptorProto skeletons and register all symbols.
 	for _, lf := range cs.closure.Order {
 		var low *loweredFile
 		if lf.Prebuilt != nil {
@@ -293,8 +329,8 @@ func (cs *compilerState) lowerAndLinkAll() {
 		cs.filesOrder = append(cs.filesOrder, low)
 	}
 
-	// Pass B: Cross-link field types, extendees, map entries, RPC types, and
-	// validate structural numbers/ranges/defaults across all lowered files.
+	// Pass 1.5: Cross-link field types, extendees, map entries, and RPC types, and
+	// validate structural numbers, ranges, and defaults across all lowered files.
 	for _, low := range cs.filesOrder {
 		if low.fromCanonicalWKT {
 			cs.registerCanonicalWKTExtensions(low)
@@ -306,7 +342,8 @@ func (cs *compilerState) lowerAndLinkAll() {
 
 func (cs *compilerState) registerCanonicalWKTExtensions(low *loweredFile) {
 	for _, en := range low.wktExtNums {
-		if prev := cs.syms.registerExtensionNumber(en.extendee, en.num, en.sym); prev != nil && en.sym != nil {
+		if prev := cs.syms.registerExtensionNumber(en.extendee, en.num, en.sym); prev != nil && en.sym != nil &&
+			(prev.FullName != en.sym.FullName || prev.File == low.lf.Path) {
 			msg := fmt.Sprintf(
 				"Extension number %d has already been used in %q by extension %q defined in %s.",
 				en.num, en.extendee, prev.FullName, prev.File,
@@ -418,10 +455,10 @@ func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 	}
 	low.fdp = fdp
 
-	if ed >= edition.Edition2024 && len(lf.WeakIndices) > 0 && !lf.Tree.HasProtoErrors() {
+	if ed.IsEditions() && ed >= edition.Edition2024 && len(lf.WeakIndices) > 0 && !lf.Tree.HasProtoErrors() {
 		cs.addError(low, headerSpan, CodeEditionUnsupported, "weak imports are not allowed in edition 2024 and above.")
 	}
-	if ed < edition.Edition2024 && len(lf.OptionDependencies) > 0 && !lf.Tree.HasProtoErrors() {
+	if (!ed.IsEditions() || ed < edition.Edition2024) && len(lf.OptionDependencies) > 0 && !lf.Tree.HasProtoErrors() {
 		cs.addError(low, headerSpan, CodeEditionUnsupported, "option imports are only allowed in edition 2024 and above.")
 	}
 
@@ -450,7 +487,7 @@ func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 		}
 	}
 
-	fileRelTo := scopeAnchor(low.pkg, "")
+	fileRelTo := descriptor.ScopeAnchor(low.pkg, "")
 	var fileOptSite *optionSite
 
 	for ch := range fv.Node().ChildNodes() {
@@ -551,7 +588,7 @@ func (cs *compilerState) lowerEnum(
 		name = nameTok.Text()
 		nameSpan = nameTok.Span()
 	}
-	fullName := joinFullName(scope, name)
+	fullName := descriptor.JoinFullName(scope, name)
 
 	edp := &descriptorpb.EnumDescriptorProto{
 		Name: proto.String(name),
@@ -579,7 +616,7 @@ func (cs *compilerState) lowerEnum(
 	})
 
 	if name != "" {
-		if !cs.syms.register(&Symbol{
+		regOK := cs.syms.register(&Symbol{
 			FullName: fullName,
 			Name:     name,
 			Parent:   scope,
@@ -587,14 +624,14 @@ func (cs *compilerState) lowerEnum(
 			File:     low.lf.Path,
 			Span:     le.span,
 			NameSpan: le.nameSpan,
-		}, cs.bag) {
+		}, cs.bag)
+		if !regOK {
 			low.hadError = true
-		} else {
-			cs.enumsByFull[fullName] = le
 		}
+		cs.recordLoweredEnum(low.lf.Path, fullName, le, regOK)
 	}
 
-	enumAnchor := scopeAnchor(scope, name)
+	enumAnchor := descriptor.ScopeAnchor(scope, name)
 	var enumOptSite *optionSite
 	for ch := range edView.Node().ChildNodes() {
 		switch ch.Kind() {
@@ -613,7 +650,6 @@ func (cs *compilerState) lowerEnum(
 			if oname, ok := od.Name(); ok && oname.Canonical() == "allow_alias" {
 				if valEl, vOK := od.ValueElement(); vOK {
 					if tok, tOK := valEl.AsToken(); tOK && tok.Kind() == token.KindIdent && tok.Text() == "true" {
-						le.explicitAliasOn = true
 						edp.Options.AllowAlias = proto.Bool(true)
 					}
 				}
@@ -651,11 +687,13 @@ func (cs *compilerState) lowerEnumValue(
 		vNameSpan = nm.Span()
 	}
 	var num int32
+	hasValidNum := false
 	numSpan := vNameSpan
 	if el, ok := evView.NumberElement(); ok {
 		numSpan = el.Span()
-		if parsed, pOK := parseSignedInt32Element(el); pOK {
+		if parsed, pOK := syntax.ParseSignedInt32Element(el); pOK {
 			num = parsed
+			hasValidNum = true
 		}
 	}
 
@@ -663,17 +701,18 @@ func (cs *compilerState) lowerEnumValue(
 		Name:   proto.String(vName),
 		Number: proto.Int32(num),
 	}
-	vFullName := joinFullName(siblingScope, vName)
+	vFullName := descriptor.JoinFullName(siblingScope, vName)
 	if len(vFullName) > maxEnumValueFullNameBytes {
 		cs.addError(low, vNameSpan, CodeReservedNameInvalid, "Enum value full name exceeds maximum length of 65535 bytes.")
 	}
 
 	lev := &loweredEnumValue{
-		proto:    vdp,
-		fullName: vFullName,
-		span:     evView.Node().Span(),
-		nameSpan: vNameSpan,
-		numSpan:  numSpan,
+		proto:       vdp,
+		fullName:    vFullName,
+		span:        evView.Node().Span(),
+		nameSpan:    vNameSpan,
+		numSpan:     numSpan,
+		hasValidNum: hasValidNum,
 	}
 	low.ann.RecordMeta(srcPath, descriptor.SourceMeta{
 		Span:     lev.span,
@@ -701,7 +740,7 @@ func (cs *compilerState) lowerEnumValue(
 		site := &optionSite{
 			optionsMsg:  vdp.Options,
 			optionsPath: append(slices.Clone(srcPath), descriptor.PathEnumValueOptions),
-			relativeTo:  scopeAnchor(siblingScope, vName),
+			relativeTo:  descriptor.ScopeAnchor(siblingScope, vName),
 			targetType:  descriptorpb.FieldOptions_TARGET_TYPE_ENUM_ENTRY,
 		}
 		low.optionSites = append(low.optionSites, site)
@@ -728,7 +767,7 @@ func (cs *compilerState) lowerMessage(
 		name = nm.Text()
 		nameSpan = nm.Span()
 	}
-	fullName := joinFullName(scope, name)
+	fullName := descriptor.JoinFullName(scope, name)
 
 	mdp := &descriptorpb.DescriptorProto{
 		Name: proto.String(name),
@@ -768,13 +807,14 @@ func (cs *compilerState) lowerMessage(
 			NameSpan: lm.nameSpan,
 		}, cs.bag) {
 			low.hadError = true
+			cs.recordLoweredMessage(low.lf.Path, fullName, lm, false)
 		} else {
-			cs.msgsByFull[fullName] = lm
+			cs.recordLoweredMessage(low.lf.Path, fullName, lm, true)
 		}
 	}
 
 	if withinDepth {
-		cs.lowerMessageBody(low, lm, mdView.Node(), srcPath, depth, scopeAnchor(scope, name))
+		cs.lowerMessageBody(low, lm, mdView.Node(), srcPath, depth, descriptor.ScopeAnchor(scope, name))
 	}
 	return lm
 }
@@ -809,11 +849,14 @@ func (cs *compilerState) lowerMessageBody(
 				}
 				low.optionSites = append(low.optionSites, msgOptSite)
 			}
-			if oname, ok := od.Name(); ok && oname.Canonical() == "message_set_wire_format" {
-				if valEl, vOK := od.ValueElement(); vOK {
-					if tok, tOK := valEl.AsToken(); tOK && tok.Kind() == token.KindIdent && tok.Text() == "true" {
-						lm.isMessageSetHint = true
-						mdp.Options.MessageSetWireFormat = proto.Bool(true)
+			if oname, ok := od.Name(); ok {
+				parts := slices.Collect(oname.Parts())
+				if len(parts) == 1 && !parts[0].IsExtension() && parts[0].Text() == "message_set_wire_format" {
+					if valEl, vOK := od.ValueElement(); vOK {
+						if tok, tOK := valEl.AsToken(); tOK && tok.Kind() == token.KindIdent && tok.Text() == "true" {
+							lm.isMessageSetHint = true
+							mdp.Options.MessageSetWireFormat = proto.Bool(true)
+						}
 					}
 				}
 			}
@@ -827,7 +870,7 @@ func (cs *compilerState) lowerMessageBody(
 			mdp.Field = append(mdp.Field, lf.proto)
 			lm.fields = append(lm.fields, lf)
 			low.allFields = append(low.allFields, lf)
-			if low.ed == edition.Proto3 && lf.hasExplicitOpt && !lf.isMap && !lf.inRealOneof {
+			if low.ed == edition.Proto3 && lf.hasExplicitOpt && !lf.isMap && !lf.inRealOneof && lf.registeredSym {
 				proto3Optionals = append(proto3Optionals, proto3OptPending{fld: lf})
 			}
 
@@ -917,22 +960,23 @@ func (cs *compilerState) lowerMessageBody(
 			p3.fld.proto.Proto3Optional = proto.Bool(true)
 			p3.fld.proto.OneofIndex = proto.Int32(synIdx)
 
-			synFull := joinFullName(lm.fullName, synName)
+			synFull := descriptor.JoinFullName(lm.fullName, synName)
 			if !cs.syms.register(&Symbol{
-				FullName: synFull,
-				Name:     synName,
-				Parent:   lm.fullName,
-				Kind:     SymbolOneof,
-				File:     low.lf.Path,
-				Span:     p3.fld.nameSpan,
-				NameSpan: p3.fld.nameSpan,
+				FullName:    synFull,
+				Name:        synName,
+				Parent:      lm.fullName,
+				Kind:        SymbolOneof,
+				File:        low.lf.Path,
+				Span:        p3.fld.nameSpan,
+				NameSpan:    p3.fld.nameSpan,
+				IsSynthetic: true,
 			}, cs.bag) {
 				low.hadError = true
 			}
 		}
 	}
 
-	// Adjust any `1 to max` message reserved/extension range upper bounds if `message_set_wire_format = true` appeared after them!
+	// Adjust any `1 to max` message reserved/extension range upper bounds if `message_set_wire_format = true` appeared after them.
 	if lm.isMessageSetHint {
 		for i, rr := range mdp.ReservedRange {
 			if i < len(lm.resRangeIsMax) && lm.resRangeIsMax[i] {
@@ -943,61 +987,6 @@ func (cs *compilerState) lowerMessageBody(
 			if xr.isMax {
 				xr.proto.End = proto.Int32(maxMessageSetExclusive)
 			}
-		}
-	}
-}
-
-func (cs *compilerState) detectMapConflicts(low *loweredFile, lm *loweredMessage) {
-	seenTypes := make(map[string]*loweredMessage, len(lm.nestedMsgs))
-	for _, nm := range lm.nestedMsgs {
-		nmName := nm.proto.GetName()
-		if nmName == "" {
-			continue
-		}
-		if prev, dup := seenTypes[nmName]; dup {
-			if prev.isSyntheticMap || nm.isSyntheticMap {
-				cs.addError(
-					low,
-					lm.nameSpan,
-					CodeMapEntryConflict,
-					fmt.Sprintf("Expanded map entry type %s conflicts with an existing nested message type.", nmName),
-				)
-				break
-			}
-		} else {
-			seenTypes[nmName] = nm
-		}
-		cs.detectMapConflicts(low, nm)
-	}
-
-	for _, fld := range lm.fields {
-		if entry, ok := seenTypes[fld.proto.GetName()]; ok && entry.isSyntheticMap {
-			cs.addError(
-				low,
-				fld.nameSpan,
-				CodeMapEntryConflict,
-				fmt.Sprintf("Expanded map entry type %s conflicts with an existing field.", entry.proto.GetName()),
-			)
-		}
-	}
-	for _, ne := range lm.nestedEnums {
-		if entry, ok := seenTypes[ne.proto.GetName()]; ok && entry.isSyntheticMap {
-			cs.addError(
-				low,
-				ne.nameSpan,
-				CodeMapEntryConflict,
-				fmt.Sprintf("Expanded map entry type %s conflicts with an existing enum type.", entry.proto.GetName()),
-			)
-		}
-	}
-	for _, od := range lm.proto.GetOneofDecl() {
-		if entry, ok := seenTypes[od.GetName()]; ok && entry.isSyntheticMap {
-			cs.addError(
-				low,
-				lm.nameSpan,
-				CodeMapEntryConflict,
-				fmt.Sprintf("Expanded map entry type %s conflicts with an existing oneof type.", entry.proto.GetName()),
-			)
 		}
 	}
 }
@@ -1019,8 +1008,8 @@ func (cs *compilerState) lowerOneof(
 		oName = nm.Text()
 		oNameSpan = nm.Span()
 	}
-	oFull := joinFullName(lm.fullName, oName)
-	oAnchor := scopeAnchor(lm.fullName, oName)
+	oFull := descriptor.JoinFullName(lm.fullName, oName)
+	oAnchor := descriptor.ScopeAnchor(lm.fullName, oName)
 	odp := &descriptorpb.OneofDescriptorProto{
 		Name: proto.String(oName),
 	}
@@ -1120,8 +1109,8 @@ func (cs *compilerState) lowerRegularOrMapField(
 		}
 	}
 
-	fullName := joinFullName(lm.fullName, fName)
-	anchor := scopeAnchor(lm.fullName, fName)
+	fullName := descriptor.JoinFullName(lm.fullName, fName)
+	anchor := descriptor.ScopeAnchor(lm.fullName, fName)
 	fdp := &descriptorpb.FieldDescriptorProto{
 		Name:   proto.String(fName),
 		Number: proto.Int32(fNum),
@@ -1145,6 +1134,22 @@ func (cs *compilerState) lowerRegularOrMapField(
 		NameSpan: fNameSpan,
 		Node:     fdView.Node(),
 	})
+
+	if fName != "" {
+		if cs.syms.register(&Symbol{
+			FullName: fullName,
+			Name:     fName,
+			Parent:   lm.fullName,
+			Kind:     SymbolField,
+			File:     low.lf.Path,
+			Span:     fdView.Node().Span(),
+			NameSpan: fNameSpan,
+		}, cs.bag) {
+			lf.registeredSym = true
+		} else {
+			low.hadError = true
+		}
+	}
 
 	if mt, isMap := fdView.MapType(); isMap {
 		lf.isMap = true
@@ -1171,20 +1176,6 @@ func (cs *compilerState) lowerRegularOrMapField(
 		cs.applyFieldCompactOptions(low, lf, fdView, srcPath)
 	}
 
-	if fName != "" {
-		if !cs.syms.register(&Symbol{
-			FullName: fullName,
-			Name:     fName,
-			Parent:   lm.fullName,
-			Kind:     SymbolField,
-			File:     low.lf.Path,
-			Span:     fdView.Node().Span(),
-			NameSpan: fNameSpan,
-		}, cs.bag) {
-			low.hadError = true
-		}
-	}
-
 	return lf
 }
 
@@ -1201,10 +1192,16 @@ func (cs *compilerState) populateMapEntry(
 	cs.checkMessageDepth(low, lf.nameSpan, entryDepth)
 	cs.applyFieldCompactOptions(low, lf, fdView, fieldSrcPath)
 
-	entryName := mapEntryName(lf.proto.GetName())
-	entryFullName := joinFullName(lm.fullName, entryName)
+	var entryName string
+	var entryFullName protoreflect.FullName
+	entryScopeAnchor := lm.fullName
 	lf.proto.Type = descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum()
-	lf.proto.TypeName = proto.String("." + string(entryFullName))
+	if lf.registeredSym {
+		entryName = descriptor.MapEntryName(lf.proto.GetName())
+		entryFullName = descriptor.JoinFullName(lm.fullName, entryName)
+		entryScopeAnchor = entryFullName
+		lf.proto.TypeName = proto.String("." + string(entryFullName))
+	}
 
 	keyFDP := &descriptorpb.FieldDescriptorProto{
 		Name:     proto.String("key"),
@@ -1216,7 +1213,7 @@ func (cs *compilerState) populateMapEntry(
 	if kt, ok := mt.KeyType(); ok {
 		keySpan = kt.Node().Span()
 		if sc, scOK := kt.Scalar(low.lf.Tree.Mode()); scOK {
-			if !isAllowedMapKeyScalar(sc) {
+			if !sc.IsMapKey() {
 				cs.addError(low, keySpan, CodeMapKeyInvalid, "Key in map fields cannot be float/double, bytes or message types.")
 			}
 			keyFDP.Type = descriptorpb.FieldDescriptorProto_Type(sc).Enum()
@@ -1255,12 +1252,12 @@ func (cs *compilerState) populateMapEntry(
 		nameSpan:       lf.nameSpan,
 	}
 
-	keyFullName := joinFullName(entryFullName, "key")
-	valFullName := joinFullName(entryFullName, "value")
+	keyFullName := descriptor.JoinFullName(entryScopeAnchor, "key")
+	valFullName := descriptor.JoinFullName(entryScopeAnchor, "value")
 	keyLF := &loweredField{
 		proto:          keyFDP,
 		fullName:       keyFullName,
-		lookupAnchor:   scopeAnchor(entryFullName, "key"),
+		lookupAnchor:   descriptor.ScopeAnchor(entryScopeAnchor, "key"),
 		containingMsg:  entryLM,
 		isMapEntryPart: true,
 		hasValidTag:    true,
@@ -1271,7 +1268,7 @@ func (cs *compilerState) populateMapEntry(
 	valLF := &loweredField{
 		proto:          valFDP,
 		fullName:       valFullName,
-		lookupAnchor:   scopeAnchor(entryFullName, "value"),
+		lookupAnchor:   descriptor.ScopeAnchor(entryScopeAnchor, "value"),
 		containingMsg:  entryLM,
 		isMapEntryPart: true,
 		hasValidTag:    true,
@@ -1280,6 +1277,7 @@ func (cs *compilerState) populateMapEntry(
 		nameSpan:       valSpan,
 	}
 	entryLM.fields = []*loweredField{keyLF, valLF}
+	lf.resolvedMsg = entryLM
 
 	if lf.proto.Options != nil {
 		var featEntries []rawOptionEntry
@@ -1337,37 +1335,44 @@ func (cs *compilerState) populateMapEntry(
 	lm.nestedMsgs = append(lm.nestedMsgs, entryLM)
 	low.allMessages = append(low.allMessages, entryLM)
 	low.allFields = append(low.allFields, keyLF, valLF)
+	if entryName == "" {
+		return
+	}
 
 	if !cs.syms.register(&Symbol{
-		FullName:   entryFullName,
-		Name:       entryName,
-		Parent:     lm.fullName,
-		Kind:       SymbolMessage,
-		File:       low.lf.Path,
-		Span:       entryLM.span,
-		NameSpan:   entryLM.nameSpan,
-		IsMapEntry: true,
+		FullName:    entryFullName,
+		Name:        entryName,
+		Parent:      lm.fullName,
+		Kind:        SymbolMessage,
+		File:        low.lf.Path,
+		Span:        entryLM.span,
+		NameSpan:    entryLM.nameSpan,
+		IsMapEntry:  true,
+		IsSynthetic: true,
 	}, cs.bag) {
 		low.hadError = true
+		cs.recordLoweredMessage(low.lf.Path, entryFullName, entryLM, false)
 	} else {
-		cs.msgsByFull[entryFullName] = entryLM
+		cs.recordLoweredMessage(low.lf.Path, entryFullName, entryLM, true)
 		cs.syms.register(&Symbol{
-			FullName: keyLF.fullName,
-			Name:     "key",
-			Parent:   entryFullName,
-			Kind:     SymbolField,
-			File:     low.lf.Path,
-			Span:     keySpan,
-			NameSpan: keySpan,
+			FullName:    keyLF.fullName,
+			Name:        "key",
+			Parent:      entryFullName,
+			Kind:        SymbolField,
+			File:        low.lf.Path,
+			Span:        keySpan,
+			NameSpan:    keySpan,
+			IsSynthetic: true,
 		}, cs.bag)
 		cs.syms.register(&Symbol{
-			FullName: valLF.fullName,
-			Name:     "value",
-			Parent:   entryFullName,
-			Kind:     SymbolField,
-			File:     low.lf.Path,
-			Span:     valSpan,
-			NameSpan: valSpan,
+			FullName:    valLF.fullName,
+			Name:        "value",
+			Parent:      entryFullName,
+			Kind:        SymbolField,
+			File:        low.lf.Path,
+			Span:        valSpan,
+			NameSpan:    valSpan,
+			IsSynthetic: true,
 		}, cs.bag)
 	}
 }
@@ -1402,9 +1407,9 @@ func (cs *compilerState) lowerGroup(
 		}
 	}
 
-	msgFullName := joinFullName(lexicalScope, groupName)
-	fldFullName := joinFullName(lexicalScope, fieldName)
-	fldAnchor := scopeAnchor(lexicalScope, fieldName)
+	msgFullName := descriptor.JoinFullName(lexicalScope, groupName)
+	fldFullName := descriptor.JoinFullName(lexicalScope, fieldName)
+	fldAnchor := descriptor.ScopeAnchor(lexicalScope, fieldName)
 
 	fdp := &descriptorpb.FieldDescriptorProto{
 		Name:     proto.String(fieldName),
@@ -1483,8 +1488,9 @@ func (cs *compilerState) lowerGroup(
 			NameSpan: groupNameSpan,
 		}, cs.bag) {
 			low.hadError = true
+			cs.recordLoweredMessage(low.lf.Path, msgFullName, gm, false)
 		} else {
-			cs.msgsByFull[msgFullName] = gm
+			cs.recordLoweredMessage(low.lf.Path, msgFullName, gm, true)
 		}
 	}
 	if fieldName != "" {
@@ -1506,7 +1512,7 @@ func (cs *compilerState) lowerGroup(
 	}
 
 	if withinDepth {
-		cs.lowerMessageBody(low, gm, gdView.Node(), msgSrcPath, depth, scopeAnchor(lexicalScope, groupName))
+		cs.lowerMessageBody(low, gm, gdView.Node(), msgSrcPath, depth, descriptor.ScopeAnchor(lexicalScope, groupName))
 	}
 	return lf, gm
 }
@@ -1587,8 +1593,8 @@ func (cs *compilerState) lowerExtensionField(
 			hasValidTag = true
 		}
 	}
-	fullName := joinFullName(lexicalScope, fName)
-	anchor := scopeAnchor(lexicalScope, fName)
+	fullName := descriptor.JoinFullName(lexicalScope, fName)
+	anchor := descriptor.ScopeAnchor(lexicalScope, fName)
 	fdp := &descriptorpb.FieldDescriptorProto{
 		Name:     proto.String(fName),
 		Number:   proto.Int32(fNum),
@@ -1725,7 +1731,7 @@ func (cs *compilerState) lowerExtensionsDecl(
 }
 
 func (cs *compilerState) lowerMessageReserved(
-	low *loweredFile,
+	_ *loweredFile,
 	lm *loweredMessage,
 	rdView syntax.ReservedDecl,
 ) {
@@ -1737,7 +1743,7 @@ func (cs *compilerState) lowerMessageReserved(
 		var startNum int32
 		validSyntax := false
 		if startEl, ok := rng.StartElement(); ok {
-			if n, nOK := parseSignedInt32Element(startEl); nOK && n < math.MaxInt32 {
+			if n, nOK := syntax.ParseSignedInt32Element(startEl); nOK && n < math.MaxInt32 {
 				startNum = n
 				validSyntax = true
 			}
@@ -1750,7 +1756,7 @@ func (cs *compilerState) lowerMessageReserved(
 		if isMax {
 			endExcl = maxExcl
 		} else if endEl, ok := rng.EndElement(); ok {
-			if n, nOK := parseSignedInt32Element(endEl); nOK && n < math.MaxInt32 {
+			if n, nOK := syntax.ParseSignedInt32Element(endEl); nOK && n < math.MaxInt32 {
 				endExcl = n + 1
 			} else {
 				validSyntax = false
@@ -1777,7 +1783,7 @@ func (cs *compilerState) lowerMessageReserved(
 }
 
 func (cs *compilerState) lowerEnumReserved(
-	low *loweredFile,
+	_ *loweredFile,
 	le *loweredEnum,
 	rdView syntax.ReservedDecl,
 ) {
@@ -1785,7 +1791,7 @@ func (cs *compilerState) lowerEnumReserved(
 		var startNum int32
 		validSyntax := false
 		if startEl, ok := rng.StartElement(); ok {
-			if n, nOK := parseSignedInt32Element(startEl); nOK {
+			if n, nOK := syntax.ParseSignedInt32Element(startEl); nOK {
 				startNum = n
 				validSyntax = true
 			}
@@ -1794,7 +1800,7 @@ func (cs *compilerState) lowerEnumReserved(
 		if rng.IsMax() {
 			endIncl = math.MaxInt32
 		} else if endEl, ok := rng.EndElement(); ok {
-			if n, nOK := parseSignedInt32Element(endEl); nOK {
+			if n, nOK := syntax.ParseSignedInt32Element(endEl); nOK {
 				endIncl = n
 			} else {
 				validSyntax = false
@@ -1830,8 +1836,8 @@ func (cs *compilerState) lowerService(
 		sName = nm.Text()
 		sNameSpan = nm.Span()
 	}
-	sFull := joinFullName(low.pkg, sName)
-	sAnchor := scopeAnchor(low.pkg, sName)
+	sFull := descriptor.JoinFullName(low.pkg, sName)
+	sAnchor := descriptor.ScopeAnchor(low.pkg, sName)
 	sdp := &descriptorpb.ServiceDescriptorProto{
 		Name: proto.String(sName),
 	}
@@ -1903,8 +1909,8 @@ func (cs *compilerState) lowerMethod(
 		mName = nm.Text()
 		mNameSpan = nm.Span()
 	}
-	mFull := joinFullName(ls.fullName, mName)
-	mAnchor := scopeAnchor(ls.fullName, mName)
+	mFull := descriptor.JoinFullName(ls.fullName, mName)
+	mAnchor := descriptor.ScopeAnchor(ls.fullName, mName)
 	mdp := &descriptorpb.MethodDescriptorProto{
 		Name: proto.String(mName),
 	}
@@ -2032,7 +2038,7 @@ func (cs *compilerState) applyCompactOptionsNode(
 }
 
 func (cs *compilerState) appendOptionDecl(
-	low *loweredFile,
+	_ *loweredFile,
 	site *optionSite,
 	dst *[]*descriptorpb.UninterpretedOption,
 	od syntax.OptionDecl,
@@ -2354,891 +2360,10 @@ func blankProtoComments(src []byte) string {
 	return string(out)
 }
 
-func (cs *compilerState) crossLinkAndValidateStructure(low *loweredFile) {
-	for _, le := range low.allEnums {
-		cs.validateEnumStructure(low, le)
-	}
-	for _, lm := range low.allMessages {
-		if !lm.isSyntheticMap {
-			cs.validateMessageStructure(low, lm)
-		}
-	}
-	for _, lf := range low.allFields {
-		cs.crossLinkField(low, lf)
-	}
-	for _, ls := range low.services {
-		for _, lm := range ls.methods {
-			cs.crossLinkMethod(low, lm)
-		}
-	}
-}
-
-type indexedRange struct {
-	lo      int32
-	hi      int32
-	origIdx int
-}
-
-type int32RangeIndex struct {
-	items     []indexedRange
-	treeMaxHi []int32
-}
-
-func buildInt32RangeIndex(items []indexedRange) int32RangeIndex {
-	if len(items) == 0 {
-		return int32RangeIndex{}
-	}
-	slices.SortFunc(items, func(a, b indexedRange) int {
-		if c := cmp.Compare(a.lo, b.lo); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.origIdx, b.origIdx)
-	})
-	treeMaxHi := make([]int32, len(items))
-	var fill func(l, r int) int32
-	fill = func(l, r int) int32 {
-		mid := l + (r-l)/2
-		m := items[mid].hi
-		if l < mid {
-			if lm := fill(l, mid-1); lm > m {
-				m = lm
-			}
-		}
-		if mid < r {
-			if rm := fill(mid+1, r); rm > m {
-				m = rm
-			}
-		}
-		treeMaxHi[mid] = m
-		return m
-	}
-	fill(0, len(items)-1)
-	return int32RangeIndex{items: items, treeMaxHi: treeMaxHi}
-}
-
-// overlaps returns all indexed ranges intersecting closed interval [lo, hi]
-// (optionally restricted to origIdx < maxOrigIdx when maxOrigIdx >= 0) in
-// ascending original declaration order.
-func (idx int32RangeIndex) overlaps(lo, hi int32, maxOrigIdx int) []indexedRange {
-	if len(idx.items) == 0 {
-		return nil
-	}
-	var hits []indexedRange
-	var search func(l, r int)
-	search = func(l, r int) {
-		if l > r {
-			return
-		}
-		mid := l + (r-l)/2
-		if idx.treeMaxHi[mid] < lo {
-			return
-		}
-		if l < mid {
-			search(l, mid-1)
-		}
-		item := idx.items[mid]
-		if item.lo <= hi && item.hi >= lo && (maxOrigIdx < 0 || item.origIdx < maxOrigIdx) {
-			hits = append(hits, item)
-		}
-		if mid < r && item.lo <= hi {
-			search(mid+1, r)
-		}
-	}
-	search(0, len(idx.items)-1)
-	if len(hits) > 1 {
-		slices.SortFunc(hits, func(a, b indexedRange) int {
-			return cmp.Compare(a.origIdx, b.origIdx)
-		})
-	}
-	return hits
-}
-
-func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum) {
-	if len(le.values) == 0 {
-		cs.addError(low, le.nameSpan, CodeEnumEmpty, "Enums must contain at least one value.")
-	} else if low.ed == edition.Proto3 && le.values[0].proto.GetNumber() != 0 {
-		cs.addError(low, le.values[0].numSpan, CodeEnumFirstZero, "The first enum value must be zero for open enums.")
-	}
-
-	// Validate reserved ranges `[start, end]` inclusive!
-	rrs := le.proto.GetReservedRange()
-	validEnumRanges := make([]indexedRange, 0, len(rrs))
-	for i, r1 := range rrs {
-		if i < len(le.resRangeValid) && !le.resRangeValid[i] {
-			continue
-		}
-		if r1.GetStart() <= r1.GetEnd() {
-			validEnumRanges = append(validEnumRanges, indexedRange{
-				lo:      r1.GetStart(),
-				hi:      r1.GetEnd(),
-				origIdx: i,
-			})
-		}
-	}
-	enumRangeIdx := buildInt32RangeIndex(validEnumRanges)
-	for i, r1 := range rrs {
-		if i < len(le.resRangeValid) && !le.resRangeValid[i] {
-			continue
-		}
-		sp1 := le.nameSpan
-		if i < len(le.resRangeSpans) {
-			sp1 = le.resRangeSpans[i]
-		}
-		if r1.GetStart() > r1.GetEnd() {
-			cs.addError(low, sp1, CodeReservedRangeInvalid, "Reserved range end number must be greater than start number.")
-			continue
-		}
-		for _, r2 := range enumRangeIdx.overlaps(r1.GetStart(), r1.GetEnd(), i) {
-			cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
-				"Reserved range %d to %d overlaps with already-defined range %d to %d.",
-				r1.GetStart(), r1.GetEnd(), r2.lo, r2.hi,
-			))
-		}
-	}
-
-	seenResName := make(map[string]bool, len(le.proto.GetReservedName()))
-	for i, rn := range le.proto.GetReservedName() {
-		sp := le.nameSpan
-		if i < len(le.resNameSpans) {
-			sp = le.resNameSpans[i]
-		}
-		if len(rn) > maxReservedNameBytes {
-			cs.addError(low, sp, CodeReservedNameInvalid, "Reserved name exceeds maximum length of 65535 bytes.")
-		}
-		if seenResName[rn] {
-			cs.addError(low, sp, CodeReservedConflict, fmt.Sprintf("Reserved name %q is reserved multiple times.", rn))
-		}
-		seenResName[rn] = true
-	}
-
-	firstByNum := make(map[int32]*loweredEnumValue, len(le.values))
-	for _, ev := range le.values {
-		num := ev.proto.GetNumber()
-		name := ev.proto.GetName()
-		if seenResName[name] {
-			cs.addError(low, ev.nameSpan, CodeReservedConflict, fmt.Sprintf("Enum value %q is using reserved name.", name))
-		}
-		for range enumRangeIdx.overlaps(num, num, -1) {
-			cs.addError(low, ev.numSpan, CodeReservedConflict, fmt.Sprintf(
-				"Enum value %q uses reserved number %d.", name, num,
-			))
-		}
-		if prev := firstByNum[num]; prev != nil {
-			if !le.explicitAliasOn {
-				cs.addError(low, ev.numSpan, CodeEnumAliasDuplicate, fmt.Sprintf(
-					"%q uses the same enum value as %q. If this is intended, set 'option allow_alias = true;' to the enum definition.",
-					name, prev.proto.GetName(),
-				))
-			}
-		} else {
-			firstByNum[num] = ev
-		}
-	}
-}
-
-func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredMessage) {
-	if len(lm.fields) > maxFieldsPerMessage {
-		cs.addError(low, lm.nameSpan, CodeFieldCountLimit, "Message exceeds maximum field count of 65535.")
-	}
-
-	// Reserved ranges `[start, end)` half-open (indexed as closed `[start, end-1]`).
-	rrs := lm.proto.GetReservedRange()
-	validResRanges := make([]indexedRange, 0, len(rrs))
-	for i, r1 := range rrs {
-		if i < len(lm.resRangeValid) && !lm.resRangeValid[i] {
-			continue
-		}
-		if r1.GetStart() < r1.GetEnd() {
-			validResRanges = append(validResRanges, indexedRange{
-				lo:      r1.GetStart(),
-				hi:      r1.GetEnd() - 1,
-				origIdx: i,
-			})
-		}
-	}
-	resRangeIdx := buildInt32RangeIndex(validResRanges)
-	for i, r1 := range rrs {
-		if i < len(lm.resRangeValid) && !lm.resRangeValid[i] {
-			continue
-		}
-		sp1 := lm.nameSpan
-		if i < len(lm.resRangeSpans) {
-			sp1 = lm.resRangeSpans[i]
-		}
-		if r1.GetStart() <= 0 {
-			cs.addError(low, sp1, CodeReservedRangeInvalid, "Reserved numbers must be positive integers.")
-		}
-		if r1.GetStart() >= r1.GetEnd() {
-			cs.addError(low, sp1, CodeReservedRangeInvalid, "Reserved range end number must be greater than start number.")
-			continue
-		}
-		for _, r2 := range resRangeIdx.overlaps(r1.GetStart(), r1.GetEnd()-1, i) {
-			cs.addError(low, sp1, CodeReservedRangeOverlap, fmt.Sprintf(
-				"Reserved range %d to %d overlaps with already-defined range %d to %d.",
-				r1.GetStart(), r1.GetEnd()-1, r2.lo, r2.hi,
-			))
-		}
-	}
-
-	seenResName := make(map[string]bool, len(lm.proto.GetReservedName()))
-	for i, rn := range lm.proto.GetReservedName() {
-		sp := lm.nameSpan
-		if i < len(lm.resNameSpans) {
-			sp = lm.resNameSpans[i]
-		}
-		if len(rn) > maxReservedNameBytes {
-			cs.addError(low, sp, CodeReservedNameInvalid, "Reserved name exceeds maximum length of 65535 bytes.")
-		}
-		if seenResName[rn] {
-			cs.addError(low, sp, CodeReservedConflict, fmt.Sprintf("Reserved name %q is reserved multiple times.", rn))
-		}
-		seenResName[rn] = true
-	}
-
-	// Extension ranges `[start, end)` half-open (indexed as closed `[start, end-1]`).
-	maxExcl := maxNormalRangeExclusive
-	if lm.isMessageSetHint {
-		maxExcl = maxMessageSetExclusive
-	}
-	validExtRanges := make([]indexedRange, 0, len(lm.extRanges))
-	for i, lxr1 := range lm.extRanges {
-		if !lxr1.validSyntax {
-			continue
-		}
-		xr1 := lxr1.proto
-		if xr1.GetStart() < xr1.GetEnd() {
-			validExtRanges = append(validExtRanges, indexedRange{
-				lo:      xr1.GetStart(),
-				hi:      xr1.GetEnd() - 1,
-				origIdx: i,
-			})
-		}
-	}
-	extRangeIdx := buildInt32RangeIndex(validExtRanges)
-	for i, lxr1 := range lm.extRanges {
-		if !lxr1.validSyntax {
-			continue
-		}
-		xr1 := lxr1.proto
-		if xr1.GetStart() <= 0 {
-			cs.addError(low, lxr1.span, CodeExtensionRangeInvalid, "Extension numbers must be positive integers.")
-		}
-		if xr1.GetStart() >= xr1.GetEnd() {
-			cs.addError(low, lxr1.span, CodeExtensionRangeInvalid, "Extension range end number must be greater than start number.")
-			continue
-		}
-		if xr1.GetEnd() > maxExcl {
-			cs.addError(low, lxr1.span, CodeExtensionRangeInvalid, "Extension numbers cannot be greater than 536870911.")
-		}
-		for _, r := range resRangeIdx.overlaps(xr1.GetStart(), xr1.GetEnd()-1, -1) {
-			cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
-				"Extension range %d to %d overlaps with reserved range %d to %d.",
-				xr1.GetStart(), xr1.GetEnd()-1, r.lo, r.hi,
-			))
-		}
-		for _, xr2 := range extRangeIdx.overlaps(xr1.GetStart(), xr1.GetEnd()-1, i) {
-			cs.addError(low, lxr1.span, CodeExtensionRangeOverlap, fmt.Sprintf(
-				"Extension range %d to %d overlaps with already-defined range %d to %d.",
-				xr1.GetStart(), xr1.GetEnd()-1, xr2.lo, xr2.hi,
-			))
-		}
-	}
-
-	firstByNum := make(map[int32]*loweredField, len(lm.fields))
-	for _, lf := range lm.fields {
-		num := lf.proto.GetNumber()
-		name := lf.proto.GetName()
-		if lf.hasValidTag {
-			if num <= 0 {
-				cs.addError(low, lf.tagSpan, CodeFieldNumberRange, "Field numbers must be positive integers.")
-			} else if num > maxNormalFieldNumber {
-				cs.addError(low, lf.tagSpan, CodeFieldNumberRange, "Field numbers cannot be greater than 536870911.")
-			} else if low.lf.IsDirectInput && num >= reservedImplRangeStart && num <= reservedImplRangeEnd {
-				cs.addError(low, lf.tagSpan, CodeFieldNumberReservedImpl, "Field numbers 19000 through 19999 are reserved for the protocol buffer library implementation.")
-			}
-		}
-
-		if seenResName[name] {
-			cs.addError(low, lf.nameSpan, CodeReservedConflict, fmt.Sprintf("Field %q uses reserved name.", name))
-		}
-		if lf.hasValidTag && num > 0 {
-			for range resRangeIdx.overlaps(num, num, -1) {
-				cs.addError(low, lf.tagSpan, CodeReservedConflict, fmt.Sprintf("Field %q uses reserved number %d.", name, num))
-			}
-			for _, xr := range extRangeIdx.overlaps(num, num, -1) {
-				cs.addError(low, lf.tagSpan, CodeExtensionRangeOverlap, fmt.Sprintf(
-					"Extension range %d to %d includes field %q (%d).",
-					xr.lo, xr.hi, name, num,
-				))
-			}
-			if prev := firstByNum[num]; prev != nil {
-				cs.addError(low, lf.tagSpan, CodeFieldNumberDuplicate, fmt.Sprintf(
-					"Field number %d has already been used in %q by field %q.",
-					num, lm.fullName, prev.proto.GetName(),
-				))
-			} else {
-				firstByNum[num] = lf
-			}
-		}
-
-		if low.ed == edition.Proto3 && lf.proto.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REQUIRED {
-			cs.addError(low, lf.nameSpan, CodeProto3Restriction, "Required fields are not allowed in proto3.")
-		}
-	}
-}
-
-func (cs *compilerState) crossLinkField(low *loweredFile, lf *loweredField) {
-	fdp := lf.proto
-
-	// 1. Resolve extension `extendee` (`LookupAll` — unrestricted mode!).
-	if lf.isExtension {
-		rawExt := fdp.GetExtendee()
-		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawExt, lf.lookupAnchor, LookupAll, false)
-		switch res.Status {
-		case LookupOK:
-			if res.Symbol.Kind != SymbolMessage {
-				cs.addError(low, lf.extendeeSpan, CodeSymbolNotMessage, fmt.Sprintf("%q is not a message type.", rawExt))
-			} else {
-				fdp.Extendee = proto.String("." + string(res.Symbol.FullName))
-				extendeeMsg := cs.msgsByFull[res.Symbol.FullName]
-				lf.extendeeMsg = extendeeMsg
-				cs.validateExtensionAgainstExtendee(low, lf, res.Symbol.FullName, extendeeMsg)
-			}
-		default:
-			cs.reportLookupFailure(low, lf.extendeeSpan, rawExt, res)
-		}
-	}
-
-	// 2. Resolve field/map-key/map-value `type_name` (`LookupTypes` — type-only mode!).
-	if lf.isMapEntryPart && fdp.GetNumber() == 1 && fdp.Type == nil && fdp.GetTypeName() != "" {
-		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, fdp.GetTypeName(), lf.lookupAnchor, LookupTypes, false)
-		if res.Status == LookupOK && res.Symbol.Kind == SymbolEnum {
-			cs.addError(low, lf.typeRefSpan, CodeMapKeyInvalid, "Key in map fields cannot be enum types.")
-		} else {
-			cs.addError(low, lf.typeRefSpan, CodeMapKeyInvalid, "Key in map fields cannot be float/double, bytes or message types.")
-		}
-		fdp.Type = descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()
-		fdp.TypeName = nil
-	} else if fdp.Type == nil || fdp.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE || fdp.GetType() == descriptorpb.FieldDescriptorProto_TYPE_GROUP || fdp.GetType() == descriptorpb.FieldDescriptorProto_TYPE_ENUM {
-		if lf.isMap {
-			lf.resolvedMsg = cs.msgsByFull[protoreflect.FullName(strings.TrimPrefix(fdp.GetTypeName(), "."))]
-		} else if rawType := fdp.GetTypeName(); rawType != "" {
-			res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, rawType, lf.lookupAnchor, LookupTypes, false)
-			switch res.Status {
-			case LookupOK:
-				switch res.Symbol.Kind {
-				case SymbolMessage:
-					if fdp.Type == nil || fdp.GetType() != descriptorpb.FieldDescriptorProto_TYPE_GROUP {
-						fdp.Type = descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum()
-					}
-					fdp.TypeName = proto.String("." + string(res.Symbol.FullName))
-					lf.resolvedMsg = cs.msgsByFull[res.Symbol.FullName]
-					if res.Symbol.IsMapEntry {
-						cs.reportDirectMapEntryUse(low, lf, res.Symbol)
-					}
-				case SymbolEnum:
-					fdp.Type = descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum()
-					fdp.TypeName = proto.String("." + string(res.Symbol.FullName))
-					lf.resolvedEnum = cs.enumsByFull[res.Symbol.FullName]
-					if lf.isMapEntryPart && fdp.GetNumber() == 2 && lf.resolvedEnum != nil {
-						if len(lf.resolvedEnum.values) > 0 && lf.resolvedEnum.values[0].proto.GetNumber() != 0 {
-							cs.addError(low, lf.typeRefSpan, CodeMapEnumZero, "Enum value in map must define 0 as the first value.")
-						}
-					}
-				default:
-					cs.addError(low, lf.typeRefSpan, CodeSymbolNotType, fmt.Sprintf("%q is not a type.", rawType))
-				}
-			default:
-				cs.reportLookupFailure(low, lf.typeRefSpan, rawType, res)
-			}
-		}
-	}
-
-	// 3. Populate & validate `json_name`.
-	defaultJSON := descriptor.DefaultJSONName(fdp.GetName())
-	if lf.hasCustomJSON {
-		custom := fdp.GetJsonName()
-		if strings.IndexByte(custom, 0) >= 0 {
-			cs.addError(low, lf.jsonSpan, CodeJSONNameInvalid, "json_name cannot have embedded null characters.")
-		}
-		if lf.isExtension && custom != defaultJSON {
-			cs.addError(low, lf.jsonSpan, CodeJSONNameInvalid, "option json_name is not allowed on extension fields.")
-		}
-		if !lf.isExtension && custom != defaultJSON && len(custom) >= 2 && custom[0] == '[' && custom[len(custom)-1] == ']' {
-			cs.addError(low, lf.jsonSpan, CodeJSONNameInvalid, fmt.Sprintf(
-				"The custom JSON name of field %q (%q) is invalid: JSON names may not start with '[' and end with ']'.",
-				fdp.GetName(), custom,
-			))
-		}
-	} else if fdp.JsonName == nil {
-		fdp.JsonName = proto.String(defaultJSON)
-	}
-
-	// 4. Validate and canonicalize `[default = ...]` pseudo-option.
-	if lf.hasDefaultElem {
-		cs.evaluateFieldDefault(low, lf)
-	}
-}
-
-func (cs *compilerState) validateExtensionAgainstExtendee(
-	low *loweredFile,
-	lf *loweredField,
-	extendeeFullName protoreflect.FullName,
-	extendeeMsg *loweredMessage,
-) {
-	num := lf.proto.GetNumber()
-	if lf.hasValidTag {
-		if num <= 0 {
-			cs.addError(low, lf.tagSpan, CodeFieldNumberRange, "Field numbers must be positive integers.")
-		} else if low.lf.IsDirectInput && num >= reservedImplRangeStart && num <= reservedImplRangeEnd {
-			cs.addError(low, lf.tagSpan, CodeFieldNumberReservedImpl, "Field numbers 19000 through 19999 are reserved for the protocol buffer library implementation.")
-		}
-	}
-
-	if lf.proto.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REQUIRED {
-		cs.addError(low, lf.nameSpan, CodeExtensionConstraint, fmt.Sprintf("The extension %s cannot be required.", lf.fullName))
-	}
-
-	if low.ed == edition.Proto3 && !isDescriptorOptionExtendee(extendeeFullName) {
-		cs.addError(low, lf.extendeeSpan, CodeProto3Restriction, "Extensions in proto3 are only allowed for defining options.")
-	}
-
-	if extendeeMsg != nil && lf.hasValidTag && num > 0 {
-		inRange := false
-		for _, lxr := range extendeeMsg.extRanges {
-			if !lxr.validSyntax {
-				continue
-			}
-			xr := lxr.proto
-			if num >= xr.GetStart() && num < xr.GetEnd() {
-				inRange = true
-				break
-			}
-		}
-		if !inRange {
-			cs.addError(low, lf.tagSpan, CodeExtensionNumberOutBounds, fmt.Sprintf(
-				"%q does not declare %d as an extension number.",
-				extendeeFullName, num,
-			))
-		}
-	}
-
-	if lf.hasValidTag && num > 0 {
-		extSym := cs.syms.lookupByFullNamePtr(lf.fullName)
-		if prev := cs.syms.registerExtensionNumber(extendeeFullName, num, extSym); prev != nil && extSym != nil {
-			msg := fmt.Sprintf(
-				"Extension number %d has already been used in %q by extension %q defined in %s.",
-				num, extendeeFullName, prev.FullName, prev.File,
-			)
-			lbl := diag.Label{File: prev.File, Span: prev.NameSpan, Message: "previous extension here"}
-			if prev.File == low.lf.Path {
-				cs.addError(low, lf.tagSpan, CodeExtensionDuplicate, msg, lbl)
-			} else {
-				cs.addWarning(low, lf.tagSpan, CodeExtensionDuplicate, msg, lbl)
-			}
-		}
-	}
-}
-
-func (cs *compilerState) reportDirectMapEntryUse(low *loweredFile, lf *loweredField, mapSym *Symbol) {
-	msg := fmt.Sprintf("%s is a synthetic MapEntry message type, which is not allowed to be used as a field type.", mapSym.FullName)
-	if mapSym.Parent != "" {
-		alt := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, mapSym.Name, mapSym.Parent, LookupTypes, false)
-		if alt.Status == LookupOK && alt.Symbol != nil && alt.Symbol.FullName != mapSym.FullName && alt.Symbol.Kind == SymbolMessage {
-			msg += fmt.Sprintf(" Maybe you meant \".%s\"?", alt.Symbol.FullName)
-		}
-	}
-	cs.addError(low, lf.typeRefSpan, CodeMapEntryDirectUse, msg)
-}
-
-func (cs *compilerState) crossLinkMethod(low *loweredFile, lm *loweredMethod) {
-	linkEndpoint := func(raw string, sp span.Span, setField func(string)) *loweredMessage {
-		if raw == "" {
-			return nil
-		}
-		res := cs.syms.lookup(low.lf.Path, low.lf.RuntimeDeps, low.lf.OptionDeps, raw, lm.lookupAnchor, LookupAll, false)
-		switch res.Status {
-		case LookupOK:
-			if res.Symbol.Kind != SymbolMessage {
-				cs.addError(low, sp, CodeSymbolNotMessage, fmt.Sprintf("%q is not a message type.", raw))
-				return nil
-			}
-			setField("." + string(res.Symbol.FullName))
-			return cs.msgsByFull[res.Symbol.FullName]
-		default:
-			cs.reportLookupFailure(low, sp, raw, res)
-			return nil
-		}
-	}
-	lm.resolvedIn = linkEndpoint(lm.proto.GetInputType(), lm.inSpan, func(s string) { lm.proto.InputType = proto.String(s) })
-	lm.resolvedOut = linkEndpoint(lm.proto.GetOutputType(), lm.outSpan, func(s string) { lm.proto.OutputType = proto.String(s) })
-}
-
-func (cs *compilerState) reportLookupFailure(low *loweredFile, sp span.Span, raw string, res LookupResult) {
-	trimmed := strings.TrimPrefix(raw, ".")
-	switch res.Status {
-	case LookupNotImported:
-		symName := trimmed
-		if res.Unimported != nil && res.Unimported.FullName != "" {
-			symName = string(res.Unimported.FullName)
-		}
-		cs.addError(low, sp, CodeSymbolNotImported, fmt.Sprintf(
-			"%q seems to be defined in %q, which is not imported by %q. To use it here, please add the necessary import.",
-			symName, res.Unimported.File, low.lf.Path,
-		))
-	case LookupShadowedAggregate:
-		cs.addError(low, sp, CodeSymbolShadowed, fmt.Sprintf(
-			"%q is resolved to %q, which is not defined. The innermost scope is searched first in name resolution. Consider using a leading '.'(i.e., \".%s\") to start from the outermost scope.",
-			raw, res.ResolvedName, trimmed,
-		))
-	default:
-		cs.addError(low, sp, CodeSymbolUndefined, fmt.Sprintf("%q is not defined.", trimmed))
-	}
-}
-
-func (cs *compilerState) evaluateFieldDefault(low *loweredFile, lf *loweredField) {
-	fdp := lf.proto
-	if fdp.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REPEATED || lf.isMap {
-		cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Repeated fields can't have default values.")
-		return
-	}
-	if low.ed == edition.Proto3 {
-		cs.addError(low, lf.defaultSpan, CodeProto3Restriction, "Explicit default values are not allowed in proto3.")
-		return
-	}
-	if fdp.Type == nil {
-		// Unresolved user-defined type (`fdp.GetType()` would return Proto2
-		// default `TYPE_DOUBLE`); crossLinkField already reported the type error.
-		return
-	}
-	tp := fdp.GetType()
-	if tp == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE || tp == descriptorpb.FieldDescriptorProto_TYPE_GROUP {
-		cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Messages can't have default values.")
-		return
-	}
-
-	val := lf.defaultElem
-	switch tp {
-	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
-		tok, ok := val.AsToken()
-		if !ok || tok.Kind() != token.KindIdent || (tok.Text() != "true" && tok.Text() != "false") {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Expected \"true\" or \"false\".")
-			return
-		}
-		fdp.DefaultValue = proto.String(tok.Text())
-
-	case descriptorpb.FieldDescriptorProto_TYPE_INT32,
-		descriptorpb.FieldDescriptorProto_TYPE_SINT32,
-		descriptorpb.FieldDescriptorProto_TYPE_SFIXED32:
-		v, ok := parseDefaultSignedInt(val, 32)
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid int32 default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(strconv.FormatInt(v, 10))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_INT64,
-		descriptorpb.FieldDescriptorProto_TYPE_SINT64,
-		descriptorpb.FieldDescriptorProto_TYPE_SFIXED64:
-		v, ok := parseDefaultSignedInt(val, 64)
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid int64 default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(strconv.FormatInt(v, 10))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_UINT32,
-		descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
-		v, negErr, ok := parseDefaultUnsignedInt(val, math.MaxUint32)
-		if negErr {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Unsigned field can't have negative default value.")
-			return
-		}
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid uint32 default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(strconv.FormatUint(v, 10))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_UINT64,
-		descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
-		v, negErr, ok := parseDefaultUnsignedInt(val, math.MaxUint64)
-		if negErr {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Unsigned field can't have negative default value.")
-			return
-		}
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid uint64 default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(strconv.FormatUint(v, 10))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_FLOAT:
-		f, ok := parseDefaultFloat(val)
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid float default value.")
-			return
-		}
-		f32 := token.NarrowFloat32(f)
-		fdp.DefaultValue = proto.String(descriptor.FormatDefaultValue(protoreflect.ValueOfFloat32(f32), nil, protoreflect.FloatKind))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_DOUBLE:
-		f, ok := parseDefaultFloat(val)
-		if !ok {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid double default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(descriptor.FormatDefaultValue(protoreflect.ValueOfFloat64(f), nil, protoreflect.DoubleKind))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_STRING:
-		nd, ok := val.AsNode()
-		if !ok || nd.Kind() != cst.KindStringLiteral {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Expected string for default value.")
-			return
-		}
-		sl, _ := syntax.CastStringLiteral(nd)
-		unq, uOK := sl.Unescaped()
-		if !uOK {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid string default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(unq)
-
-	case descriptorpb.FieldDescriptorProto_TYPE_BYTES:
-		nd, ok := val.AsNode()
-		if !ok || nd.Kind() != cst.KindStringLiteral {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Expected string for bytes default value.")
-			return
-		}
-		sl, _ := syntax.CastStringLiteral(nd)
-		unq, uOK := sl.Unescaped()
-		if !uOK {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Invalid bytes default value.")
-			return
-		}
-		fdp.DefaultValue = proto.String(token.CEscapeBytes([]byte(unq)))
-
-	case descriptorpb.FieldDescriptorProto_TYPE_ENUM:
-		tok, ok := val.AsToken()
-		if !ok || tok.Kind() != token.KindIdent {
-			cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, "Default value for an enum field must be an identifier.")
-			return
-		}
-		id := tok.Text()
-		if lf.resolvedEnum != nil {
-			evSym := cs.syms.lookupEnumValuePtr(lf.resolvedEnum.fullName, id)
-			if evSym == nil {
-				cs.addError(low, lf.defaultSpan, CodeDefaultInvalid, fmt.Sprintf(
-					"Enum type %q has no value named %q.",
-					lf.resolvedEnum.fullName, id,
-				))
-				return
-			}
-			cs.syms.recordReference(low.lf.Path, evSym)
-		}
-		fdp.DefaultValue = proto.String(id)
-	}
-}
-
-func parseDefaultSignedInt(el cst.Element, bits int) (int64, bool) {
-	neg := false
-	var tok cst.Token
-	if t, ok := el.AsToken(); ok {
-		tok = t
-	} else if nd, ok := el.AsNode(); ok {
-		sn, sOK := syntax.CastSignedNumber(nd)
-		if !sOK {
-			return 0, false
-		}
-		_, neg = sn.Minus()
-		var lOK bool
-		tok, lOK = sn.Literal()
-		if !lOK {
-			return 0, false
-		}
-	}
-	if tok.Kind() != token.KindInt {
-		return 0, false
-	}
-	raw := tok.Text()
-	if raw == "" || raw == "0x" || raw == "0X" {
-		return 0, false
-	}
-	var maxMag uint64
-	if bits == 32 {
-		if neg {
-			maxMag = 1 << 31
-		} else {
-			maxMag = (1 << 31) - 1
-		}
-	} else {
-		if neg {
-			maxMag = 1 << 63
-		} else {
-			maxMag = (1 << 63) - 1
-		}
-	}
-	u, ok := token.ParseUintLiteral(raw, maxMag)
-	if !ok {
-		return 0, false
-	}
-	if neg {
-		return -int64(u), true
-	}
-	return int64(u), true
-}
-
-func parseDefaultUnsignedInt(el cst.Element, maxVal uint64) (val uint64, negErr bool, ok bool) {
-	if nd, nOK := el.AsNode(); nOK {
-		if sn, sOK := syntax.CastSignedNumber(nd); sOK {
-			if _, hasMinus := sn.Minus(); hasMinus {
-				return 0, true, false
-			}
-		}
-		return 0, false, false
-	}
-	tok, tOK := el.AsToken()
-	if !tOK || tok.Kind() != token.KindInt {
-		return 0, false, false
-	}
-	raw := tok.Text()
-	if raw == "" || raw == "0x" || raw == "0X" {
-		return 0, false, false
-	}
-	u, uOK := token.ParseUintLiteral(raw, maxVal)
-	return u, false, uOK
-}
-
-func parseDefaultFloat(el cst.Element) (float64, bool) {
-	neg := false
-	var tok cst.Token
-	if t, ok := el.AsToken(); ok {
-		tok = t
-	} else if nd, ok := el.AsNode(); ok {
-		sn, sOK := syntax.CastSignedNumber(nd)
-		if !sOK {
-			return 0, false
-		}
-		_, neg = sn.Minus()
-		var lOK bool
-		tok, lOK = sn.Literal()
-		if !lOK {
-			return 0, false
-		}
-	} else {
-		return 0, false
-	}
-
-	switch tok.Kind() {
-	case token.KindIdent:
-		switch tok.Text() {
-		case "inf":
-			if neg {
-				return math.Inf(-1), true
-			}
-			return math.Inf(1), true
-		case "nan":
-			return math.NaN(), true
-		default:
-			return 0, false
-		}
-	case token.KindInt:
-		raw := tok.Text()
-		if raw == "" || raw == "0x" || raw == "0X" {
-			return 0, false
-		}
-		if u, uOK := token.ParseUintLiteral(raw, math.MaxUint64); uOK {
-			f := float64(u)
-			if neg {
-				f = -f
-			}
-			return f, true
-		}
-		if token.IntBase(raw) == 10 {
-			f, fOK := token.ParseFloatLiteral(raw)
-			if !fOK {
-				return 0, false
-			}
-			if neg {
-				f = -f
-			}
-			return f, true
-		}
-		return 0, false
-	case token.KindFloat:
-		raw := tok.Text()
-		if len(raw) == 0 {
-			return 0, false
-		}
-		last := raw[len(raw)-1]
-		if last == 'f' || last == 'F' || last == 'e' || last == 'E' || last == '+' || last == '-' {
-			return 0, false
-		}
-		f, fOK := token.ParseFloatLiteral(raw)
-		if !fOK {
-			return 0, false
-		}
-		if neg {
-			f = -f
-		}
-		return f, true
-	default:
-		return 0, false
-	}
-}
-
 func applyTypeRefToFieldProto(mode syntax.SyntaxMode, tr syntax.TypeRef, fdp *descriptorpb.FieldDescriptorProto) {
 	if sc, ok := tr.Scalar(mode); ok {
 		fdp.Type = descriptorpb.FieldDescriptorProto_Type(sc).Enum()
 		return
 	}
 	fdp.TypeName = proto.String(tr.Text())
-}
-
-func mapEntryName(fieldName string) string {
-	var b strings.Builder
-	b.Grow(len(fieldName) + 5)
-	capNext := true
-	for i := 0; i < len(fieldName); i++ {
-		c := fieldName[i]
-		if c == '_' {
-			capNext = true
-			continue
-		}
-		if capNext {
-			if c >= 'a' && c <= 'z' {
-				c -= 'a' - 'A'
-			}
-			b.WriteByte(c)
-			capNext = false
-		} else {
-			b.WriteByte(c)
-		}
-	}
-	b.WriteString("Entry")
-	return b.String()
-}
-
-func joinFullName(scope protoreflect.FullName, name string) protoreflect.FullName {
-	if scope == "" {
-		return protoreflect.FullName(name)
-	}
-	if name == "" {
-		return scope
-	}
-	return scope.Append(protoreflect.Name(name))
-}
-
-// scopeAnchor constructs a relativeTo lookup anchor under scope so that
-// SymbolTable.Lookup always chops the final segment and probes scope first,
-// even when declName is empty in an incomplete in-editor declaration.
-func scopeAnchor(scope protoreflect.FullName, declName string) protoreflect.FullName {
-	leaf := declName
-	if leaf == "" {
-		leaf = "dummy"
-	}
-	if scope == "" {
-		return protoreflect.FullName(leaf)
-	}
-	return scope.Append(protoreflect.Name(leaf))
 }

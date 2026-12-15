@@ -134,11 +134,16 @@ func (t *Types) registerMessageTreeDepth(md protoreflect.MessageDescriptor, dept
 }
 
 func (t *Types) registerExtension(xd protoreflect.ExtensionDescriptor) protoreflect.ExtensionType {
+	var xt protoreflect.ExtensionType
 	if existing, ok := t.extsByName[xd.FullName()]; ok {
-		return existing
+		if existing.TypeDescriptor() == xd {
+			return existing
+		}
+		xt = NewExtensionType(xd)
+	} else {
+		xt = NewExtensionType(xd)
+		t.extsByName[xd.FullName()] = xt
 	}
-	xt := NewExtensionType(xd)
-	t.extsByName[xd.FullName()] = xt
 	if extendee := xd.ContainingMessage(); extendee != nil {
 		byNum := t.extsByMessageNumber[extendee.FullName()]
 		if byNum == nil {

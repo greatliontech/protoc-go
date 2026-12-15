@@ -64,15 +64,16 @@ func (k SymbolKind) scopeClass() descriptor.ScopeSymbolClass {
 
 // Symbol represents a named declaration registered in SymbolTable.
 type Symbol struct {
-	FullName   protoreflect.FullName
-	Name       string
-	Parent     protoreflect.FullName
-	EnumParent protoreflect.FullName // non-empty only for SymbolEnumValue
-	Kind       SymbolKind
-	File       string
-	Span       span.Span
-	NameSpan   span.Span
-	IsMapEntry bool
+	FullName    protoreflect.FullName
+	Name        string
+	Parent      protoreflect.FullName
+	EnumParent  protoreflect.FullName // non-empty only for SymbolEnumValue
+	Kind        SymbolKind
+	File        string
+	Span        span.Span
+	NameSpan    span.Span
+	IsMapEntry  bool
+	IsSynthetic bool
 }
 
 // ResolveMode controls whether single-identifier relative lookup skips
@@ -108,6 +109,12 @@ type enumValKey struct {
 	valueName    string
 }
 
+type fileEnumValKey struct {
+	file         string
+	enumFullName protoreflect.FullName
+	valueName    string
+}
+
 type fileRefTracker struct {
 	usedFiles   map[string]bool
 	usedSymbols []protoreflect.FullName
@@ -118,21 +125,28 @@ type fileRefTracker struct {
 // sibling-injected scope tables, package file sets, and per-file symbol
 // reference tracking.
 type SymbolTable struct {
-	byFull       map[protoreflect.FullName]*Symbol
-	regOrder     []*Symbol
-	pkgFiles     map[protoreflect.FullName]map[string]bool
-	enumValues   map[enumValKey]*Symbol
-	refsByFile   map[string]*fileRefTracker
-	extTagsByMsg map[protoreflect.FullName]map[int32]*Symbol
+	resilient        bool
+	byFull           map[protoreflect.FullName]*Symbol
+	allByFull        map[protoreflect.FullName][]*Symbol
+	pkgSymByFull     map[protoreflect.FullName]*Symbol
+	regOrder         []*Symbol
+	pkgFiles         map[protoreflect.FullName]map[string]bool
+	enumValues       map[enumValKey]*Symbol
+	enumValuesByFile map[fileEnumValKey]*Symbol
+	refsByFile       map[string]*fileRefTracker
+	extTagsByMsg     map[protoreflect.FullName]map[int32]*Symbol
 }
 
 func newSymbolTable() *SymbolTable {
 	return &SymbolTable{
-		byFull:       make(map[protoreflect.FullName]*Symbol),
-		pkgFiles:     make(map[protoreflect.FullName]map[string]bool),
-		enumValues:   make(map[enumValKey]*Symbol),
-		refsByFile:   make(map[string]*fileRefTracker),
-		extTagsByMsg: make(map[protoreflect.FullName]map[int32]*Symbol),
+		byFull:           make(map[protoreflect.FullName]*Symbol),
+		allByFull:        make(map[protoreflect.FullName][]*Symbol),
+		pkgSymByFull:     make(map[protoreflect.FullName]*Symbol),
+		pkgFiles:         make(map[protoreflect.FullName]map[string]bool),
+		enumValues:       make(map[enumValKey]*Symbol),
+		enumValuesByFile: make(map[fileEnumValKey]*Symbol),
+		refsByFile:       make(map[string]*fileRefTracker),
+		extTagsByMsg:     make(map[protoreflect.FullName]map[int32]*Symbol),
 	}
 }
 
@@ -149,11 +163,66 @@ func (t *SymbolTable) LookupByFullName(fullName protoreflect.FullName) (Symbol, 
 	return *sym, true
 }
 
-func (t *SymbolTable) lookupByFullNamePtr(fullName protoreflect.FullName) *Symbol {
+// LookupInFile returns a value copy of the first non-package Symbol declared
+// at fullName inside file.
+func (t *SymbolTable) LookupInFile(file string, fullName protoreflect.FullName) (Symbol, bool) {
+	if sym := t.lookupInFilePtr(file, fullName); sym != nil && file != "" {
+		return *sym, true
+	}
+	return Symbol{}, false
+}
+
+// SymbolsAt returns value copies of all non-package Symbols registered at
+// fullName across all files in registration order.
+func (t *SymbolTable) SymbolsAt(fullName protoreflect.FullName) []Symbol {
 	if t == nil {
 		return nil
 	}
-	return t.byFull[fullName]
+	all := t.allByFull[fullName]
+	if len(all) == 0 {
+		return nil
+	}
+	out := make([]Symbol, 0, len(all))
+	for _, sym := range all {
+		if sym != nil && !sym.Kind.IsPackage() {
+			out = append(out, *sym)
+		}
+	}
+	return out
+}
+
+func (t *SymbolTable) hasVisibleSiblingEnumValue(
+	callerFile, edFile string,
+	runtimeDeps, optionDeps map[string]bool,
+	siblingFull, excludeEnum protoreflect.FullName,
+) bool {
+	if t == nil {
+		return false
+	}
+	for _, sym := range t.allByFull[siblingFull] {
+		if sym == nil || sym.Kind != SymbolEnumValue || sym.EnumParent == excludeEnum {
+			continue
+		}
+		if sym.File == callerFile || runtimeDeps[sym.File] || optionDeps[sym.File] || (edFile != "" && sym.File == edFile) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *SymbolTable) lookupInFilePtr(file string, fullName protoreflect.FullName) *Symbol {
+	if t == nil {
+		return nil
+	}
+	if file == "" {
+		return t.byFull[fullName]
+	}
+	for _, sym := range t.allByFull[fullName] {
+		if sym != nil && sym.File == file && !sym.Kind.IsPackage() {
+			return sym
+		}
+	}
+	return nil
 }
 
 // LookupEnumValue returns a value copy of the SymbolEnumValue named valueName
@@ -169,9 +238,22 @@ func (t *SymbolTable) LookupEnumValue(enumFullName protoreflect.FullName, valueN
 	return *sym, true
 }
 
-func (t *SymbolTable) lookupEnumValuePtr(enumFullName protoreflect.FullName, valueName string) *Symbol {
+// LookupEnumValueInFile returns a value copy of the SymbolEnumValue named
+// valueName declared inside enumFullName in file, falling back to
+// LookupEnumValue only when file is empty.
+func (t *SymbolTable) LookupEnumValueInFile(file string, enumFullName protoreflect.FullName, valueName string) (Symbol, bool) {
+	if sym := t.lookupEnumValueInFilePtr(file, enumFullName, valueName); sym != nil {
+		return *sym, true
+	}
+	return Symbol{}, false
+}
+
+func (t *SymbolTable) lookupEnumValueInFilePtr(file string, enumFullName protoreflect.FullName, valueName string) *Symbol {
 	if t == nil {
 		return nil
+	}
+	if file != "" {
+		return t.enumValuesByFile[fileEnumValKey{file: file, enumFullName: enumFullName, valueName: valueName}]
 	}
 	return t.enumValues[enumValKey{enumFullName: enumFullName, valueName: valueName}]
 }
@@ -258,13 +340,11 @@ func (t *SymbolTable) registerPackage(file string, pkg string, sp span.Span, bag
 					},
 				})
 				ok = false
-				continue
-			}
-			if kind == SymbolPackage {
+			} else if kind == SymbolPackage {
 				existing.Kind = SymbolPackage
 			}
 		} else {
-			t.byFull[fn] = &Symbol{
+			pkgSym := &Symbol{
 				FullName: fn,
 				Name:     part,
 				Parent:   fn.Parent(),
@@ -273,6 +353,21 @@ func (t *SymbolTable) registerPackage(file string, pkg string, sp span.Span, bag
 				Span:     sp,
 				NameSpan: sp,
 			}
+			t.byFull[fn] = pkgSym
+			t.pkgSymByFull[fn] = pkgSym
+		}
+		if ps := t.pkgSymByFull[fn]; ps == nil {
+			t.pkgSymByFull[fn] = &Symbol{
+				FullName: fn,
+				Name:     part,
+				Parent:   fn.Parent(),
+				Kind:     kind,
+				File:     file,
+				Span:     sp,
+				NameSpan: sp,
+			}
+		} else if kind == SymbolPackage {
+			ps.Kind = SymbolPackage
 		}
 		files := t.pkgFiles[fn]
 		if files == nil {
@@ -290,12 +385,36 @@ func (t *SymbolTable) register(sym *Symbol, bag *diag.Bag) bool {
 	}
 	dupInSameEnum := false
 	if sym.Kind == SymbolEnumValue && sym.EnumParent != "" {
+		if sym.File != "" {
+			fKey := fileEnumValKey{file: sym.File, enumFullName: sym.EnumParent, valueName: sym.Name}
+			if _, exists := t.enumValuesByFile[fKey]; exists {
+				dupInSameEnum = true
+			} else {
+				t.enumValuesByFile[fKey] = sym
+			}
+		}
 		key := enumValKey{enumFullName: sym.EnumParent, valueName: sym.Name}
-		if _, exists := t.enumValues[key]; exists {
-			dupInSameEnum = true
+		if prev, exists := t.enumValues[key]; exists {
+			if prev.File == sym.File {
+				dupInSameEnum = true
+			}
 		} else {
 			t.enumValues[key] = sym
 		}
+	}
+
+	recordPerFile := func() {
+		if sym.File == "" {
+			return
+		}
+		for _, prev := range t.allByFull[sym.FullName] {
+			if prev != nil && prev.File == sym.File {
+				if prev.Kind != SymbolEnumValue || sym.Kind != SymbolEnumValue {
+					return
+				}
+			}
+		}
+		t.allByFull[sym.FullName] = append(t.allByFull[sym.FullName], sym)
 	}
 
 	if existing := t.byFull[sym.FullName]; existing != nil {
@@ -333,10 +452,14 @@ func (t *SymbolTable) register(sym *Symbol, bag *diag.Bag) bool {
 				),
 			})
 		}
+		if existing.File != sym.File {
+			recordPerFile()
+		}
 		return false
 	}
 
 	t.byFull[sym.FullName] = sym
+	recordPerFile()
 	t.regOrder = append(t.regOrder, sym)
 	return true
 }
@@ -368,6 +491,17 @@ func (t *SymbolTable) recordReference(fromFile string, sym *Symbol) {
 	if sym.FullName != "" && !tr.seenSymbols[sym.FullName] {
 		tr.seenSymbols[sym.FullName] = true
 		tr.usedSymbols = append(tr.usedSymbols, sym.FullName)
+	}
+}
+
+func (t *SymbolTable) recordSymbolOnly(fromFile string, fn protoreflect.FullName) {
+	if t == nil || fromFile == "" || fn == "" {
+		return
+	}
+	tr := t.trackerFor(fromFile)
+	if !tr.seenSymbols[fn] {
+		tr.seenSymbols[fn] = true
+		tr.usedSymbols = append(tr.usedSymbols, fn)
 	}
 }
 
@@ -469,32 +603,59 @@ func (t *SymbolTable) lookupInternal(
 		return LookupResult{Status: LookupNotFound}
 	}
 
-	var firstUnimported *Symbol
-	probe := func(fn protoreflect.FullName) (visible *Symbol, unimp *Symbol) {
-		sym := t.byFull[fn]
+	// Symbols from `import option`-only dependencies (`optDeps \ rtDeps`) are
+	// visible only as package namespaces or leaf option field/extension symbols,
+	// never as first-segment `SymbolMessage` aggregate containers: relative
+	// references to extensions nested in an `import option` message require
+	// package qualification outside the root package, and `import option`
+	// messages never shadow outer or root packages.
+	isVisible := func(fn protoreflect.FullName, sym *Symbol) bool {
 		if sym == nil {
-			return nil, nil
+			return false
 		}
 		if sym.Kind.IsPackage() {
 			files := t.pkgFiles[fn]
 			if files[fromFile] {
-				return sym, nil
+				return true
 			}
 			for f := range files {
 				if rtDeps[f] || optDeps[f] {
-					return sym, nil
+					return true
 				}
 			}
-			if firstUnimported == nil {
-				firstUnimported = sym
-			}
-			return nil, sym
+			return false
 		}
 		if sym.File == fromFile || rtDeps[sym.File] {
+			return true
+		}
+		return allowOptionExt && optDeps[sym.File] && (sym.Kind == SymbolExtension || sym.Kind == SymbolField)
+	}
+
+	var firstUnimported *Symbol
+	probe := func(fn protoreflect.FullName) (visible *Symbol, unimp *Symbol) {
+		sym := t.byFull[fn]
+		if sym != nil && isVisible(fn, sym) {
 			return sym, nil
 		}
-		if allowOptionExt && optDeps[sym.File] && (sym.Kind == SymbolExtension || sym.Kind == SymbolField) {
-			return sym, nil
+		if t.resilient {
+			for _, alt := range t.allByFull[fn] {
+				if alt != nil && isVisible(fn, alt) {
+					return alt, nil
+				}
+			}
+			if ps := t.pkgSymByFull[fn]; ps != nil && isVisible(fn, ps) {
+				return ps, nil
+			}
+		}
+		if sym == nil && t.resilient {
+			if alts := t.allByFull[fn]; len(alts) > 0 {
+				sym = alts[0]
+			} else if ps := t.pkgSymByFull[fn]; ps != nil {
+				sym = ps
+			}
+		}
+		if sym == nil {
+			return nil, nil
 		}
 		if firstUnimported == nil {
 			firstUnimported = sym
@@ -514,14 +675,16 @@ func (t *SymbolTable) lookupInternal(
 			}
 		} else if unimp != nil {
 			return LookupResult{
-				Status:     LookupNotImported,
-				Unimported: unimp,
+				Status:       LookupNotImported,
+				ResolvedName: fn,
+				Unimported:   unimp,
 			}
 		}
 		if firstUnimported != nil {
 			return LookupResult{
-				Status:     LookupNotImported,
-				Unimported: firstUnimported,
+				Status:       LookupNotImported,
+				ResolvedName: fn,
+				Unimported:   firstUnimported,
 			}
 		}
 		return LookupResult{Status: LookupNotFound}

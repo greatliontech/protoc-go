@@ -501,6 +501,18 @@ export message Bad_Msg {
 	if !partialRes.HasErrors() {
 		t.Fatal("expected diagnostics in Partial mode")
 	}
+	var sawBadMsgStyle, sawDescriptorStyle bool
+	for _, d := range partialRes.Diagnostics() {
+		if d.Code == CodeNamingStyle && strings.Contains(d.Message, "Bad_Msg") {
+			sawBadMsgStyle = true
+		}
+		if d.Code == CodeNamingStyle && strings.Contains(d.Message, "descriptor") {
+			sawDescriptorStyle = true
+		}
+	}
+	if !sawBadMsgStyle || !sawDescriptorStyle {
+		t.Fatalf("Partial mode missed STYLE2024/STYLE2026 diagnostics alongside earlier error: %v", partialRes.Diagnostics())
+	}
 }
 
 func TestValidateStyle2024And2026Rapid(t *testing.T) {

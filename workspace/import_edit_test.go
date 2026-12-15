@@ -796,4 +796,141 @@ func TestPlanImportEditUnsemicolonedPackageCrossNewlineIsolation(t *testing.T) {
 	if edDup2, alreadyDup2, okDup2 := PlanImportEditInSource("app/main.proto", edEqBeforeImp, "existing.proto"); !alreadyDup2 || !okDup2 || edDup2 != (TextEdit{}) {
 		t.Fatalf("PlanImportEditInSource(`edition =\\nimport \"existing.proto\";`) = (%+v, %v, %v), want ({}, true, true)", edDup2, alreadyDup2, okDup2)
 	}
+
+	// `import option` / `import weak` / `import public` inside error-recovered header runs
+	// (`edition =` -> ModeImplicitProto2, or Edition 2024 `package app.` before `import weak`).
+	for _, tc := range []struct {
+		name           string
+		src            string
+		conflictOrDup  string
+		wantAlready    bool
+		wantOKExisting bool
+		insertPath     string
+		wantPatched    string
+	}{
+		{
+			name:           "incomplete_edition_import_option",
+			src:            "edition =\nimport option \"opt_only.proto\";\nmessage Foo {}\n",
+			conflictOrDup:  "opt_only.proto",
+			wantAlready:    false,
+			wantOKExisting: false,
+			insertPath:     "dep/v1/reg.proto",
+			wantPatched:    "edition =\nimport \"dep/v1/reg.proto\";\nimport option \"opt_only.proto\";\nmessage Foo {}\n",
+		},
+		{
+			name:           "incomplete_edition_import_option_multiline_path",
+			src:            "edition =\nimport option\n  \"opt_only.proto\";\nmessage Foo {}\n",
+			conflictOrDup:  "opt_only.proto",
+			wantAlready:    false,
+			wantOKExisting: false,
+			insertPath:     "dep/v1/reg.proto",
+			wantPatched:    "edition =\nimport \"dep/v1/reg.proto\";\nimport option\n  \"opt_only.proto\";\nmessage Foo {}\n",
+		},
+		{
+			name:           "edition2024_broken_pkg_import_weak",
+			src:            "edition = \"2024\";\npackage app.\nimport weak \"legacy.proto\";\nexport message Foo {}\n",
+			conflictOrDup:  "legacy.proto",
+			wantAlready:    true,
+			wantOKExisting: true,
+			insertPath:     "dep/v1/new.proto",
+			wantPatched:    "edition = \"2024\";\npackage app.\nimport weak \"legacy.proto\";\nimport \"dep/v1/new.proto\";\nexport message Foo {}\n",
+		},
+	} {
+		_, gotAlready, gotOK := PlanImportEditInSource("app/main.proto", []byte(tc.src), tc.conflictOrDup)
+		if gotAlready != tc.wantAlready || gotOK != tc.wantOKExisting {
+			t.Fatalf("%s existing %q = (already=%v, ok=%v), want (%v, %v)", tc.name, tc.conflictOrDup, gotAlready, gotOK, tc.wantAlready, tc.wantOKExisting)
+		}
+		insEd, insAlready, insOK := PlanImportEditInSource("app/main.proto", []byte(tc.src), tc.insertPath)
+		if insAlready || !insOK {
+			t.Fatalf("%s insert %q = (%+v, %v, %v), want ok=true", tc.name, tc.insertPath, insEd, insAlready, insOK)
+		}
+		patched, pErr := ApplyEdits([]byte(tc.src), []TextEdit{insEd})
+		if pErr != nil || string(patched) != tc.wantPatched {
+			t.Fatalf("%s patched =\n%s (err=%v)\nwant:\n%s", tc.name, patched, pErr, tc.wantPatched)
+		}
+	}
+
+	// Negative control: `import\noption foo = "bar.proto";` in proto3 must NOT treat `"bar.proto"` as an imported path,
+	// and `import\noption ` in proto3 must segment `option ` as a new file-option statement rather than an import modifier.
+	proto3BrokenImpBeforeOpt := []byte("syntax = \"proto3\";\npackage app\nimport\noption foo = \"bar.proto\";\nmessage Foo {}\n")
+	if _, alreadyBar, okBar := PlanImportEditInSource("app/main.proto", proto3BrokenImpBeforeOpt, "bar.proto"); alreadyBar || !okBar {
+		t.Fatalf("proto3 `import\\noption foo = \"bar.proto\";` falsely treated option value as import: already=%v ok=%v", alreadyBar, okBar)
+	}
+	proto3ImpNewlineOptCursor := []byte("syntax = \"proto3\";\nimport\noption \n")
+	wsOptCur, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"app/main.proto": proto3ImpNewlineOptCursor}),
+		Files:                  []string{"app/main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optItems, err := wsOptCur.Snapshot().Completions("app/main.proto", strings.Index(string(proto3ImpNewlineOptCursor), "option ")+len("option "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundJavaPkg := false
+	for _, it := range optItems {
+		if it.Label == "java_package" {
+			foundJavaPkg = true
+			break
+		}
+	}
+	if !foundJavaPkg {
+		t.Fatalf("expected `import\\noption ` in proto3 to complete top-level file options (`java_package`), got %+v", optItems)
+	}
+
+	// Same-line `import option\n  ` under incomplete `edition =\n` must stay attached and complete visible import paths.
+	edIncompleteImpOpt := []byte("edition =\nimport option\n  \nmessage Foo {}\n")
+	wsImpOptCur, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"app/main.proto": edIncompleteImpOpt,
+			"dep/opt.proto":  []byte("edition = \"2024\";\npackage dep;\n"),
+		}),
+		Files: []string{"app/main.proto", "dep/opt.proto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impPathItems, err := wsImpOptCur.Snapshot().Completions("app/main.proto", strings.Index(string(edIncompleteImpOpt), "import option\n  ")+len("import option\n  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDepOpt := false
+	for _, it := range impPathItems {
+		if strings.Contains(it.Label, "dep/opt.proto") {
+			foundDepOpt = true
+			break
+		}
+	}
+	if !foundDepOpt {
+		t.Fatalf("expected `edition =\\nimport option\\n  ` to complete import paths (`dep/opt.proto`), got %+v", impPathItems)
+	}
+
+	// Leading `\v` / `\f` horizontal whitespace before `import option` must be accepted
+	// by `canInsertAtLineStartBeforeToken` (via `token.IsHorizontalWhitespace`) so regular
+	// imports insert cleanly at line start before `import option` rather than splitting
+	// the leading horizontal whitespace onto a trailing blank line.
+	for _, wsPrefix := range []string{"\v", "\f", "\v\f"} {
+		vtImpOptSrc := []byte("edition = \"2024\";\n" + wsPrefix + "import option \"dep/opt.proto\";\nexport message Foo {}\n")
+		wantLS := strings.Index(string(vtImpOptSrc), wsPrefix+"import option")
+		edVT, alreadyVT, okVT := PlanImportEditInSource("app/main.proto", vtImpOptSrc, "dep/rt.proto")
+		if !okVT || alreadyVT {
+			t.Fatalf("PlanImportEditInSource(%q+import option) = (%+v, %v, %v), want ok=true already=false", wsPrefix, edVT, alreadyVT, okVT)
+		}
+		if edVT.Span != (span.Span{Start: wantLS, End: wantLS}) || edVT.NewText != "import \"dep/rt.proto\";\n" {
+			t.Fatalf("PlanImportEditInSource(%q+import option) = (%+v), want Span={%d,%d} NewText=%q", wsPrefix, edVT, wantLS, wantLS, "import \"dep/rt.proto\";\n")
+		}
+		appliedVT, aErr := ApplyEdits(vtImpOptSrc, []TextEdit{edVT})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		wantApplied := "edition = \"2024\";\nimport \"dep/rt.proto\";\n" + wsPrefix + "import option \"dep/opt.proto\";\nexport message Foo {}\n"
+		if string(appliedVT) != wantApplied {
+			t.Fatalf("ApplyEdits(%q+import option) =\n%q\nwant:\n%q", wsPrefix, string(appliedVT), wantApplied)
+		}
+		if tr := syntax.Parse(appliedVT, syntax.Options{File: "app/main.proto"}); tr.HasErrors() {
+			t.Fatalf("PlanImportEditInSource(%q+import option) produced invalid syntax:\n%s\ndiags=%v", wsPrefix, appliedVT, tr.Diagnostics())
+		}
+	}
 }

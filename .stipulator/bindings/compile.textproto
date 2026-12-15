@@ -202,6 +202,16 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5071b3b671295179d6de3989d810aef2bf63c502d8a4409bcd2f0779561cae24"
+}
+
+bindings {
   requirement_id: "REQ-compile-sources-and-closures"
   content_hash: "1ee7234dc650a2ac296e758837183917d5d8af573b1b076cd32d7d2c9c586e07"
   source_hash: "766f8fe4d4d7cd2175ebbe6467ae51419009cbc92b871062a4bfd8f4e30d4ab7"
@@ -779,4 +789,134 @@ bindings {
   symbol: "github.com/greatliontech/protoc-go/compile.TestSourceCodeInfoSpanBoundsAndMonotonicityRapid"
   role: BINDING_ROLE_TESTS
   shape_hash: "0bbca2a0adf583949ee529bb29e2c6c703271afdc0e7d07354f0064367979499"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.NewPartialSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "394998206bc07089531bd86e1088d89e34dba449fb6f775a107465d37ad75f7e"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.IsValidMapKeyKind"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "c3c8a79f859b5e7cd7026bf31592671b936c841e6bfecc2bb3e15e8862d77c25"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestPartialModeSanitizationAndSourceMetaRemapRegressions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "05fb6cfb5aa2be34724f53ee85466cf199f781eed3d9c5797a1dcb1825fe0bf3"
+}
+
+bindings {
+  requirement_id: "REQ-compile-scoping-and-validation"
+  content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
+  source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.LookupInFile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "00975be80ce21b236f5b81e1880b1b385f7aacc269755854b6738add3ad8a366"
+}
+
+bindings {
+  requirement_id: "REQ-compile-scoping-and-validation"
+  content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
+  source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.LookupEnumValueInFile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4047faf9fd2e93510b05a7e659286bb60527a677832b17eed68de5c548add90b"
+}
+
+bindings {
+  requirement_id: "REQ-compile-scoping-and-validation"
+  content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
+  source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.SymbolTable.SymbolsAt"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "59e9b85db1584b3286f16487d448b0803bc9e9ffe43cb5747682918efb85bddc"
+}
+
+bindings {
+  requirement_id: "REQ-compile-scoping-and-validation"
+  content_hash: "2f2220cb2d21522e409051605feb6aa56fb15975ec4fe916011b50b41b0d0872"
+  source_hash: "7d8154132ea95256f4a54ce51c3ccb7f01385ae9b79dd5d7b766412c50a134c8"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestPerFileSymbolAndExtensionIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "de43475ab60566579469d0c4c355edfe906110edc502f16437342d5faf4f5d02"
+}
+
+bindings {
+  requirement_id: "REQ-compile-options-and-retention"
+  content_hash: "dcd1097b071e9ef4ac258096c6b11276ab9b05e95be6e5daa67beb787f361903"
+  source_hash: "cae400d5f5681e51f485ddd36f939503e1b896143671bea55fe02848a864a053"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestOptionNameParenthesizationAndContainerDifferentialRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "61c4eb3270d1ffed427882756a2d9a671bb0a277fb8c03bcf2430d44b348d24e"
+}
+
+bindings {
+  requirement_id: "REQ-compile-options-and-retention"
+  content_hash: "dcd1097b071e9ef4ac258096c6b11276ab9b05e95be6e5daa67beb787f361903"
+  source_hash: "cae400d5f5681e51f485ddd36f939503e1b896143671bea55fe02848a864a053"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestOracleParenthesizedRegularOptionFieldsAndFeatureContainerParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2fefdb6ba4d1507e8e0af9f5b06ce27fb32feb38c3a4ce7dd8ba26bc4629471a"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestPartialModeTruncationAndSyntheticInvariantsRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f3f15c776206dddb15768dd895d8d615dd2460e0f330a8489c2d2211e6450c9a"
+}
+
+bindings {
+  requirement_id: "REQ-compile-options-and-retention"
+  content_hash: "dcd1097b071e9ef4ac258096c6b11276ab9b05e95be6e5daa67beb787f361903"
+  source_hash: "cae400d5f5681e51f485ddd36f939503e1b896143671bea55fe02848a864a053"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/descriptor.MatchStandardOptionField"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "c2392307a1f1c2fd373ef81ba63d61403e5813225a1013623c2224784817b9ce"
+}
+
+bindings {
+  requirement_id: "REQ-compile-options-and-retention"
+  content_hash: "dcd1097b071e9ef4ac258096c6b11276ab9b05e95be6e5daa67beb787f361903"
+  source_hash: "cae400d5f5681e51f485ddd36f939503e1b896143671bea55fe02848a864a053"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestTwoPassOptionSemanticsAndImportOptionContainerParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fbdc1285e893e02f974d8cdedc07ec9148f43dded83b140900572a3dc0784fc1"
+}
+
+bindings {
+  requirement_id: "REQ-compile-descriptors"
+  content_hash: "bc4aa06bef4751d0c27ad85e423a5b4dd525b09efa84f3e43da8d6c7f08bc361"
+  source_hash: "70008d9783859035d323187aca8713b1f0dae8c74b15ec772a99e8d442f61c9c"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/compile.TestDuplicateMapAndProto3OptionalDoNotPoisonAuthoredSyntheticNamesInPartialMode"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "034c11965d9a61625c250c1da5eb4ca6f3fc0a035ae4c72f8b931ebb0b0d13a4"
 }

@@ -532,4 +532,64 @@ func TestOptionsDefensiveCloningClosureFeatureSetAndScopedName(t *testing.T) {
 	if candType != "pkg.val" || !matchedType || committedType {
 		t.Fatalf("ResolveScopedName(typeOnly skips field) = (%q, %v, %v), want (\"pkg.val\", true, false)", candType, matchedType, committedType)
 	}
+
+	// 5. MapEntryName, JoinFullName, ScopeAnchor, FirstScopeFromAnchor, and IsDescriptorOptionExtendee.
+	if got := MapEntryName("user_scores_v2"); got != "UserScoresV2Entry" {
+		t.Fatalf("MapEntryName(user_scores_v2) = %q, want UserScoresV2Entry", got)
+	}
+	if JoinFullName("", "Foo") != "Foo" || JoinFullName("acme.v1", "") != "acme.v1" || JoinFullName("acme.v1", "Foo") != "acme.v1.Foo" {
+		t.Fatal("JoinFullName mismatch")
+	}
+	if a := ScopeAnchor("acme.v1", ""); a != "acme.v1." || FirstScopeFromAnchor(a) != "acme.v1" {
+		t.Fatalf("ScopeAnchor(acme.v1, \"\") = %q (first=%q), want acme.v1. / acme.v1", a, FirstScopeFromAnchor(a))
+	}
+	if a := ScopeAnchor("", ""); a != "" || FirstScopeFromAnchor(a) != "" {
+		t.Fatalf("ScopeAnchor(\"\", \"\") = %q (first=%q), want empty", a, FirstScopeFromAnchor(a))
+	}
+	if a := ScopeAnchor("acme.v1", "Msg"); a != "acme.v1.Msg" || FirstScopeFromAnchor(a) != "acme.v1" {
+		t.Fatalf("ScopeAnchor(acme.v1, Msg) = %q (first=%q), want acme.v1.Msg / acme.v1", a, FirstScopeFromAnchor(a))
+	}
+	if !IsDescriptorOptionExtendee("google.protobuf.MessageOptions") || IsDescriptorOptionExtendee("google.protobuf.FeatureSet") {
+		t.Fatal("IsDescriptorOptionExtendee mismatch")
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "acme", "features", false); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(unparenthesized) = (%q, %v)", fld, ok)
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "acme", ".google.protobuf.FileOptions.features", true); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(leading-dot parenthesized) = (%q, %v)", fld, ok)
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "google.protobuf", "FileOptions.features", true); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(same-package parenthesized) = (%q, %v)", fld, ok)
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "google", "protobuf.FileOptions.features", true); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(ancestor package google) = (%q, %v)", fld, ok)
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "google.protobuf.sub", "FileOptions.features", true); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(descendant package short) = (%q, %v)", fld, ok)
+	}
+	if fld, ok := MatchStandardOptionField("google.protobuf.FileOptions", "google.protobuf.sub", "protobuf.FileOptions.features", true); !ok || fld != "features" {
+		t.Fatalf("MatchStandardOptionField(descendant package mid) = (%q, %v)", fld, ok)
+	}
+	if _, ok := MatchStandardOptionField("google.protobuf.FileOptions", "google", "FileOptions.features", true); ok {
+		t.Fatal("MatchStandardOptionField unexpectedly matched FileOptions in package google without protobuf prefix")
+	}
+	if _, ok := MatchStandardOptionField("google.protobuf.FileOptions", "acme", "FileOptions.features", true); ok {
+		t.Fatal("MatchStandardOptionField unexpectedly matched unqualified FileOptions outside google.protobuf")
+	}
+	for _, shadowedPkg := range []protoreflect.FullName{"foo.google", "google.google"} {
+		if _, ok := MatchStandardOptionField("google.protobuf.FeatureSet", shadowedPkg, "google.protobuf.FeatureSet.default_symbol_visibility", true); ok {
+			t.Fatalf("MatchStandardOptionField backtracked past shadowed aggregate package %q", shadowedPkg)
+		}
+		if fld, ok := MatchStandardOptionField("google.protobuf.FeatureSet", shadowedPkg, ".google.protobuf.FeatureSet.default_symbol_visibility", true); !ok || fld != "default_symbol_visibility" {
+			t.Fatalf("MatchStandardOptionField rooted in %q = (%q, %v)", shadowedPkg, fld, ok)
+		}
+	}
+	if _, ok := MatchStandardOptionField("google.protobuf.FeatureSet", "google.acme.protobuf", "protobuf.FeatureSet.default_symbol_visibility", true); ok {
+		t.Fatal("MatchStandardOptionField backtracked past shadowed aggregate package google.acme.protobuf")
+	}
+	for _, nonIdent := range []string{"", "a.b", "123", "features "} {
+		if _, ok := MatchStandardOptionField("google.protobuf.FileOptions", "acme", nonIdent, false); ok {
+			t.Fatalf("MatchStandardOptionField(!isExtension) unexpectedly accepted non-ident %q", nonIdent)
+		}
+	}
 }

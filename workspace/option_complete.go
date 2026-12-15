@@ -13,8 +13,8 @@ import (
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/token"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 func detectOptionContext(
@@ -207,8 +207,8 @@ func (s *Snapshot) completeOptionContext(
 		return s.completeOptionValue(filePath, tree, cont, offset, optionsMsgFull, lhs, rhs, compRes)
 	}
 
-	enclosingScope, anchor := optionLookupScopeAndAnchor(cont, optionsMsgFull)
-	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
+	_, anchor := optionLookupScopeAndAnchor(cont, optionsMsgFull)
+	curMsg := s.lookupOptionsMessageDescriptorForFile(filePath, tree, optionsMsgFull, compRes)
 	curMsgFull := optionsMsgFull
 	atRoot := true
 	inFeatureSet := false
@@ -233,10 +233,10 @@ func (s *Snapshot) completeOptionContext(
 				}
 				var out []CompletionItem
 				if atRoot && i == 0 && len(afterParen) == 0 {
-					out = append(out, s.completeRootOptionFields(optionsMsgFull, inBrackets, prefix, repSpan, compRes)...)
+					out = append(out, s.completeRootOptionFields(filePath, tree, optionsMsgFull, inBrackets, prefix, repSpan, compRes)...)
 				}
 				if curMsgFull != "" {
-					out = append(out, s.completeCustomOptionExtensions(filePath, tree, enclosingScope, curMsgFull, prefix, repSpan, true, "", nil, compRes)...)
+					out = append(out, s.completeCustomOptionExtensions(filePath, tree, anchor, curMsgFull, prefix, repSpan, true, "", nil, compRes)...)
 				}
 				sortCompletionItems(out)
 				return out
@@ -246,7 +246,7 @@ func (s *Snapshot) completeOptionContext(
 				if !okExt {
 					return nil
 				}
-				extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
+				extFD := s.resolveParenthesizedOptionPart(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
 				if extFD == nil || extFD.Message() == nil || extFD.Cardinality() == protoreflect.Repeated {
 					return nil
 				}
@@ -265,7 +265,7 @@ func (s *Snapshot) completeOptionContext(
 			stepName := t.Text()
 			if atRoot && stepName == "features" {
 				curMsgFull = "google.protobuf.FeatureSet"
-				curMsg = s.findMessageDescriptor(curMsgFull, compRes)
+				curMsg = s.lookupOptionsMessageDescriptorForFile(filePath, tree, curMsgFull, compRes)
 				inFeatureSet = true
 				atRoot = false
 				i += 2
@@ -322,14 +322,14 @@ func (s *Snapshot) completeOptionContext(
 				})
 			}
 		}
-		out = append(out, s.completeCustomOptionExtensions(filePath, tree, enclosingScope, "google.protobuf.FeatureSet", prefix, repSpan, true, "", nil, compRes)...)
+		out = append(out, s.completeCustomOptionExtensions(filePath, tree, anchor, "google.protobuf.FeatureSet", prefix, repSpan, true, "", nil, compRes)...)
 		sortCompletionItems(out)
 		return out
 	}
 
 	if atRoot {
-		out = append(out, s.completeRootOptionFields(optionsMsgFull, inBrackets, prefix, repSpan, compRes)...)
-		out = append(out, s.completeCustomOptionExtensions(filePath, tree, enclosingScope, optionsMsgFull, prefix, repSpan, true, "", nil, compRes)...)
+		out = append(out, s.completeRootOptionFields(filePath, tree, optionsMsgFull, inBrackets, prefix, repSpan, compRes)...)
+		out = append(out, s.completeCustomOptionExtensions(filePath, tree, anchor, optionsMsgFull, prefix, repSpan, true, "", nil, compRes)...)
 		sortCompletionItems(out)
 		return out
 	}
@@ -362,13 +362,15 @@ func (s *Snapshot) completeOptionContext(
 		})
 	}
 	if curMsg.ExtensionRanges().Len() > 0 {
-		out = append(out, s.completeCustomOptionExtensions(filePath, tree, enclosingScope, curMsgFull, prefix, repSpan, true, "", nil, compRes)...)
+		out = append(out, s.completeCustomOptionExtensions(filePath, tree, anchor, curMsgFull, prefix, repSpan, true, "", nil, compRes)...)
 	}
 	sortCompletionItems(out)
 	return out
 }
 
 func (s *Snapshot) completeRootOptionFields(
+	filePath string,
+	tree *syntax.Tree,
 	optionsMsgFull protoreflect.FullName,
 	inBrackets bool,
 	prefix string,
@@ -389,7 +391,7 @@ func (s *Snapshot) completeRootOptionFields(
 			}
 		}
 	}
-	if md := s.findMessageDescriptor(optionsMsgFull, compRes); md != nil {
+	if md := s.lookupOptionsMessageDescriptorForFile(filePath, tree, optionsMsgFull, compRes); md != nil {
 		fields := md.Fields()
 		for i := range fields.Len() {
 			fd := fields.Get(i)
@@ -454,7 +456,7 @@ func (s *Snapshot) completeOptionValue(
 	}
 
 	_, anchor := optionLookupScopeAndAnchor(cont, optionsMsgFull)
-	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
+	curMsg := s.lookupOptionsMessageDescriptorForFile(filePath, tree, optionsMsgFull, compRes)
 	curMsgFull := optionsMsgFull
 	var leafFD protoreflect.FieldDescriptor
 	isFeatureChain := len(lhs) >= 2 && lhs[0].Text() == "features" && lhs[1].Text() == "."
@@ -492,7 +494,7 @@ func (s *Snapshot) completeOptionValue(
 				leafFD = nil
 				break
 			}
-			extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
+			extFD := s.resolveParenthesizedOptionPart(filePath, tree, anchor, curMsg, curMsgFull, extRaw, true, compRes)
 			leafFD = extFD
 			atRoot = false
 			expectStep = false
@@ -506,7 +508,19 @@ func (s *Snapshot) completeOptionValue(
 			}
 			continue
 		}
-		if t.Kind() != token.KindIdent || curMsg == nil {
+		if t.Kind() != token.KindIdent {
+			leafFD = nil
+			break
+		}
+		if atRoot && t.Text() == "features" && (curMsg == nil || curMsg.Fields().ByName("features") == nil) {
+			leafFD = nil
+			atRoot = false
+			expectStep = false
+			curMsgFull = "google.protobuf.FeatureSet"
+			curMsg = s.lookupOptionsMessageDescriptorForFile(filePath, tree, curMsgFull, compRes)
+			continue
+		}
+		if curMsg == nil {
 			leafFD = nil
 			break
 		}
@@ -755,7 +769,7 @@ func (s *Snapshot) resolveOptionNameDescriptor(
 	allowUnimported bool,
 	compRes *compile.Result,
 ) protoreflect.FieldDescriptor {
-	curMsg := s.findMessageDescriptor(optionsMsgFull, compRes)
+	curMsg := s.lookupOptionsMessageDescriptorForFile(filePath, tree, optionsMsgFull, compRes)
 	curMsgFull := optionsMsgFull
 	var leafFD protoreflect.FieldDescriptor
 	atRoot := true
@@ -769,7 +783,7 @@ func (s *Snapshot) resolveOptionNameDescriptor(
 			if !atRoot && curMsg == nil {
 				return nil
 			}
-			extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, rawPart, allowUnimported, compRes)
+			extFD := s.resolveParenthesizedOptionPart(filePath, tree, anchor, curMsg, curMsgFull, rawPart, allowUnimported, compRes)
 			if extFD == nil {
 				return nil
 			}
@@ -783,6 +797,13 @@ func (s *Snapshot) resolveOptionNameDescriptor(
 				curMsgFull = ""
 			}
 		} else {
+			if atRoot && rawPart == "features" && (curMsg == nil || curMsg.Fields().ByName("features") == nil) {
+				leafFD = nil
+				atRoot = false
+				curMsgFull = "google.protobuf.FeatureSet"
+				curMsg = s.lookupOptionsMessageDescriptorForFile(filePath, tree, curMsgFull, compRes)
+				continue
+			}
 			if curMsg == nil {
 				return nil
 			}
@@ -1079,10 +1100,7 @@ func formatValidParenExtensionChain(toks []cst.Token) (string, bool) {
 }
 
 func isBracketKeyByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') ||
-		(b >= 'A' && b <= 'Z') ||
-		(b >= '0' && b <= '9') ||
-		b == '_' || b == '.' || b == '/' || b == '-' || b == '~' || b == '%'
+	return token.IsIdentContinue(b) || b == '.' || b == '/' || b == '-' || b == '~' || b == '%'
 }
 
 func bracketKeyPrefixLen(s string) int {
@@ -1535,12 +1553,27 @@ func (s *Snapshot) resolveAggregateFieldTarget(
 	}
 	if fname.IsBracketed() {
 		urlPrefix, fullType := fname.SplitBracketed()
+		rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
 		if urlPrefix != "" {
-			if curMD.FullName() == "google.protobuf.Any" &&
-				(urlPrefix == "type.googleapis.com/" || urlPrefix == "type.googleprod.com/") {
+			if curMD.FullName() == descriptor.AnyFullName &&
+				descriptor.IsStandardAnyTypeURLDomain(urlPrefix) {
 				cleanType := strings.TrimPrefix(fullType, ".")
 				if cleanType != "" {
-					return nil, s.findVisibleMessageDescriptor(protoreflect.FullName(cleanType), compRes), true
+					typeFull := protoreflect.FullName(cleanType)
+					defFile := ""
+					if compRes != nil && compRes.Symbols() != nil {
+						res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, "."+cleanType, "", compile.LookupAll, false)
+						if res.Status == compile.LookupOK && res.Symbol != nil {
+							if res.Symbol.Kind == compile.SymbolMessage {
+								defFile = res.Symbol.File
+							} else if rebound, ok := s.findKindInClosure(filePath, res.Symbol.File, typeFull, compile.SymbolMessage, rtDeps, optDeps, false, false, compRes); ok {
+								defFile = rebound
+							} else {
+								return nil, nil, true
+							}
+						}
+					}
+					return nil, s.findMessageDescriptorInClosure(defFile, filePath, rtDeps, nil, typeFull, false, compRes), true
 				}
 			}
 			return nil, nil, false
@@ -1551,13 +1584,24 @@ func (s *Snapshot) resolveAggregateFieldTarget(
 		}
 		if descriptor.IsMessageSetDescriptor(curMD) && fullType != "" {
 			if compRes != nil && compRes.Symbols() != nil {
-				rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
 				res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
-				if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
-					md := s.findVisibleMessageDescriptor(res.Symbol.FullName, compRes)
-					if msXD, ok := findMessageSetExtension(md, curMD.FullName()); ok {
-						return msXD, md, false
+				if res.Status == compile.LookupOK && res.Symbol != nil {
+					defFile := ""
+					if res.Symbol.Kind == compile.SymbolMessage {
+						defFile = res.Symbol.File
+					} else if rebound, ok := s.findKindInClosure(filePath, res.Symbol.File, res.Symbol.FullName, compile.SymbolMessage, rtDeps, optDeps, false, false, compRes); ok {
+						defFile = rebound
 					}
+					if defFile != "" {
+						md := s.findMessageDescriptorInClosure(defFile, filePath, rtDeps, nil, res.Symbol.FullName, false, compRes)
+						if msXD, ok := findMessageSetExtension(md, curMD.FullName()); ok {
+							return msXD, md, false
+						}
+					}
+					return nil, nil, false
+				}
+				if res.Status == compile.LookupShadowedAggregate {
+					return nil, nil, false
 				}
 			}
 			cleanMsg := strings.TrimPrefix(fullType, ".")
@@ -1572,7 +1616,7 @@ func (s *Snapshot) resolveAggregateFieldTarget(
 					cands = append(cands, protoreflect.FullName(cleanMsg))
 				}
 				for _, cand := range cands {
-					md := s.findVisibleMessageDescriptor(cand, compRes)
+					md := s.findMessageDescriptorInClosure("", filePath, rtDeps, nil, cand, false, compRes)
 					if msXD, ok := findMessageSetExtension(md, curMD.FullName()); ok {
 						return msXD, md, false
 					}
@@ -1725,7 +1769,7 @@ func (s *Snapshot) completeMessageLiteralFieldKeys(
 			out = append(out, s.completeAnyTypeURLKeys(filePath, tree, "", repSpan, suffix, compRes)...)
 		}
 		if curMD.ExtensionRanges().Len() > 0 {
-			out = append(out, s.completeCustomOptionExtensions(filePath, tree, curMD.FullName().Parent(), curMD.FullName(), "", repSpan, false, "["+suffix, usage.usedSingularExt, compRes)...)
+			out = append(out, s.completeCustomOptionExtensions(filePath, tree, curMD.FullName(), curMD.FullName(), "", repSpan, false, "["+suffix, usage.usedSingularExt, compRes)...)
 		}
 	}
 	return out
@@ -1810,7 +1854,7 @@ func (s *Snapshot) completeBracketedAggregateKey(
 		out = append(out, s.completeAnyTypeURLKeys(filePath, u.tree, rawInside, repSpan, suffix, compRes)...)
 	}
 	if curMD.ExtensionRanges().Len() > 0 && !strings.Contains(rawInside, "/") {
-		out = append(out, s.completeCustomOptionExtensions(filePath, u.tree, curMD.FullName().Parent(), curMD.FullName(), rawInside, repSpan, false, "["+suffix, usage.usedSingularExt, compRes)...)
+		out = append(out, s.completeCustomOptionExtensions(filePath, u.tree, curMD.FullName(), curMD.FullName(), rawInside, repSpan, false, "["+suffix, usage.usedSingularExt, compRes)...)
 	}
 	return out
 }
@@ -1823,14 +1867,14 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 	afterCloseBrack string,
 	compRes *compile.Result,
 ) []CompletionItem {
-	const defaultPrefix = "type.googleapis.com/"
+	const defaultPrefix = descriptor.AnyTypeURLGoogleAPIs
 	urlDomain := defaultPrefix
 	typePrefix := rawInsidePrefix
 	hasSlash := false
 	if slash := strings.LastIndexByte(rawInsidePrefix, '/'); slash >= 0 {
 		hasSlash = true
 		urlDomain = rawInsidePrefix[:slash+1]
-		if urlDomain != "type.googleapis.com/" && urlDomain != "type.googleprod.com/" {
+		if !descriptor.IsStandardAnyTypeURLDomain(urlDomain) {
 			return nil
 		}
 		typePrefix = strings.TrimPrefix(rawInsidePrefix[slash+1:], ".")
@@ -1855,6 +1899,8 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 	allowInternalWKT := hasExplicitProtoMetaPrefix(typePrefix)
 	isImported := func(p string) bool { return rtDeps[p] }
 	seen := make(map[protoreflect.FullName]bool)
+	handledByDesc := make(map[string]map[protoreflect.FullName]bool)
+	fileDescByPath := make(map[string]protoreflect.FileDescriptor)
 	var out []CompletionItem
 
 	addMsgFile := func(fd protoreflect.FileDescriptor, unimported bool) {
@@ -1865,54 +1911,59 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		if unimported && directOptDeps[defFile] {
 			return
 		}
-		var walk func(md protoreflect.MessageDescriptor)
-		walk = func(md protoreflect.MessageDescriptor) {
-			if md.IsMapEntry() || !s.isValidPartialTypeDescriptor(defFile, md.FullName(), compile.SymbolMessage) {
-				return
-			}
-			isVisible := true
-			if defFile != filePath {
-				if dm, ok := md.(*descriptor.Message); ok && dm.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
-					isVisible = false
+		if fileDescByPath[defFile] == nil {
+			fileDescByPath[defFile] = fd
+		}
+		claimedInFile := make(map[protoreflect.FullName]bool)
+		descriptor.ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
+			if !md.IsMapEntry() && !claimedInFile[md.FullName()] {
+				claimedInFile[md.FullName()] = true
+				markHandledByDescriptor(handledByDesc, defFile, md.FullName())
+				if s.isTypeDescriptorVisibleToCaller(filePath, defFile, md, compile.SymbolMessage) &&
+					!seen[md.FullName()] && matchesAnyMsg(md.FullName()) {
+					seen[md.FullName()] = true
+					label := "[" + urlDomain + string(md.FullName()) + "]"
+					imp := ""
+					detail := "google.protobuf.Any payload"
+					if unimported && defFile != filePath {
+						imp = defFile
+						detail = fmt.Sprintf("google.protobuf.Any payload (import %q)", defFile)
+					}
+					out = append(out, CompletionItem{
+						Label:         label,
+						InsertText:    label + afterCloseBrack,
+						Kind:          CompletionOption,
+						Detail:        detail,
+						Documentation: s.descriptorDoc(md, compile.SymbolMessage),
+						Deprecated:    isDescriptorDeprecated(md),
+						ReplaceSpan:   repSpan,
+						ImportPath:    imp,
+					})
 				}
 			}
-			if isVisible && !seen[md.FullName()] && matchesAnyMsg(md.FullName()) {
-				seen[md.FullName()] = true
-				label := "[" + urlDomain + string(md.FullName()) + "]"
-				imp := ""
-				detail := "google.protobuf.Any payload"
-				if unimported && defFile != filePath {
-					imp = defFile
-					detail = fmt.Sprintf("google.protobuf.Any payload (import %q)", defFile)
-				}
-				out = append(out, CompletionItem{
-					Label:         label,
-					InsertText:    label + afterCloseBrack,
-					Kind:          CompletionOption,
-					Detail:        detail,
-					Documentation: s.descriptorDoc(md, compile.SymbolMessage),
-					Deprecated:    isDescriptorDeprecated(md),
-					ReplaceSpan:   repSpan,
-					ImportPath:    imp,
-				})
-			}
-			nested := md.Messages()
-			for i := range nested.Len() {
-				walk(nested.Get(i))
-			}
-		}
-		msgs := fd.Messages()
-		for i := range msgs.Len() {
-			walk(msgs.Get(i))
-		}
+			return true
+		})
 	}
 
 	addCSTAnyDecls := func(p string, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
+		if p != filePath && fileDescByPath[p] == nil {
+			if fd := s.compiledFeaturesDescriptor(p, depTree); fd != nil {
+				addMsgFile(fd, unimported)
+			}
+		}
+		claimedInFile := make(map[protoreflect.FullName]bool, len(decls))
 		for _, d := range decls {
+			if claimedInFile[d.fullName] {
+				continue
+			}
+			claimedInFile[d.fullName] = true
+			if handledByDesc[p][d.fullName] {
+				continue
+			}
 			if d.kind != compile.SymbolMessage || d.node.Kind() != cst.KindMessageDecl || seen[d.fullName] {
 				continue
 			}
-			if p != filePath && !isCSTCrossFileVisible(d.node, depTree) {
+			if p != filePath && !isCSTCrossFileVisibleWithDesc(d.node, depTree, fileDescByPath[p]) {
 				continue
 			}
 			if !matchesAnyMsg(d.fullName) {
@@ -1931,7 +1982,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 				InsertText:    label + afterCloseBrack,
 				Kind:          CompletionOption,
 				Detail:        detail,
-				Documentation: extractDeclarationDoc(depTree, d.node),
+				Documentation: extractDeclarationDoc(d.node),
 				Deprecated:    d.deprecated,
 				ReplaceSpan:   repSpan,
 				ImportPath:    imp,
@@ -1995,36 +2046,75 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 	return out
 }
 
-func firstScopeFromAnchor(anchor protoreflect.FullName) protoreflect.FullName {
-	s := string(anchor)
-	if lastDot := strings.LastIndexByte(s, '.'); lastDot >= 0 {
-		return protoreflect.FullName(s[:lastDot])
+func candidateFullNamesInScope(raw string, anchor, committedUnimported protoreflect.FullName) []protoreflect.FullName {
+	if committedUnimported != "" {
+		return []protoreflect.FullName{committedUnimported}
 	}
-	return ""
+	clean := strings.TrimPrefix(raw, ".")
+	if strings.HasPrefix(raw, ".") {
+		return []protoreflect.FullName{protoreflect.FullName(clean)}
+	}
+	startScope := descriptor.FirstScopeFromAnchor(anchor)
+	var out []protoreflect.FullName
+	for cur := startScope; cur != ""; cur = cur.Parent() {
+		out = append(out, cur.Append(protoreflect.Name(clean)))
+	}
+	return append(out, protoreflect.FullName(clean))
 }
 
-func findMessageSetExtension(md protoreflect.MessageDescriptor, targetSet protoreflect.FullName) (protoreflect.FieldDescriptor, bool) {
-	if md == nil || targetSet == "" {
-		return nil, false
+func (s *Snapshot) resolveParenthesizedOptionPart(
+	filePath string,
+	tree *syntax.Tree,
+	anchor protoreflect.FullName,
+	curMsg protoreflect.MessageDescriptor,
+	curMsgFull protoreflect.FullName,
+	rawPart string,
+	allowUnimported bool,
+	compRes *compile.Result,
+) protoreflect.FieldDescriptor {
+	if extFD := s.resolveOptionExtension(filePath, tree, anchor, curMsg, curMsgFull, rawPart, allowUnimported, compRes); extFD != nil {
+		return extFD
 	}
-	exts := md.Extensions()
-	for i := range exts.Len() {
-		xd := exts.Get(i)
-		if xd.ContainingMessage() != nil &&
-			xd.ContainingMessage().FullName() == targetSet &&
-			xd.Kind() == protoreflect.MessageKind &&
-			xd.Cardinality() == protoreflect.Optional &&
-			xd.Message() != nil &&
-			xd.Message().FullName() == md.FullName() {
-			return xd, true
+	if curMsg == nil || rawPart == "" {
+		return nil
+	}
+	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
+	var committedUnimported protoreflect.FullName
+	if compRes != nil && compRes.Symbols() != nil {
+		res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, rawPart, anchor, compile.LookupAll, true)
+		if res.Status == compile.LookupOK && res.Symbol != nil {
+			if res.Symbol.FullName.Parent() == curMsg.FullName() {
+				return curMsg.Fields().ByName(res.Symbol.FullName.Name())
+			}
+			return nil
+		}
+		if res.Status == compile.LookupShadowedAggregate {
+			return nil
+		}
+		if res.Status == compile.LookupNotImported {
+			if !allowUnimported {
+				return nil
+			}
+			if res.ResolvedName != "" && res.Unimported != nil && res.Unimported.FullName == res.ResolvedName {
+				committedUnimported = res.ResolvedName
+			}
 		}
 	}
-	return nil, false
-}
-
-func isMessageSetExtensionMessage(md protoreflect.MessageDescriptor, targetSet protoreflect.FullName) bool {
-	_, ok := findMessageSetExtension(md, targetSet)
-	return ok
+	defFile := descriptorFilePath(curMsg)
+	isImported := defFile == "" || defFile == filePath || rtDeps[defFile] || optDeps[defFile]
+	if !isImported {
+		if !allowUnimported || !s.isTypeDescriptorVisibleToCaller(filePath, defFile, curMsg, compile.SymbolMessage) {
+			return nil
+		}
+	}
+	for _, cand := range candidateFullNamesInScope(rawPart, anchor, committedUnimported) {
+		if cand.Parent() == curMsg.FullName() {
+			if fd := curMsg.Fields().ByName(cand.Name()); fd != nil {
+				return fd
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Snapshot) resolveOptionExtension(
@@ -2051,31 +2141,79 @@ func (s *Snapshot) resolveOptionExtension(
 	}
 
 	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
+	importedOrder := sortedImportedClosurePaths(filePath, rtDeps, optDeps)
+
+	var committedUnimported protoreflect.FullName
 	if compRes != nil && compRes.Symbols() != nil {
 		res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, rawExt, anchor, compile.LookupAll, true)
 		if res.Status == compile.LookupOK && res.Symbol != nil {
-			if fd := s.findExtensionFieldDescriptor(res.Symbol.FullName, compRes); matchesTarget(fd) && fd.FullName() == res.Symbol.FullName {
+			if fd := s.findExtensionFieldDescriptorInFile(res.Symbol.File, res.Symbol.FullName, compRes); matchesTarget(fd) &&
+				fd.FullName() == res.Symbol.FullName {
 				return fd
+			}
+			if filePath != "" && filePath != res.Symbol.File {
+				if fd := s.findExtensionFieldDescriptorInFile(filePath, res.Symbol.FullName, compRes); matchesTarget(fd) && fd.FullName() == res.Symbol.FullName {
+					return fd
+				}
+			}
+			for _, p := range importedOrder {
+				if p == res.Symbol.File {
+					continue
+				}
+				if fd := s.findExtensionFieldDescriptorInFile(p, res.Symbol.FullName, compRes); matchesTarget(fd) &&
+					fd.FullName() == res.Symbol.FullName {
+					return fd
+				}
+			}
+			return nil
+		}
+		if res.Status == compile.LookupShadowedAggregate {
+			return nil
+		}
+		if res.Status == compile.LookupNotImported {
+			if !allowUnimported {
+				return nil
+			}
+			if res.ResolvedName != "" && res.Unimported != nil && res.Unimported.FullName == res.ResolvedName {
+				committedUnimported = res.ResolvedName
 			}
 		}
 	}
 
-	clean := strings.TrimPrefix(rawExt, ".")
-	startScope := firstScopeFromAnchor(anchor)
-	var candidateNames []protoreflect.FullName
-	if strings.HasPrefix(rawExt, ".") {
-		candidateNames = []protoreflect.FullName{protoreflect.FullName(clean)}
-	} else {
-		for cur := startScope; cur != ""; cur = cur.Parent() {
-			candidateNames = append(candidateNames, cur.Append(protoreflect.Name(clean)))
-		}
-		candidateNames = append(candidateNames, protoreflect.FullName(clean))
-	}
+	candidateNames := candidateFullNamesInScope(rawExt, anchor, committedUnimported)
 
 	for _, cand := range candidateNames {
-		if fd := s.findExtensionFieldDescriptor(cand, compRes); matchesTarget(fd) && fd.FullName() == cand {
-			p := fd.ParentFile().Path()
-			if rtDeps[p] || optDeps[p] || (allowUnimported && isCrossFileVisibleExtension(fd, p, filePath)) {
+		if filePath != "" {
+			if selfFD := s.importedFileDescriptorForCompletion(filePath, compRes); selfFD != nil {
+				if xd := descriptor.FindExtensionInFile(selfFD, cand); xd != nil && matchesTarget(xd) {
+					return xd
+				}
+			}
+		}
+		for _, p := range importedOrder {
+			if depFD := s.importedFileDescriptorForCompletion(p, compRes); depFD != nil {
+				if xd := descriptor.FindExtensionInFile(depFD, cand); xd != nil && matchesTarget(xd) {
+					return xd
+				}
+			}
+		}
+		if allowUnimported {
+			if compRes != nil && compRes.Set() != nil {
+				for _, df := range compRes.Set().Files() {
+					p := df.Path()
+					if p == filePath || rtDeps[p] || optDeps[p] {
+						continue
+					}
+					if xd := descriptor.FindExtensionInFile(df, cand); xd != nil &&
+						matchesTarget(xd) && s.isCrossFileVisibleExtension(xd, p, filePath) {
+						return xd
+					}
+				}
+			}
+			if fd, ok := s.findMatchingFallbackExtension(cand, func(fd protoreflect.FieldDescriptor) bool {
+				p := fd.ParentFile().Path()
+				return fd.FullName() == cand && matchesTarget(fd) && !rtDeps[p] && !optDeps[p] && p != filePath && s.isCrossFileVisibleExtension(fd, p, filePath)
+			}); ok {
 				return fd
 			}
 		}
@@ -2086,86 +2224,22 @@ func (s *Snapshot) resolveOptionExtension(
 	}
 	for _, roFD := range s.readOnlyExtensionFiles() {
 		var found protoreflect.FieldDescriptor
-		collectFileExtensions(roFD, func(xd protoreflect.FieldDescriptor, defFile string) {
-			if found != nil || !matchesTarget(xd) || !isCrossFileVisibleExtension(xd, defFile, filePath) {
-				return
+		defFile := roFD.Path()
+		descriptor.ForEachExtensionInFile(roFD, func(xd protoreflect.ExtensionDescriptor) bool {
+			if !matchesTarget(xd) || !s.isCrossFileVisibleExtension(xd, defFile, filePath) {
+				return true
 			}
 			if slices.Contains(candidateNames, xd.FullName()) {
 				found = xd
+				return false
 			}
+			return true
 		})
 		if found != nil {
 			return found
 		}
 	}
 	return nil
-}
-
-func (s *Snapshot) findVisibleMessageDescriptor(fullName protoreflect.FullName, compRes *compile.Result) protoreflect.MessageDescriptor {
-	if md := s.findMessageDescriptor(fullName, compRes); md != nil {
-		return md
-	}
-	if s.ws == nil {
-		return nil
-	}
-	for _, roFD := range s.readOnlyExtensionFiles() {
-		if d := findMessageInFile(roFD, fullName); d != nil {
-			return d
-		}
-	}
-	for _, roU := range s.ws.readOnlyUnits() {
-		if !s.Exists(roU.path) {
-			continue
-		}
-		for _, d := range roU.declarations() {
-			if d.kind == compile.SymbolMessage && d.fullName == fullName {
-				if roRes, _, err := s.compileFilePartial(roU.path); err == nil && roRes != nil {
-					if md := s.findMessageDescriptor(fullName, roRes); md != nil {
-						return md
-					}
-				}
-				break
-			}
-		}
-	}
-	return nil
-}
-
-func findMessageInFile(fd protoreflect.FileDescriptor, fullName protoreflect.FullName) protoreflect.MessageDescriptor {
-	var walk func(md protoreflect.MessageDescriptor) protoreflect.MessageDescriptor
-	walk = func(md protoreflect.MessageDescriptor) protoreflect.MessageDescriptor {
-		if md.FullName() == fullName {
-			return md
-		}
-		nested := md.Messages()
-		for i := range nested.Len() {
-			if m := walk(nested.Get(i)); m != nil {
-				return m
-			}
-		}
-		return nil
-	}
-	msgs := fd.Messages()
-	for i := range msgs.Len() {
-		if m := walk(msgs.Get(i)); m != nil {
-			return m
-		}
-	}
-	return nil
-}
-
-func isCrossFileVisibleExtension(xd protoreflect.FieldDescriptor, definingFile, callerFile string) bool {
-	if definingFile == callerFile {
-		return true
-	}
-	for p := xd.Parent(); p != nil; p = p.Parent() {
-		if md, ok := p.(protoreflect.MessageDescriptor); ok {
-			if dm, dOK := md.(*descriptor.Message); dOK && dm.EffectiveVisibility() == descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // completeCustomOptionExtensions collects option/aggregate extensions targeting
@@ -2179,7 +2253,7 @@ func isCrossFileVisibleExtension(xd protoreflect.FieldDescriptor, definingFile, 
 func (s *Snapshot) completeCustomOptionExtensions(
 	filePath string,
 	tree *syntax.Tree,
-	scope protoreflect.FullName,
+	anchor protoreflect.FullName,
 	extendeeFull protoreflect.FullName,
 	typedPrefix string,
 	repSpan span.Span,
@@ -2188,6 +2262,7 @@ func (s *Snapshot) completeCustomOptionExtensions(
 	excluded map[protoreflect.FullName]bool,
 	compRes *compile.Result,
 ) []CompletionItem {
+	scope := descriptor.FirstScopeFromAnchor(anchor)
 	isBracketWrap := strings.HasPrefix(bracketWrapMode, "[")
 	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
 	visiblePaths := s.visibleSlice()
@@ -2203,7 +2278,7 @@ func (s *Snapshot) completeCustomOptionExtensions(
 		if xd == nil || xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != extendeeFull {
 			return
 		}
-		if excluded[xd.FullName()] || seen[xd.FullName()] || !isCrossFileVisibleExtension(xd, definingFile, filePath) {
+		if excluded[xd.FullName()] || seen[xd.FullName()] || (unimported && !s.isCrossFileVisibleExtension(xd, definingFile, filePath)) {
 			return
 		}
 		// Same-file custom FeatureSet extensions cannot be used in the file defining them.
@@ -2211,11 +2286,54 @@ func (s *Snapshot) completeCustomOptionExtensions(
 			return
 		}
 
+		_, isMsgParent := xd.Parent().(protoreflect.MessageDescriptor)
+		defPkg := xd.ParentFile().Package()
+		msgRel := strings.TrimPrefix(string(xd.FullName()), string(defPkg)+".")
+		needsPkgPrefix := isMsgParent && defPkg != "" && definingFile != filePath && !rtDeps[definingFile] &&
+			(optDeps[definingFile] || (unimported && tree != nil && tree.Mode().AtLeastEdition2024()))
+
+		forbidExt := func(cand string) bool {
+			if cand == "" {
+				return true
+			}
+			if !strings.HasPrefix(cand, ".") && needsPkgPrefix && len(cand) <= len(msgRel) {
+				return true
+			}
+			if !unimported && compRes != nil && compRes.Symbols() != nil {
+				syms := compRes.Symbols()
+				if len(syms.SymbolsAt(xd.FullName())) > 0 {
+					res := syms.Resolve(filePath, rtDeps, optDeps, cand, anchor, compile.LookupAll, true)
+					return res.Status != compile.LookupOK || res.Symbol == nil || res.Symbol.FullName != xd.FullName()
+				}
+			}
+			return !willResolveInScope(xd.FullName(), scope, cand, compile.LookupAll, compRes, filePath, rtDeps, optDeps, true)
+		}
+		qualifyExt := func(cand string) (string, bool) {
+			if !forbidExt(cand) {
+				return cand, true
+			}
+			full := string(xd.FullName())
+			if !forbidExt(full) {
+				return full, true
+			}
+			if isBracketWrap {
+				return "", false
+			}
+			rooted := "." + full
+			if !forbidExt(rooted) {
+				return rooted, true
+			}
+			return "", false
+		}
+
 		var candText string
 		matched := false
 		if strings.HasPrefix(typedPrefix, ".") {
+			if isBracketWrap {
+				return
+			}
 			candText = "." + string(xd.FullName())
-			matched = strings.HasPrefix(candText, typedPrefix)
+			matched = strings.HasPrefix(candText, typedPrefix) && !forbidExt(candText)
 		} else if isBracketWrap {
 			candText = string(xd.FullName())
 			if strings.HasPrefix(candText, typedPrefix) {
@@ -2229,6 +2347,9 @@ func (s *Snapshot) completeCustomOptionExtensions(
 					matched = true
 				}
 			}
+			if matched {
+				candText, matched = qualifyExt(candText)
+			}
 		} else {
 			shortLabel := formatRelativeSymbolName(xd.FullName(), scope)
 			candText = shortLabel
@@ -2239,6 +2360,9 @@ func (s *Snapshot) completeCustomOptionExtensions(
 				matched = true
 			} else if !strings.Contains(typedPrefix, ".") && strings.HasPrefix(string(xd.Name()), typedPrefix) {
 				matched = true
+			}
+			if matched {
+				candText, matched = qualifyExt(candText)
 			}
 		}
 		if !matched {
@@ -2277,21 +2401,25 @@ func (s *Snapshot) completeCustomOptionExtensions(
 		})
 	}
 
+	scanExts := func(fd protoreflect.FileDescriptor, unimported bool) {
+		defFile := fd.Path()
+		descriptor.ForEachExtensionInFile(fd, func(xd protoreflect.ExtensionDescriptor) bool {
+			addExt(xd, defFile, unimported)
+			return true
+		})
+	}
+
 	// Pass 1: already-imported files in runtime or option import closures.
 	if compRes != nil && compRes.Set() != nil {
 		for _, fd := range compRes.Set().Files() {
 			if isImported(fd.Path()) {
-				collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
-					addExt(xd, defFile, false)
-				})
+				scanExts(fd, false)
 			}
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
 		if isImported(fd.Path()) {
-			collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
-				addExt(xd, defFile, false)
-			})
+			scanExts(fd, false)
 		}
 	}
 
@@ -2300,51 +2428,23 @@ func (s *Snapshot) completeCustomOptionExtensions(
 	if compRes != nil && compRes.Set() != nil {
 		for _, fd := range compRes.Set().Files() {
 			if !isImported(fd.Path()) && isVisiblePath(fd.Path()) {
-				collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
-					addExt(xd, defFile, true)
-				})
+				scanExts(fd, true)
 			}
 		}
 	}
 	if s.ws != nil {
 		for _, fd := range s.readOnlyExtensionFiles() {
 			if !isImported(fd.Path()) && s.Exists(fd.Path()) {
-				collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
-					addExt(xd, defFile, true)
-				})
+				scanExts(fd, true)
 			}
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
 		if !isImported(fd.Path()) {
-			collectFileExtensions(fd, func(xd protoreflect.FieldDescriptor, defFile string) {
-				addExt(xd, defFile, true)
-			})
+			scanExts(fd, true)
 		}
 	}
 	return out
-}
-
-func collectFileExtensions(fd protoreflect.FileDescriptor, fn func(protoreflect.FieldDescriptor, string)) {
-	exts := fd.Extensions()
-	for i := range exts.Len() {
-		fn(exts.Get(i), fd.Path())
-	}
-	var walkMsg func(md protoreflect.MessageDescriptor)
-	walkMsg = func(md protoreflect.MessageDescriptor) {
-		mExts := md.Extensions()
-		for i := range mExts.Len() {
-			fn(mExts.Get(i), fd.Path())
-		}
-		nested := md.Messages()
-		for i := range nested.Len() {
-			walkMsg(nested.Get(i))
-		}
-	}
-	msgs := fd.Messages()
-	for i := range msgs.Len() {
-		walkMsg(msgs.Get(i))
-	}
 }
 
 func (s *Snapshot) descriptorDoc(d protoreflect.Descriptor, kind compile.SymbolKind) string {
@@ -2352,20 +2452,17 @@ func (s *Snapshot) descriptorDoc(d protoreflect.Descriptor, kind compile.SymbolK
 		return ""
 	}
 	defFile := d.ParentFile().Path()
+	if wf, ok := wkt.Lookup(defFile); ok && d.ParentFile() == wf {
+		return extractSourceLocationDoc(wf.SourceLocations().ByDescriptor(d))
+	}
 	if u, err := s.parsedUnit(defFile); err == nil && u != nil {
-		wantFull := d.FullName()
-		decls, indices := u.declarationIndices(wantFull)
-		evDesc, isEV := d.(protoreflect.EnumValueDescriptor)
-		for _, idx := range indices {
-			entry := decls[idx]
-			if entry.kind == kind {
-				if isEV && entry.enumParent != "" && entry.enumParent != evDesc.Parent().FullName() {
-					continue
-				}
-				if doc := extractDeclarationDoc(u.tree, entry.node); doc != "" {
-					return doc
-				}
-				break
+		var wantEnumParent protoreflect.FullName
+		if evDesc, isEV := d.(protoreflect.EnumValueDescriptor); isEV {
+			wantEnumParent = evDesc.Parent().FullName()
+		}
+		if entry, ok := u.matchDeclaration(d.FullName(), kind, wantEnumParent, span.Span{}); ok {
+			if doc := extractDeclarationDoc(entry.node); doc != "" {
+				return doc
 			}
 		}
 	}
@@ -2376,7 +2473,7 @@ func (s *Snapshot) descriptorDoc(d protoreflect.Descriptor, kind compile.SymbolK
 	if ev, ok := d.(protoreflect.EnumValueDescriptor); ok && ev.Parent() != nil {
 		enumParent = ev.Parent().FullName()
 	}
-	if fbDesc := s.findReflectDescriptor(d.FullName(), enumParent, kind, nil); fbDesc != nil && fbDesc.ParentFile() != nil {
+	if fbDesc := s.findReflectDescriptor(defFile, d.FullName(), enumParent, kind, nil); fbDesc != nil && fbDesc.ParentFile() != nil {
 		return extractSourceLocationDoc(fbDesc.ParentFile().SourceLocations().ByDescriptor(fbDesc))
 	}
 	return ""

@@ -125,4 +125,102 @@ func TestEnumsScalarsAndIdentValidation(t *testing.T) {
 	if sc, repl, ok := syntax.LookupScalarForMode("sint64", syntax.ModeEditionUnstable); ok || sc != syntax.ScalarNone || repl != "zigzag64" {
 		t.Fatalf("UNSTABLE sint64 = (%v, %q, %v)", sc, repl, ok)
 	}
+
+	// Verify ScalarTypeNames, MapKeyScalarTypeNames, IsScalarTypeName, IsMapKeyScalarTypeName, and IsMapKey.
+	allScalars := syntax.ScalarTypeNames()
+	mapScalars := syntax.MapKeyScalarTypeNames()
+	if len(allScalars) != 15 || len(mapScalars) != 12 {
+		t.Fatalf("scalar counts = (%d, %d), want (15, 12)", len(allScalars), len(mapScalars))
+	}
+	if syntax.IsScalarTypeName("group") || syntax.IsMapKeyScalarTypeName("bytes") || syntax.IsMapKeyScalarTypeName("double") || syntax.ScalarFloat.IsMapKey() {
+		t.Fatal("unexpected scalar/map-key classification on group/bytes/double/float")
+	}
+	for _, name := range allScalars {
+		if !syntax.IsScalarTypeName(name) {
+			t.Fatalf("IsScalarTypeName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range mapScalars {
+		if !syntax.IsMapKeyScalarTypeName(name) {
+			t.Fatalf("IsMapKeyScalarTypeName(%q) = false, want true", name)
+		}
+	}
+
+	// Verify ParseSignedInt32Element across positive, negative, boundary, hex, and malformed CST elements.
+	tree := syntax.Parse([]byte(`syntax = "proto3";
+enum E {
+  Z = 0;
+  MAX = 2147483647;
+  MIN = -2147483648;
+  HEX = -0x10;
+  OVER_POS = 2147483648;
+  OVER_NEG = -2147483649;
+  BAD_HEX = 0x;
+  NO_LIT = -;
+}
+`), syntax.Options{})
+	wantNums := map[string]struct {
+		val int32
+		ok  bool
+	}{
+		"Z":        {0, true},
+		"MAX":      {2147483647, true},
+		"MIN":      {-2147483648, true},
+		"HEX":      {-16, true},
+		"OVER_POS": {0, false},
+		"OVER_NEG": {0, false},
+		"BAD_HEX":  {0, false},
+		"NO_LIT":   {0, false},
+	}
+	seen := 0
+	for ed := range tree.View().Enums() {
+		for ev := range ed.Values() {
+			nm, _ := ev.NameToken()
+			el, hasEl := ev.NumberElement()
+			if !hasEl {
+				t.Fatalf("missing NumberElement for %s", nm.Text())
+			}
+			got, ok := syntax.ParseSignedInt32Element(el)
+			want := wantNums[nm.Text()]
+			if ok != want.ok || got != want.val {
+				t.Fatalf("ParseSignedInt32Element(%s) = (%d, %v), want (%d, %v)", nm.Text(), got, ok, want.val, want.ok)
+			}
+			seen++
+		}
+	}
+	if seen != len(wantNums) {
+		t.Fatalf("checked %d enum values, want %d", seen, len(wantNums))
+	}
+
+	tree64 := syntax.Parse([]byte(`syntax = "proto2";
+message M {
+  optional int64 a = 1 [default = 9223372036854775807];
+  optional int64 b = 2 [default = -9223372036854775808];
+  optional int64 c = 3 [default = 9223372036854775808];
+  optional int64 d = 4 [default = -9223372036854775809];
+}
+`), syntax.Options{})
+	want64 := map[string]struct {
+		val int64
+		ok  bool
+	}{
+		"a": {9223372036854775807, true},
+		"b": {-9223372036854775808, true},
+		"c": {0, false},
+		"d": {0, false},
+	}
+	for md := range tree64.View().Messages() {
+		for fd := range md.Fields() {
+			nm, _ := fd.NameToken()
+			opts, _ := fd.Options()
+			for oa := range opts.Entries() {
+				el, _ := oa.ValueElement()
+				got, ok := syntax.ParseSignedInt64Element(el)
+				w := want64[nm.Text()]
+				if ok != w.ok || got != w.val {
+					t.Fatalf("ParseSignedInt64Element(%s) = (%d, %v), want (%d, %v)", nm.Text(), got, ok, w.val, w.ok)
+				}
+			}
+		}
+	}
 }

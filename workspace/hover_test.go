@@ -5,7 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/source"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
@@ -322,4 +325,407 @@ service Relay {
 	if strings.Contains(svcMD, "Features:") {
 		t.Fatalf("unexpected Service hover Markdown:\n%s", svcMD)
 	}
+
+	// Sibling C++-scoped enum values sharing `FullName` (`acme.hover.SHARED_VAL`) and duplicate mid-edit declarations
+	// must match their own `NameSpan` / `EnumParent` rather than picking `indices[0]`.
+	enumCollisionSrc := []byte(`syntax = "proto2";
+package acme.hover;
+
+enum FirstEnum {
+  // Doc for FirstEnum SHARED_VAL.
+  SHARED_VAL = 1 [deprecated = true];
+}
+
+enum SecondEnum {
+  // Doc for SecondEnum SHARED_VAL.
+  SHARED_VAL = 7;
+}
+
+message Holder {
+  optional SecondEnum second = 1 [default = SHARED_VAL];
+}
+
+// Doc for first DupMsg.
+message DupMsg {
+  option deprecated = true;
+}
+
+// Doc for second DupMsg.
+message DupMsg {}
+`)
+	wsCol, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{"acme/collision.proto": enumCollisionSrc}),
+		Files:    []string{"acme/collision.proto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapCol := wsCol.Snapshot()
+	colStr := string(enumCollisionSrc)
+
+	secondDeclOff := strings.Index(colStr, "Doc for SecondEnum SHARED_VAL.\n  SHARED_VAL") + len("Doc for SecondEnum SHARED_VAL.\n  ") + 2
+	hSecondDecl, err := snapCol.Hover("acme/collision.proto", secondDeclOff)
+	if err != nil || hSecondDecl == nil {
+		t.Fatalf("Hover(SecondEnum.SHARED_VAL decl) = (%+v, %v)", hSecondDecl, err)
+	}
+	if hSecondDecl.Deprecated || !strings.Contains(hSecondDecl.Documentation, "SecondEnum SHARED_VAL") {
+		t.Fatalf("Hover(SecondEnum.SHARED_VAL decl) misattributed FirstEnum metadata: %+v", hSecondDecl)
+	}
+	if evDesc, ok := hSecondDecl.Descriptor.(protoreflect.EnumValueDescriptor); !ok || evDesc.Parent().FullName() != "acme.hover.SecondEnum" || evDesc.Number() != 7 {
+		t.Fatalf("Hover(SecondEnum.SHARED_VAL decl) Descriptor = %+v, want SecondEnum SHARED_VAL=7", hSecondDecl.Descriptor)
+	}
+
+	defaultRefOff := strings.Index(colStr, "default = SHARED_VAL") + len("default = ") + 2
+	hDefaultRef, err := snapCol.Hover("acme/collision.proto", defaultRefOff)
+	if err != nil || hDefaultRef == nil {
+		t.Fatalf("Hover(default = SHARED_VAL) = (%+v, %v)", hDefaultRef, err)
+	}
+	if hDefaultRef.Deprecated || !strings.Contains(hDefaultRef.Documentation, "SecondEnum SHARED_VAL") || !strings.Contains(hDefaultRef.Markdown(), "`value=7`") {
+		t.Fatalf("Hover(default = SHARED_VAL) misattributed FirstEnum metadata: %+v (md=%s)", hDefaultRef, hDefaultRef.Markdown())
+	}
+	if evRefDesc, ok := hDefaultRef.Descriptor.(protoreflect.EnumValueDescriptor); !ok || evRefDesc.Parent().FullName() != "acme.hover.SecondEnum" || evRefDesc.Number() != 7 {
+		t.Fatalf("Hover(default = SHARED_VAL) Descriptor = %+v, want SecondEnum SHARED_VAL=7", hDefaultRef.Descriptor)
+	}
+	defLoc, err := snapCol.Definition("acme/collision.proto", defaultRefOff)
+	if err != nil || len(defLoc) != 1 || !(defLoc[0].NameSpan.Start <= secondDeclOff && secondDeclOff <= defLoc[0].NameSpan.End) {
+		t.Fatalf("Definition(default = SHARED_VAL) = (%+v, %v), want SecondEnum.SHARED_VAL span around %d", defLoc, err, secondDeclOff)
+	}
+
+	secondDupMsgOff := strings.Index(colStr, "Doc for second DupMsg.\nmessage DupMsg") + len("Doc for second DupMsg.\nmessage ") + 2
+	hSecondDup, err := snapCol.Hover("acme/collision.proto", secondDupMsgOff)
+	if err != nil || hSecondDup == nil {
+		t.Fatalf("Hover(second DupMsg) = (%+v, %v)", hSecondDup, err)
+	}
+	if hSecondDup.Deprecated || hSecondDup.Descriptor != nil || !strings.Contains(hSecondDup.Documentation, "second DupMsg") {
+		t.Fatalf("Hover(second DupMsg) misattributed first DupMsg metadata: %+v", hSecondDup)
+	}
+
+	// Cross-file duplicate declarations (`a.proto` vs `b.proto` at identical NameSpan offsets!) and cross-kind collisions
+	// (`enum CrossKind` vs `message CrossKind`) must resolve `b.proto`'s own non-deprecated Descriptor and never leak `a.proto`'s
+	// deprecated Descriptor or SemModDeprecated onto `b.proto`.
+	crossASrc := []byte("syntax = \"proto3\";\npackage acme.hover;\nmessage CrossDup {\n  option deprecated = true;\n  string a = 1;\n}\nenum CrossKind {\n  option deprecated = true;\n  CK_ZERO = 0;\n}\n")
+	crossBSrc := []byte("syntax = \"proto3\";\npackage acme.hover;\nmessage CrossDup { // Doc for B CrossDup.\n  int32 b = 1;\n}\n// Doc for B CrossKind message.\nmessage CrossKind {\n  int32 k = 1;\n}\n")
+	wsCross, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a.proto": crossASrc,
+			"acme/b.proto": crossBSrc,
+		}),
+		Files: []string{"acme/a.proto", "acme/b.proto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapCross := wsCross.Snapshot()
+	bStr := string(crossBSrc)
+	bDupOff := strings.Index(bStr, "message CrossDup") + len("message ") + 2
+	hBDup, err := snapCross.Hover("acme/b.proto", bDupOff)
+	if err != nil || hBDup == nil || hBDup.Deprecated || !strings.Contains(hBDup.Documentation, "B CrossDup") {
+		t.Fatalf("Hover(cross-file duplicate CrossDup in b.proto) = %+v (err=%v), want Deprecated=false and B doc", hBDup, err)
+	}
+	if md, ok := hBDup.Descriptor.(protoreflect.MessageDescriptor); !ok || md.ParentFile().Path() != "acme/b.proto" || md.Fields().ByName("b") == nil || md.Fields().ByName("a") != nil {
+		t.Fatalf("Hover(cross-file duplicate CrossDup in b.proto) Descriptor = %v, want acme/b.proto MessageDescriptor with field b", hBDup.Descriptor)
+	}
+	bKindOff := strings.Index(bStr, "message CrossKind") + len("message ") + 2
+	hBKind, err := snapCross.Hover("acme/b.proto", bKindOff)
+	if err != nil || hBKind == nil || hBKind.Deprecated || !strings.HasPrefix(hBKind.Signature, "message ") {
+		t.Fatalf("Hover(cross-kind collision CrossKind in b.proto) = %+v (err=%v), want message signature with Deprecated=false", hBKind, err)
+	}
+	if md, ok := hBKind.Descriptor.(protoreflect.MessageDescriptor); !ok || md.ParentFile().Path() != "acme/b.proto" || md.Fields().ByName("k") == nil {
+		t.Fatalf("Hover(cross-kind collision CrossKind in b.proto) Descriptor = %v, want acme/b.proto MessageDescriptor with field k", hBKind.Descriptor)
+	}
+	semToks, err := snapCross.SemanticTokens("acme/b.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range semToks {
+		if st.Modifiers&SemModDeprecated != 0 {
+			t.Fatalf("SemanticTokens(b.proto) leaked SemModDeprecated from a.proto collision: %+v", st)
+		}
+	}
+
+	// Prebuilt fallback descriptor (`Options.Descriptors`) must NOT leak onto an unimported editable file's same-FullName declaration
+	// when an unrelated compile error occurs in the editable file.
+	preRes, err := wsCross.Snapshot().Compile([]string{"acme/a.proto"}, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bUnimportedWithErr := []byte("syntax = \"proto3\";\npackage acme.hover;\nimport\n// Doc for isolated B CrossDup.\nmessage CrossDup {\n  int32 b = 1;\n}\n")
+	wsPreLeak, err := New(Options{
+		Resolver:    source.MustNewMap(map[string][]byte{"acme/b.proto": bUnimportedWithErr}),
+		Files:       []string{"acme/b.proto"},
+		Descriptors: preRes.Set(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPreLeak := wsPreLeak.Snapshot()
+	hPreB, err := snapPreLeak.Hover("acme/b.proto", strings.Index(string(bUnimportedWithErr), "message CrossDup")+len("message ")+2)
+	if err != nil || hPreB == nil || hPreB.Deprecated {
+		t.Fatalf("Hover(unimported b.proto CrossDup with prebuilt Descriptors) leaked prebuilt metadata: %+v (err=%v)", hPreB, err)
+	}
+	if md, ok := hPreB.Descriptor.(protoreflect.MessageDescriptor); !ok || md.ParentFile().Path() != "acme/b.proto" || md.Fields().ByName("b") == nil || md.Fields().ByName("a") != nil {
+		t.Fatalf("Hover(unimported b.proto recovered CrossDup) Descriptor = %v, want acme/b.proto MessageDescriptor with field b", hPreB.Descriptor)
+	}
+	bUnimportedUnmat := []byte("syntax = \"proto3\";\npackage acme.hover;\nenum CrossDup { Z = 0; }\n// Doc for unmaterialized B CrossDup.\nmessage CrossDup {\n  int32 b = 1;\n}\n")
+	snapPreUnmat, err := snapPreLeak.Update("acme/b.proto", bUnimportedUnmat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hPreUnmat, err := snapPreUnmat.Hover("acme/b.proto", strings.Index(string(bUnimportedUnmat), "message CrossDup")+len("message ")+2)
+	if err != nil || hPreUnmat == nil || hPreUnmat.Deprecated || hPreUnmat.Descriptor != nil {
+		t.Fatalf("Hover(unimported unmaterialized b.proto CrossDup with prebuilt Descriptors) leaked prebuilt metadata: %+v (err=%v)", hPreUnmat, err)
+	}
+
+	// `resolveGroupDualNames` on prebuilt `descriptor.NewPartialSet` with cross-file `FullName` collisions
+	// must scope strictly to `sym.File` so a proto2 `group Grp` in `a.proto` does NOT misclassify `message Grp`
+	// in `b.proto` (where `b.proto` also declares an unrelated deprecated `optional int32 grp = 2`).
+	grpCompA, err := compile.Compile([]string{"a.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a.proto": []byte("syntax = \"proto2\";\npackage p;\nmessage M {\n  optional group Grp = 1 {\n    optional int32 a = 1;\n  }\n}\n"),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpCompB, err := compile.Compile([]string{"b.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"b.proto": []byte("syntax = \"proto2\";\npackage p;\nmessage M {\n  message Grp {}\n  optional int32 grp = 2 [deprecated = true];\n}\n"),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfA, _ := grpCompA.Set().FileByPath("a.proto")
+	dfB, _ := grpCompB.Set().FileByPath("b.proto")
+	partialCollSet, err := descriptor.NewPartialSet(dfA, dfB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	useBGrpSrc := []byte("syntax = \"proto2\";\npackage app;\nimport \"b.proto\";\nmessage Use {\n  optional p.M.Grp g = 1;\n}\n")
+	wsPartialGrp, err := New(Options{
+		Resolver:    source.MustNewMap(map[string][]byte{"use_b.proto": useBGrpSrc}),
+		Files:       []string{"use_b.proto"},
+		Descriptors: partialCollSet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPartialGrp := wsPartialGrp.Snapshot()
+	useGrpOff := strings.Index(string(useBGrpSrc), "p.M.Grp") + len("p.M.") + 1
+	hUseGrp, err := snapPartialGrp.Hover("use_b.proto", useGrpOff)
+	if err != nil || hUseGrp == nil || hUseGrp.Deprecated {
+		t.Fatalf("Hover(p.M.Grp in b.proto with colliding group Grp in a.proto) = %+v (err=%v), want Deprecated=false", hUseGrp, err)
+	}
+	useSemToks, err := snapPartialGrp.SemanticTokens("use_b.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range useSemToks {
+		if st.Modifiers&SemModDeprecated != 0 {
+			t.Fatalf("SemanticTokens(use_b.proto) leaked SemModDeprecated from unrelated b.proto field grp via a.proto group collision: %+v", st)
+		}
+	}
+
+	// Built-in WKT enum option value (`option optimize_for = SPEED;`) colliding with an editable non-enum-value symbol
+	// (`message SPEED {}` in `package google.protobuf.FileOptions;`) must still resolve to WKT `OptimizeMode.SPEED`.
+	wktColSrc := []byte("syntax = \"proto2\";\npackage google.protobuf.FileOptions;\noption optimize_for = SPEED;\nmessage SPEED {}\n")
+	wsWKTCol, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"acme/opt_col.proto": wktColSrc}),
+		Files:                  []string{"acme/opt_col.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapWKTCol := wsWKTCol.Snapshot()
+	speedOptOff := strings.Index(string(wktColSrc), "optimize_for = SPEED") + len("optimize_for = ") + 2
+	hSpeedOpt, err := snapWKTCol.Hover("acme/opt_col.proto", speedOptOff)
+	if err != nil || hSpeedOpt == nil || !strings.Contains(hSpeedOpt.Markdown(), "`value=1`") {
+		t.Fatalf("Hover(option optimize_for = SPEED with colliding message SPEED) = %+v (err=%v)", hSpeedOpt, err)
+	}
+	if _, rErr := snapWKTCol.PrepareRename("acme/opt_col.proto", speedOptOff); rErr == nil {
+		t.Fatalf("expected PrepareRename on WKT OptimizeMode.SPEED to refuse with ErrReadOnly despite colliding message SPEED")
+	}
+
+	// Parent message prefix lookup (`.acme.hover.ParentMsg.Child` imported from prebuilt `Descriptors`, while an unimported
+	// editable workspace file declares `enum ParentMsg { P0 = 0; }` in `package acme.hover`) must require `sym.Kind == SymbolMessage`.
+	preParentSrc := []byte("syntax = \"proto3\";\npackage acme.hover;\nmessage ParentMsg {\n  message Child {}\n}\n")
+	wsPreParent, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{"acme/pre_parent.proto": preParentSrc}),
+		Files:    []string{"acme/pre_parent.proto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preParentRes, err := wsPreParent.Snapshot().Compile([]string{"acme/pre_parent.proto"}, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unimportedEnumSrc := []byte("syntax = \"proto3\";\npackage acme.hover;\nenum ParentMsg { P0 = 0; }\n")
+	consumerChildSrc := []byte("syntax = \"proto3\";\npackage acme.app;\nimport \"acme/pre_parent.proto\";\nmessage Use {\n  .acme.hover.ParentMsg.Child c = 1;\n}\n")
+	wsParentCol, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/unimp_enum.proto": unimportedEnumSrc,
+			"acme/use_child.proto":  consumerChildSrc,
+		}),
+		Files:       []string{"acme/unimp_enum.proto", "acme/use_child.proto"},
+		Descriptors: preParentRes.Set(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentPrefixOff := strings.Index(string(consumerChildSrc), ".acme.hover.ParentMsg.Child") + len(".acme.hover.") + 2
+	hParentPrefix, err := wsParentCol.Snapshot().Hover("acme/use_child.proto", parentPrefixOff)
+	if err != nil || hParentPrefix == nil || !strings.HasPrefix(hParentPrefix.Signature, "message ") {
+		t.Fatalf("Hover(parent message prefix ParentMsg with unimported enum ParentMsg) = %+v (err=%v), want message ParentMsg", hParentPrefix, err)
+	}
+}
+
+func TestHoverAndSemanticTokensAfterTriviaEditAndCrossFileCollision(t *testing.T) {
+	t.Run("TriviaEditLinkCacheHitPreservesDescriptorHoverAndSemanticTokens", func(t *testing.T) {
+		origSrc := "edition = \"2024\";\npackage acme.trivia;\n\nimport \"google/protobuf/descriptor.proto\";\n\noption deprecated = true;\n\nexport message Item {\n  string name = 1;\n}\n"
+		useSrc := "edition = \"2024\";\npackage acme.trivia;\n\nimport \"acme/item.proto\";\n\nexport message Holder {\n  Item item = 1;\n}\n"
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"acme/item.proto":   []byte(origSrc),
+				"acme/holder.proto": []byte(useSrc),
+			}),
+			Files:                  []string{"acme/item.proto", "acme/holder.proto"},
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap1 := ws.Snapshot()
+		// Prime linkCache on snap1 before applying a trivia-only header comment edit.
+		if h1, err := snap1.Hover("acme/item.proto", strings.Index(origSrc, "name = 1")+1); err != nil || h1 == nil || h1.Descriptor == nil {
+			t.Fatalf("initial Hover(name) = %+v (err=%v), want non-nil Descriptor", h1, err)
+		}
+
+		editedSrc := "// leading trivia comment shifting all declaration spans\n" + origSrc
+		snap2, err := snap1.Update("acme/item.proto", []byte(editedSrc))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nameOff := strings.Index(editedSrc, "name = 1") + 1
+		hField, err := snap2.Hover("acme/item.proto", nameOff)
+		if err != nil || hField == nil {
+			t.Fatalf("post-trivia Hover(name) = %+v, err=%v", hField, err)
+		}
+		if hField.Descriptor == nil || hField.WireInfo == "" || hField.Features == nil {
+			t.Fatalf("post-trivia Hover(name) lost descriptor metadata: Descriptor=%v WireInfo=%q Features=%v Signature=%q",
+				hField.Descriptor, hField.WireInfo, hField.Features, hField.Signature)
+		}
+
+		msgDeclOff := strings.Index(editedSrc, "Item {") + 1
+		hMsgDecl, err := snap2.Hover("acme/item.proto", msgDeclOff)
+		if err != nil || hMsgDecl == nil || hMsgDecl.Descriptor == nil || hMsgDecl.Features == nil {
+			t.Fatalf("post-trivia Hover(Item decl) lost descriptor metadata: %+v (err=%v)", hMsgDecl, err)
+		}
+
+		refOff := strings.Index(useSrc, "Item item") + 1
+		hRef, err := snap2.Hover("acme/holder.proto", refOff)
+		if err != nil || hRef == nil || hRef.Descriptor == nil || hRef.Features == nil {
+			t.Fatalf("post-trivia Hover(Item ref in holder.proto) lost descriptor metadata: %+v (err=%v)", hRef, err)
+		}
+	})
+
+	t.Run("UnimportedCrossFileCollisionPreservesDescriptorAndDeprecation", func(t *testing.T) {
+		unimpSrc := "syntax = \"proto3\";\npackage acme.col;\nmessage Foo {\n  string wrong = 1;\n}\n"
+		defSrc := "syntax = \"proto3\";\npackage acme.col;\nmessage Foo {\n  option deprecated = true;\n  int32 right = 2;\n}\n"
+		useSrc := "syntax = \"proto3\";\npackage acme.app;\nimport \"acme/b_def.proto\";\nmessage Bar {\n  acme.col.Foo f = 1;\n}\n"
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"acme/a_unimp.proto": []byte(unimpSrc),
+				"acme/b_def.proto":   []byte(defSrc),
+				"acme/c_use.proto":   []byte(useSrc),
+			}),
+			Files: []string{"acme/a_unimp.proto", "acme/b_def.proto", "acme/c_use.proto"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := ws.Snapshot()
+
+		// Prime partial multi-file state, then verify Hover and SemanticTokens on both b_def.proto and c_use.proto.
+		declFooOff := strings.Index(defSrc, "Foo {") + 1
+		hDecl, err := snap.Hover("acme/b_def.proto", declFooOff)
+		if err != nil || hDecl == nil || hDecl.Descriptor == nil || !hDecl.Deprecated {
+			t.Fatalf("Hover(b_def.proto Foo) = %+v (err=%v), want non-nil Descriptor and Deprecated=true", hDecl, err)
+		}
+		if md, ok := hDecl.Descriptor.(protoreflect.MessageDescriptor); !ok || md.Fields().ByName("right") == nil {
+			t.Fatalf("Hover(b_def.proto Foo) resolved wrong MessageDescriptor: %v", hDecl.Descriptor)
+		}
+
+		refFooOff := strings.Index(useSrc, "Foo f") + 1
+		hRef, err := snap.Hover("acme/c_use.proto", refFooOff)
+		if err != nil || hRef == nil || hRef.Descriptor == nil || !hRef.Deprecated {
+			t.Fatalf("Hover(c_use.proto Foo ref) = %+v (err=%v), want b_def.proto Descriptor and Deprecated=true", hRef, err)
+		}
+
+		toks, err := snap.SemanticTokens("acme/c_use.proto")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFooStart := strings.Index(useSrc, "Foo f")
+		foundFooTok := false
+		for _, tok := range toks {
+			if tok.Span.Start == wantFooStart {
+				foundFooTok = true
+				if tok.Modifiers&SemModDeprecated == 0 {
+					t.Fatalf("SemanticTokens(c_use.proto Foo ref) modifiers = %v, want SemModDeprecated", tok.Modifiers)
+				}
+			}
+		}
+		if !foundFooTok {
+			t.Fatalf("SemanticTokens(c_use.proto) missing token at Foo ref offset %d", wantFooStart)
+		}
+	})
+
+	t.Run("ExplicitDuplicateMessageShadowedByMapEntryDoesNotBindSyntheticMapDescriptors", func(t *testing.T) {
+		mapDupSrc := "syntax = \"proto3\";\npackage p;\nmessage Holder {\n  map<string, int32> items = 1;\n  message ItemsEntry {\n    bytes key = 99;\n  }\n}\n"
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{"a.proto": []byte(mapDupSrc)}),
+			Files:    []string{"a.proto"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := ws.Snapshot()
+		hEntry, err := snap.Hover("a.proto", strings.Index(mapDupSrc, "ItemsEntry")+2)
+		if err != nil || hEntry == nil || hEntry.Descriptor != nil {
+			t.Fatalf("Hover(shadowed ItemsEntry) = %+v (err=%v), want Descriptor=nil", hEntry, err)
+		}
+		hKey, err := snap.Hover("a.proto", strings.Index(mapDupSrc, "key = 99")+1)
+		if err != nil || hKey == nil || hKey.Descriptor != nil || !strings.Contains(hKey.Signature, "bytes key = 99") {
+			t.Fatalf("Hover(shadowed ItemsEntry.key) = %+v (err=%v), want Descriptor=nil and Signature containing 'bytes key = 99'", hKey, err)
+		}
+	})
+
+	t.Run("IncludeStandardImportsFalseSemanticTokensIsolatedFromUnimportedFieldOptionsDeprecated", func(t *testing.T) {
+		rogueSrc := "syntax = \"proto3\";\npackage google.protobuf;\nmessage FieldOptions {\n  bool deprecated = 1 [deprecated = true];\n}\n"
+		appSrc := "syntax = \"proto3\";\npackage app;\nmessage User {\n  string name = 1 [deprecated = true];\n}\n"
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_rogue.proto": []byte(rogueSrc),
+				"b_app.proto":   []byte(appSrc),
+			}),
+			Files:                  []string{"a_rogue.proto", "b_app.proto"},
+			IncludeStandardImports: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		toks, err := ws.Snapshot().SemanticTokens("b_app.proto")
+		if err != nil {
+			t.Fatal(err)
+		}
+		depKeyStart := strings.Index(appSrc, "[deprecated") + 1
+		for _, tok := range toks {
+			if tok.Span.Start == depKeyStart && tok.Modifiers&SemModDeprecated != 0 {
+				t.Fatalf("SemanticTokens(b_app.proto) leaked unimported a_rogue.proto SemModDeprecated onto [deprecated = true]: %+v", tok)
+			}
+		}
+	})
 }

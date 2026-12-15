@@ -18,12 +18,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-const (
-	anyFullName         protoreflect.FullName = "google.protobuf.Any"
-	anyPrefixGoogleAPIs string                = "type.googleapis.com/"
-	anyPrefixGoogleProd string                = "type.googleprod.com/"
-)
-
 // evaluateAggregateOption parses and evaluates a `{ ... }` aggregate option
 // value under strict prototext semantics against optionField.Message(),
 // enforcing compilation-local dependencies on extensions and google.protobuf.Any
@@ -148,6 +142,7 @@ func (cs *compilerState) evalAggregateFields(
 				ok = false
 				continue
 			}
+
 			if !cs.evalFieldAssignment(
 				low,
 				baseOffset,
@@ -189,6 +184,10 @@ func (cs *compilerState) evalAggregateFields(
 			continue
 		}
 
+		if !md.IsMapEntry() {
+			cs.syms.recordSymbolOnly(low.lf.Path, fd.FullName())
+		}
+
 		if !cs.evalFieldAssignment(
 			low,
 			baseOffset,
@@ -226,7 +225,7 @@ func (cs *compilerState) resolveAggregateExtension(
 	)
 	if res.Status == LookupOK && res.Symbol != nil {
 		if res.Symbol.Kind == SymbolExtension {
-			if xd := cs.lookupExtensionDescriptor(res.Symbol.FullName); xd != nil &&
+			if xd := cs.lookupExtensionDescriptorInFile(res.Symbol.File, res.Symbol.FullName); xd != nil &&
 				xd.ContainingMessage() != nil &&
 				xd.ContainingMessage().FullName() == enclosingMD.FullName() {
 				return descriptor.NewExtensionType(xd).TypeDescriptor()
@@ -234,7 +233,7 @@ func (cs *compilerState) resolveAggregateExtension(
 		} else if res.Symbol.Kind == SymbolMessage && descriptor.IsMessageSetDescriptor(enclosingMD) {
 			// MessageSet `[pkg.ExtMsg]` type-name syntax (Note: SymbolMessage
 			// requires RuntimeDeps; OptionDeps-only messages are rejected by lookup!).
-			if foreignMD := cs.lookupMessageDescriptor(res.Symbol.FullName); foreignMD != nil {
+			if foreignMD := cs.lookupMessageDescriptorInFile(res.Symbol.File, res.Symbol.FullName); foreignMD != nil {
 				exts := foreignMD.Extensions()
 				for i := range exts.Len() {
 					xd := exts.Get(i)
@@ -244,7 +243,7 @@ func (cs *compilerState) resolveAggregateExtension(
 						xd.Cardinality() == protoreflect.Optional &&
 						xd.Message() != nil &&
 						xd.Message().FullName() == foreignMD.FullName() {
-						if extSym := cs.syms.lookupByFullNamePtr(xd.FullName()); extSym != nil {
+						if extSym := cs.syms.lookupInFilePtr(res.Symbol.File, xd.FullName()); extSym != nil {
 							cs.syms.recordReference(low.lf.Path, extSym)
 						}
 						return descriptor.NewExtensionType(xd).TypeDescriptor()
@@ -276,7 +275,7 @@ func (cs *compilerState) evalAnyExpansion(
 	md := msg.Descriptor()
 	typeURLField := md.Fields().ByNumber(1)
 	valueField := md.Fields().ByNumber(2)
-	if md.FullName() != anyFullName ||
+	if md.FullName() != descriptor.AnyFullName ||
 		typeURLField == nil || typeURLField.Kind() != protoreflect.StringKind ||
 		valueField == nil || valueField.Kind() != protoreflect.BytesKind {
 		cs.addError(low, nameSpan, CodeAggregateInvalid, fmt.Sprintf(
@@ -295,7 +294,7 @@ func (cs *compilerState) evalAnyExpansion(
 	seenSingular[2] = true
 
 	fullURL := urlPrefix + fullTypeName
-	if urlPrefix != anyPrefixGoogleAPIs && urlPrefix != anyPrefixGoogleProd {
+	if !descriptor.IsStandardAnyTypeURLDomain(urlPrefix) {
 		cs.addError(low, nameSpan, CodeAnyTypeNotFound, fmt.Sprintf(
 			"Could not find type %q stored in google.protobuf.Any.",
 			fullURL,
@@ -321,7 +320,7 @@ func (cs *compilerState) evalAnyExpansion(
 		))
 		return false
 	}
-	payloadMD := cs.lookupMessageDescriptor(res.Symbol.FullName)
+	payloadMD := cs.lookupMessageDescriptorInFile(res.Symbol.File, res.Symbol.FullName)
 	if payloadMD == nil {
 		cs.addError(low, nameSpan, CodeAnyTypeNotFound, fmt.Sprintf(
 			"Could not find type %q stored in google.protobuf.Any.",
@@ -379,7 +378,7 @@ func (cs *compilerState) evalFieldAssignment(
 		return false
 	}
 
-	if seenAny && msg.Descriptor().FullName() == anyFullName && !fd.IsExtension() && (fd.Number() == 1 || fd.Number() == 2) {
+	if seenAny && msg.Descriptor().FullName() == descriptor.AnyFullName && !fd.IsExtension() && (fd.Number() == 1 || fd.Number() == 2) {
 		cs.addError(low, nameSpan, CodeAggregateInvalid, fmt.Sprintf(
 			"Non-repeated field %q conflicts with google.protobuf.Any expansion.",
 			fd.Name(),
@@ -664,6 +663,7 @@ func (cs *compilerState) parseAggregateScalarOrEnum(
 				))
 				return protoreflect.Value{}, false
 			}
+			cs.syms.recordSymbolOnly(low.lf.Path, ev.FullName())
 			return protoreflect.ValueOfEnum(ev.Number()), true
 		}
 		if num, ok := parseDefaultSignedInt(valEl, 32); ok {

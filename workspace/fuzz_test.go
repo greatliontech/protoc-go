@@ -93,6 +93,24 @@ func FuzzWorkspaceEditorQueries(f *testing.F) {
 			t.Fatalf("NextMessageFieldNumber(%d) returned invalid tag %d", off, tag)
 		}
 
+		sugSnap, sugOK, sugErr := snap.SuggestFieldNumber("fuzz.proto", off)
+		if sugErr != nil {
+			t.Fatalf("SuggestFieldNumber(%d) error: %v", off, sugErr)
+		}
+		sugSrc, sugSrcOK := workspace.SuggestFieldNumberInSource("fuzz.proto", raw, off)
+		if sugOK != sugSrcOK || sugSnap != sugSrc {
+			t.Fatalf("SuggestFieldNumber parity mismatch at %d: snap=(%+v,%v) src=(%+v,%v)", off, sugSnap, sugOK, sugSrc, sugSrcOK)
+		}
+		if sugOK {
+			if sugSnap.Number < 1 || (sugSnap.Number >= 19000 && sugSnap.Number <= 19999) {
+				t.Fatalf("SuggestFieldNumber(%d) returned invalid tag %d", off, sugSnap.Number)
+			}
+			checkSpan("SuggestFieldNumber.Edit.Span", sugSnap.Edit.Span)
+			if _, applyErr := workspace.ApplyEdits(raw, []workspace.TextEdit{sugSnap.Edit}); applyErr != nil {
+				t.Fatalf("ApplyEdits(SuggestFieldNumber) failed at %d: %v", off, applyErr)
+			}
+		}
+
 		if _, err := snap.SuggestedImportsInSpan("fuzz.proto", span.Span{Start: off, End: min(len(raw), off+8)}); err != nil {
 			t.Fatalf("SuggestedImportsInSpan(%d) error: %v", off, err)
 		}

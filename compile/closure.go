@@ -82,6 +82,7 @@ type loadedFile struct {
 	Prebuilt *descriptor.File
 
 	loadedFromCanonicalWKT bool
+	isCanonicalWKTClosure  bool
 	fromCanonicalWKT       bool
 }
 
@@ -114,6 +115,28 @@ type closureOptions struct {
 }
 
 func loadClosure(entries []string, resolver source.Resolver, opts closureOptions) (*closure, []diag.Diagnostic) {
+	loader := newClosureLoader(entries, resolver, opts)
+	return loader.loadAll(entries)
+}
+
+const (
+	visitUnvisited uint8 = iota
+	visitActive
+	visitDone
+)
+
+type closureLoader struct {
+	resolver    source.Resolver
+	effResolver source.Resolver
+	opts        closureOptions
+	bag         *diag.Bag
+	closure     *closure
+	state       map[string]uint8
+	activeFiles []string
+	activeSpans []span.Span
+}
+
+func newClosureLoader(entries []string, resolver source.Resolver, opts closureOptions) *closureLoader {
 	effResolver := resolver
 	if opts.IncludeStandardImports {
 		if effResolver == nil {
@@ -122,382 +145,387 @@ func loadClosure(entries []string, resolver source.Resolver, opts closureOptions
 			effResolver = source.NewChain(effResolver, wkt.Resolver())
 		}
 	}
-
-	bag := &diag.Bag{}
-	c := &closure{
-		ByPath: make(map[string]*loadedFile, len(entries)*2),
+	return &closureLoader{
+		resolver:    resolver,
+		effResolver: effResolver,
+		opts:        opts,
+		bag:         &diag.Bag{},
+		closure: &closure{
+			ByPath: make(map[string]*loadedFile, len(entries)*2),
+		},
+		state: make(map[string]uint8),
 	}
+}
 
-	const (
-		stateUnvisited uint8 = iota
-		stateVisiting
-		stateDone
-	)
-	state := make(map[string]uint8)
-	var activeFiles []string
-	var activeSpans []span.Span
-
-	var loadOne func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*loadedFile, bool)
-	loadOne = func(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*loadedFile, bool) {
-		if strings.IndexByte(filePath, 0) >= 0 {
-			target := callerFile
-			if target == "" {
-				target = filePath
-			}
-			bag.Add(diag.Diagnostic{
-				Severity: diag.SeverityError,
-				Code:     CodeImportPath,
-				File:     target,
-				Span:     callerSpan,
-				Message:  fmt.Sprintf("Invalid file path %q: embedded NUL byte.", filePath),
-			})
-			return nil, false
-		}
-		if err := source.ValidatePath(filePath); err != nil {
-			target := callerFile
-			if target == "" {
-				target = filePath
-			}
-			bag.Add(diag.Diagnostic{
-				Severity: diag.SeverityError,
-				Code:     CodeImportPath,
-				File:     target,
-				Span:     callerSpan,
-				Message:  err.Error(),
-			})
-			return nil, false
-		}
-
-		switch state[filePath] {
-		case stateDone:
-			lf := c.ByPath[filePath]
-			if lf == nil {
-				return nil, false
-			}
-			if isDirect {
-				lf.IsDirectInput = true
-			}
-			return lf, true
-		case stateVisiting:
-			idx := slices.Index(activeFiles, filePath)
-			chain := append(slices.Clone(activeFiles[idx:]), filePath)
-			diagFile := callerFile
-			diagSpan := callerSpan
-			if idx >= 0 && idx < len(activeSpans) {
-				diagFile = activeFiles[idx]
-				diagSpan = activeSpans[idx]
-			}
-			bag.Add(diag.Diagnostic{
-				Severity: diag.SeverityError,
-				Code:     CodeImportCycle,
-				File:     diagFile,
-				Span:     diagSpan,
-				Message:  fmt.Sprintf("File recursively imports itself: %s", strings.Join(chain, " -> ")),
-			})
-			return nil, false
-		}
-
-		var tree *syntax.Tree
-		var src []byte
-		var summary *FileSummary
-		loadedCanonWKT := false
-		var shadowedData []byte
-		var shadowedErr error
-		haveShadowedProbe := false
-		if opts.Trees != nil {
-			tree = opts.Trees[filePath]
-		}
-		if opts.IncludeStandardImports && wkt.Contains(filePath) {
-			if cw, ok := getCanonicalWKTParsed()[filePath]; ok && (tree == nil || tree == cw.tree) {
-				notShadowed := resolver == nil
-				if !notShadowed {
-					data, rErr := resolver.Open(filePath)
-					if errors.Is(rErr, source.ErrNotFound) {
-						notShadowed = true
-					} else {
-						haveShadowedProbe = true
-						shadowedData = data
-						shadowedErr = rErr
-						tree = nil
-					}
-				}
-				if notShadowed {
-					src = cw.src
-					tree = cw.tree
-					summary = cw.summary
-					loadedCanonWKT = true
-				}
-			}
-		}
-		canResolve := func(p string) bool {
-			if opts.Trees != nil && opts.Trees[p] != nil {
-				return true
-			}
-			if effResolver != nil {
-				if _, rErr := effResolver.Open(p); rErr == nil {
-					return true
-				}
-			}
-			_, ok := lookupPrebuiltFile(opts.Descriptors, p)
-			return ok
-		}
-
-		if tree == nil {
-			var openErr error
-			if haveShadowedProbe {
-				if shadowedErr == nil {
-					src = shadowedData
-					tree = syntax.Parse(src, syntax.Options{
-						File:                    filePath,
-						RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
-					})
-				} else {
-					openErr = shadowedErr
-				}
-			} else if effResolver == nil {
-				openErr = source.ErrNotFound
-			} else {
-				var data []byte
-				data, openErr = effResolver.Open(filePath)
-				if openErr == nil {
-					src = data
-					tree = syntax.Parse(src, syntax.Options{
-						File:                    filePath,
-						RequireSyntaxIdentifier: opts.RequireSyntaxIdentifier,
-					})
-				}
-			}
-			if openErr != nil {
-				if errors.Is(openErr, source.ErrNotFound) {
-					if prebuilt, ok := lookupPrebuiltFile(opts.Descriptors, filePath); ok {
-						lf := &loadedFile{
-							Path:             filePath,
-							IsDirectInput:    isDirect,
-							RuntimeDeps:      make(map[string]bool),
-							OptionDeps:       make(map[string]bool),
-							Prebuilt:         prebuilt,
-							fromCanonicalWKT: true,
-						}
-						var depEdges []importEdge
-						var optEdges []importEdge
-						imps := prebuilt.Imports()
-						for i := range imps.Len() {
-							imp := imps.Get(i)
-							var mod syntax.ImportModifier
-							if imp.IsPublic {
-								mod = syntax.ImportPublic
-								lf.PublicIndices = append(lf.PublicIndices, int32(i))
-							} else if imp.IsWeak {
-								mod = syntax.ImportWeak
-								lf.WeakIndices = append(lf.WeakIndices, int32(i))
-							}
-							lf.Dependencies = append(lf.Dependencies, imp.Path())
-							edge := importEdge{Path: imp.Path(), Modifier: mod}
-							lf.DirectImports = append(lf.DirectImports, edge)
-							depEdges = append(depEdges, edge)
-						}
-						optImps := prebuilt.OptionImports()
-						for i := range optImps.Len() {
-							oimp := optImps.Get(i)
-							lf.OptionDependencies = append(lf.OptionDependencies, oimp.Path())
-							edge := importEdge{Path: oimp.Path(), Modifier: syntax.ImportOption}
-							lf.DirectImports = append(lf.DirectImports, edge)
-							if !oimp.IsPlaceholder() || canResolve(oimp.Path()) {
-								optEdges = append(optEdges, edge)
-							}
-						}
-
-						state[filePath] = stateVisiting
-						activeFiles = append(activeFiles, filePath)
-						aborted := false
-						for _, edge := range depEdges {
-							activeSpans = append(activeSpans, edge.Span)
-							_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
-							activeSpans = activeSpans[:len(activeSpans)-1]
-							if !depOK && !opts.Resilient {
-								aborted = true
-							}
-						}
-						for _, edge := range optEdges {
-							activeSpans = append(activeSpans, edge.Span)
-							_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
-							activeSpans = activeSpans[:len(activeSpans)-1]
-							if !depOK && !opts.Resilient {
-								aborted = true
-							}
-						}
-						activeFiles = activeFiles[:len(activeFiles)-1]
-						state[filePath] = stateDone
-						if aborted && !opts.Resilient {
-							return nil, false
-						}
-						c.ByPath[filePath] = lf
-						c.Order = append(c.Order, lf)
-						return lf, true
-					}
-				}
-				target := callerFile
-				if target == "" {
-					target = filePath
-				}
-				msg := fmt.Sprintf("File not found: %s", filePath)
-				if !errors.Is(openErr, source.ErrNotFound) {
-					msg = fmt.Sprintf("Reading %s: %v", filePath, openErr)
-				}
-				bag.Add(diag.Diagnostic{
-					Severity: diag.SeverityError,
-					Code:     CodeImportNotFound,
-					File:     target,
-					Span:     callerSpan,
-					Message:  msg,
-				})
-				return nil, false
-			}
-		} else if !loadedCanonWKT {
-			src = tree.Green().Bytes()
-		}
-
-		// Collect outer .proto lexical/syntax diagnostics (excluding interior
-		// `{ ... }` aggregate syntax errors, which Stage-2 option evaluation
-		// reports only after verifying the option name).
-		for _, d := range tree.Diagnostics() {
-			if !syntax.IsAggregateCode(d.Code) {
-				bag.Add(d)
-			}
-		}
-
-		if summary == nil && opts.Summaries != nil {
-			summary = opts.Summaries[filePath]
-		}
-		if summary == nil {
-			summary = ExtractSummary(tree)
-		}
-
-		lf := &loadedFile{
-			Path:                   filePath,
-			IsDirectInput:          isDirect,
-			Src:                    src,
-			Tree:                   tree,
-			Summary:                summary,
-			RuntimeDeps:            make(map[string]bool),
-			OptionDeps:             make(map[string]bool),
-			loadedFromCanonicalWKT: loadedCanonWKT,
-		}
-
-		seenDirect := make(map[string]bool)
-		var depEdges []importEdge
-		var optEdges []importEdge
-		for impDecl := range tree.View().Imports() {
-			impPath, ok := impDecl.UnquotedPath()
-			if !ok {
-				continue
-			}
-			impSpan := impDecl.Node().Span()
-			pathSpan := impSpan
-			if pl, pOK := impDecl.Path(); pOK {
-				pathSpan = pl.Node().Span()
-			}
-			mod := impDecl.Modifier()
-			if seenDirect[impPath] {
-				bag.Add(diag.Diagnostic{
-					Severity: diag.SeverityError,
-					Code:     CodeImportDuplicate,
-					File:     filePath,
-					Span:     pathSpan,
-					Message:  fmt.Sprintf("Import %q was listed twice.", impPath),
-				})
-				continue
-			}
-			seenDirect[impPath] = true
-
-			edge := importEdge{
-				Path:     impPath,
-				Modifier: mod,
-				Span:     impSpan,
-				PathSpan: pathSpan,
-			}
-			lf.DirectImports = append(lf.DirectImports, edge)
-			if mod == syntax.ImportOption {
-				lf.OptionDependencies = append(lf.OptionDependencies, impPath)
-				optEdges = append(optEdges, edge)
-			} else {
-				depIdx := int32(len(lf.Dependencies))
-				lf.Dependencies = append(lf.Dependencies, impPath)
-				switch mod {
-				case syntax.ImportPublic:
-					lf.PublicIndices = append(lf.PublicIndices, depIdx)
-				case syntax.ImportWeak:
-					lf.WeakIndices = append(lf.WeakIndices, depIdx)
-				}
-				depEdges = append(depEdges, edge)
-			}
-		}
-
-		state[filePath] = stateVisiting
-		activeFiles = append(activeFiles, filePath)
-
-		aborted := false
-		for _, edge := range depEdges {
-			activeSpans = append(activeSpans, edge.Span)
-			_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
-			activeSpans = activeSpans[:len(activeSpans)-1]
-			if !depOK && !opts.Resilient {
-				aborted = true
-			}
-		}
-		for _, edge := range optEdges {
-			activeSpans = append(activeSpans, edge.Span)
-			_, depOK := loadOne(edge.Path, false, filePath, edge.PathSpan)
-			activeSpans = activeSpans[:len(activeSpans)-1]
-			if !depOK && !opts.Resilient {
-				aborted = true
-			}
-		}
-
-		activeFiles = activeFiles[:len(activeFiles)-1]
-		state[filePath] = stateDone
-		if aborted && !opts.Resilient {
-			return nil, false
-		}
-
-		c.ByPath[filePath] = lf
-		c.Order = append(c.Order, lf)
-		return lf, true
-	}
-
+func (l *closureLoader) loadAll(entries []string) (*closure, []diag.Diagnostic) {
 	seenEntry := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		if !seenEntry[entry] {
 			seenEntry[entry] = true
-			c.Entries = append(c.Entries, entry)
+			l.closure.Entries = append(l.closure.Entries, entry)
 		}
-		loadOne(entry, true, "", span.Span{})
+		l.loadOne(entry, true, "", span.Span{})
+	}
+	l.finalizeClosures()
+	return l.closure, l.bag.Sorted()
+}
+
+func (l *closureLoader) loadOne(filePath string, isDirect bool, callerFile string, callerSpan span.Span) (*loadedFile, bool) {
+	if !l.validateFilePath(filePath, callerFile, callerSpan) {
+		return nil, false
 	}
 
+	switch l.state[filePath] {
+	case visitDone:
+		lf := l.closure.ByPath[filePath]
+		if lf == nil {
+			return nil, false
+		}
+		if isDirect {
+			lf.IsDirectInput = true
+		}
+		return lf, true
+	case visitActive:
+		l.reportImportCycle(filePath, callerFile, callerSpan)
+		return nil, false
+	}
+
+	src, tree, summary, loadedCanonWKT, openErr := l.resolveSourceTree(filePath)
+	if openErr != nil {
+		if errors.Is(openErr, source.ErrNotFound) {
+			if prebuilt, ok := lookupPrebuiltFile(l.opts.Descriptors, filePath); ok {
+				return l.adoptPrebuiltFile(filePath, isDirect, prebuilt)
+			}
+		}
+		l.reportImportNotFound(filePath, callerFile, callerSpan, openErr)
+		return nil, false
+	}
+
+	lf, depEdges, optEdges := l.buildSourceLoadedFile(filePath, isDirect, src, tree, summary, loadedCanonWKT)
+	return l.finishFileTraversal(lf, depEdges, optEdges)
+}
+
+func (l *closureLoader) validateFilePath(filePath, callerFile string, callerSpan span.Span) bool {
+	target := callerFile
+	if target == "" {
+		target = filePath
+	}
+	if strings.IndexByte(filePath, 0) >= 0 {
+		l.bag.Add(diag.Diagnostic{
+			Severity: diag.SeverityError,
+			Code:     CodeImportPath,
+			File:     target,
+			Span:     callerSpan,
+			Message:  fmt.Sprintf("Invalid file path %q: embedded NUL byte.", filePath),
+		})
+		return false
+	}
+	if err := source.ValidatePath(filePath); err != nil {
+		l.bag.Add(diag.Diagnostic{
+			Severity: diag.SeverityError,
+			Code:     CodeImportPath,
+			File:     target,
+			Span:     callerSpan,
+			Message:  err.Error(),
+		})
+		return false
+	}
+	return true
+}
+
+func (l *closureLoader) reportImportCycle(filePath, callerFile string, callerSpan span.Span) {
+	idx := slices.Index(l.activeFiles, filePath)
+	chain := append(slices.Clone(l.activeFiles[idx:]), filePath)
+	diagFile := callerFile
+	diagSpan := callerSpan
+	if idx >= 0 && idx < len(l.activeSpans) {
+		diagFile = l.activeFiles[idx]
+		diagSpan = l.activeSpans[idx]
+	}
+	l.bag.Add(diag.Diagnostic{
+		Severity: diag.SeverityError,
+		Code:     CodeImportCycle,
+		File:     diagFile,
+		Span:     diagSpan,
+		Message:  fmt.Sprintf("File recursively imports itself: %s", strings.Join(chain, " -> ")),
+	})
+}
+
+func (l *closureLoader) reportImportNotFound(filePath, callerFile string, callerSpan span.Span, openErr error) {
+	target := callerFile
+	if target == "" {
+		target = filePath
+	}
+	msg := fmt.Sprintf("File not found: %s", filePath)
+	if !errors.Is(openErr, source.ErrNotFound) {
+		msg = fmt.Sprintf("Reading %s: %v", filePath, openErr)
+	}
+	l.bag.Add(diag.Diagnostic{
+		Severity: diag.SeverityError,
+		Code:     CodeImportNotFound,
+		File:     target,
+		Span:     callerSpan,
+		Message:  msg,
+	})
+}
+
+func (l *closureLoader) canResolvePath(p string) bool {
+	if l.opts.Trees != nil && l.opts.Trees[p] != nil {
+		return true
+	}
+	if l.effResolver != nil {
+		if _, rErr := l.effResolver.Open(p); rErr == nil {
+			return true
+		}
+	}
+	_, ok := lookupPrebuiltFile(l.opts.Descriptors, p)
+	return ok
+}
+
+func (l *closureLoader) resolveSourceTree(filePath string) (src []byte, tree *syntax.Tree, summary *FileSummary, loadedCanonWKT bool, openErr error) {
+	var shadowedData []byte
+	var shadowedErr error
+	haveShadowedProbe := false
+	if l.opts.Trees != nil {
+		tree = l.opts.Trees[filePath]
+	}
+	if l.opts.IncludeStandardImports && wkt.Contains(filePath) {
+		if cw, ok := getCanonicalWKTParsed()[filePath]; ok && (tree == nil || tree == cw.tree) {
+			notShadowed := l.resolver == nil
+			if !notShadowed {
+				data, rErr := l.resolver.Open(filePath)
+				if errors.Is(rErr, source.ErrNotFound) {
+					notShadowed = true
+				} else {
+					haveShadowedProbe = true
+					shadowedData = data
+					shadowedErr = rErr
+					tree = nil
+				}
+			}
+			if notShadowed {
+				src = cw.src
+				tree = cw.tree
+				summary = cw.summary
+				loadedCanonWKT = true
+			}
+		}
+	}
+
+	if tree == nil {
+		if haveShadowedProbe {
+			if shadowedErr == nil {
+				src = shadowedData
+				tree = syntax.Parse(src, syntax.Options{
+					File:                    filePath,
+					RequireSyntaxIdentifier: l.opts.RequireSyntaxIdentifier,
+				})
+			} else {
+				openErr = shadowedErr
+			}
+		} else if l.effResolver == nil {
+			openErr = source.ErrNotFound
+		} else {
+			var data []byte
+			data, openErr = l.effResolver.Open(filePath)
+			if openErr == nil {
+				src = data
+				tree = syntax.Parse(src, syntax.Options{
+					File:                    filePath,
+					RequireSyntaxIdentifier: l.opts.RequireSyntaxIdentifier,
+				})
+			}
+		}
+	} else if !loadedCanonWKT {
+		src = tree.Green().Bytes()
+	}
+	return src, tree, summary, loadedCanonWKT, openErr
+}
+
+func (l *closureLoader) adoptPrebuiltFile(filePath string, isDirect bool, prebuilt *descriptor.File) (*loadedFile, bool) {
+	lf := &loadedFile{
+		Path:             filePath,
+		IsDirectInput:    isDirect,
+		RuntimeDeps:      make(map[string]bool),
+		OptionDeps:       make(map[string]bool),
+		Prebuilt:         prebuilt,
+		fromCanonicalWKT: true,
+	}
+	var depEdges []importEdge
+	var optEdges []importEdge
+	imps := prebuilt.Imports()
+	for i := range imps.Len() {
+		imp := imps.Get(i)
+		var mod syntax.ImportModifier
+		if imp.IsPublic {
+			mod = syntax.ImportPublic
+			lf.PublicIndices = append(lf.PublicIndices, int32(i))
+		} else if imp.IsWeak {
+			mod = syntax.ImportWeak
+			lf.WeakIndices = append(lf.WeakIndices, int32(i))
+		}
+		lf.Dependencies = append(lf.Dependencies, imp.Path())
+		edge := importEdge{Path: imp.Path(), Modifier: mod}
+		lf.DirectImports = append(lf.DirectImports, edge)
+		depEdges = append(depEdges, edge)
+	}
+	optImps := prebuilt.OptionImports()
+	for i := range optImps.Len() {
+		oimp := optImps.Get(i)
+		lf.OptionDependencies = append(lf.OptionDependencies, oimp.Path())
+		edge := importEdge{Path: oimp.Path(), Modifier: syntax.ImportOption}
+		lf.DirectImports = append(lf.DirectImports, edge)
+		if !oimp.IsPlaceholder() || l.canResolvePath(oimp.Path()) {
+			optEdges = append(optEdges, edge)
+		}
+	}
+	return l.finishFileTraversal(lf, depEdges, optEdges)
+}
+
+func (l *closureLoader) buildSourceLoadedFile(
+	filePath string,
+	isDirect bool,
+	src []byte,
+	tree *syntax.Tree,
+	summary *FileSummary,
+	loadedCanonWKT bool,
+) (*loadedFile, []importEdge, []importEdge) {
+	// Collect outer .proto lexical/syntax diagnostics (excluding interior
+	// `{ ... }` aggregate syntax errors, which Stage-2 option evaluation
+	// reports only after verifying the option name).
+	for _, d := range tree.Diagnostics() {
+		if !syntax.IsAggregateCode(d.Code) {
+			l.bag.Add(d)
+		}
+	}
+
+	if summary == nil && l.opts.Summaries != nil {
+		summary = l.opts.Summaries[filePath]
+	}
+	if summary == nil {
+		summary = ExtractSummary(tree)
+	}
+
+	lf := &loadedFile{
+		Path:                   filePath,
+		IsDirectInput:          isDirect,
+		Src:                    src,
+		Tree:                   tree,
+		Summary:                summary,
+		RuntimeDeps:            make(map[string]bool),
+		OptionDeps:             make(map[string]bool),
+		loadedFromCanonicalWKT: loadedCanonWKT,
+	}
+
+	seenDirect := make(map[string]bool)
+	var depEdges []importEdge
+	var optEdges []importEdge
+	for impDecl := range tree.View().Imports() {
+		impPath, ok := impDecl.UnquotedPath()
+		if !ok {
+			continue
+		}
+		impSpan := impDecl.Node().Span()
+		pathSpan := impSpan
+		if pl, pOK := impDecl.Path(); pOK {
+			pathSpan = pl.Node().Span()
+		}
+		mod := impDecl.Modifier()
+		if seenDirect[impPath] {
+			l.bag.Add(diag.Diagnostic{
+				Severity: diag.SeverityError,
+				Code:     CodeImportDuplicate,
+				File:     filePath,
+				Span:     pathSpan,
+				Message:  fmt.Sprintf("Import %q was listed twice.", impPath),
+			})
+			continue
+		}
+		seenDirect[impPath] = true
+
+		edge := importEdge{
+			Path:     impPath,
+			Modifier: mod,
+			Span:     impSpan,
+			PathSpan: pathSpan,
+		}
+		lf.DirectImports = append(lf.DirectImports, edge)
+		if mod == syntax.ImportOption {
+			lf.OptionDependencies = append(lf.OptionDependencies, impPath)
+			optEdges = append(optEdges, edge)
+		} else {
+			depIdx := int32(len(lf.Dependencies))
+			lf.Dependencies = append(lf.Dependencies, impPath)
+			switch mod {
+			case syntax.ImportPublic:
+				lf.PublicIndices = append(lf.PublicIndices, depIdx)
+			case syntax.ImportWeak:
+				lf.WeakIndices = append(lf.WeakIndices, depIdx)
+			}
+			depEdges = append(depEdges, edge)
+		}
+	}
+	return lf, depEdges, optEdges
+}
+
+func (l *closureLoader) finishFileTraversal(lf *loadedFile, depEdges, optEdges []importEdge) (*loadedFile, bool) {
+	filePath := lf.Path
+	l.state[filePath] = visitActive
+	l.activeFiles = append(l.activeFiles, filePath)
+
+	aborted := false
+	for _, edge := range depEdges {
+		l.activeSpans = append(l.activeSpans, edge.Span)
+		_, depOK := l.loadOne(edge.Path, false, filePath, edge.PathSpan)
+		l.activeSpans = l.activeSpans[:len(l.activeSpans)-1]
+		if !depOK && !l.opts.Resilient {
+			aborted = true
+		}
+	}
+	for _, edge := range optEdges {
+		l.activeSpans = append(l.activeSpans, edge.Span)
+		_, depOK := l.loadOne(edge.Path, false, filePath, edge.PathSpan)
+		l.activeSpans = l.activeSpans[:len(l.activeSpans)-1]
+		if !depOK && !l.opts.Resilient {
+			aborted = true
+		}
+	}
+
+	l.activeFiles = l.activeFiles[:len(l.activeFiles)-1]
+	l.state[filePath] = visitDone
+	if aborted && !l.opts.Resilient {
+		return nil, false
+	}
+
+	l.closure.ByPath[filePath] = lf
+	l.closure.Order = append(l.closure.Order, lf)
+	return lf, true
+}
+
+func (l *closureLoader) finalizeClosures() {
 	// Compute separate transitive public_dependency closures for RuntimeDeps and OptionDeps.
-	for _, lf := range c.Order {
-		computeDependencyClosures(lf, c.ByPath)
-		if lf.loadedFromCanonicalWKT && !lf.IsDirectInput {
+	for _, lf := range l.closure.Order {
+		computeDependencyClosures(lf, l.closure.ByPath)
+		if lf.loadedFromCanonicalWKT {
 			allCanon := true
 			for _, dep := range lf.Dependencies {
-				if d := c.ByPath[dep]; d == nil || !d.fromCanonicalWKT {
+				if d := l.closure.ByPath[dep]; d == nil || !d.isCanonicalWKTClosure {
 					allCanon = false
 					break
 				}
 			}
 			if allCanon {
 				for _, odep := range lf.OptionDependencies {
-					if d := c.ByPath[odep]; d == nil || !d.fromCanonicalWKT {
+					if d := l.closure.ByPath[odep]; d == nil || !d.isCanonicalWKTClosure {
 						allCanon = false
 						break
 					}
 				}
 			}
-			lf.fromCanonicalWKT = allCanon
+			lf.isCanonicalWKTClosure = allCanon
+			lf.fromCanonicalWKT = allCanon && !lf.IsDirectInput
 		}
 	}
-
-	return c, bag.Sorted()
 }
 
 func computeDependencyClosures(lf *loadedFile, byPath map[string]*loadedFile) {

@@ -706,7 +706,127 @@ bindings {
   content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
   source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
   backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.Snapshot.SuggestFieldNumber"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d32c7dd83821e6143fce115294161b75ae4d7b2a5802ff7463a4085dbba26588"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.SuggestFieldNumberInSource"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "07c4532cd82fb9eb25db0ba8b6425dda93c4b5ccb64a5a72d0eb33a35cb94c18"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestFileDefaultSymbolVisibilityAcrossBlankedAndErrorRecoveredOptionsRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1758b78e92bb414183494ed4a7bb11201ab494e621a9461a04dc23e3d170da41"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
   symbol: "github.com/greatliontech/protoc-go/workspace.TestPlanImportEditUnsemicolonedPackageCrossNewlineIsolation"
   role: BINDING_ROLE_TESTS
   shape_hash: "4fb216286407fb8b9b58569ece946ad7361e4559582843ef83ea03af4faf36f5"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestVisibilityCompilerOracleRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f8645b9a3005716b1520c0115813e27712896adbff625e04cc427db7744119c0"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "a974f5448367f45e5a1acbb9ba734970706a50722279554f114bf1f00342cea5"
+  source_hash: "570f728f3ee5384f6606fc4a3d86069db07f10309138f246c3ac286f34d0f701"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestPrebuiltDescriptorsVsReadOnlyFilesRenameDifferentialRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1d76418bf0e32730c532df9ac5c15dc8092c7719be39a5cd1731f87d28f353ab"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestCleanTopLevelFeaturesWithTrailingSyntaxErrorPreservesDescriptorVisibility"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b629e877d517a7a13b111fd0520bdbb3d9fe8d9ea450cb85b5b18014823f99be"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "a974f5448367f45e5a1acbb9ba734970706a50722279554f114bf1f00342cea5"
+  source_hash: "570f728f3ee5384f6606fc4a3d86069db07f10309138f246c3ac286f34d0f701"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestPrebuiltDescriptorsRenameParityRegressions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5a8ef1bf5231a0440954c24c38a6061016cf6e901656d2b5c78cff49c239580"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestHoverAndSemanticTokensAfterTriviaEditAndCrossFileCollision"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e092469a921c87486840965089c53d0c833e341e624b5f68edf66d5cd8111a2e"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestOptionSubfieldCompletionIsolatedFromUnimportedCollidingExtension"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f3bf18dde7c055229fb5b19ddd4b4daef89dfaf73bee291a073e3e505993e9d1"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestCrossKindShadowedOptionAndAggregateCompletions"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2ef8026602045869ce8023dcdfdae61605312097e4641546adc069b5e5140c21"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-incremental-snapshots"
+  content_hash: "a974f5448367f45e5a1acbb9ba734970706a50722279554f114bf1f00342cea5"
+  source_hash: "570f728f3ee5384f6606fc4a3d86069db07f10309138f246c3ac286f34d0f701"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestDirtyWorkspaceSlotPollutionAndConflictRepairRenameRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c90d4b006ed232de69fe7a4c55425de7c6cb2ec234538314c49d9d7feebd8aef"
+}
+
+bindings {
+  requirement_id: "REQ-workspace-language-intelligence"
+  content_hash: "e5cd9ccf16d66d4b0511a1d8dd54dbbc865fec3d278ac132f7b92352dcbdd758"
+  source_hash: "7e2305263a9bc1142294725c50fcf177918ed4473f2dae3cfa09a648ad311d86"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/workspace.TestOptionExtensionCompletionsCompileWhenSplicedRapid"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "00c60565c36f4015052ff75c7490c56bb577de3584db10f1219ee9f4dc9994ad"
 }

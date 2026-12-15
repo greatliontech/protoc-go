@@ -19,12 +19,20 @@ import (
 )
 
 type schemaExtResolver struct {
-	cs *compilerState
+	cs  *compilerState
+	low *loweredFile
 }
 
 func (r schemaExtResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
 	if r.cs != nil {
-		if xt := r.cs.lookupExtensionType(field); xt != nil {
+		if r.low != nil {
+			if xd := r.cs.lookupExtensionDescriptorInClosure(r.low, field); xd != nil {
+				if xt := r.cs.extTypesByFull[field]; xt != nil && xt.TypeDescriptor() == xd {
+					return xt, nil
+				}
+				return descriptor.NewExtensionType(xd), nil
+			}
+		} else if xt := r.cs.lookupExtensionType(field); xt != nil {
 			return xt, nil
 		}
 	}
@@ -36,19 +44,19 @@ func (r schemaExtResolver) FindExtensionByNumber(
 	field protoreflect.FieldNumber,
 ) (protoreflect.ExtensionType, error) {
 	if r.cs != nil {
-		if byNum := r.cs.extsDescByMsgNum[message]; byNum != nil {
-			if xd := byNum[field]; xd != nil {
-				if xt := r.cs.lookupExtensionType(xd.FullName()); xt != nil {
-					return xt, nil
-				}
+		if xd := r.cs.lookupExtensionByNumberInClosure(r.low, message, field); xd != nil &&
+			xd.ContainingMessage() != nil && xd.ContainingMessage().FullName() == message {
+			if xt := r.cs.extTypesByFull[xd.FullName()]; xt != nil && xt.TypeDescriptor() == xd {
+				return xt, nil
 			}
+			return descriptor.NewExtensionType(xd), nil
 		}
 	}
 	return wkt.Types().FindExtensionByNumber(message, field)
 }
 
-func (cs *compilerState) extResolverForOptions() protoregistry.ExtensionTypeResolver {
-	return schemaExtResolver{cs: cs}
+func (cs *compilerState) extResolverForFile(low *loweredFile) protoregistry.ExtensionTypeResolver {
+	return schemaExtResolver{cs: cs, low: low}
 }
 
 // snapshotExtResolver is a self-contained copy of cs's extension maps that does
@@ -81,30 +89,108 @@ func (r *snapshotExtResolver) FindExtensionByNumber(
 	return wkt.Types().FindExtensionByNumber(message, field)
 }
 
-func (cs *compilerState) snapshotExtResolver() protoregistry.ExtensionTypeResolver {
-	if cs == nil || (len(cs.extsDescByFull) == 0 && len(cs.extTypesByFull) == 0) {
-		return wkt.Types()
+func (cs *compilerState) visibleClosurePaths(low *loweredFile, includeSelf bool) []string {
+	if cs == nil || low == nil || low.lf == nil {
+		return nil
 	}
-	byName := make(map[protoreflect.FullName]protoreflect.ExtensionType, max(len(cs.extTypesByFull), len(cs.extsDescByFull)))
-	for fn, xt := range cs.extTypesByFull {
-		byName[fn] = xt
+	seen := make(map[string]bool, len(low.lf.RuntimeDeps)+len(low.lf.OptionDeps)+1)
+	out := make([]string, 0, len(low.lf.RuntimeDeps)+len(low.lf.OptionDeps)+1)
+	seen[low.lf.Path] = true
+	if includeSelf {
+		out = append(out, low.lf.Path)
 	}
-	for fn, xd := range cs.extsDescByFull {
-		if _, ok := byName[fn]; !ok {
-			byName[fn] = descriptor.NewExtensionType(xd)
+	fb := cs.buildFallbackResolver()
+	var visitVisible func(p string)
+	visitVisible = func(p string) {
+		if p == "" || seen[p] {
+			return
 		}
-	}
-	byMsgNum := make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType, len(cs.extsDescByMsgNum))
-	for msgName, nums := range cs.extsDescByMsgNum {
-		m := make(map[protoreflect.FieldNumber]protoreflect.ExtensionType, len(nums))
-		for num, xd := range nums {
-			if xt := byName[xd.FullName()]; xt != nil {
-				m[num] = xt
+		if depLow := cs.filesByPath[p]; depLow != nil && depLow.lf != nil {
+			seen[p] = true
+			out = append(out, p)
+			for _, pub := range depLow.lf.publicDependencies() {
+				visitVisible(pub)
+			}
+			return
+		}
+		if fb != nil {
+			if fd, err := fb.FindFileByPath(p); err == nil && fd != nil && !fd.IsPlaceholder() {
+				seen[p] = true
+				out = append(out, p)
+				for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+					imp := imps.Get(i)
+					if imp.IsPublic {
+						visitVisible(imp.Path())
+					}
+				}
 			}
 		}
-		if len(m) > 0 {
-			byMsgNum[msgName] = m
+	}
+	for _, dep := range low.lf.Dependencies {
+		visitVisible(dep)
+	}
+	for _, odep := range low.lf.OptionDependencies {
+		visitVisible(odep)
+	}
+	return out
+}
+
+func (cs *compilerState) closureFileDescriptor(p string, descSet *descriptor.Set) protoreflect.FileDescriptor {
+	if p == "" || cs == nil {
+		return nil
+	}
+	if descSet != nil {
+		if df, ok := descSet.FileByPath(p); ok && df != nil && !df.IsPlaceholder() {
+			return df
 		}
+	}
+	if df := cs.builtFiles[p]; df != nil && !df.IsPlaceholder() {
+		return df
+	}
+	if fb := cs.buildFallbackResolver(); fb != nil {
+		if fd, err := fb.FindFileByPath(p); err == nil && fd != nil && !fd.IsPlaceholder() {
+			return fd
+		}
+	}
+	return nil
+}
+
+func (cs *compilerState) snapshotExtResolverForFile(low *loweredFile, descSet *descriptor.Set) protoregistry.ExtensionTypeResolver {
+	if cs == nil || low == nil || low.lf == nil {
+		return wkt.Types()
+	}
+	paths := cs.visibleClosurePaths(low, true)
+	var byName map[protoreflect.FullName]protoreflect.ExtensionType
+	var byMsgNum map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType
+	indexExt := func(xd protoreflect.ExtensionDescriptor) bool {
+		if xd == nil {
+			return true
+		}
+		if byName == nil {
+			byName = make(map[protoreflect.FullName]protoreflect.ExtensionType)
+			byMsgNum = make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType)
+		}
+		xt := descriptor.NewExtensionType(xd)
+		if _, exists := byName[xd.FullName()]; !exists {
+			byName[xd.FullName()] = xt
+		}
+		if extendee := xd.ContainingMessage(); extendee != nil {
+			m := byMsgNum[extendee.FullName()]
+			if m == nil {
+				m = make(map[protoreflect.FieldNumber]protoreflect.ExtensionType)
+				byMsgNum[extendee.FullName()] = m
+			}
+			if _, exists := m[xd.Number()]; !exists {
+				m[xd.Number()] = xt
+			}
+		}
+		return true
+	}
+	for _, p := range paths {
+		descriptor.ForEachExtensionInFile(cs.closureFileDescriptor(p, descSet), indexExt)
+	}
+	if len(byName) == 0 {
+		return wkt.Types()
 	}
 	return &snapshotExtResolver{
 		byName:   byName,
@@ -112,18 +198,55 @@ func (cs *compilerState) snapshotExtResolver() protoregistry.ExtensionTypeResolv
 	}
 }
 
+func hasSiblingEnumValueOnParent(ed protoreflect.EnumDescriptor, valName protoreflect.Name) bool {
+	if ed == nil || ed.Parent() == nil {
+		return false
+	}
+	var enums protoreflect.EnumDescriptors
+	switch p := ed.Parent().(type) {
+	case protoreflect.FileDescriptor:
+		enums = p.Enums()
+	case protoreflect.MessageDescriptor:
+		enums = p.Enums()
+	}
+	if enums == nil {
+		return false
+	}
+	for i := range enums.Len() {
+		sib := enums.Get(i)
+		if sib.FullName() != ed.FullName() && sib.Values().ByName(valName) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (cs *compilerState) lookupMessageDescriptor(fn protoreflect.FullName) protoreflect.MessageDescriptor {
+	return cs.lookupMessageDescriptorInFile("", fn)
+}
+
+func (cs *compilerState) lookupMessageDescriptorInFile(file string, fn protoreflect.FullName) protoreflect.MessageDescriptor {
+	if file != "" {
+		if fd := cs.closureFileDescriptor(file, nil); fd != nil {
+			return descriptor.FindMessageInFile(fd, fn)
+		}
+		return nil
+	}
 	if md := cs.msgsDescByFull[fn]; md != nil {
 		return md
 	}
+	return lookupCanonicalWKTMessageDescriptor(fn)
+}
+
+func lookupCanonicalWKTMessageDescriptor(fn protoreflect.FullName) protoreflect.MessageDescriptor {
 	if strings.HasPrefix(string(fn), "google.protobuf.") {
 		if descFile, ok := wkt.Lookup("google/protobuf/descriptor.proto"); ok {
-			if md := findMessageInFile(descFile, fn); md != nil {
+			if md := descriptor.FindMessageInFile(descFile, fn); md != nil {
 				return md
 			}
 		}
-		if anyFile, ok := wkt.Lookup("google/protobuf/any.proto"); ok && fn == anyFullName {
-			if md := findMessageInFile(anyFile, fn); md != nil {
+		if anyFile, ok := wkt.Lookup("google/protobuf/any.proto"); ok && fn == descriptor.AnyFullName {
+			if md := descriptor.FindMessageInFile(anyFile, fn); md != nil {
 				return md
 			}
 		}
@@ -131,11 +254,22 @@ func (cs *compilerState) lookupMessageDescriptor(fn protoreflect.FullName) proto
 	return nil
 }
 
-func (cs *compilerState) lookupOptionsMessageDescriptor(optsMsg proto.Message) protoreflect.MessageDescriptor {
+func (cs *compilerState) lookupOptionsMessageDescriptorForFile(low *loweredFile, optsMsg proto.Message) protoreflect.MessageDescriptor {
 	if optsMsg == nil {
 		return nil
 	}
-	return cs.lookupMessageDescriptor(optsMsg.ProtoReflect().Descriptor().FullName())
+	fn := optsMsg.ProtoReflect().Descriptor().FullName()
+	if low != nil && low.lf != nil {
+		for _, p := range cs.visibleClosurePaths(low, true) {
+			if fd := cs.closureFileDescriptor(p, nil); fd != nil {
+				if md := descriptor.FindMessageInFile(fd, fn); md != nil {
+					return md
+				}
+			}
+		}
+		return lookupCanonicalWKTMessageDescriptor(fn)
+	}
+	return cs.lookupMessageDescriptor(fn)
 }
 
 func (cs *compilerState) lookupExtensionType(fn protoreflect.FullName) protoreflect.ExtensionType {
@@ -160,27 +294,143 @@ func (cs *compilerState) lookupExtensionDescriptor(fn protoreflect.FullName) pro
 	return nil
 }
 
-func findMessageInFile(fd protoreflect.FileDescriptor, target protoreflect.FullName) protoreflect.MessageDescriptor {
-	var walk func(md protoreflect.MessageDescriptor) protoreflect.MessageDescriptor
-	walk = func(md protoreflect.MessageDescriptor) protoreflect.MessageDescriptor {
-		if md.FullName() == target {
-			return md
+func (cs *compilerState) resolveParenthesizedOptionField(
+	low *loweredFile,
+	curMD protoreflect.MessageDescriptor,
+	sym *Symbol,
+) (protoreflect.FieldDescriptor, *Symbol) {
+	lookupCandidate := func(s *Symbol) protoreflect.FieldDescriptor {
+		if s == nil {
+			return nil
 		}
-		nested := md.Messages()
-		for i := range nested.Len() {
-			if hit := walk(nested.Get(i)); hit != nil {
-				return hit
+		switch s.Kind {
+		case SymbolExtension:
+			if xd := cs.lookupExtensionDescriptorInFile(s.File, s.FullName); xd != nil {
+				return xd
+			}
+		case SymbolField:
+			if parentMD := cs.lookupMessageDescriptorInFile(s.File, s.Parent); parentMD != nil {
+				return parentMD.Fields().ByName(s.FullName.Name())
 			}
 		}
 		return nil
 	}
-	msgs := fd.Messages()
-	for i := range msgs.Len() {
-		if hit := walk(msgs.Get(i)); hit != nil {
-			return hit
+
+	fd := lookupCandidate(sym)
+	if !cs.cfg.resilient {
+		return fd, sym
+	}
+	if fd != nil && fd.ContainingMessage() != nil && fd.ContainingMessage().FullName() == curMD.FullName() {
+		return fd, sym
+	}
+	isVis := func(s *Symbol) bool {
+		return s != nil && (s.Kind == SymbolExtension || s.Kind == SymbolField) &&
+			(s.File == low.lf.Path || low.lf.RuntimeDeps[s.File] || low.lf.OptionDeps[s.File])
+	}
+	var firstAny protoreflect.FieldDescriptor
+	var firstAnySym *Symbol
+	if fd != nil {
+		firstAny = fd
+		firstAnySym = sym
+	}
+	for _, alt := range cs.syms.allByFull[sym.FullName] {
+		if !isVis(alt) {
+			continue
+		}
+		cand := lookupCandidate(alt)
+		if cand == nil {
+			continue
+		}
+		if cand.ContainingMessage() != nil && cand.ContainingMessage().FullName() == curMD.FullName() {
+			return cand, alt
+		}
+		if firstAny == nil {
+			firstAny = cand
+			firstAnySym = alt
 		}
 	}
+	return firstAny, firstAnySym
+}
+
+func (cs *compilerState) lookupExtensionDescriptorInFile(file string, fn protoreflect.FullName) protoreflect.ExtensionDescriptor {
+	if file != "" {
+		if fd := cs.closureFileDescriptor(file, nil); fd != nil {
+			return descriptor.FindExtensionInFile(fd, fn)
+		}
+		return nil
+	}
+	return cs.lookupExtensionDescriptor(fn)
+}
+
+func (cs *compilerState) isWKTShadowedInClosure(low *loweredFile, wktPath string) bool {
+	if low == nil || low.lf == nil || wktPath == "" {
+		return false
+	}
+	for _, p := range cs.visibleClosurePaths(low, true) {
+		if p == wktPath {
+			if depLow := cs.filesByPath[p]; depLow != nil && !depLow.isCanonicalWKT() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (cs *compilerState) lookupExtensionDescriptorInClosure(low *loweredFile, fn protoreflect.FullName) protoreflect.ExtensionDescriptor {
+	if low != nil && low.lf != nil {
+		for _, p := range cs.visibleClosurePaths(low, true) {
+			if fd := cs.closureFileDescriptor(p, nil); fd != nil {
+				if xd := descriptor.FindExtensionInFile(fd, fn); xd != nil {
+					return xd
+				}
+			}
+		}
+		if xt, err := wkt.Types().FindExtensionByName(fn); err == nil && xt != nil {
+			xd := xt.TypeDescriptor()
+			if xd != nil && (xd.ParentFile() == nil || !cs.isWKTShadowedInClosure(low, xd.ParentFile().Path())) {
+				return xd
+			}
+		}
+		return nil
+	}
+	return cs.lookupExtensionDescriptor(fn)
+}
+
+func (cs *compilerState) lookupExtensionByNumberInClosure(
+	low *loweredFile,
+	message protoreflect.FullName,
+	num protoreflect.FieldNumber,
+) protoreflect.ExtensionDescriptor {
+	if low != nil && low.lf != nil {
+		for _, p := range cs.visibleClosurePaths(low, true) {
+			if fd := cs.closureFileDescriptor(p, nil); fd != nil {
+				if xd := descriptor.FindExtensionByNumberInFile(fd, message, num); xd != nil {
+					return xd
+				}
+			}
+		}
+		if xt, err := wkt.Types().FindExtensionByNumber(message, num); err == nil && xt != nil {
+			xd := xt.TypeDescriptor()
+			if xd != nil && (xd.ParentFile() == nil || !cs.isWKTShadowedInClosure(low, xd.ParentFile().Path())) {
+				return xd
+			}
+		}
+		return nil
+	}
+	if byNum := cs.extsDescByMsgNum[message]; byNum != nil {
+		return byNum[num]
+	}
 	return nil
+}
+
+func (cs *compilerState) lookupEnumDescriptorInFile(file string, fn protoreflect.FullName) protoreflect.EnumDescriptor {
+	if file != "" {
+		if fd := cs.closureFileDescriptor(file, nil); fd != nil {
+			return descriptor.FindEnumInFile(fd, fn)
+		}
+		return nil
+	}
+	return cs.enumsDescByFull[fn]
 }
 
 func (cs *compilerState) indexBuiltFileDescriptors(df *descriptor.File) {
@@ -202,28 +452,18 @@ func (cs *compilerState) indexBuiltFileDescriptors(df *descriptor.File) {
 			byNum[xd.Number()] = xd
 		}
 	}
-	for i, enums := 0, df.Enums(); i < enums.Len(); i++ {
-		indexEnum(enums.Get(i))
-	}
-	for i, exts := 0, df.Extensions(); i < exts.Len(); i++ {
-		indexExt(exts.Get(i))
-	}
-	var walkMsg func(md protoreflect.MessageDescriptor)
-	walkMsg = func(md protoreflect.MessageDescriptor) {
+	descriptor.ForEachEnumInFile(df, func(ed protoreflect.EnumDescriptor) bool {
+		indexEnum(ed)
+		return true
+	})
+	descriptor.ForEachExtensionInFile(df, func(xd protoreflect.ExtensionDescriptor) bool {
+		indexExt(xd)
+		return true
+	})
+	descriptor.ForEachMessageInFile(df, func(md protoreflect.MessageDescriptor) bool {
 		cs.msgsDescByFull[md.FullName()] = md
-		for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
-			indexEnum(enums.Get(i))
-		}
-		for i, exts := 0, md.Extensions(); i < exts.Len(); i++ {
-			indexExt(exts.Get(i))
-		}
-		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-			walkMsg(nested.Get(i))
-		}
-	}
-	for i, msgs := 0, df.Messages(); i < msgs.Len(); i++ {
-		walkMsg(msgs.Get(i))
-	}
+		return true
+	})
 }
 
 // evaluateOptionsAndValidateAll runs the two-stage option interpreter,
@@ -246,47 +486,56 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	}
 	low.interpretedPaths = make(map[string][]int32)
 	repeatedCounts := make(map[string]int32)
+	compiledDefaults := cs.featureDefaultsForFile(low)
+	needPrePass1Stage, hasRootParen := lowOptionStagePresence(low)
+	clearAllUninterpretedOnFileProto(low.fdp)
 
-	// 1. Pass 1: Interpret non-extension options (`!name[0].is_extension`),
-	// including `features.*` and `features.(pkg.custom_feat).*`.
-	cs.interpretFileOptionsPass(low, false, repeatedCounts)
-
-	// Re-adjust `1 to max` message ranges if Pass 1 flipped `message_set_wire_format = true`.
-	for _, lm := range low.allMessages {
-		if lm.proto.GetOptions().GetMessageSetWireFormat() && !lm.isMessageSetHint {
-			lm.isMessageSetHint = true
-			for i, rr := range lm.proto.GetReservedRange() {
-				if i < len(lm.resRangeIsMax) && lm.resRangeIsMax[i] {
-					rr.End = proto.Int32(maxMessageSetExclusive)
-				}
-			}
-			for _, lxr := range lm.extRanges {
-				if lxr.isMax {
-					lxr.proto.End = proto.Int32(maxMessageSetExclusive)
-				}
-			}
-		}
-	}
-
-	// 2. Compile FeatureSetDefaults (including any custom FeatureSet extensions
-	// from transitive imports) and resolve all FeatureSets in pre-order.
-	compiledDefaults := cs.currentFeatureDefaults()
-	cs.resolveFileFeatures(low, compiledDefaults)
-
-	// 3. Build a Stage-1 protoreflect schema for `low` (without registering it in
-	// `cs.schemaProtoReg` yet) when `low` contains custom extension options so
-	// custom options, nested extensions, MessageSet items, and Any payloads
-	// defined in `low` itself are available during Pass 2!
-	if lowHasCustomExtensionOptions(low) {
+	withStageFile := func(fn func()) {
 		stageProto := cloneWithoutUninterpretedOptions(low.fdp)
 		if stageDF, _ := cs.buildOneDescriptorFile(low, stageProto, compiledDefaults); stageDF != nil {
 			cs.indexBuiltFileDescriptors(stageDF)
+			prevBuilt, hadPrevBuilt := cs.builtFiles[low.lf.Path]
+			cs.builtFiles[low.lf.Path] = stageDF
+			fn()
+			if hadPrevBuilt {
+				cs.builtFiles[low.lf.Path] = prevBuilt
+			} else {
+				delete(cs.builtFiles, low.lf.Path)
+			}
+			return
 		}
-
-		// 4. Pass 2: Interpret custom extension options (`name[0].is_extension`).
-		cs.interpretFileOptionsPass(low, true, repeatedCounts)
+		fn()
 	}
-	clearAllUninterpretedOnFileProto(low.fdp)
+
+	// 1. Pass 1: Interpret unparenthesized-root options (`!name[0].is_extension`),
+	// including `features.*`, `features.(pkg.custom_feat).*`, and `features = { ... }`.
+	// Mount a pre-Pass-1 stage descriptor whenever any non-root segment is
+	// parenthesized or an aggregate literal is present so same-file symbols resolve.
+	if needPrePass1Stage {
+		withStageFile(func() {
+			cs.interpretFileOptionsPass(low, false, repeatedCounts)
+		})
+	} else {
+		cs.interpretFileOptionsPass(low, false, repeatedCounts)
+	}
+	adjustMessageSetMaxRanges(low)
+
+	// 2. Resolve all FeatureSets in pre-order from `low`'s transitive import closure.
+	cs.resolveFileFeatures(low, compiledDefaults)
+
+	// 3. Pass 2: Build a fresh Stage-1 protoreflect schema from Pass-1-populated
+	// `low.fdp` (preserving `targets`, `retention`, and `features` set in Pass 1)
+	// and interpret parenthesized-root options (`name[0].is_extension`) with a
+	// per-pass duplicate tracker. Whenever Pass 1 populated `options.features != nil`
+	// on a site, restore that Pass-1 `FeatureSet` snapshot after recording any
+	// Pass-2-modified `FeatureSet` for post-option edition lifetime validation.
+	if hasRootParen {
+		pass1Feats := snapshotOptionSiteFeatures(low.optionSites)
+		withStageFile(func() {
+			cs.interpretFileOptionsPass(low, true, repeatedCounts)
+		})
+		restorePass1OptionSiteFeatures(low, pass1Feats)
+	}
 
 	// 5. Synthesize Stage-1 SourceCodeInfo and apply Stage-2 option path rewriting.
 	if cs.cfg.includeSourceInfo {
@@ -301,8 +550,8 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	low.ann.ReferencedSymbols = cs.syms.ReferencedSymbols(low.lf.Path)
 	if finalDF, exact := cs.buildOneDescriptorFile(low, proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), compiledDefaults); finalDF != nil {
 		cs.indexBuiltFileDescriptors(finalDF)
+		cs.builtFiles[low.lf.Path] = finalDF
 		if err := cs.schemaProtoReg.RegisterFile(finalDF); err == nil {
-			cs.builtFiles[low.lf.Path] = finalDF
 			low.builtExact = exact
 		}
 	}
@@ -320,48 +569,71 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 	low.ann.ReferencedSymbols = newRefs
 }
 
-func lowHasCustomExtensionOptions(low *loweredFile) bool {
+func adjustMessageSetMaxRanges(low *loweredFile) {
+	for _, lm := range low.allMessages {
+		if lm.proto.GetOptions().GetMessageSetWireFormat() && !lm.isMessageSetHint {
+			lm.isMessageSetHint = true
+			for i, rr := range lm.proto.GetReservedRange() {
+				if i < len(lm.resRangeIsMax) && lm.resRangeIsMax[i] {
+					rr.End = proto.Int32(maxMessageSetExclusive)
+				}
+			}
+			for _, lxr := range lm.extRanges {
+				if lxr.isMax {
+					lxr.proto.End = proto.Int32(maxMessageSetExclusive)
+				}
+			}
+		}
+	}
+}
+
+func lowOptionStagePresence(low *loweredFile) (needPrePass1Stage bool, hasRoot bool) {
 	for _, site := range low.optionSites {
 		if site == nil {
 			continue
 		}
 		for _, entry := range site.entries {
-			if parts := entry.proto.GetName(); len(parts) > 0 && parts[0].GetIsExtension() {
-				return true
+			parts := entry.proto.GetName()
+			if len(parts) == 0 {
+				continue
+			}
+			if parts[0].GetIsExtension() {
+				hasRoot = true
+			} else {
+				if entry.hasMsgLiteral || entry.proto.AggregateValue != nil {
+					needPrePass1Stage = true
+				}
+				for _, p := range parts[1:] {
+					if p.GetIsExtension() {
+						needPrePass1Stage = true
+						break
+					}
+				}
+			}
+			if needPrePass1Stage && hasRoot {
+				return true, true
 			}
 		}
 	}
-	return false
+	return needPrePass1Stage, hasRoot
 }
 
-func (cs *compilerState) currentFeatureDefaults() *descriptorpb.FeatureSetDefaults {
-	if len(cs.customFeatureExts) == 0 {
+func (cs *compilerState) featureDefaultsForFile(low *loweredFile) *descriptorpb.FeatureSetDefaults {
+	if cs == nil || low == nil || len(cs.customFeatureExtsByFile) == 0 {
 		return nil
 	}
-	defs, err := edition.CompileDefaults(edition.DefaultCompileOptions(), cs.customFeatureExts...)
-	if err != nil {
-		return nil
+	var exts []protoreflect.ExtensionDescriptor
+	for _, p := range cs.visibleClosurePaths(low, false) {
+		exts = append(exts, cs.customFeatureExtsByFile[p]...)
 	}
-	return defs
+	return descriptor.CompileCustomFeatureDefaults(exts)
 }
 
 func (cs *compilerState) registerFileCustomFeatureExtensions(low *loweredFile) {
-	// Skip built-in WKT feature files already included in DefaultCompileOptions.
-	if edition.IsBuiltInFeatureSchemaFile(low.lf.Path) {
-		return
-	}
-	for _, lf := range low.extensions {
-		if lf.proto.GetExtendee() != ".google.protobuf.FeatureSet" {
-			continue
-		}
-		xd := cs.lookupExtensionDescriptor(lf.fullName)
-		if xd == nil {
-			continue
-		}
-		candidateList := append(slices.Clone(cs.customFeatureExts), xd)
-		if _, err := edition.CompileDefaults(edition.DefaultCompileOptions(), candidateList...); err == nil {
-			cs.customFeatureExts = candidateList
-		}
+	var fileExts []protoreflect.ExtensionDescriptor
+	descriptor.CollectCustomFeatureExtensions(cs.builtFiles[low.lf.Path], &fileExts)
+	if len(fileExts) > 0 {
+		cs.customFeatureExtsByFile[low.lf.Path] = fileExts
 	}
 }
 
@@ -385,6 +657,19 @@ func (cs *compilerState) buildFallbackResolver() descriptor.FallbackResolver {
 	})
 }
 
+func (cs *compilerState) buildPhase2FallbackResolver() descriptor.FallbackResolver {
+	base := cs.buildFallbackResolver()
+	return descriptor.FallbackFunc(func(p string) (protoreflect.FileDescriptor, error) {
+		if df, ok := cs.builtFiles[p]; ok && df != nil {
+			return df, nil
+		}
+		if base != nil {
+			return base.FindFileByPath(p)
+		}
+		return nil, protoregistry.NotFound
+	})
+}
+
 func (cs *compilerState) finalizePrebuiltPhase2(low *loweredFile) {
 	prebuilt := low.lf.Prebuilt
 	canReuse := !low.hadError && (cs.cfg.includeSourceInfo || !low.prebuiltHadSCI) && importsMatchBuilt(prebuilt, cs.builtFiles)
@@ -395,9 +680,9 @@ func (cs *compilerState) finalizePrebuiltPhase2(low *loweredFile) {
 		low.builtExact = true
 	} else {
 		bopts := descriptor.BuildOptions{
-			FeatureDefaults: cs.currentFeatureDefaults(),
+			FeatureDefaults: cs.featureDefaultsForFile(low),
 			AllowUnstable:   cs.cfg.allowUnstable,
-			Fallback:        cs.buildFallbackResolver(),
+			Fallback:        cs.buildPhase2FallbackResolver(),
 		}
 		rebuilt, err := descriptor.BuildFile(proto.Clone(low.fdp).(*descriptorpb.FileDescriptorProto), cs.schemaProtoReg, bopts, low.ann)
 		if err != nil {
@@ -411,8 +696,10 @@ func (cs *compilerState) finalizePrebuiltPhase2(low *loweredFile) {
 		}
 	}
 	if df != nil {
+		if err := cs.schemaProtoReg.RegisterFile(df); err != nil {
+			low.builtExact = false
+		}
 		cs.indexBuiltFileDescriptors(df)
-		_ = cs.schemaProtoReg.RegisterFile(df)
 		cs.builtFiles[low.lf.Path] = df
 		cs.registerFileCustomFeatureExtensions(low)
 	}
@@ -423,17 +710,18 @@ func (cs *compilerState) buildOneDescriptorFile(
 	fdp *descriptorpb.FileDescriptorProto,
 	defaults *descriptorpb.FeatureSetDefaults,
 ) (*descriptor.File, bool) {
+	baseFallback := cs.buildFallbackResolver()
 	bopts := descriptor.BuildOptions{
 		FeatureDefaults: defaults,
 		AllowUnstable:   cs.cfg.allowUnstable,
-		Fallback:        cs.buildFallbackResolver(),
+		Fallback:        cs.buildPhase2FallbackResolver(),
 	}
 
-	canTryExact := !low.hadError
+	canTryExact := !low.hadError || low.isImmutableTier()
 	if canTryExact {
 		for _, dep := range fdp.GetDependency() {
 			if _, ok := cs.builtFiles[dep]; !ok {
-				if _, fbOK := lookupFallbackFile(bopts.Fallback, dep); !fbOK {
+				if _, fbOK := lookupFallbackFile(baseFallback, dep); !fbOK {
 					canTryExact = false
 					break
 				}
@@ -445,12 +733,83 @@ func (cs *compilerState) buildOneDescriptorFile(
 			return df, true
 		}
 	}
-	sanitized := sanitizePartialFileProto(fdp, cs.builtFiles, bopts.Fallback)
-	df, err := descriptor.BuildFile(sanitized, cs.schemaProtoReg, bopts, low.ann)
+	sanitized, sanitizedAnn := sanitizePartialFileProto(fdp, low.ann, cs.builtFiles, bopts, nil, nil, cs.syms)
+	df, err := descriptor.BuildFile(sanitized, cs.schemaProtoReg, bopts, sanitizedAnn)
 	if err != nil {
 		return nil, false
 	}
 	return df, false
+}
+
+type hasFeaturesOption interface {
+	GetFeatures() *descriptorpb.FeatureSet
+}
+
+func optionSiteFeatures(site *optionSite) *descriptorpb.FeatureSet {
+	if site == nil || site.optionsMsg == nil {
+		return nil
+	}
+	if hf, ok := site.optionsMsg.(hasFeaturesOption); ok {
+		return hf.GetFeatures()
+	}
+	return nil
+}
+
+func setOptionSiteFeatures(site *optionSite, fs *descriptorpb.FeatureSet) {
+	if site == nil || site.optionsMsg == nil {
+		return
+	}
+	cloned := cloneFeatureSet(fs)
+	switch m := site.optionsMsg.(type) {
+	case *descriptorpb.FileOptions:
+		m.Features = cloned
+	case *descriptorpb.MessageOptions:
+		m.Features = cloned
+	case *descriptorpb.FieldOptions:
+		m.Features = cloned
+	case *descriptorpb.OneofOptions:
+		m.Features = cloned
+	case *descriptorpb.ExtensionRangeOptions:
+		m.Features = cloned
+	case *descriptorpb.EnumOptions:
+		m.Features = cloned
+	case *descriptorpb.EnumValueOptions:
+		m.Features = cloned
+	case *descriptorpb.ServiceOptions:
+		m.Features = cloned
+	case *descriptorpb.MethodOptions:
+		m.Features = cloned
+	}
+}
+
+func snapshotOptionSiteFeatures(sites []*optionSite) []*descriptorpb.FeatureSet {
+	out := make([]*descriptorpb.FeatureSet, len(sites))
+	for i, site := range sites {
+		out[i] = cloneFeatureSet(optionSiteFeatures(site))
+	}
+	return out
+}
+
+func restorePass1OptionSiteFeatures(low *loweredFile, pass1Feats []*descriptorpb.FeatureSet) {
+	for i, site := range low.optionSites {
+		if site == nil {
+			continue
+		}
+		if i >= len(pass1Feats) || pass1Feats[i] == nil {
+			if optionSiteFeatures(site) != nil && !site.isMapEntry {
+				low.ann.RecordPass2OnlyFeaturesPath(site.optionsPath)
+			}
+			continue
+		}
+		cur := optionSiteFeatures(site)
+		if !proto.Equal(pass1Feats[i], cur) {
+			if low.pass2OverwrittenFeatures == nil {
+				low.pass2OverwrittenFeatures = make(map[*optionSite]*descriptorpb.FeatureSet)
+			}
+			low.pass2OverwrittenFeatures[site] = cloneFeatureSet(cur)
+		}
+		setOptionSiteFeatures(site, pass1Feats[i])
+	}
 }
 
 func (cs *compilerState) interpretFileOptionsPass(
@@ -501,7 +860,7 @@ func (cs *compilerState) interpretSingleOption(
 	repeatedCounts map[string]int32,
 ) {
 	parts := entry.proto.GetName()
-	curMD := cs.lookupOptionsMessageDescriptor(site.optionsMsg)
+	curMD := cs.lookupOptionsMessageDescriptorForFile(low, site.optionsMsg)
 	if curMD == nil {
 		return
 	}
@@ -525,7 +884,7 @@ func (cs *compilerState) interpretSingleOption(
 			debugName.WriteString(rawPart)
 			debugName.WriteByte(')')
 
-			res := cs.syms.lookup(
+			res := cs.syms.Resolve(
 				low.lf.Path,
 				low.lf.RuntimeDeps,
 				low.lf.OptionDeps,
@@ -543,36 +902,28 @@ func (cs *compilerState) interpretSingleOption(
 				))
 				return
 			}
-			if res.Status != LookupOK || res.Symbol == nil || (res.Symbol.Kind != SymbolExtension && res.Symbol.Kind != SymbolField) {
+			var symToRecord *Symbol
+			if res.Status == LookupOK && res.Symbol != nil {
+				fd, symToRecord = cs.resolveParenthesizedOptionField(low, curMD, res.Symbol)
+			}
+			if fd == nil {
 				cs.addError(low, nameSpan, CodeOptionUnknown, fmt.Sprintf(
 					"Option %q unknown. Ensure that your proto definition file imports the proto which defines the option (i.e. via import option after edition 2024).",
 					debugName.String(),
 				))
 				return
 			}
-			if isFeatureRoot && res.Symbol.File == low.lf.Path {
-				cs.addError(low, nameSpan, CodeFeatureSameFile, fmt.Sprintf(
-					"Feature %q can't be used in the same file it's defined in.",
-					debugName.String(),
-				))
-				return
+			cs.syms.recordReference(low.lf.Path, symToRecord)
+			if !fd.IsExtension() && fd.ContainingMessage() != nil {
+				cs.syms.recordSymbolOnly(low.lf.Path, fd.ContainingMessage().FullName())
 			}
-			xd := cs.lookupExtensionDescriptor(res.Symbol.FullName)
-			if xd == nil {
-				cs.addError(low, nameSpan, CodeOptionUnknown, fmt.Sprintf(
-					"Option %q unknown. Ensure that your proto definition file imports the proto which defines the option (i.e. via import option after edition 2024).",
-					debugName.String(),
-				))
-				return
-			}
-			if xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != curMD.FullName() {
+			if fd.ContainingMessage() == nil || fd.ContainingMessage().FullName() != curMD.FullName() {
 				cs.addError(low, nameSpan, CodeOptionType, fmt.Sprintf(
 					"Option field %q is not a field or extension of message %q.",
 					debugName.String(), curMD.Name(),
 				))
 				return
 			}
-			fd = xd
 		} else {
 			debugName.WriteString(rawPart)
 			fd = curMD.Fields().ByName(protoreflect.Name(rawPart))
@@ -583,13 +934,16 @@ func (cs *compilerState) interpretSingleOption(
 				))
 				return
 			}
-			if isFeatureRoot && fd.ParentFile() != nil && fd.ParentFile().Path() == low.lf.Path {
-				cs.addError(low, nameSpan, CodeFeatureSameFile, fmt.Sprintf(
-					"Feature %q can't be used in the same file it's defined in.",
-					debugName.String(),
-				))
-				return
-			}
+			cs.syms.recordSymbolOnly(low.lf.Path, fd.FullName())
+		}
+
+		if isFeatureRoot && fd.IsExtension() && curMD.FullName() == "google.protobuf.FeatureSet" &&
+			fd.ParentFile() != nil && fd.ParentFile().Path() == low.lf.Path {
+			cs.addError(low, nameSpan, CodeFeatureSameFile, fmt.Sprintf(
+				"Feature %q can't be used in the same file it's defined in.",
+				debugName.String(),
+			))
+			return
 		}
 
 		destPath = append(destPath, int32(fd.Number()))
@@ -650,7 +1004,7 @@ func (cs *compilerState) interpretSingleOption(
 		wrapped = outer
 	}
 	*accumWire = append(*accumWire, wrapped...)
-	cs.recordWireOption(seenWire, intermediates, leafFD, leafWire)
+	cs.recordWireOption(low, seenWire, intermediates, leafFD, leafWire)
 
 	if !site.isMapEntry {
 		srcPath := append(slices.Clone(site.optionsPath), pathUninterpretedOption, int32(entry.uninterpIndex))
@@ -696,6 +1050,7 @@ func (n *wireFieldNode) hasPath(intermediates []protoreflect.FieldDescriptor, le
 }
 
 func (cs *compilerState) recordWireOption(
+	low *loweredFile,
 	root *wireFieldNode,
 	intermediates []protoreflect.FieldDescriptor,
 	leafFD protoreflect.FieldDescriptor,
@@ -733,10 +1088,11 @@ func (cs *compilerState) recordWireOption(
 	default:
 		return
 	}
-	cs.recordMessageWireFields(leafNode, leafFD.Message(), sub, 0)
+	cs.recordMessageWireFields(low, leafNode, leafFD.Message(), sub, 0)
 }
 
 func (cs *compilerState) recordMessageWireFields(
+	low *loweredFile,
 	node *wireFieldNode,
 	md protoreflect.MessageDescriptor,
 	wire []byte,
@@ -757,19 +1113,17 @@ func (cs *compilerState) recordMessageWireFields(
 		ch := node.ensureChild(num)
 		fd := md.Fields().ByNumber(num)
 		if fd == nil {
-			if byNum := cs.extsDescByMsgNum[md.FullName()]; byNum != nil {
-				fd = byNum[num]
-			}
+			fd = cs.lookupExtensionByNumberInClosure(low, md.FullName(), num)
 		}
 		if fd != nil && fd.Cardinality() != protoreflect.Repeated {
 			switch {
 			case fd.Kind() == protoreflect.MessageKind && wtyp == protowire.BytesType:
 				if sub, n := protowire.ConsumeBytes(wire[tagLen:]); n >= 0 {
-					cs.recordMessageWireFields(ch, fd.Message(), sub, depth+1)
+					cs.recordMessageWireFields(low, ch, fd.Message(), sub, depth+1)
 				}
 			case fd.Kind() == protoreflect.GroupKind && wtyp == protowire.StartGroupType:
 				if sub, n := protowire.ConsumeGroup(num, wire[tagLen:]); n >= 0 {
-					cs.recordMessageWireFields(ch, fd.Message(), sub, depth+1)
+					cs.recordMessageWireFields(low, ch, fd.Message(), sub, depth+1)
 				}
 			}
 		}
@@ -999,10 +1353,13 @@ func (cs *compilerState) encodeOptionLeafValue(
 		valName := uo.GetIdentifierValue()
 		ev := ed.Values().ByName(protoreflect.Name(valName))
 		if ev == nil {
-			siblingFull := joinFullName(ed.FullName().Parent(), valName)
-			if sibSym := cs.syms.lookupByFullNamePtr(siblingFull); sibSym != nil &&
-				sibSym.Kind == SymbolEnumValue &&
-				sibSym.EnumParent != ed.FullName() {
+			var edFile string
+			if ed.ParentFile() != nil {
+				edFile = ed.ParentFile().Path()
+			}
+			siblingFull := descriptor.JoinFullName(ed.FullName().Parent(), valName)
+			if hasSiblingEnumValueOnParent(ed, protoreflect.Name(valName)) ||
+				cs.syms.hasVisibleSiblingEnumValue(low.lf.Path, edFile, low.lf.RuntimeDeps, low.lf.OptionDeps, siblingFull, ed.FullName()) {
 				cs.addError(low, valSpan, CodeOptionType, fmt.Sprintf(
 					"Enum type %q has no value named %q for option %q. This appears to be a value from a sibling type.",
 					ed.FullName(), valName, fd.FullName(),
@@ -1015,10 +1372,15 @@ func (cs *compilerState) encodeOptionLeafValue(
 			))
 			return nil, false
 		}
-		if evSym := cs.syms.lookupEnumValuePtr(ed.FullName(), valName); evSym != nil {
-			if evSym.File == low.lf.Path || low.lf.RuntimeDeps[evSym.File] || low.lf.OptionDeps[evSym.File] {
-				cs.syms.recordReference(low.lf.Path, evSym)
-			}
+		var edFile string
+		if ed.ParentFile() != nil {
+			edFile = ed.ParentFile().Path()
+		}
+		if evSym := cs.syms.lookupEnumValueInFilePtr(edFile, ed.FullName(), valName); evSym != nil &&
+			(evSym.File == low.lf.Path || low.lf.RuntimeDeps[evSym.File] || low.lf.OptionDeps[evSym.File]) {
+			cs.syms.recordReference(low.lf.Path, evSym)
+		} else {
+			cs.syms.recordSymbolOnly(low.lf.Path, ev.FullName())
 		}
 		out = protowire.AppendTag(out, num, protowire.VarintType)
 		out = protowire.AppendVarint(out, uint64(int64(int32(ev.Number()))))
@@ -1069,16 +1431,28 @@ func cloneFeatureSet(fs *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
 	return proto.Clone(fs).(*descriptorpb.FeatureSet)
 }
 
+func effectiveFeatureEdition(ed edition.Edition, allowUnstable bool) (edition.Edition, bool) {
+	if ed != edition.Unknown && edition.CheckSupported(ed, edition.AdmissionOptions{AllowUnstable: allowUnstable}) == nil {
+		return ed, true
+	}
+	if ed.IsEditions() {
+		return edition.Maximum, false
+	}
+	return edition.Proto2, false
+}
+
 func (cs *compilerState) resolveFileFeatures(low *loweredFile, defaults *descriptorpb.FeatureSetDefaults) {
-	featRes, err := edition.NewResolver(low.ed, defaults)
+	effEd, _ := effectiveFeatureEdition(low.ed, cs.cfg.allowUnstable)
+	featRes, err := edition.NewResolver(effEd, defaults)
 	if err != nil {
 		// Unsupported edition was already reported during lowerOneFile; fall back
-		// to Proto2 baseline so downstream checks never dereference nil FeatureSets.
-		featRes, _ = edition.NewDefaultResolver(edition.Proto2)
+		// to the clamped feature baseline so downstream checks and partial
+		// sanitization evaluate against the identical FeatureSet defaults.
+		featRes, _ = edition.NewDefaultResolver(effEd)
 	}
 
 	mergeChecked := func(sp span.Span, parent, child *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
-		if low.ed < edition.Edition2023 && child != nil {
+		if !low.ed.IsEditions() && child != nil {
 			cs.addError(low, sp, CodeFeatureInvalid, "Features are only valid under editions.")
 			child = nil
 		}
@@ -1100,7 +1474,7 @@ func (cs *compilerState) resolveFileFeatures(low *loweredFile, defaults *descrip
 		cs.resolveEnumFeatures(low, le, low.resolvedFeatures, mergeChecked)
 	}
 	for _, lm := range low.messages {
-		cs.resolveMessageFeatures(low, lm, low.resolvedFeatures, featRes, mergeChecked)
+		cs.resolveMessageFeatures(low, effEd, lm, low.resolvedFeatures, featRes, mergeChecked)
 	}
 	for _, ls := range low.services {
 		ls.authoredFeatures = cloneFeatureSet(ls.proto.GetOptions().GetFeatures())
@@ -1118,13 +1492,13 @@ func (cs *compilerState) resolveFileFeatures(low *loweredFile, defaults *descrip
 			extParent = lf.containingMsg.resolvedFeatures
 		}
 		lf.authoredFeatures = cloneFeatureSet(lf.proto.GetOptions().GetFeatures())
-		if low.ed < edition.Edition2023 && lf.authoredFeatures != nil {
+		if !low.ed.IsEditions() && lf.authoredFeatures != nil {
 			if !lf.isMapEntryPart {
 				cs.addError(low, lf.nameSpan, CodeFeatureInvalid, "Features are only valid under editions.")
 			}
 			lf.authoredFeatures = nil
 		}
-		base := edition.SynthesizeFieldFeatures(low.ed, lf.proto, lf.authoredFeatures)
+		base := edition.SynthesizeFieldFeatures(effEd, lf.proto, lf.authoredFeatures)
 		if base == nil && extParent != nil {
 			lf.resolvedFeatures = extParent
 			continue
@@ -1154,6 +1528,7 @@ func (cs *compilerState) resolveEnumFeatures(
 
 func (cs *compilerState) resolveMessageFeatures(
 	low *loweredFile,
+	effEd edition.Edition,
 	lm *loweredMessage,
 	parentFeatures *descriptorpb.FeatureSet,
 	featRes *edition.Resolver,
@@ -1189,13 +1564,13 @@ func (cs *compilerState) resolveMessageFeatures(
 			}
 		}
 		lf.authoredFeatures = cloneFeatureSet(lf.proto.GetOptions().GetFeatures())
-		if low.ed < edition.Edition2023 && lf.authoredFeatures != nil {
+		if !low.ed.IsEditions() && lf.authoredFeatures != nil {
 			if !lf.isMapEntryPart {
 				cs.addError(low, lf.nameSpan, CodeFeatureInvalid, "Features are only valid under editions.")
 			}
 			lf.authoredFeatures = nil
 		}
-		base := edition.SynthesizeFieldFeatures(low.ed, lf.proto, lf.authoredFeatures)
+		base := edition.SynthesizeFieldFeatures(effEd, lf.proto, lf.authoredFeatures)
 		if base == nil && fldParent != nil {
 			lf.resolvedFeatures = fldParent
 			continue
@@ -1212,7 +1587,7 @@ func (cs *compilerState) resolveMessageFeatures(
 		cs.resolveEnumFeatures(low, ne, lm.resolvedFeatures, mergeChecked)
 	}
 	for _, nm := range lm.nestedMsgs {
-		cs.resolveMessageFeatures(low, nm, lm.resolvedFeatures, featRes, mergeChecked)
+		cs.resolveMessageFeatures(low, effEd, nm, lm.resolvedFeatures, featRes, mergeChecked)
 	}
 }
 

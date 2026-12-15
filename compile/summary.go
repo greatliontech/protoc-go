@@ -375,7 +375,7 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 				vst.Name = nm.Text()
 			}
 			if el, ok := ev.NumberElement(); ok {
-				if n, nOK := parseSignedInt32Element(el); nOK {
+				if n, nOK := syntax.ParseSignedInt32Element(el); nOK {
 					vst.Number = n
 					vst.HasNumber = true
 				}
@@ -641,7 +641,7 @@ func extractReservedStubs(rd syntax.ReservedDecl, allowSigned bool) ([]reservedR
 		var rst reservedRangeStub
 		if startEl, ok := rng.StartElement(); ok {
 			if allowSigned {
-				if n, nOK := parseSignedInt32Element(startEl); nOK {
+				if n, nOK := syntax.ParseSignedInt32Element(startEl); nOK {
 					rst.Start = n
 					rst.End = n
 				}
@@ -656,7 +656,7 @@ func extractReservedStubs(rd syntax.ReservedDecl, allowSigned bool) ([]reservedR
 			rst.ToMax = true
 		} else if endEl, ok := rng.EndElement(); ok {
 			if allowSigned {
-				if n, nOK := parseSignedInt32Element(endEl); nOK {
+				if n, nOK := syntax.ParseSignedInt32Element(endEl); nOK {
 					rst.End = n
 				}
 			} else if tok, tOK := endEl.AsToken(); tOK {
@@ -1046,41 +1046,6 @@ func parsePositiveInt32Token(tok cst.Token) (int32, bool) {
 	}
 	v, ok := token.ParseUintLiteral(raw, math.MaxInt32)
 	if !ok {
-		return 0, false
-	}
-	return int32(v), true
-}
-
-func parseSignedInt32Element(el cst.Element) (int32, bool) {
-	if tok, ok := el.AsToken(); ok {
-		return parsePositiveInt32Token(tok)
-	}
-	nd, ok := el.AsNode()
-	if !ok {
-		return 0, false
-	}
-	sn, ok := syntax.CastSignedNumber(nd)
-	if !ok {
-		return 0, false
-	}
-	_, neg := sn.Minus()
-	lit, ok := sn.Literal()
-	if !ok || lit.Kind() != token.KindInt {
-		return 0, false
-	}
-	raw := lit.Text()
-	if raw == "" || raw == "0x" || raw == "0X" {
-		return 0, false
-	}
-	if neg {
-		v, vOK := token.ParseUintLiteral(raw, 1<<31)
-		if !vOK {
-			return 0, false
-		}
-		return int32(-int64(v)), true
-	}
-	v, vOK := token.ParseUintLiteral(raw, math.MaxInt32)
-	if !vOK {
 		return 0, false
 	}
 	return int32(v), true

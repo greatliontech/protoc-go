@@ -97,7 +97,7 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 			if pkg := filePackage(targetTree); pkg != "" {
 				sig = fmt.Sprintf("import %q; // package %s", loc.ImportPath, pkg)
 			}
-			doc = extractLeadingDocForNode(targetTree, targetTree.Root())
+			doc = extractLeadingDocForNode(targetTree.Root())
 		} else if preDF, ok := s.prebuiltDescriptor(loc.ImportPath); ok {
 			targetFD = preDF
 			if pkg := preDF.Package(); pkg != "" {
@@ -172,37 +172,38 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 		}
 
 		// Extract documentation and CST-fallback deprecation from the defining CST!
+		hasExplicitCSTDecl := false
 		if u, tErr := s.parsedUnit(sym.File); tErr == nil && u != nil {
-			decls, indices := u.declarationIndices(sym.FullName)
-			for _, idx := range indices {
-				d := decls[idx]
-				if d.kind == sym.Kind {
-					info.Documentation = extractDeclarationDoc(u.structTree(), d.node)
-					info.Signature = fallbackCSTSignature(d)
-					info.Deprecated = d.deprecated
-					break
-				}
+			if d, ok := u.matchDeclaration(sym.FullName, sym.Kind, sym.EnumParent, sym.NameSpan); ok {
+				hasExplicitCSTDecl = true
+				info.Documentation = extractDeclarationDoc(d.node)
+				info.Signature = fallbackCSTSignature(d)
+				info.Deprecated = d.deprecated
 			}
 		}
 
-		// Populate rich protoreflect signature, wire info, and resolved FeatureSet when materialized!
-		if desc := s.findReflectDescriptor(sym.FullName, sym.EnumParent, sym.Kind, compRes); desc != nil {
-			info.Descriptor = desc
-			info.Deprecated = info.Deprecated || s.isSymbolOrGroupDeprecated(sym, sym.FullName, sym.EnumParent, sym.Kind, compRes)
-			sig, wire, feats := describeReflectSymbol(desc)
-			if sig != "" {
-				info.Signature = sig
-			}
-			info.WireInfo = wire
-			info.Features = feats
-			if info.Documentation == "" && desc.ParentFile() != nil {
-				srcLoc := desc.ParentFile().SourceLocations().ByDescriptor(desc)
-				info.Documentation = extractSourceLocationDoc(srcLoc)
-			}
-			if info.Documentation == "" {
-				if fbDesc := s.findReflectDescriptor(sym.FullName, sym.EnumParent, sym.Kind, nil); fbDesc != nil && fbDesc.ParentFile() != nil {
-					srcLoc := fbDesc.ParentFile().SourceLocations().ByDescriptor(fbDesc)
+		// Populate rich protoreflect signature, wire info, and resolved FeatureSet when materialized
+		// (skipping when `sym` is a duplicate mid-edit CST declaration shadowed by an earlier same-name symbol or synthetic MapEntry in its file).
+		if !s.isShadowedDuplicateDecl(sym.File, sym.FullName, sym.Kind, sym.EnumParent, sym.NameSpan) {
+			if desc := s.findReflectDescriptor(sym.File, sym.FullName, sym.EnumParent, sym.Kind, compRes); desc != nil &&
+				!(hasExplicitCSTDecl && isUnauthoredSyntheticDescriptor(desc)) {
+				info.Descriptor = desc
+				info.Deprecated = info.Deprecated || s.isSymbolOrGroupDeprecated(sym.File, sym, sym.FullName, sym.EnumParent, sym.Kind, compRes)
+				sig, wire, feats := describeReflectSymbol(desc)
+				if sig != "" {
+					info.Signature = sig
+				}
+				info.WireInfo = wire
+				info.Features = feats
+				if info.Documentation == "" && desc.ParentFile() != nil {
+					srcLoc := desc.ParentFile().SourceLocations().ByDescriptor(desc)
 					info.Documentation = extractSourceLocationDoc(srcLoc)
+				}
+				if info.Documentation == "" {
+					if fbDesc := s.findReflectDescriptor(sym.File, sym.FullName, sym.EnumParent, sym.Kind, nil); fbDesc != nil && fbDesc.ParentFile() != nil {
+						srcLoc := fbDesc.ParentFile().SourceLocations().ByDescriptor(fbDesc)
+						info.Documentation = extractSourceLocationDoc(srcLoc)
+					}
 				}
 			}
 		}
@@ -217,53 +218,34 @@ func (s *Snapshot) Hover(path string, offset int) (*HoverInfo, error) {
 }
 
 func (s *Snapshot) isSymbolOrGroupDeprecated(
+	defFile string,
 	sym *SymbolInfo,
 	fullName protoreflect.FullName,
 	enumParent protoreflect.FullName,
 	kind compile.SymbolKind,
 	compRes *compile.Result,
 ) bool {
-	if isDescriptorDeprecated(s.findReflectDescriptor(fullName, enumParent, kind, compRes)) {
+	wantFile := defFile
+	if wantFile == "" && sym != nil {
+		wantFile = sym.File
+	}
+	if isDescriptorDeprecated(s.findReflectDescriptor(wantFile, fullName, enumParent, kind, compRes)) {
 		return true
 	}
 	if sym != nil {
 		if msgFull, fldFull, isGroup := s.resolveGroupDualNames(sym); isGroup {
-			if msgFull != fullName && isDescriptorDeprecated(s.findReflectDescriptor(msgFull, "", compile.SymbolMessage, compRes)) {
+			if msgFull != fullName && isDescriptorDeprecated(s.findReflectDescriptor(wantFile, msgFull, "", compile.SymbolMessage, compRes)) {
 				return true
 			}
 			if fldFull != fullName {
-				if isDescriptorDeprecated(s.findReflectDescriptor(fldFull, "", compile.SymbolField, compRes)) ||
-					isDescriptorDeprecated(s.findReflectDescriptor(fldFull, "", compile.SymbolExtension, compRes)) {
+				if isDescriptorDeprecated(s.findReflectDescriptor(wantFile, fldFull, "", compile.SymbolField, compRes)) ||
+					isDescriptorDeprecated(s.findReflectDescriptor(wantFile, fldFull, "", compile.SymbolExtension, compRes)) {
 					return true
 				}
 			}
 		}
 	}
 	return false
-}
-
-func isDescriptorDeprecated(d protoreflect.Descriptor) bool {
-	if d == nil {
-		return false
-	}
-	switch opts := d.Options().(type) {
-	case *descriptorpb.FileOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.MessageOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.FieldOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.EnumOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.EnumValueOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.ServiceOptions:
-		return opts.GetDeprecated()
-	case *descriptorpb.MethodOptions:
-		return opts.GetDeprecated()
-	default:
-		return false
-	}
 }
 
 func extractSourceLocationDoc(sl protoreflect.SourceLocation) string {
@@ -276,29 +258,57 @@ func extractSourceLocationDoc(sl protoreflect.SourceLocation) string {
 	return ""
 }
 
+func (s *Snapshot) isShadowedDuplicateDecl(
+	file string,
+	fullName protoreflect.FullName,
+	kind compile.SymbolKind,
+	enumParent protoreflect.FullName,
+	nameSpan span.Span,
+) bool {
+	if file == "" || nameSpan == (span.Span{}) {
+		return false
+	}
+	u, err := s.parsedUnit(file)
+	if err != nil || u == nil {
+		return false
+	}
+	decls, indices := u.declarationIndices(fullName)
+	for _, idx := range indices {
+		d := decls[idx]
+		if d.nameSpan == nameSpan {
+			if (kind == 0 || d.kind == kind) && (enumParent == "" || d.enumParent == enumParent) {
+				return false
+			}
+			continue
+		}
+		if kind == compile.SymbolEnumValue && enumParent != "" &&
+			d.kind == compile.SymbolEnumValue && d.enumParent != enumParent {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Snapshot) findReflectDescriptor(
+	wantFile string,
 	fullName protoreflect.FullName,
 	enumParent protoreflect.FullName,
 	kind compile.SymbolKind,
 	compRes *compile.Result,
 ) protoreflect.Descriptor {
+	matchesFile := func(d protoreflect.Descriptor) bool {
+		if d == nil {
+			return false
+		}
+		if wantFile != "" && d.ParentFile() != nil && d.ParentFile().Path() != wantFile {
+			return false
+		}
+		return true
+	}
 	lookupByFn := func(find func(protoreflect.FullName) (protoreflect.Descriptor, bool)) protoreflect.Descriptor {
-		if d, ok := find(fullName); ok && d != nil {
-			return d
-		}
-		// Oneofs are not top-level entries in protoregistry.Files.FindDescriptorByName
-		// in all cases — check parent MessageDescriptor.Oneofs() when kind == SymbolOneof!
-		if kind == compile.SymbolOneof && fullName.Parent() != "" {
-			if pd, ok := find(fullName.Parent()); ok {
-				if md, isMsg := pd.(protoreflect.MessageDescriptor); isMsg {
-					if od := md.Oneofs().ByName(fullName.Name()); od != nil {
-						return od
-					}
-				}
-			}
-		}
 		if kind == compile.SymbolEnumValue && enumParent != "" {
-			if edDesc, ok := find(enumParent); ok {
+			if edDesc, ok := find(enumParent); ok && matchesFile(edDesc) {
 				if ed, isEnum := edDesc.(protoreflect.EnumDescriptor); isEnum {
 					if ev := ed.Values().ByName(fullName.Name()); ev != nil {
 						return ev
@@ -306,18 +316,75 @@ func (s *Snapshot) findReflectDescriptor(
 				}
 			}
 		}
+		if d, ok := find(fullName); ok && matchesFile(d) {
+			if kind != 0 && descriptorToSymbolKind(d, 0) != kind {
+				return nil
+			}
+			if kind == compile.SymbolEnumValue && enumParent != "" {
+				if ev, isEV := d.(protoreflect.EnumValueDescriptor); isEV && ev.Parent().FullName() != enumParent {
+					return nil
+				}
+			}
+			return d
+		}
+		// Oneofs are not top-level entries in protoregistry.Files.FindDescriptorByName
+		// in all cases — check parent MessageDescriptor.Oneofs() when kind == SymbolOneof!
+		if kind == compile.SymbolOneof && fullName.Parent() != "" {
+			if pd, ok := find(fullName.Parent()); ok && matchesFile(pd) {
+				if md, isMsg := pd.(protoreflect.MessageDescriptor); isMsg {
+					if od := md.Oneofs().ByName(fullName.Name()); od != nil {
+						return od
+					}
+				}
+			}
+		}
 		return nil
+	}
+	lookupInFileFD := func(fd protoreflect.FileDescriptor) protoreflect.Descriptor {
+		return lookupByFn(func(fn protoreflect.FullName) (protoreflect.Descriptor, bool) {
+			cands := descriptor.ResolveDescriptorsInFiles([]protoreflect.FileDescriptor{fd}, fn)
+			if len(cands) == 0 {
+				return nil, false
+			}
+			if fn == fullName && kind != 0 {
+				for _, cand := range cands {
+					if descriptorToSymbolKind(cand, 0) == kind {
+						return cand, true
+					}
+				}
+			}
+			return cands[0], true
+		})
 	}
 
 	if compRes != nil && compRes.Set() != nil {
-		if d := lookupByFn(func(fn protoreflect.FullName) (protoreflect.Descriptor, bool) {
-			desc, err := compRes.Set().FindDescriptorByName(fn)
-			return desc, err == nil && desc != nil
-		}); d != nil {
-			return d
+		if wantFile != "" {
+			if fd, ok := compRes.Set().FileByPath(wantFile); ok && fd != nil {
+				if d := lookupInFileFD(fd); d != nil {
+					return d
+				}
+			}
+		} else {
+			if d := lookupByFn(func(fn protoreflect.FullName) (protoreflect.Descriptor, bool) {
+				desc, err := compRes.Set().FindDescriptorByName(fn)
+				return desc, err == nil && desc != nil
+			}); d != nil {
+				return d
+			}
 		}
 	}
-	return lookupByFn(s.findFallbackDescriptorByName)
+	if wantFile != "" {
+		if preDF, ok := s.prebuiltDescriptor(wantFile); ok {
+			if d := lookupInFileFD(preDF); d != nil {
+				return d
+			}
+		}
+	}
+	return lookupByFn(func(fn protoreflect.FullName) (protoreflect.Descriptor, bool) {
+		return s.findMatchingFallbackDescriptor(fn, func(d protoreflect.Descriptor) bool {
+			return matchesFile(d) && (fn != fullName || kind == 0 || descriptorToSymbolKind(d, 0) == kind)
+		})
+	})
 }
 
 func describeReflectSymbol(d protoreflect.Descriptor) (sig string, wire string, feats *descriptorpb.FeatureSet) {
@@ -589,7 +656,7 @@ func fallbackCSTSignature(d cstDeclEntry) string {
 	}
 }
 
-func extractDeclarationDoc(_ *syntax.Tree, declNode cst.Node) string {
+func extractDeclarationDoc(declNode cst.Node) string {
 	firstTok, ok := declNode.FirstToken()
 	if !ok {
 		return ""
@@ -614,7 +681,7 @@ func extractDeclarationDoc(_ *syntax.Tree, declNode cst.Node) string {
 	return ""
 }
 
-func extractLeadingDocForNode(_ *syntax.Tree, n cst.Node) string {
+func extractLeadingDocForNode(n cst.Node) string {
 	firstTok, ok := n.FirstToken()
 	if !ok {
 		return ""

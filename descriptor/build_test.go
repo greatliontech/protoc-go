@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -638,6 +639,48 @@ func TestExplicitDefaultValidation(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "malformed_map_entry_bytes_key",
+			fdp: &descriptorpb.FileDescriptorProto{
+				Name:   proto.String("bad_map_key.proto"),
+				Syntax: proto.String("proto3"),
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Holder"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("m"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".Holder.MEntry")},
+					},
+					NestedType: []*descriptorpb.DescriptorProto{{
+						Name:    proto.String("MEntry"),
+						Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()},
+							{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+						},
+					}},
+				}},
+			},
+		},
+		{
+			name: "malformed_map_entry_group_value",
+			fdp: &descriptorpb.FileDescriptorProto{
+				Name:   proto.String("bad_map_group_val.proto"),
+				Syntax: proto.String("proto2"),
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Holder"),
+					NestedType: []*descriptorpb.DescriptorProto{{
+						Name:    proto.String("MEntry"),
+						Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+							{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(), TypeName: proto.String(".Holder.MEntry.Value")},
+						},
+						NestedType: []*descriptorpb.DescriptorProto{{
+							Name: proto.String("Value"),
+						}},
+					}},
+				}},
+			},
+		},
 	}
 	for _, tc := range cases {
 		if _, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil); err == nil {
@@ -791,6 +834,189 @@ func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
 		t.Fatal("BuildFile succeeded on excessively nested message graph, want depth error")
 	}
 	HydrateOptions(deepFDP, nil)
+
+	// 4. Cross-file colliding extension FullNames on distinct (extendee, field_number) pairs
+	// and MessageSet type extensions must index each distinct (extendee, number) and bind each
+	// MessageSet message's own ExtensionType in NewTypes / NewPartialSet.
+	baseFDP := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("base.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("proto2"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name:           proto.String("TargetA"),
+				Options:        &descriptorpb.MessageOptions{MessageSetWireFormat: proto.Bool(true)},
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(100), End: proto.Int32(200)}},
+			},
+			{
+				Name:           proto.String("TargetB"),
+				Options:        &descriptorpb.MessageOptions{MessageSetWireFormat: proto.Bool(true)},
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(100), End: proto.Int32(200)}},
+			},
+		},
+	}
+	setA, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			baseFDP,
+			{
+				Name:       proto.String("ext_a.proto"),
+				Package:    proto.String("acme"),
+				Syntax:     proto.String("proto2"),
+				Dependency: []string{"base.proto"},
+				Extension: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("shared_ext"),
+					Extendee: proto.String(".acme.TargetA"),
+					Number:   proto.Int32(101),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				}},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Carrier"),
+					Extension: []*descriptorpb.FieldDescriptorProto{{
+						Name:     proto.String("message_set_extension"),
+						Extendee: proto.String(".acme.TargetA"),
+						Number:   proto.Int32(111),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".acme.Carrier"),
+					}},
+				}},
+			},
+		},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	setB, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			baseFDP,
+			{
+				Name:       proto.String("ext_b.proto"),
+				Package:    proto.String("acme"),
+				Syntax:     proto.String("proto2"),
+				Dependency: []string{"base.proto"},
+				Extension: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("shared_ext"),
+					Extendee: proto.String(".acme.TargetB"),
+					Number:   proto.Int32(102),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				}},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("Carrier"),
+					Extension: []*descriptorpb.FieldDescriptorProto{{
+						Name:     proto.String("message_set_extension"),
+						Extendee: proto.String(".acme.TargetB"),
+						Number:   proto.Int32(112),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".acme.Carrier"),
+					}},
+				}},
+			},
+		},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseF, _ := setA.FileByPath("base.proto")
+	extFileA, _ := setA.FileByPath("ext_a.proto")
+	extFileB, _ := setB.FileByPath("ext_b.proto")
+	typesReg, err := NewTypes(baseF, extFileA, extFileB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xtB, err := typesReg.FindExtensionByNumber("acme.TargetB", 102)
+	if err != nil || xtB == nil || xtB.TypeDescriptor().ParentFile().Path() != "ext_b.proto" {
+		t.Fatalf("FindExtensionByNumber(acme.TargetB, 102) = (%v, %v), want ext_b.proto extension", xtB, err)
+	}
+	msXT, err := typesReg.FindMessageSetExtension("acme.TargetB", "acme.Carrier")
+	if err != nil || msXT == nil || msXT.TypeDescriptor().ParentFile().Path() != "ext_b.proto" || msXT.TypeDescriptor().Number() != 112 {
+		t.Fatalf("FindMessageSetExtension(acme.TargetB, acme.Carrier) = (%v, %v), want ext_b.proto #112", msXT, err)
+	}
+
+	// 5. BuildFile / ToRuntimeProto must prioritize self and visible RuntimeDeps ∪ OptionDeps
+	// over private non-public transitive dependencies (and ignore transitive OptionImports).
+	rawOpt := protowire.AppendTag(nil, 50001, protowire.BytesType)
+	rawOpt = protowire.AppendString(rawOpt, "SECRET_SRC_PAYLOAD")
+	appMsgOpts := &descriptorpb.MessageOptions{}
+	appMsgOpts.ProtoReflect().SetUnknown(rawOpt)
+
+	prioSet, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("google/protobuf/descriptor.proto"),
+				Package: proto.String("google.protobuf"),
+				Syntax:  proto.String("proto2"),
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name:           proto.String("MessageOptions"),
+					ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(1000), End: proto.Int32(536870912)}},
+				}},
+			},
+			{
+				Name:       proto.String("priv_ext.proto"),
+				Package:    proto.String("acme.priv"),
+				Syntax:     proto.String("editions"),
+				Edition:    descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency: []string{"google/protobuf/descriptor.proto"},
+				Extension: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("rt_tag"),
+					Extendee: proto.String(".google.protobuf.MessageOptions"),
+					Number:   proto.Int32(50001),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				}},
+			},
+			{
+				Name:       proto.String("mid.proto"),
+				Package:    proto.String("acme.mid"),
+				Syntax:     proto.String("editions"),
+				Edition:    descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency: []string{"priv_ext.proto"},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name: proto.String("MidMsg"),
+				}},
+			},
+			{
+				Name:       proto.String("real_ext.proto"),
+				Package:    proto.String("acme.real"),
+				Syntax:     proto.String("editions"),
+				Edition:    descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency: []string{"google/protobuf/descriptor.proto"},
+				Extension: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("src_tag"),
+					Extendee: proto.String(".google.protobuf.MessageOptions"),
+					Number:   proto.Int32(50001),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					Options:  &descriptorpb.FieldOptions{Retention: descriptorpb.FieldOptions_RETENTION_SOURCE.Enum()},
+				}},
+			},
+			{
+				Name:             proto.String("app.proto"),
+				Package:          proto.String("acme.app"),
+				Syntax:           proto.String("editions"),
+				Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency:       []string{"mid.proto"},
+				OptionDependency: []string{"real_ext.proto"},
+				MessageType: []*descriptorpb.DescriptorProto{{
+					Name:    proto.String("AppMsg"),
+					Options: appMsgOpts,
+				}},
+			},
+		},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	appFile, _ := prioSet.FileByPath("app.proto")
+	rtAppBytes, err := proto.Marshal(appFile.ToRuntimeProto())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rtAppBytes), "SECRET_SRC_PAYLOAD") {
+		t.Fatalf("app.proto ToRuntimeProto() leaked RETENTION_SOURCE option due to private transitive #50001 hijack")
+	}
 }
 
 func BenchmarkBuildFileDescriptorSet(b *testing.B) {

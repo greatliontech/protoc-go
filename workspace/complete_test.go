@@ -1,12 +1,15 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/source"
 	"pgregory.net/rapid"
 )
@@ -906,6 +909,636 @@ func (s *Snapshot) mustSrc(t *testing.T, path string) []byte {
 		t.Fatalf("parsedUnit(%q): %v", path, err)
 	}
 	return u.src
+}
+
+func TestOptionSubfieldCompletionIsolatedFromUnimportedCollidingExtension(t *testing.T) {
+	unimpSrc := []byte(`syntax = "proto3";
+package acme.opt;
+import "google/protobuf/descriptor.proto";
+message WrongOpt {
+  string wrong_leaf = 1;
+}
+extend google.protobuf.MessageOptions {
+  WrongOpt box = 50011;
+}
+`)
+	impSrc := []byte(`syntax = "proto3";
+package acme.opt;
+import "google/protobuf/descriptor.proto";
+message RightOpt {
+  string right_leaf = 1;
+}
+extend google.protobuf.MessageOptions {
+  RightOpt box = 50012;
+}
+`)
+	appSrc := []byte(`syntax = "proto3";
+package app;
+import "acme/b_right.proto";
+message M {
+  option (acme.opt.box).
+}
+`)
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a_wrong.proto": unimpSrc,
+			"acme/b_right.proto": impSrc,
+			"acme/z_wrong.proto": unimpSrc,
+			"acme/c_app.proto":   appSrc,
+		}),
+		Files:                  []string{"acme/a_wrong.proto", "acme/b_right.proto", "acme/z_wrong.proto", "acme/c_app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := strings.Index(string(appSrc), "(acme.opt.box).") + len("(acme.opt.box).")
+	items, err := ws.Snapshot().Completions("acme/c_app.proto", off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var labels []string
+	for _, it := range items {
+		labels = append(labels, it.Label)
+	}
+	if !slices.Contains(labels, "right_leaf") || slices.Contains(labels, "wrong_leaf") {
+		t.Fatalf("Completions(option (acme.opt.box).) = %v, want right_leaf and not wrong_leaf", labels)
+	}
+
+	// Same-file MessageSet extension message must beat an unimported colliding workspace file
+	// even when a nested non-message symbol causes lexical Resolve at the MessageSet anchor to fall through.
+	unimpMSSrc := []byte(`syntax = "proto2";
+package acme;
+message MySet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+message ExtMsg {
+  extend MySet { optional ExtMsg message_set_extension = 100; }
+  optional string wrong_field = 1;
+}
+`)
+	selfMSSrc := []byte(`syntax = "proto2";
+package acme;
+import "google/protobuf/descriptor.proto";
+message MySet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+  enum ExtMsg { Z = 0; }
+}
+extend google.protobuf.MessageOptions {
+  optional MySet set_opt = 50099;
+}
+message ExtMsg {
+  extend MySet { optional ExtMsg message_set_extension = 101; }
+  optional string right_field = 1;
+}
+message Use {
+  option (set_opt) = { [ExtMsg]: { } };
+}
+`)
+	wsMS, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a_wrong_ms.proto": unimpMSSrc,
+			"acme/c_self_ms.proto":  selfMSSrc,
+		}),
+		Files:                  []string{"acme/a_wrong_ms.proto", "acme/c_self_ms.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msOff := strings.Index(string(selfMSSrc), "[ExtMsg]: { ") + len("[ExtMsg]: { ")
+	msItems, err := wsMS.Snapshot().Completions("acme/c_self_ms.proto", msOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msLabels []string
+	for _, it := range msItems {
+		msLabels = append(msLabels, it.Label)
+	}
+	if !slices.Contains(msLabels, "right_field") || slices.Contains(msLabels, "wrong_field") {
+		t.Fatalf("Completions(MessageSet [ExtMsg]: {) = %v, want right_field and not wrong_field", msLabels)
+	}
+
+	// Unimported `google.protobuf.Any` payload body completion MUST skip cross-file `local message` (`VISIBILITY_LOCAL`)
+	// and complete the cross-file visible `export message`.
+	anyMainSrc := `edition = "2024";
+package app;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any any_opt = 50077;
+}
+export message Use {
+  option (any_opt) = { [type.googleapis.com/acme.Payload]: { } };
+}
+`
+	wsAnyVis, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a_local.proto":  []byte("edition = \"2024\";\npackage acme;\nlocal message Payload { string secret_local_field = 1; }\n"),
+			"acme/z_export.proto": []byte("edition = \"2024\";\npackage acme;\nexport message Payload { string public_field = 1; }\n"),
+			"app/main.proto":      []byte(anyMainSrc),
+		}),
+		Files:                  []string{"acme/a_local.proto", "acme/z_export.proto", "app/main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyOff := strings.Index(anyMainSrc, "[type.googleapis.com/acme.Payload]: { ") + len("[type.googleapis.com/acme.Payload]: { ")
+	anyItems, err := wsAnyVis.Snapshot().Completions("app/main.proto", anyOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anyLabels []string
+	for _, it := range anyItems {
+		anyLabels = append(anyLabels, it.Label)
+	}
+	if !slices.Contains(anyLabels, "public_field") || slices.Contains(anyLabels, "secret_local_field") {
+		t.Fatalf("Completions(Any [type.googleapis.com/acme.Payload]: {) = %v, want public_field and not secret_local_field", anyLabels)
+	}
+
+	// Imported `Options.Descriptors` target MUST beat an unimported colliding editable file even when the caller buffer has a broken header.
+	preOptWS, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"acme/b_right.proto": impSrc}),
+		Files:                  []string{"acme/b_right.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preOptRes, err := preOptWS.Snapshot().Compile([]string{"acme/b_right.proto"}, CompileOptions{IncludeImports: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenAppSrc := []byte("edition =\npackage app;\nimport option \"acme/b_right.proto\";\nmessage M {\n  option (acme.opt.box).\n}\n")
+	wsPreBrokenHdr, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a_wrong.proto": unimpSrc,
+			"acme/c_app.proto":   brokenAppSrc,
+		}),
+		Files:                  []string{"acme/a_wrong.proto", "acme/c_app.proto"},
+		Descriptors:            preOptRes.Set(),
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenOptOff := strings.Index(string(brokenAppSrc), "(acme.opt.box).") + len("(acme.opt.box).")
+	preItems, err := wsPreBrokenHdr.Snapshot().Completions("acme/c_app.proto", brokenOptOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preLabels []string
+	for _, it := range preItems {
+		preLabels = append(preLabels, it.Label)
+	}
+	if !slices.Contains(preLabels, "right_leaf") || slices.Contains(preLabels, "wrong_leaf") {
+		t.Fatalf("Completions(broken header importing prebuilt Options.Descriptors) = %v, want right_leaf and not wrong_leaf", preLabels)
+	}
+
+	// Unimported `google.protobuf.FieldOptions` / `FeatureSet` declarations must NOT hijack built-in option or feature completions,
+	// and an imported broken extension (`extend MissingExtendee`) must NOT fall through to an unimported colliding extension's subfields.
+	rogueGPBSrc := []byte("syntax = \"proto3\";\npackage google.protobuf;\nmessage FieldOptions { bool deprecated = 1; string fake_only = 2; }\nmessage FeatureSet { string fake_feat = 1; }\n")
+	cleanAppOptSrc := []byte("edition = \"2024\";\npackage app;\nexport message User {\n  string name = 1 [f];\n  int32 age = 2 [features.\n}\n")
+	wsRogueGPB, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a_rogue_gpb.proto": rogueGPBSrc,
+			"b_clean_app.proto": cleanAppOptSrc,
+		}),
+		Files:                  []string{"a_rogue_gpb.proto", "b_clean_app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootOptOff := strings.Index(string(cleanAppOptSrc), "[f") + 2
+	rootOptItems, err := wsRogueGPB.Snapshot().Completions("b_clean_app.proto", rootOptOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rootOptLabels []string
+	for _, it := range rootOptItems {
+		rootOptLabels = append(rootOptLabels, it.Label)
+	}
+	if slices.Contains(rootOptLabels, "fake_only") || !slices.Contains(rootOptLabels, "features") {
+		t.Fatalf("Completions([f with unimported google.protobuf.FieldOptions) = %v, want features and not fake_only", rootOptLabels)
+	}
+	featSubOff := strings.Index(string(cleanAppOptSrc), "[features.") + len("[features.")
+	featSubItems, err := wsRogueGPB.Snapshot().Completions("b_clean_app.proto", featSubOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var featSubLabels []string
+	for _, it := range featSubItems {
+		featSubLabels = append(featSubLabels, it.Label)
+	}
+	if slices.Contains(featSubLabels, "fake_feat") || !slices.Contains(featSubLabels, "utf8_validation") {
+		t.Fatalf("Completions([features. with unimported google.protobuf.FeatureSet) = %v, want utf8_validation and not fake_feat", featSubLabels)
+	}
+
+	wsBrokenImpExt, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a_unimp.proto":  []byte("syntax = \"proto2\";\npackage opt;\nimport \"google/protobuf/descriptor.proto\";\nmessage Box { optional string secret = 1; }\nextend google.protobuf.MessageOptions { optional Box my_opt = 50001; }\n"),
+			"b_broken.proto": []byte("syntax = \"proto2\";\npackage opt;\nextend MissingExtendee { optional int32 my_opt = 50001; }\n"),
+			"c_app.proto":    []byte("syntax = \"proto2\";\npackage app;\nimport \"b_broken.proto\";\nmessage M {\n  option (opt.my_opt).\n}\n"),
+		}),
+		Files:                  []string{"a_unimp.proto", "b_broken.proto", "c_app.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenSubOff := strings.Index("syntax = \"proto2\";\npackage app;\nimport \"b_broken.proto\";\nmessage M {\n  option (opt.my_opt).\n}\n", "(opt.my_opt).") + len("(opt.my_opt).")
+	brokenSubItems, err := wsBrokenImpExt.Snapshot().Completions("c_app.proto", brokenSubOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range brokenSubItems {
+		if it.Label == "secret" {
+			t.Fatalf("Completions(option (opt.my_opt). against unmaterialized b_broken.proto) leaked unimported secret: %+v", brokenSubItems)
+		}
+	}
+
+	// Unimported `Options.Descriptors` containing a custom `"google/protobuf/descriptor.proto"` under `IncludeStandardImports: false`
+	// must NOT leak its `SourceCodeInfo` comments onto canonical built-in option value completions.
+	rogueDescFileSrc := []byte(`syntax = "proto2";
+package google.protobuf;
+message MethodOptions {
+  enum IdempotencyLevel {
+    // ROGUE_UNIMPORTED_DOC_LEAK
+    IDEMPOTENCY_UNKNOWN = 0;
+  }
+  optional IdempotencyLevel idempotency_level = 34;
+}
+`)
+	wsBuildRogueDesc, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"google/protobuf/descriptor.proto": rogueDescFileSrc}),
+		Files:                  []string{"google/protobuf/descriptor.proto"},
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueDescComp, err := wsBuildRogueDesc.Snapshot().Compile([]string{"google/protobuf/descriptor.proto"}, CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idemAppSrc := []byte("syntax = \"proto3\";\npackage app;\nmessage Req {}\nservice S {\n  rpc Call(Req) returns (Req) {\n    option idempotency_level = IDEM\n  }\n}\n")
+	wsRogueDescDoc, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"app.proto": idemAppSrc}),
+		Files:                  []string{"app.proto"},
+		Descriptors:            rogueDescComp.Set(),
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idemOff := strings.Index(string(idemAppSrc), "IDEM") + 4
+	idemItems, err := wsRogueDescDoc.Snapshot().Completions("app.proto", idemOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range idemItems {
+		if strings.Contains(it.Documentation, "ROGUE_UNIMPORTED_DOC_LEAK") {
+			t.Fatalf("Completions(idempotency_level = IDEM) leaked unimported descriptor.proto documentation: %+v", it)
+		}
+	}
+
+	// Edition 2024 already-imported option extensions inside nested `VISIBILITY_LOCAL` scoping messages must complete
+	// (extension name, `.leaf` subfields, and `{ ... }` aggregate fields), and unimported extensions inside an explicit
+	// `export message` nested within an outer `local message` must surface in `Completions` and `SuggestedImports`.
+	ed24ScopedExtDepSrc := []byte(`edition = "2024";
+package dep;
+import "google/protobuf/descriptor.proto";
+export message SubOpt { string leaf = 1; }
+export message Holder {
+  message Scope {
+    extend google.protobuf.MessageOptions { SubOpt opt = 50001; }
+  }
+}
+local message Outer {
+  export message ExportedScope {
+    extend google.protobuf.MessageOptions { string tag = 50002; }
+  }
+}
+`)
+	ed24ImpAppSrc := []byte("edition = \"2024\";\npackage app;\nimport \"dep.proto\";\nexport message Use {\n  option (dep.Holder.Scope.opt).\n  option (dep.Holder.\n}\n")
+	wsEd24ScopedExt, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dep.proto":      ed24ScopedExtDepSrc,
+			"imp_app.proto":  ed24ImpAppSrc,
+			"unimp_c.proto":  []byte("edition = \"2024\";\npackage app;\nexport message Use {\n  option (dep.Outer.ExportedScope.\n}\n"),
+			"unimp_si.proto": []byte("edition = \"2024\";\npackage app;\nexport message Use {\n  option (dep.Outer.ExportedScope.tag) = \"x\";\n}\n"),
+		}),
+		Files:                  []string{"dep.proto", "imp_app.proto", "unimp_c.proto", "unimp_si.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impSubOff := strings.Index(string(ed24ImpAppSrc), "(dep.Holder.Scope.opt).") + len("(dep.Holder.Scope.opt).")
+	impSubItems, err := wsEd24ScopedExt.Snapshot().Completions("imp_app.proto", impSubOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var impSubLabels []string
+	for _, it := range impSubItems {
+		impSubLabels = append(impSubLabels, it.Label)
+	}
+	if !slices.Contains(impSubLabels, "leaf") {
+		t.Fatalf("Completions(imported option (dep.Holder.Scope.opt).) = %v, want [leaf]", impSubLabels)
+	}
+	impNameOff := strings.Index(string(ed24ImpAppSrc), "(dep.Holder.") + len("(dep.Holder.")
+	impNameItems, err := wsEd24ScopedExt.Snapshot().Completions("imp_app.proto", impNameOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var impNameLabels []string
+	for _, it := range impNameItems {
+		impNameLabels = append(impNameLabels, it.Label)
+	}
+	if !slices.Contains(impNameLabels, "(dep.Holder.Scope.opt)") {
+		t.Fatalf("Completions(imported option (dep.Holder.) = %v, want (dep.Holder.Scope.opt)", impNameLabels)
+	}
+	unimpExtOff := strings.Index("edition = \"2024\";\npackage app;\nexport message Use {\n  option (dep.Outer.ExportedScope.\n}\n", "(dep.Outer.ExportedScope.") + len("(dep.Outer.ExportedScope.")
+	unimpExtItems, err := wsEd24ScopedExt.Snapshot().Completions("unimp_c.proto", unimpExtOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unimpExtLabels []string
+	for _, it := range unimpExtItems {
+		unimpExtLabels = append(unimpExtLabels, it.Label)
+	}
+	if !slices.Contains(unimpExtLabels, "(dep.Outer.ExportedScope.tag)") {
+		t.Fatalf("Completions(unimported option (dep.Outer.ExportedScope.) = %v, want (dep.Outer.ExportedScope.tag)", unimpExtLabels)
+	}
+	siOff := strings.Index("edition = \"2024\";\npackage app;\nexport message Use {\n  option (dep.Outer.ExportedScope.tag) = \"x\";\n}\n", "ExportedScope.tag") + 2
+	siPaths, err := wsEd24ScopedExt.Snapshot().SuggestedImports("unimp_si.proto", siOff)
+	if err != nil || !slices.Contains(siPaths, "dep.proto") {
+		t.Fatalf("SuggestedImports(unimported dep.Outer.ExportedScope.tag) = (%v, %v), want [dep.proto]", siPaths, err)
+	}
+
+	// Transitive prebuilt `*descriptor.File`s in `descriptor.NewPartialSet(shadowedDF, topDF)`
+	// (`b_dep.proto` present in `AllFiles()` / `activePrebuiltDescriptors()` but omitted from
+	// top-level `Files()`, while first-wins `a_shadow.proto` is shadowed by `Resolver`) must
+	// still resolve extension subfields, `Any` payload fields, and `CheckRenameSymbol`.
+	t.Run("TransitivePrebuiltPartialSetUnderShadowedCollision", func(t *testing.T) {
+		shadowComp, err := compile.Compile([]string{"a_shadow.proto"}, compile.Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_shadow.proto": []byte("syntax = \"proto3\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nmessage Collide { string shadowed_field = 1; }\nextend google.protobuf.MessageOptions { Collide opt_ext = 50002; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		topComp, err := compile.Compile([]string{"top.proto", "any_ext.proto"}, compile.Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"b_dep.proto":   []byte("syntax = \"proto3\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nmessage Collide { string real_field = 1; }\nextend google.protobuf.MessageOptions { Collide opt_ext = 50002; }\n"),
+				"top.proto":     []byte("syntax = \"proto3\";\npackage top;\nimport \"b_dep.proto\";\nmessage Top { acme.Collide c = 1; }\n"),
+				"any_ext.proto": []byte("syntax = \"proto3\";\npackage anyext;\nimport \"google/protobuf/any.proto\";\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { google.protobuf.Any any_opt = 50003; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shadowDF, _ := shadowComp.Set().FileByPath("a_shadow.proto")
+		topDF, _ := topComp.Set().FileByPath("top.proto")
+		anyExtDF, _ := topComp.Set().FileByPath("any_ext.proto")
+		partialPreSet, err := descriptor.NewPartialSet(shadowDF, topDF, anyExtDF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transAppSrc := []byte("syntax = \"proto3\";\npackage app;\nimport \"any_ext.proto\";\nmessage AppExt {\n  option (acme.opt_ext).\n}\nmessage AppAny {\n  option (anyext.any_opt) = {\n    [type.googleapis.com/acme.Collide]: { \n  };\n}\n")
+		wsTrans, err := New(Options{
+			Descriptors:            partialPreSet,
+			IncludeStandardImports: true,
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_shadow.proto": []byte("syntax = \"proto3\";\npackage other;\n"),
+				"app.proto":      transAppSrc,
+			}),
+			Files: []string{"app.proto"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapTrans := wsTrans.Snapshot()
+		extDotOff := strings.Index(string(transAppSrc), "(acme.opt_ext).") + len("(acme.opt_ext).")
+		extSubItems, err := snapTrans.Completions("app.proto", extDotOff)
+		if err != nil || !slices.ContainsFunc(extSubItems, func(it CompletionItem) bool { return it.Label == "real_field" }) {
+			t.Fatalf("Completions(transitive prebuilt (acme.opt_ext).) = (%+v, %v), want real_field", extSubItems, err)
+		}
+		anyBodyOff := strings.Index(string(transAppSrc), "[type.googleapis.com/acme.Collide]: { ") + len("[type.googleapis.com/acme.Collide]: { ")
+		anySubItems, err := snapTrans.Completions("app.proto", anyBodyOff)
+		if err != nil || !slices.ContainsFunc(anySubItems, func(it CompletionItem) bool { return it.Label == "real_field" }) {
+			t.Fatalf("Completions(transitive prebuilt Any acme.Collide) = (%+v, %v), want real_field", anySubItems, err)
+		}
+		if rErr := snapTrans.CheckRenameSymbol("acme.opt_ext"); !errors.Is(rErr, ErrReadOnly) {
+			t.Fatalf("CheckRenameSymbol(transitive prebuilt acme.opt_ext) = %v, want ErrReadOnly", rErr)
+		}
+
+		// Active (unshadowed) `NewPartialSet` collision where first-wins `a_local.proto` declares
+		// `local message Collide` and `FieldOptions opt_ext`, while `b_export.proto` declares
+		// `export message Collide` and `MessageOptions opt_ext` (both when `a_local.proto` is
+		// unimported and when `app.proto` imports `a_local.proto`).
+		localComp, err := compile.Compile([]string{"a_local.proto"}, compile.Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_local.proto": []byte("edition = \"2024\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nlocal message Collide { string secret = 1; }\nlocal message WrongBox { string wrong_field = 1; }\nlocal message Scope { extend google.protobuf.MessageOptions { WrongBox scoped_ext = 50004; } }\nextend google.protobuf.FieldOptions { string opt_ext = 50002; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exportComp, err := compile.Compile([]string{"b_export.proto", "any_ext2.proto"}, compile.Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"b_export.proto": []byte("edition = \"2024\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nexport message RightBox { string real_field = 1; }\nexport message Collide { string real_field = 1; }\nexport message Scope { extend google.protobuf.MessageOptions { RightBox scoped_ext = 50004; } }\nextend google.protobuf.MessageOptions { RightBox opt_ext = 50002; }\n"),
+				"any_ext2.proto": []byte("edition = \"2024\";\npackage anyext;\nimport \"google/protobuf/any.proto\";\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { google.protobuf.Any any_opt = 50003; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		localDF, _ := localComp.Set().FileByPath("a_local.proto")
+		exportDF, _ := exportComp.Set().FileByPath("b_export.proto")
+		anyExt2DF, _ := exportComp.Set().FileByPath("any_ext2.proto")
+		activeCollideSet, err := descriptor.NewPartialSet(localDF, exportDF, anyExt2DF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name        string
+			extraImp    string
+			wantExt     bool
+			wantAnyReal bool
+		}{
+			{"unimported", "", true, true},
+			{"import_option_a_local", "import option \"a_local.proto\";\n", false, true},
+			{"runtime_import_a_local", "import \"a_local.proto\";\n", false, false},
+		} {
+			activeAppSrc := []byte("edition = \"2024\";\npackage app;\nimport \"any_ext2.proto\";\n" + tc.extraImp + "export message AppExt {\n  option (acme.opt_ext).\n}\nexport message AppScoped {\n  option (acme.Scope.scoped_ext).\n}\nexport message AppAny {\n  option (anyext.any_opt) = {\n    [type.googleapis.com/acme.Collide]: { \n  };\n}\n")
+			wsActiveCol, wErr := New(Options{
+				Descriptors:            activeCollideSet,
+				IncludeStandardImports: true,
+				Resolver:               source.MustNewMap(map[string][]byte{"app.proto": activeAppSrc}),
+				Files:                  []string{"app.proto"},
+			})
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			snapActiveCol := wsActiveCol.Snapshot()
+			aExtOff := strings.Index(string(activeAppSrc), "(acme.opt_ext).") + len("(acme.opt_ext).")
+			aExtItems, cErr := snapActiveCol.Completions("app.proto", aExtOff)
+			if cErr != nil {
+				t.Fatal(cErr)
+			}
+			hasRealExt := slices.ContainsFunc(aExtItems, func(it CompletionItem) bool { return it.Label == "real_field" })
+			if hasRealExt != tc.wantExt {
+				t.Fatalf("%s: Completions(active NewPartialSet (acme.opt_ext).) hasReal=%v, want %v (%+v)", tc.name, hasRealExt, tc.wantExt, aExtItems)
+			}
+			if tc.wantExt {
+				aScopedOff := strings.Index(string(activeAppSrc), "(acme.Scope.scoped_ext).") + len("(acme.Scope.scoped_ext).")
+				aScopedItems, sErr := snapActiveCol.Completions("app.proto", aScopedOff)
+				if sErr != nil || !slices.ContainsFunc(aScopedItems, func(it CompletionItem) bool { return it.Label == "real_field" }) {
+					t.Fatalf("%s: Completions(active NewPartialSet (acme.Scope.scoped_ext).) = (%+v, %v), want real_field", tc.name, aScopedItems, sErr)
+				}
+			}
+			aAnyOff := strings.Index(string(activeAppSrc), "[type.googleapis.com/acme.Collide]: { ") + len("[type.googleapis.com/acme.Collide]: { ")
+			aAnyItems, aErr := snapActiveCol.Completions("app.proto", aAnyOff)
+			if aErr != nil {
+				t.Fatal(aErr)
+			}
+			hasRealAny := slices.ContainsFunc(aAnyItems, func(it CompletionItem) bool { return it.Label == "real_field" })
+			if hasRealAny != tc.wantAnyReal {
+				t.Fatalf("%s: Completions(active NewPartialSet Any acme.Collide) hasReal=%v, want %v (%+v)", tc.name, hasRealAny, tc.wantAnyReal, aAnyItems)
+			}
+		}
+	})
+
+	// Differential Rapid property: adding arbitrary unimported colliding `google.protobuf.*` and custom-extension files
+	// must NEVER alter built-in option / feature completions, imported extension subfield completions, or `SemanticTokens` deprecation modifiers.
+	t.Run("UnimportedCollidingSchemasDifferentialInvarianceRapid", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			includeStd := rapid.Bool().Draw(rt, "includeStd")
+			unimpBeforeApp := rapid.Bool().Draw(rt, "unimpBeforeApp")
+			impScopeLocal := rapid.Bool().Draw(rt, "impScopeLocal")
+			cursorKind := rapid.IntRange(0, 3).Draw(rt, "cursorKind")
+
+			scopeOpen, scopeClose, extRef := "", "", "(opt.my_opt)"
+			if impScopeLocal {
+				scopeOpen = "export message Holder {\n  message Scope {\n"
+				scopeClose = "  }\n}\n"
+				extRef = "(opt.Holder.Scope.my_opt)"
+			}
+			impDepSrc := []byte("edition = \"2024\";\npackage opt;\nimport \"google/protobuf/descriptor.proto\";\nexport message RightBox { string right_leaf = 1; }\n" + scopeOpen + "extend google.protobuf.MessageOptions { RightBox my_opt = 50001; }\n" + scopeClose)
+			unimpRogueSrc := []byte("edition = \"2024\";\npackage google.protobuf;\nexport message FieldOptions { bool deprecated = 1 [deprecated = true]; string rogue_fo = 2; }\nexport message FeatureSet { string rogue_feat = 1; }\n")
+			unimpCollideExtSrc := []byte("edition = \"2024\";\npackage opt;\nimport \"google/protobuf/descriptor.proto\";\nexport message WrongBox { string wrong_leaf = 1; }\n" + scopeOpen + "extend google.protobuf.MessageOptions { WrongBox my_opt = 50001; }\n" + scopeClose)
+
+			var appSrc string
+			var cursorOff int
+			switch cursorKind {
+			case 0:
+				appSrc = "edition = \"2024\";\npackage app;\nexport message User {\n  string name = 1 [dep\n}\n"
+				cursorOff = strings.Index(appSrc, "[dep") + 4
+			case 1:
+				appSrc = "edition = \"2024\";\npackage app;\nexport message User {\n  string name = 1 [features.\n}\n"
+				cursorOff = strings.Index(appSrc, "[features.") + len("[features.")
+			case 2:
+				if !includeStd {
+					return
+				}
+				appSrc = "edition = \"2024\";\npackage app;\nimport \"b_imp.proto\";\nexport message User {\n  option " + extRef + ".\n}\n"
+				cursorOff = strings.Index(appSrc, extRef+".") + len(extRef+".")
+			default:
+				appSrc = "edition = \"2024\";\npackage app;\nexport message User {\n  string name = 1 [deprecated = true];\n}\n"
+				cursorOff = strings.Index(appSrc, "deprecated") + 2
+			}
+
+			cleanFiles := []string{"app.proto"}
+			cleanMap := map[string][]byte{"app.proto": []byte(appSrc)}
+			if includeStd {
+				cleanFiles = []string{"b_imp.proto", "app.proto"}
+				cleanMap["b_imp.proto"] = impDepSrc
+			}
+			wsClean, err := New(Options{
+				Resolver:               source.MustNewMap(cleanMap),
+				Files:                  cleanFiles,
+				IncludeStandardImports: includeStd,
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+
+			pollutedMap := map[string][]byte{
+				"app.proto":     []byte(appSrc),
+				"a_rogue.proto": unimpRogueSrc,
+			}
+			var pollutedFiles []string
+			if unimpBeforeApp {
+				pollutedFiles = append(pollutedFiles, "a_rogue.proto")
+			}
+			if includeStd {
+				pollutedMap["b_imp.proto"] = impDepSrc
+				pollutedMap["a_collide.proto"] = unimpCollideExtSrc
+				if unimpBeforeApp {
+					pollutedFiles = append(pollutedFiles, "a_collide.proto", "b_imp.proto", "app.proto")
+				} else {
+					pollutedFiles = append(pollutedFiles, "app.proto", "b_imp.proto", "a_rogue.proto", "a_collide.proto")
+				}
+			} else if unimpBeforeApp {
+				pollutedFiles = append(pollutedFiles, "app.proto")
+			} else {
+				pollutedFiles = append(pollutedFiles, "app.proto", "a_rogue.proto")
+			}
+			wsPolluted, err := New(Options{
+				Resolver:               source.MustNewMap(pollutedMap),
+				Files:                  pollutedFiles,
+				IncludeStandardImports: includeStd,
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+
+			if cursorKind == 3 {
+				cleanToks, err1 := wsClean.Snapshot().SemanticTokens("app.proto")
+				pollToks, err2 := wsPolluted.Snapshot().SemanticTokens("app.proto")
+				if err1 != nil || err2 != nil || !slices.Equal(cleanToks, pollToks) {
+					rt.Fatalf("SemanticTokens(app.proto) changed when unimported rogue files were added: clean=%+v vs polluted=%+v", cleanToks, pollToks)
+				}
+				return
+			}
+
+			cleanItems, err1 := wsClean.Snapshot().Completions("app.proto", cursorOff)
+			pollItems, err2 := wsPolluted.Snapshot().Completions("app.proto", cursorOff)
+			if err1 != nil || err2 != nil {
+				rt.Fatalf("Completions err: %v / %v", err1, err2)
+			}
+			// Filter to in-closure items (ImportPath == "") so unimported auto-import suggestions are compared separately from built-in/imported resolution.
+			var cleanInScope, pollInScope []CompletionItem
+			for _, it := range cleanItems {
+				if it.ImportPath == "" {
+					cleanInScope = append(cleanInScope, it)
+				}
+			}
+			for _, it := range pollItems {
+				if it.ImportPath == "" {
+					pollInScope = append(pollInScope, it)
+				}
+			}
+			if !slices.Equal(cleanInScope, pollInScope) {
+				rt.Fatalf("in-scope Completions(cursorKind=%d includeStd=%v) polluted by unimported files:\nclean=%+v\npoll=%+v",
+					cursorKind, includeStd, cleanInScope, pollInScope)
+			}
+		})
+	})
 }
 
 func BenchmarkSnapshotCompletionsCustomOptionsAndFieldNumbers(b *testing.B) {

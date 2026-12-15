@@ -687,7 +687,9 @@ func buildSemanticTokens(
 		if prev, exists := bySpan[d.nameSpan]; exists {
 			mods |= prev.mods
 		}
-		if d.deprecated || (s != nil && isDescriptorDeprecated(s.findReflectDescriptor(d.fullName, d.enumParent, d.kind, compRes))) {
+		if d.deprecated || (s != nil &&
+			!s.isShadowedDuplicateDecl(filePath, d.fullName, d.kind, d.enumParent, d.nameSpan) &&
+			isNonSyntheticDescriptorDeprecated(s.findReflectDescriptor(filePath, d.fullName, d.enumParent, d.kind, compRes))) {
 			mods |= SemModDeprecated
 		}
 		bySpan[d.nameSpan] = classifiedSpan{
@@ -696,12 +698,14 @@ func buildSemanticTokens(
 		}
 	}
 	if compRes != nil && s != nil {
-		symbolMods := func(full protoreflect.FullName, kind compile.SymbolKind) SemanticTokenModifiers {
+		symbolMods := func(defFile string, full protoreflect.FullName, kind compile.SymbolKind, hintEnumParent protoreflect.FullName) SemanticTokenModifiers {
 			var mods SemanticTokenModifiers
-			var enumParent protoreflect.FullName
-			info := s.lookupSymbolInfo(full, kind, compRes)
+			enumParent := hintEnumParent
+			info := s.lookupSymbolInfoInFile(defFile, full, kind, hintEnumParent, compRes)
 			if info != nil {
-				enumParent = info.EnumParent
+				if info.EnumParent != "" {
+					enumParent = info.EnumParent
+				}
 				if info.IsReadOnly {
 					mods |= SemModReadOnly
 				}
@@ -709,7 +713,7 @@ func buildSemanticTokens(
 					mods |= SemModDefaultLibrary
 				}
 			}
-			if s.isSymbolOrGroupDeprecated(info, full, enumParent, kind, compRes) {
+			if s.isSymbolOrGroupDeprecated(defFile, info, full, enumParent, kind, compRes) {
 				mods |= SemModDeprecated
 			}
 			return mods
@@ -726,7 +730,7 @@ func buildSemanticTokens(
 				}
 				bySpan[r.identSpan] = classifiedSpan{
 					kind: kind,
-					mods: symbolMods(r.targetFullName, r.targetKind),
+					mods: symbolMods(r.definingFile, r.targetFullName, r.targetKind, r.targetEnumParent),
 				}
 			}
 			if !r.isBracketed && len(r.segs) > 1 {
@@ -743,7 +747,7 @@ func buildSemanticTokens(
 					prefixFull := stripTrailingComponents(r.targetFullName, len(r.segs)-1-segIdx)
 					bySpan[seg.span] = classifiedSpan{
 						kind: SemType,
-						mods: symbolMods(prefixFull, compile.SymbolMessage),
+						mods: symbolMods(r.definingFile, prefixFull, compile.SymbolMessage, ""),
 					}
 				}
 			}
@@ -1299,7 +1303,13 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 			raw = append(raw, DocumentHighlight{Span: sym.NameSpan, Kind: HighlightWrite})
 		} else {
 			for _, d := range u.declarations() {
-				if (d.fullName == wantFull || (isGroup && (d.fullName == msgFull || d.fullName == fldFull))) && d.nameSpan.Len() > 0 {
+				matchedDecl := false
+				if isGroup {
+					matchedDecl = matchesGroupTarget(msgFull, fldFull, d.fullName, d.kind)
+				} else {
+					matchedDecl = d.fullName == wantFull && matchesSymbolTarget(sym, d.kind, d.enumParent)
+				}
+				if matchedDecl && d.nameSpan.Len() > 0 {
 					raw = append(raw, DocumentHighlight{Span: d.nameSpan, Kind: HighlightWrite})
 				}
 			}
@@ -1307,7 +1317,15 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 
 		compRes, _, _ := s.compileFilePartial(path)
 		for _, ref := range s.collectFileReferences(path, u.tree, compRes) {
-			matchedDirect := ref.targetFullName == wantFull || (isGroup && (ref.targetFullName == msgFull || ref.targetFullName == fldFull))
+			if !refMatchesSymbolFile(sym, ref.definingFile) {
+				continue
+			}
+			matchedDirect := false
+			if isGroup {
+				matchedDirect = matchesGroupTarget(msgFull, fldFull, ref.targetFullName, ref.targetKind)
+			} else {
+				matchedDirect = ref.targetFullName == wantFull && matchesSymbolTarget(sym, ref.targetKind, ref.targetEnumParent)
+			}
 			if matchedDirect && ref.identSpan.Len() > 0 {
 				kind := HighlightRead
 				if (ref.targetKind == compile.SymbolField || ref.targetKind == compile.SymbolExtension) &&
@@ -1317,12 +1335,14 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 				raw = append(raw, DocumentHighlight{Span: ref.identSpan, Kind: kind})
 				continue
 			}
-			prefixTarget := wantFull
-			if isGroup {
-				prefixTarget = msgFull
-			}
-			if subSp, ok := matchParentMessagePrefixSpan(ref, prefixTarget); ok && subSp.Len() > 0 {
-				raw = append(raw, DocumentHighlight{Span: subSp, Kind: HighlightRead})
+			if canHaveScopedChildRefs(sym, isGroup) {
+				prefixTarget := wantFull
+				if isGroup {
+					prefixTarget = msgFull
+				}
+				if subSp, ok := matchParentMessagePrefixSpan(ref, prefixTarget); ok && subSp.Len() > 0 {
+					raw = append(raw, DocumentHighlight{Span: subSp, Kind: HighlightRead})
+				}
 			}
 		}
 

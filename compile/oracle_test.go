@@ -1138,3 +1138,331 @@ func TestOracleUpstreamProtobufUnittestCorpusParity(t *testing.T) {
 		})
 	}
 }
+
+func TestOracleParenthesizedRegularOptionFieldsAndFeatureContainerParity(t *testing.T) {
+	t.Parallel()
+
+	oracle := testoracle.Require(t)
+	cases := []struct {
+		name    string
+		files   map[string][]byte
+		wantErr bool
+	}{
+		{
+			name: "valid_parenthesized_standard_and_custom_subfields",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.java_package) = "com.acme.demo";
+option features.(google.protobuf.FeatureSet.field_presence) = IMPLICIT;
+message Sub { int32 val = 1; }
+extend google.protobuf.MessageOptions { Sub cfg = 50001; }
+enum Kind {
+  option (google.protobuf.EnumOptions.allow_alias) = true;
+  KIND_ZERO = 0;
+  KIND_ALIAS = 0;
+}
+message Item {
+  option (acme.cfg).(acme.Sub.val) = 77;
+  int32 id = 1 [(google.protobuf.FieldOptions.deprecated) = true];
+  map<string, string> kv = 2 [features.(google.protobuf.FeatureSet.utf8_validation) = NONE];
+}
+`)},
+			wantErr: false,
+		},
+		{
+			name: "cross_pass_unparen_then_paren_singular_overwrites",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option java_package = "com.acme.first";
+option (google.protobuf.FileOptions.java_package) = "com.acme.second";
+message Item { int32 id = 1; }
+`)},
+			wantErr: false,
+		},
+		{
+			name: "cross_pass_paren_then_unparen_pass2_wins",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.java_package) = "com.acme.pass2";
+option java_package = "com.acme.pass1";
+message Item { int32 id = 1; }
+`)},
+			wantErr: false,
+		},
+		{
+			name: "intra_pass2_duplicate_paren_singular_rejected",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.java_package) = "com.acme.a";
+option (google.protobuf.FileOptions.java_package) = "com.acme.b";
+`)},
+			wantErr: true,
+		},
+		{
+			name: "paren_uninterpreted_option_accepted",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.uninterpreted_option) = {};
+message Item { int32 id = 1; }
+`)},
+			wantErr: false,
+		},
+		{
+			name: "unparen_uninterpreted_option_rejected",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+option uninterpreted_option = {};
+`)},
+			wantErr: true,
+		},
+		{
+			name: "same_file_feature_unparen_dotted_rejected",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FeatureSet {
+  int32 my_feat = 9999 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "0" }
+  ];
+}
+option features.(my_feat) = 1;
+`)},
+			wantErr: true,
+		},
+		{
+			name: "same_file_feature_paren_root_and_aggregate_accepted",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FeatureSet {
+  int32 my_feat = 9998 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "0" }
+  ];
+  int32 my_feat2 = 9999 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "0" }
+  ];
+}
+option (google.protobuf.FileOptions.features).(my_feat) = 1;
+option features = { [acme.my_feat2]: 2 };
+`)},
+			wantErr: false,
+		},
+		{
+			name: "paren_message_set_wire_format_does_not_expand_max_range",
+			files: map[string][]byte{"main.proto": []byte(`syntax = "proto2";
+package acme;
+import "google/protobuf/descriptor.proto";
+message WireSet {
+  option (google.protobuf.MessageOptions.message_set_wire_format) = true;
+  extensions 4 to max;
+}
+extend WireSet {
+  optional WireSet ext = 1000000000;
+}
+`)},
+			wantErr: true,
+		},
+		{
+			name: "paren_message_set_wire_format_rejects_scalar_extension",
+			files: map[string][]byte{"main.proto": []byte(`syntax = "proto2";
+package acme;
+import "google/protobuf/descriptor.proto";
+message WireSet {
+  option (google.protobuf.MessageOptions.message_set_wire_format) = true;
+  extensions 4 to 100;
+}
+extend WireSet {
+  optional int32 bad_scalar = 10;
+}
+`)},
+			wantErr: true,
+		},
+		{
+			name: "paren_map_field_options_features_not_cloned_onto_entry_fields",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+message M {
+  map<string, string> kv = 1 [(google.protobuf.FieldOptions.features).utf8_validation = NONE];
+}
+`)},
+			wantErr: false,
+		},
+		{
+			name: "pass2_paren_features_validates_edition_lifetime_in_proto3",
+			files: map[string][]byte{"main.proto": []byte(`syntax = "proto3";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).field_presence = IMPLICIT;
+message M { int32 x = 1; }
+`)},
+			wantErr: true,
+		},
+		{
+			name: "pass2_paren_features_does_not_re_resolve_naming_style",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).enforce_naming_style = STYLE_LEGACY;
+export message bad_lower {}
+`)},
+			wantErr: true,
+		},
+		{
+			name: "import_option_package_qualified_and_non_shadowing_containers",
+			files: map[string][]byte{
+				"item_opt.proto": []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message outer {
+  string decoy = 1;
+}
+export message RelHolder {
+  string s = 1;
+  extend google.protobuf.MessageOptions {
+    RelHolder rel_ext = 50055;
+  }
+}
+`),
+				"outer_rt.proto": []byte(`edition = "2024";
+package outer;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 ok_ext = 50056;
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package acme;
+import "outer_rt.proto";
+import option "item_opt.proto";
+export message Item {
+  option (acme.RelHolder.rel_ext).(acme.RelHolder.s) = "ok";
+  option (outer.ok_ext) = 7;
+}
+`),
+			},
+			wantErr: false,
+		},
+		{
+			name: "import_option_unprefixed_message_container_rejected",
+			files: map[string][]byte{
+				"item_opt.proto": []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message RelHolder {
+  string s = 1;
+  extend google.protobuf.MessageOptions {
+    RelHolder rel_ext = 50055;
+  }
+}
+`),
+				"main.proto": []byte(`edition = "2024";
+package acme;
+import option "item_opt.proto";
+export message Item {
+  option (RelHolder.rel_ext).s = "no";
+}
+`),
+			},
+			wantErr: true,
+		},
+		{
+			name: "pass1_features_snapshot_restores_over_pass2_and_suppresses_target_error",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2024";
+package acme;
+import option "google/protobuf/descriptor.proto";
+option features.default_symbol_visibility = EXPORT_ALL;
+option (google.protobuf.FileOptions.features).utf8_validation = NONE;
+export message M1 {
+  string a = 1 [
+    features.field_presence = EXPLICIT,
+    (google.protobuf.FieldOptions.features).default_symbol_visibility = LOCAL_ALL
+  ];
+}
+`)},
+			wantErr: false,
+		},
+		{
+			name: "pass1_features_still_validates_pass2_feature_lifecycle",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option features.field_presence = EXPLICIT;
+option (google.protobuf.FileOptions.features).enforce_naming_style = STYLE2024;
+`)},
+			wantErr: true,
+		},
+		{
+			name: "pass2_unknown_sentinel_and_default_with_pass2_implicit_accepted",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).field_presence = FIELD_PRESENCE_UNKNOWN;
+message M {
+  int32 x = 1 [default = 42, (google.protobuf.FieldOptions.features).field_presence = IMPLICIT];
+}
+`)},
+			wantErr: false,
+		},
+		{
+			name: "wrong_container_parenthesized_regular_field_rejected",
+			files: map[string][]byte{"main.proto": []byte(`syntax = "proto3";
+package acme;
+message Foo { int32 bar = 1; }
+message Use { option (Foo.bar) = 1; }
+`)},
+			wantErr: true,
+		},
+		{
+			name: "wrong_container_extension_under_features_rejected",
+			files: map[string][]byte{"main.proto": []byte(`edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FileOptions { int32 not_a_feature = 50001; }
+option features.(not_a_feature) = 1;
+`)},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			oracleFDS, stderr, oracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+				Files:           tc.files,
+				Targets:         []string{"main.proto"},
+				StandardImports: testoracle.StandardImportsBefore,
+				RetainOptions:   true,
+			})
+			if (oracleErr != nil) != tc.wantErr {
+				t.Fatalf("oracle wantErr=%v, got err=%v stderr=%s", tc.wantErr, oracleErr, stderr)
+			}
+			gotRes, gotErr := compile.Compile([]string{"main.proto"}, compile.Options{
+				Resolver:               source.MustNewMap(tc.files),
+				IncludeStandardImports: true,
+				RetainSourceOptions:    true,
+			})
+			if (gotErr != nil) != tc.wantErr {
+				t.Fatalf("protoc-go wantErr=%v, got err=%v (oracle stderr: %s)", tc.wantErr, gotErr, stderr)
+			}
+			if !tc.wantErr {
+				assertDescriptorSetsEqual(t, tc.name, gotRes.DescriptorSet(), oracleFDS, gotRes.Set().Types())
+			}
+		})
+	}
+}

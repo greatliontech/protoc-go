@@ -8,8 +8,11 @@ import (
 	"strings"
 
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -26,14 +29,7 @@ const (
 )
 
 func isDeclarationNonMessageType(name string) bool {
-	switch name {
-	case "double", "float", "int64", "uint64", "int32", "fixed32", "fixed64",
-		"bool", "string", "bytes", "uint32", "enum", "sfixed32", "sfixed64",
-		"sint32", "sint64":
-		return true
-	default:
-		return false
-	}
+	return name == "enum" || syntax.IsScalarTypeName(name)
 }
 
 func scalarTypeDeclarationName(tp descriptorpb.FieldDescriptorProto_Type) string {
@@ -120,7 +116,7 @@ func (cs *compilerState) validatePostOptions(low *loweredFile) {
 	hadErrorsBeforePost := low.hadError
 
 	// 1. File-level feature & LITE_RUNTIME checks.
-	if low.ed >= edition.Edition2023 {
+	if low.ed.IsEditions() {
 		if edition.IsLegacyRequired(low.resolvedFeatures) {
 			cs.addError(low, low.ann.FileMeta.Span, CodeFeatureInvalid, "Required presence can't be specified by default.")
 		}
@@ -197,13 +193,13 @@ func (cs *compilerState) validatePostOptions(low *loweredFile) {
 
 	// 7. OptionTargetType (`targets`) & `feature_support` lifetime checks on
 	// explicitly authored options, plus `option_dependency` debug_redact check.
-	if !hadErrorsBeforePost {
+	if cs.cfg.resilient || !hadErrorsBeforePost {
 		cs.validateOptionTargetsAndLifetimes(low)
 		cs.validateOptionImportsDebugRedact(low)
 	}
 
 	// 8. Edition naming styles (`STYLE2024` / `STYLE2026`) and `PROTO_LIMITS2026`.
-	if !low.hadError {
+	if cs.cfg.resilient || !low.hadError {
 		cs.validateNamingStyles(low)
 		cs.validateProtoLimits(low)
 	}
@@ -329,6 +325,9 @@ func (cs *compilerState) checkFieldJSONNameUniqueness(low *loweredFile, lm *lowe
 		}
 		seen := make(map[string]jsonEntry, len(lm.fields))
 		for _, lf := range lm.fields {
+			if lf.proto.GetName() == "" {
+				continue
+			}
 			defJSON := descriptor.DefaultJSONName(lf.proto.GetName())
 			origName := defJSON
 			isCustom := false
@@ -360,11 +359,20 @@ func (cs *compilerState) checkFieldJSONNameUniqueness(low *loweredFile, lm *lowe
 				"The %s JSON name of field %q (%q) conflicts with the %s JSON name of field %q.",
 				thisKind, lf.proto.GetName(), origName, prevKind, prev.lf.proto.GetName(),
 			)
+			// Record only participating fields whose identifier name (rather than an
+			// explicit `[json_name = "..."]` option literal) contributed to origName.
+			var labels []diag.Label
+			if !isCustom && lf.nameSpan != (span.Span{}) {
+				labels = append(labels, diag.Label{File: low.lf.Path, Span: lf.nameSpan, Message: "conflicting field here"})
+			}
+			if !prev.isCustom && prev.lf.nameSpan != (span.Span{}) && prev.lf.nameSpan != lf.nameSpan {
+				labels = append(labels, diag.Label{File: low.lf.Path, Span: prev.lf.nameSpan, Message: "conflicting field here"})
+			}
 			involvesDefault := !isCustom || !prev.isCustom
 			if involvesDefault && !edition.AllowsJSONFormat(lm.resolvedFeatures) {
-				cs.addWarning(low, lf.nameSpan, CodeJSONNameConflict, msg)
+				cs.addWarning(low, lf.nameSpan, CodeJSONNameConflict, msg, labels...)
 			} else {
-				cs.addError(low, lf.nameSpan, CodeJSONNameConflict, msg)
+				cs.addError(low, lf.nameSpan, CodeJSONNameConflict, msg, labels...)
 			}
 		}
 	}
@@ -379,20 +387,8 @@ func validateDeclarationSymbol(sym string) string {
 		return fmt.Sprintf("%q contains invalid identifiers.", sym)
 	}
 	for seg := range strings.SplitSeq(rest, ".") {
-		if seg == "" {
+		if !token.IsIdent(seg) {
 			return fmt.Sprintf("%q contains invalid identifiers.", sym)
-		}
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			if i == 0 {
-				if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
-					return fmt.Sprintf("%q contains invalid identifiers.", sym)
-				}
-			} else {
-				if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
-					return fmt.Sprintf("%q contains invalid identifiers.", sym)
-				}
-			}
 		}
 	}
 	return ""
@@ -473,7 +469,7 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 	}
 	// Standard compiler mode skips declaration enforcement on extendees in
 	// google/protobuf/descriptor.proto (and the 9 *Options extendees).
-	if isDescriptorOptionExtendee(extendee.fullName) ||
+	if descriptor.IsDescriptorOptionExtendee(extendee.fullName) ||
 		(extendee.file != nil && extendee.file.lf.Path == "google/protobuf/descriptor.proto") {
 		return
 	}
@@ -502,7 +498,7 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 			))
 			return
 		}
-		if !hadErrors && decl.GetType() != "" {
+		if decl.GetType() != "" {
 			var actualType string
 			if lf.resolvedMsg != nil {
 				actualType = "." + string(lf.resolvedMsg.fullName)
@@ -511,15 +507,17 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 			} else if lf.proto.Type != nil {
 				actualType = scalarTypeDeclarationName(lf.proto.GetType())
 			}
-			expectedType := decl.GetType()
-			if !isDeclarationNonMessageType(expectedType) && !strings.HasPrefix(expectedType, ".") {
-				expectedType = "." + expectedType
-			}
-			if expectedType != actualType {
-				cs.addError(low, lf.extendeeSpan, CodeExtensionDeclInvalid, fmt.Sprintf(
-					"%q extension field %d is expected to be type %q, not %q.",
-					extendee.fullName, num, expectedType, actualType,
-				))
+			if !hadErrors || (cs.cfg.resilient && actualType != "") {
+				expectedType := decl.GetType()
+				if !isDeclarationNonMessageType(expectedType) && !strings.HasPrefix(expectedType, ".") {
+					expectedType = "." + expectedType
+				}
+				if expectedType != actualType {
+					cs.addError(low, lf.extendeeSpan, CodeExtensionDeclInvalid, fmt.Sprintf(
+						"%q extension field %d is expected to be type %q, not %q.",
+						extendee.fullName, num, expectedType, actualType,
+					))
+				}
 			}
 		}
 		if decl.GetFullName() != "" {
@@ -554,26 +552,57 @@ func (cs *compilerState) validateExtensionFieldDeclaration(low *loweredFile, lf 
 }
 
 func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEnum) {
-	if low.ed >= edition.Edition2023 && !edition.IsClosedEnum(le.resolvedFeatures) &&
-		len(le.values) > 0 && le.values[0].proto.GetNumber() != 0 {
+	if low.ed.IsEditions() && !edition.IsClosedEnum(le.resolvedFeatures) &&
+		len(le.values) > 0 && le.values[0].hasValidNum && le.values[0].proto.GetNumber() != 0 {
 		cs.addError(low, le.values[0].numSpan, CodeEnumFirstZero, "The first enum value must be zero for open enums.")
+	}
+
+	if !le.proto.GetOptions().GetAllowAlias() {
+		seenNums := make(map[int32]*loweredEnumValue, len(le.values))
+		for _, ev := range le.values {
+			if !ev.hasValidNum {
+				continue
+			}
+			num := ev.proto.GetNumber()
+			if prev := seenNums[num]; prev != nil {
+				cs.addError(low, ev.numSpan, CodeEnumAliasDuplicate, fmt.Sprintf(
+					"%q uses the same enum value as %q. If this is intended, set 'option allow_alias = true;' to the enum definition.",
+					ev.proto.GetName(), prev.proto.GetName(),
+				))
+			} else {
+				seenNums[num] = ev
+			}
+		}
 	}
 
 	// Stripped-prefix PascalCase collision check across distinct enum numbers.
 	prefix := buildLowerStrippedPrefix(le.proto.GetName())
 	byStripped := make(map[string]*loweredEnumValue, len(le.values))
 	for _, ev := range le.values {
-		stripped := enumValueToPascalCase(maybeRemoveEnumPrefix(prefix, ev.proto.GetName()))
+		if ev.proto.GetName() == "" {
+			continue
+		}
+		evAfter := maybeRemoveEnumPrefix(prefix, ev.proto.GetName())
+		stripped := enumValueToPascalCase(evAfter)
 		if prev, dup := byStripped[stripped]; dup {
-			if prev.proto.GetName() != ev.proto.GetName() && prev.proto.GetNumber() != ev.proto.GetNumber() {
+			sameValidNumber := prev.hasValidNum && ev.hasValidNum && prev.proto.GetNumber() == ev.proto.GetNumber()
+			if prev.proto.GetName() != ev.proto.GetName() && !sameValidNumber {
+				prevAfter := maybeRemoveEnumPrefix(prefix, prev.proto.GetName())
+				var labels []diag.Label
+				if prev.nameSpan != (span.Span{}) {
+					labels = append(labels, diag.Label{File: low.lf.Path, Span: prev.nameSpan, Message: "conflicting enum value here"})
+				}
+				if (len(evAfter) != len(ev.proto.GetName()) || len(prevAfter) != len(prev.proto.GetName())) && le.nameSpan != (span.Span{}) {
+					labels = append(labels, diag.Label{File: low.lf.Path, Span: le.nameSpan, Message: "enum prefix stripped from enclosing enum"})
+				}
 				msg := fmt.Sprintf(
 					"Enum name %s has the same name as %s if you ignore case and strip out the enum name prefix (if any). (If you are using allow_alias, please assign the same number to each enum value name.)",
 					ev.proto.GetName(), prev.proto.GetName(),
 				)
 				if low.ed == edition.Proto2 && le.proto.GetOptions().GetDeprecatedLegacyJsonFieldConflicts() {
-					cs.addWarning(low, ev.nameSpan, CodeEnumPrefixConflict, msg)
+					cs.addWarning(low, ev.nameSpan, CodeEnumPrefixConflict, msg, labels...)
 				} else {
-					cs.addError(low, ev.nameSpan, CodeEnumPrefixConflict, msg)
+					cs.addError(low, ev.nameSpan, CodeEnumPrefixConflict, msg, labels...)
 				}
 			}
 		} else {
@@ -589,7 +618,8 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 	}
 	firstByNum := make(map[int32]firstAlias, len(le.values))
 	type jsonValOwner struct {
-		ev *loweredEnumValue
+		ev        *loweredEnumValue
+		defaultEv *loweredEnumValue
 	}
 	byJSONStr := make(map[string]jsonValOwner, len(le.values)*2)
 
@@ -600,13 +630,13 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 			}
 		}
 
-		customStr, hasCustomStr, hasCustomExt := cs.extractEnumValueCustomJSON(ev.proto.GetOptions())
+		customStr, hasCustomStr, hasCustomExt := cs.extractEnumValueCustomJSON(low, ev.proto.GetOptions())
 		if hasCustomExt {
 			if strings.IndexByte(customStr, 0) >= 0 {
 				cs.addError(low, ev.nameSpan, CodeEnumJSONConflict, "Custom JSON strings cannot contain embedded null characters.")
 			}
 			trimmedInt := strings.Trim(customStr, " \t\n\r\v\f")
-			if trimmedInt != "" {
+			if trimmedInt != "" && ev.hasValidNum {
 				if parsed, err := strconv.ParseInt(trimmedInt, 10, 32); err == nil {
 					if int32(parsed) != ev.proto.GetNumber() {
 						cs.addError(low, ev.nameSpan, CodeEnumJSONConflict, fmt.Sprintf(
@@ -618,7 +648,7 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 			}
 		}
 
-		if le.proto.GetOptions().GetAllowAlias() {
+		if le.proto.GetOptions().GetAllowAlias() && ev.hasValidNum {
 			if prev, exists := firstByNum[ev.proto.GetNumber()]; exists {
 				if prev.hasCustom != hasCustomStr || (hasCustomStr && prev.customStr != customStr) {
 					pFmt := "unset"
@@ -640,8 +670,12 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 		}
 
 		checkJSONSlot := func(s string, isCustom bool) {
+			if !isCustom && s == "" {
+				return
+			}
 			if existing, dup := byJSONStr[s]; dup {
-				if existing.ev != ev && existing.ev.proto.GetNumber() != ev.proto.GetNumber() {
+				sameValidNumber := existing.ev.hasValidNum && ev.hasValidNum && existing.ev.proto.GetNumber() == ev.proto.GetNumber()
+				if existing.ev != ev && !sameValidNumber {
 					curType := "Default"
 					if isCustom {
 						curType = "Custom"
@@ -650,14 +684,32 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 					if existing.ev.proto.GetName() == s {
 						confType = "default"
 					}
+					// Record only participating enum values whose identifier name
+					// (rather than a custom `(pb.enumvalue.json).string` option) matched s.
+					var labels []diag.Label
+					if (!isCustom || ev.proto.GetName() == s) && ev.nameSpan != (span.Span{}) {
+						labels = append(labels, diag.Label{File: low.lf.Path, Span: ev.nameSpan, Message: "conflicting enum value here"})
+					}
+					if existing.defaultEv != nil && existing.defaultEv.nameSpan != (span.Span{}) && existing.defaultEv.nameSpan != ev.nameSpan {
+						labels = append(labels, diag.Label{File: low.lf.Path, Span: existing.defaultEv.nameSpan, Message: "conflicting enum value here"})
+					}
 					cs.addError(low, ev.nameSpan, CodeEnumJSONConflict, fmt.Sprintf(
 						"%s JSON string %q conflicts with %s JSON string of %q.",
 						curType, s, confType, existing.ev.proto.GetName(),
-					))
+					), labels...)
+					return
+				}
+				if !isCustom && existing.defaultEv == nil {
+					existing.defaultEv = ev
+					byJSONStr[s] = existing
 				}
 				return
 			}
-			byJSONStr[s] = jsonValOwner{ev: ev}
+			owner := jsonValOwner{ev: ev}
+			if !isCustom {
+				owner.defaultEv = ev
+			}
+			byJSONStr[s] = owner
 		}
 
 		checkJSONSlot(ev.proto.GetName(), false)
@@ -667,25 +719,31 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 	}
 }
 
-func (cs *compilerState) extractEnumValueCustomJSON(vopts *descriptorpb.EnumValueOptions) (strVal string, hasString bool, hasExt bool) {
+func (cs *compilerState) extractEnumValueCustomJSON(low *loweredFile, vopts *descriptorpb.EnumValueOptions) (strVal string, hasString bool, hasExt bool) {
 	if vopts == nil {
 		return "", false, false
 	}
-	dynMsg, ok := cs.hydrateOptionsToDynamic(vopts)
+	dynMsg, ok := cs.hydrateOptionsToDynamicForFile(low, vopts)
 	if !ok {
 		return "", false, false
 	}
-	xt := cs.lookupExtensionType(enumValueJSONExtensionFull)
-	if xt == nil {
+	xd := cs.lookupExtensionDescriptorInClosure(low, enumValueJSONExtensionFull)
+	if xd == nil {
 		return "", false, false
 	}
-	xtDesc := xt.TypeDescriptor()
+	xtDesc := descriptor.NewExtensionType(xd).TypeDescriptor()
+	if xtDesc.ContainingMessage() == nil ||
+		xtDesc.ContainingMessage().FullName() != dynMsg.Descriptor().FullName() ||
+		xtDesc.IsList() || xtDesc.IsMap() ||
+		xtDesc.Message() == nil {
+		return "", false, false
+	}
 	if !dynMsg.Has(xtDesc) {
 		return "", false, false
 	}
 	sub := dynMsg.Get(xtDesc).Message()
 	strFD := sub.Descriptor().Fields().ByNumber(enumValueJSONStringFieldNo)
-	if strFD == nil || !sub.Has(strFD) {
+	if strFD == nil || strFD.IsList() || strFD.IsMap() || strFD.Kind() != protoreflect.StringKind || !sub.Has(strFD) {
 		return "", false, true
 	}
 	return sub.Get(strFD).String(), true, true
@@ -776,7 +834,11 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 		if err := edition.ValidateFeatureSupport(fopts.FeatureSupport, string(lf.fullName)); err != nil {
 			cs.addError(low, lf.nameSpan, CodeFeatureInvalid, err.Error())
 		} else if lf.resolvedEnum != nil {
-			if ed := cs.enumsDescByFull[lf.resolvedEnum.fullName]; ed != nil {
+			enumFile := ""
+			if lf.resolvedEnum.file != nil && lf.resolvedEnum.file.lf != nil {
+				enumFile = lf.resolvedEnum.file.lf.Path
+			}
+			if ed := cs.lookupEnumDescriptorInFile(enumFile, lf.resolvedEnum.fullName); ed != nil {
 				vals := ed.Values()
 				for i := range vals.Len() {
 					if err := edition.ValidateEnumValueFeatureSupport(fopts.FeatureSupport, vals.Get(i), string(lf.fullName)); err != nil {
@@ -818,7 +880,7 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 	}
 
 	// Editions field feature constraints.
-	if low.ed >= edition.Edition2023 {
+	if low.ed.IsEditions() {
 		if fopts != nil && fopts.Packed != nil {
 			cs.addError(
 				low,
@@ -870,7 +932,7 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 		}
 	}
 
-	if low.ed >= edition.Edition2024 && fopts != nil && fopts.Ctype != nil {
+	if low.ed.IsEditions() && low.ed >= edition.Edition2024 && fopts != nil && fopts.Ctype != nil {
 		cs.addError(
 			low,
 			lf.nameSpan,
@@ -888,7 +950,7 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 		}
 	}
 
-	if low.ed < edition.Edition2023 && fopts != nil && fopts.GetPacked() && !isPackableField(lf) {
+	if !low.ed.IsEditions() && fopts != nil && fopts.GetPacked() && !isPackableField(lf) {
 		cs.addError(low, lf.nameSpan, CodeOptionType, "[packed = true] can only be specified for repeated primitive fields.")
 	}
 
@@ -922,10 +984,14 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 }
 
 func (cs *compilerState) hydrateOptionsToDynamic(optsMsg proto.Message) (protoreflect.Message, bool) {
+	return cs.hydrateOptionsToDynamicForFile(nil, optsMsg)
+}
+
+func (cs *compilerState) hydrateOptionsToDynamicForFile(low *loweredFile, optsMsg proto.Message) (protoreflect.Message, bool) {
 	if optsMsg == nil {
 		return nil, false
 	}
-	md := cs.lookupOptionsMessageDescriptor(optsMsg)
+	md := cs.lookupOptionsMessageDescriptorForFile(low, optsMsg)
 	if md == nil {
 		return nil, false
 	}
@@ -934,7 +1000,7 @@ func (cs *compilerState) hydrateOptionsToDynamic(optsMsg proto.Message) (protore
 		return nil, false
 	}
 	dyn := dynamicpb.NewMessage(md)
-	res := cs.extResolverForOptions()
+	res := cs.extResolverForFile(low)
 	uopts := proto.UnmarshalOptions{
 		AllowPartial: true,
 		Resolver:     res,
@@ -976,7 +1042,7 @@ func (cs *compilerState) validateOptionTargetsAndLifetimes(low *loweredFile) {
 		if site == nil || site.optionsMsg == nil || site.isMapEntry {
 			continue
 		}
-		dyn, ok := cs.hydrateOptionsToDynamic(site.optionsMsg)
+		dyn, ok := cs.hydrateOptionsToDynamicForFile(low, site.optionsMsg)
 		if !ok {
 			continue
 		}
@@ -987,7 +1053,16 @@ func (cs *compilerState) validateOptionTargetsAndLifetimes(low *loweredFile) {
 		if low.lf.IsDirectInput {
 			cs.validateTargetConstraintsRecursive(low, siteSpan, dyn, site.targetType)
 		}
-		cs.validateOptionLifetimesRecursive(low, siteSpan, dyn)
+		dynForLifetime := dyn
+		if overwrittenFS := low.pass2OverwrittenFeatures[site]; overwrittenFS != nil {
+			restoredFS := optionSiteFeatures(site)
+			setOptionSiteFeatures(site, overwrittenFS)
+			if hydrated, hOK := cs.hydrateOptionsToDynamicForFile(low, site.optionsMsg); hOK {
+				dynForLifetime = hydrated
+			}
+			setOptionSiteFeatures(site, restoredFS)
+		}
+		cs.validateOptionLifetimesRecursive(low, siteSpan, dynForLifetime)
 	}
 }
 
@@ -1303,6 +1378,11 @@ const (
 	limits2026OptOutSuffix = " (features.enforce_proto_limits = LEGACY_NO_EXPLICIT_LIMITS can be used to opt out of this check)"
 )
 
+type styleSiblingLoc struct {
+	file string
+	span span.Span
+}
+
 func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 	if pkg := low.fdp.GetPackage(); pkg != "" && hasStyleAtLeast(low.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
 		if reason := checkLowerSnakeCaseReason(pkg, true); reason != "" {
@@ -1310,30 +1390,49 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 		}
 	}
 
-	memberNamesByMsg := make(map[*loweredMessage]map[string]struct{})
-	siblingNamesFor := func(container *loweredMessage) map[string]struct{} {
+	memberNamesByMsg := make(map[*loweredMessage]map[string]styleSiblingLoc)
+	siblingNamesFor := func(container *loweredMessage) map[string]styleSiblingLoc {
 		if container == nil {
 			return nil
 		}
 		if names, ok := memberNamesByMsg[container]; ok {
 			return names
 		}
-		names := make(map[string]struct{}, len(container.fields)+container.realOneofCount)
+		var containerFile string
+		if container.file != nil && container.file.lf != nil {
+			containerFile = container.file.lf.Path
+		}
+		names := make(map[string]styleSiblingLoc, len(container.fields)+container.realOneofCount)
 		for _, fld := range container.fields {
-			names[fld.proto.GetName()] = struct{}{}
+			if fn := fld.proto.GetName(); fn != "" {
+				if _, exists := names[fn]; !exists {
+					names[fn] = styleSiblingLoc{file: containerFile, span: fld.nameSpan}
+				}
+			}
 		}
 		oneofs := container.proto.GetOneofDecl()
 		for i := 0; i < container.realOneofCount && i < len(oneofs); i++ {
-			names[oneofs[i].GetName()] = struct{}{}
+			if on := oneofs[i].GetName(); on != "" {
+				var oSpan span.Span
+				if i < len(container.oneofNameSpans) {
+					oSpan = container.oneofNameSpans[i]
+				}
+				if _, exists := names[on]; !exists {
+					names[on] = styleSiblingLoc{file: containerFile, span: oSpan}
+				}
+			}
 		}
 		memberNamesByMsg[container] = names
 		return names
 	}
 
 	for _, lm := range low.allMessages {
-		if hasStyleAtLeast(lm.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
-			if reason := checkTitleCaseReason(lm.proto.GetName()); reason != "" {
-				cs.addError(low, lm.nameSpan, CodeNamingStyle, fmt.Sprintf("Message name %s %s%s", lm.proto.GetName(), reason, style2024OptOutSuffix))
+		if lm.isSyntheticMap {
+			continue
+		}
+		if mName := lm.proto.GetName(); mName != "" && hasStyleAtLeast(lm.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
+			if reason := checkTitleCaseReason(mName); reason != "" {
+				cs.addError(low, lm.nameSpan, CodeNamingStyle, fmt.Sprintf("Message name %s %s%s", mName, reason, style2024OptOutSuffix))
 			}
 		}
 
@@ -1344,6 +1443,9 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 				continue
 			}
 			oName := lm.proto.GetOneofDecl()[oidx].GetName()
+			if oName == "" {
+				continue
+			}
 			oSpan := lm.nameSpan
 			if oidx < len(lm.oneofNameSpans) {
 				oSpan = lm.oneofNameSpans[oidx]
@@ -1358,10 +1460,16 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 	}
 
 	for _, lf := range low.allFields {
+		if lf.isMapEntryPart {
+			continue
+		}
 		if !hasStyleAtLeast(lf.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
 			continue
 		}
 		fName := lf.proto.GetName()
+		if fName == "" {
+			continue
+		}
 		if reason := checkLowerSnakeCaseReason(fName, false); reason != "" {
 			cs.addError(low, lf.nameSpan, CodeNamingStyle, fmt.Sprintf("Field name %s %s%s", fName, reason, style2024OptOutSuffix))
 		}
@@ -1375,30 +1483,30 @@ func (cs *compilerState) validateNamingStyles(low *loweredFile) {
 	}
 
 	for _, le := range low.allEnums {
-		if hasStyleAtLeast(le.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
-			if reason := checkTitleCaseReason(le.proto.GetName()); reason != "" {
-				cs.addError(low, le.nameSpan, CodeNamingStyle, fmt.Sprintf("Enum name %s %s%s", le.proto.GetName(), reason, style2024OptOutSuffix))
+		if eName := le.proto.GetName(); eName != "" && hasStyleAtLeast(le.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
+			if reason := checkTitleCaseReason(eName); reason != "" {
+				cs.addError(low, le.nameSpan, CodeNamingStyle, fmt.Sprintf("Enum name %s %s%s", eName, reason, style2024OptOutSuffix))
 			}
 		}
 		for _, ev := range le.values {
-			if hasStyleAtLeast(ev.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
-				if reason := checkUpperSnakeCaseReason(ev.proto.GetName()); reason != "" {
-					cs.addError(low, ev.nameSpan, CodeNamingStyle, fmt.Sprintf("Enum value name %s %s%s", ev.proto.GetName(), reason, style2024OptOutSuffix))
+			if evName := ev.proto.GetName(); evName != "" && hasStyleAtLeast(ev.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
+				if reason := checkUpperSnakeCaseReason(evName); reason != "" {
+					cs.addError(low, ev.nameSpan, CodeNamingStyle, fmt.Sprintf("Enum value name %s %s%s", evName, reason, style2024OptOutSuffix))
 				}
 			}
 		}
 	}
 
 	for _, ls := range low.services {
-		if hasStyleAtLeast(ls.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
-			if reason := checkTitleCaseReason(ls.proto.GetName()); reason != "" {
-				cs.addError(low, ls.nameSpan, CodeNamingStyle, fmt.Sprintf("Service name %s %s%s", ls.proto.GetName(), reason, style2024OptOutSuffix))
+		if sName := ls.proto.GetName(); sName != "" && hasStyleAtLeast(ls.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
+			if reason := checkTitleCaseReason(sName); reason != "" {
+				cs.addError(low, ls.nameSpan, CodeNamingStyle, fmt.Sprintf("Service name %s %s%s", sName, reason, style2024OptOutSuffix))
 			}
 		}
 		for _, meth := range ls.methods {
-			if hasStyleAtLeast(meth.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
-				if reason := checkTitleCaseReason(meth.proto.GetName()); reason != "" {
-					cs.addError(low, meth.nameSpan, CodeNamingStyle, fmt.Sprintf("Method name %s %s%s", meth.proto.GetName(), reason, style2024OptOutSuffix))
+			if methName := meth.proto.GetName(); methName != "" && hasStyleAtLeast(meth.resolvedFeatures, descriptorpb.FeatureSet_STYLE2024) {
+				if reason := checkTitleCaseReason(methName); reason != "" {
+					cs.addError(low, meth.nameSpan, CodeNamingStyle, fmt.Sprintf("Method name %s %s%s", methName, reason, style2024OptOutSuffix))
 				}
 			}
 		}
@@ -1410,7 +1518,7 @@ func (cs *compilerState) checkStyle2026AccessorCollision(
 	sp span.Span,
 	entityKind string,
 	name string,
-	siblingNames map[string]struct{},
+	siblingNames map[string]styleSiblingLoc,
 ) {
 	if name == "descriptor" {
 		cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
@@ -1423,25 +1531,35 @@ func (cs *compilerState) checkStyle2026AccessorCollision(
 		return
 	}
 
-	hasSiblingFieldOrOneof := func(stem string) bool {
-		_, ok := siblingNames[stem]
-		return ok
+	lookupSibling := func(stem string) ([]diag.Label, bool) {
+		loc, ok := siblingNames[stem]
+		if !ok {
+			return nil, false
+		}
+		if loc.file != "" && loc.span != (span.Span{}) {
+			return []diag.Label{{File: loc.file, Span: loc.span, Message: "conflicting sibling here"}}, true
+		}
+		return nil, true
 	}
 
 	for _, pfx := range []string{"has_", "get_", "set_", "clear_"} {
-		if stem, ok := strings.CutPrefix(name, pfx); ok && hasSiblingFieldOrOneof(stem) {
-			cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
-				"%s name %s should not begin with %s if a field named %s exists. This can cause collisions in generated code.%s",
-				entityKind, name, pfx, stem, style2026OptOutSuffix,
-			))
-			return
+		if stem, ok := strings.CutPrefix(name, pfx); ok {
+			if labels, found := lookupSibling(stem); found {
+				cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
+					"%s name %s should not begin with %s if a field named %s exists. This can cause collisions in generated code.%s",
+					entityKind, name, pfx, stem, style2026OptOutSuffix,
+				), labels...)
+				break
+			}
 		}
 	}
-	if stem, ok := strings.CutSuffix(name, "_value"); ok && hasSiblingFieldOrOneof(stem) {
-		cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
-			"%s name %s should not end with _value if a field named %s exists. This can cause collisions in generated code.%s",
-			entityKind, name, stem, style2026OptOutSuffix,
-		))
+	if stem, ok := strings.CutSuffix(name, "_value"); ok {
+		if labels, found := lookupSibling(stem); found {
+			cs.addError(low, sp, CodeNamingStyle, fmt.Sprintf(
+				"%s name %s should not end with _value if a field named %s exists. This can cause collisions in generated code.%s",
+				entityKind, name, stem, style2026OptOutSuffix,
+			), labels...)
+		}
 	}
 }
 

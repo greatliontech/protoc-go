@@ -643,8 +643,14 @@ func (l *Lexer) emitError(sp span.Span, code diag.Code, msg string) {
 	})
 }
 
-func isHorizontalWhitespace(b byte) bool {
+// IsHorizontalWhitespace reports whether b is a Protocol Buffers horizontal
+// whitespace byte (' ', '\t', '\v', '\f', or '\r').
+func IsHorizontalWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\v' || b == '\f' || b == '\r'
+}
+
+func isHorizontalWhitespace(b byte) bool {
+	return IsHorizontalWhitespace(b)
 }
 
 func isInvalidControl(b byte) bool {
@@ -652,12 +658,24 @@ func isInvalidControl(b byte) bool {
 	return b < 0x20 && (b < 0x09 || b > 0x0D)
 }
 
-func isIdentStart(b byte) bool {
+// IsIdentStart reports whether b can start an ASCII Protocol Buffers identifier
+// ([A-Za-z_]).
+func IsIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
+func isIdentStart(b byte) bool {
+	return IsIdentStart(b)
+}
+
+// IsIdentContinue reports whether b can continue an ASCII Protocol Buffers
+// identifier ([A-Za-z0-9_]).
+func IsIdentContinue(b byte) bool {
+	return IsIdentStart(b) || isDecimalDigit(b)
+}
+
 func isIdentContinue(b byte) bool {
-	return isIdentStart(b) || isDecimalDigit(b)
+	return IsIdentContinue(b)
 }
 
 func isDecimalDigit(b byte) bool {

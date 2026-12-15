@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1164,4 +1166,595 @@ export message Use {
 	if !foundSpec {
 		t.Fatalf("expected (acme.opt.spec) completion, got %v", optItems)
 	}
+}
+
+func TestCrossKindShadowedOptionAndAggregateCompletions(t *testing.T) {
+	t.Parallel()
+
+	aShadowSrc := []byte(`edition = "2024";
+package acme.v1;
+export enum LegacyMsg { Z = 0; }
+export enum ExtItem { EZ = 0; }
+export enum holder_opt { HZ = 0; }
+`)
+	bRealSrc := []byte(`edition = "2024";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/any.proto";
+
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+
+export message ExtItem {
+  string item_field = 1;
+  extend WireSet {
+    ExtItem message_set_extension = 100;
+  }
+}
+
+export message LegacyMsg {
+  string any_payload_field = 1;
+}
+
+export message OptHolder {
+  string sub_field = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  OptHolder holder_opt = 50001;
+  google.protobuf.Any any_opt = 50002;
+  WireSet mset_opt = 50003;
+}
+`)
+	useSrc := `edition = "2024";
+package acme.app;
+import "acme/a.proto";
+import "acme/b.proto";
+export message Svc {
+  option (acme.v1.holder_opt).;
+  option (acme.v1.holder_opt) = {  };
+  option (acme.v1.any_opt) = { [type.googleapis.com/acme.v1.LegacyMsg]: {  } };
+  option (acme.v1.mset_opt) = { [acme.v1.ExtItem]: {  } };
+}
+`
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a.proto":   aShadowSrc,
+			"acme/b.proto":   bRealSrc,
+			"acme/use.proto": []byte(useSrc),
+		}),
+		Files:                  []string{"acme/a.proto", "acme/b.proto", "acme/use.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := ws.Snapshot()
+
+	assertHasLabel := func(desc, marker string, delta int, wantLabel string) {
+		t.Helper()
+		off := strings.Index(useSrc, marker) + delta
+		items, cErr := snap.Completions("acme/use.proto", off)
+		if cErr != nil {
+			t.Fatalf("Completions(%s): %v", desc, cErr)
+		}
+		for _, it := range items {
+			if it.Label == wantLabel {
+				return
+			}
+		}
+		t.Fatalf("Completions(%s) missing %q in %v", desc, wantLabel, items)
+	}
+
+	assertHasLabel("dotted option subfield", "(acme.v1.holder_opt).", len("(acme.v1.holder_opt)."), "sub_field")
+	assertHasLabel("aggregate option subfield", "(acme.v1.holder_opt) = { ", len("(acme.v1.holder_opt) = { "), "sub_field")
+	assertHasLabel("Any payload subfield", "[type.googleapis.com/acme.v1.LegacyMsg]: { ", len("[type.googleapis.com/acme.v1.LegacyMsg]: { "), "any_payload_field")
+	assertHasLabel("MessageSet payload subfield", "[acme.v1.ExtItem]: { ", len("[acme.v1.ExtItem]: { "), "item_field")
+
+	// Verify unimported parenthesized regular option fields complete values/subfields,
+	// surface SuggestedImports("google/protobuf/descriptor.proto"), and verify that Pass-1
+	// `option features.(google.protobuf.FeatureSet.default_symbol_visibility) = LOCAL_ALL`
+	// hides top-level types while Pass-2 `option (google.protobuf.FileOptions.features)...`
+	// does NOT override Edition 2024's `EXPORT_TOP_LEVEL` default visibility.
+	hiddenBrokenSrc := []byte(`edition = "2024";
+package acme.hidden;
+import "google/protobuf/descriptor.proto";
+option features.(google.protobuf.FeatureSet.default_symbol_visibility) = LOCAL_ALL
+message SecretLocalBroken {
+  string s =
+}
+`)
+	hiddenImportedSrc := []byte(`edition = "2024";
+package acme.hidden2;
+import "google/protobuf/descriptor.proto";
+option features.(google.protobuf.FeatureSet.default_symbol_visibility) = LOCAL_ALL;
+message SecretLocalImported { string s = 1; }
+`)
+	pass2NotLocalSrc := []byte(`edition = "2024";
+package acme.p2top;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).default_symbol_visibility = LOCAL_ALL;
+message Pass2TopVisible {
+  message Pass2NestedLocal {}
+}
+`)
+	unimpOptSrc := `edition = "2024";
+package acme.consumer;
+option (google.protobuf.FileOptions.java_package) = "com.acme";
+option (google.protobuf.FileOptions.optimize_for) = ;
+option (google.protobuf.FileOptions.features).;
+export message Use {
+  SecretLocal
+  Pass2TopVisible
+}
+`
+	wsParenStd, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/hidden.proto":   hiddenBrokenSrc,
+			"acme/hidden2.proto":  hiddenImportedSrc,
+			"acme/p2top.proto":    pass2NotLocalSrc,
+			"acme/consumer.proto": []byte(unimpOptSrc),
+		}),
+		Files:                  []string{"acme/hidden.proto", "acme/hidden2.proto", "acme/p2top.proto", "acme/consumer.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapParenStd := wsParenStd.Snapshot()
+
+	hasCompletionLabel := func(items []CompletionItem, want string) bool {
+		for _, it := range items {
+			if it.Label == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	optValOff := strings.Index(unimpOptSrc, "optimize_for) = ") + len("optimize_for) = ")
+	optValItems, err := snapParenStd.Completions("acme/consumer.proto", optValOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionLabel(optValItems, "SPEED") {
+		t.Fatalf("Completions(unimported (google.protobuf.FileOptions.optimize_for) = <cursor>) missing SPEED: %v", optValItems)
+	}
+
+	featSubOff := strings.Index(unimpOptSrc, "FileOptions.features).") + len("FileOptions.features).")
+	featSubItems, err := snapParenStd.Completions("acme/consumer.proto", featSubOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionLabel(featSubItems, "field_presence") {
+		t.Fatalf("Completions(unimported (google.protobuf.FileOptions.features).<cursor>) missing field_presence: %v", featSubItems)
+	}
+
+	javaPkgOff := strings.Index(unimpOptSrc, "java_package") + 2
+	sugImps, err := snapParenStd.SuggestedImports("acme/consumer.proto", javaPkgOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasDescImp := false
+	for _, imp := range sugImps {
+		if imp == "google/protobuf/descriptor.proto" {
+			hasDescImp = true
+		}
+	}
+	if !hasDescImp {
+		t.Fatalf("SuggestedImports(unimported (google.protobuf.FileOptions.java_package)) = %v, want google/protobuf/descriptor.proto", sugImps)
+	}
+
+	typeOff := strings.Index(unimpOptSrc, "SecretLocal") + len("SecretLocal")
+	typeItems, err := snapParenStd.Completions("acme/consumer.proto", typeOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range typeItems {
+		if strings.Contains(it.Label, "SecretLocal") {
+			t.Fatalf("LOCAL_ALL via Pass-1 features.(FeatureSet.default_symbol_visibility) leaked %+v cross-file", it)
+		}
+	}
+	p2TopOff := strings.Index(unimpOptSrc, "Pass2TopVisible") + len("Pass2TopVisible")
+	p2TopItems, err := snapParenStd.Completions("acme/consumer.proto", p2TopOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasP2Top := false
+	for _, it := range p2TopItems {
+		if strings.Contains(it.Label, "Pass2TopVisible") {
+			hasP2Top = true
+		}
+	}
+	if !hasP2Top {
+		t.Fatalf("Pass-2 (FileOptions.features).default_symbol_visibility = LOCAL_ALL falsely hid Pass2TopVisible: %v", p2TopItems)
+	}
+
+	// Verify outward non-backtracking package scoping (`package google`, `package google.protobuf.sub`,
+	// shadowed `package foo.google`) on Pass-1 `option features.(...FeatureSet.default_symbol_visibility)`
+	// and verify Pass-2 `option (...FileOptions.features)...` never overrides Pass-1 or edition defaults.
+	wsTwoPassVis, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"google/sec.proto": []byte(`edition = "2024";
+package google;
+import option "google/protobuf/descriptor.proto";
+option features.(protobuf.FeatureSet.default_symbol_visibility) = LOCAL_ALL;
+message GoogleSecretLocal {}
+`),
+			"google/protobuf/sub/sec.proto": []byte(`edition = "2024";
+package google.protobuf.sub;
+import "google/protobuf/descriptor.proto";
+option features.(FeatureSet.default_symbol_visibility) = LOCAL_ALL;
+message SubSecretLocal {
+  string broken =
+}
+`),
+			"foo/google/shadow.proto": []byte(`edition = "2026";
+package foo.google;
+import "google/protobuf/descriptor.proto";
+option features.(google.protobuf.FeatureSet.default_symbol_visibility) = EXPORT_ALL;
+message ShadowedStrictSecret {}
+message TypingNow
+`),
+			"acme/p2_export_ignored.proto": []byte(`edition = "2024";
+package acme.p2ign;
+import option "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).default_symbol_visibility = EXPORT_ALL;
+message P2Outer {
+  message P2NestedHidden {}
+}
+message Broken {
+`),
+			"acme/p1_agg_wins.proto": []byte(`edition = "2024";
+package acme.p1agg;
+import option "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).utf8_validation = NONE;
+option features = { default_symbol_visibility: LOCAL_ALL };
+message AggSecretLocal {}
+message Broken {
+`),
+			"acme/p1_export_wins.proto": []byte(`edition = "2024";
+package acme.p1exp;
+import option "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).default_symbol_visibility = LOCAL_ALL;
+option features.default_symbol_visibility = EXPORT_ALL;
+message ExportedOuter {
+  message ExportedNested {}
+}
+message Broken {
+`),
+			"acme/p1_export_recovered.proto": []byte(`edition = "2024";
+package acme.p1rec;
+import option "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).default_symbol_visibility = LOCAL_ALL;
+option features.default_symbol_visibility = EXPORT_ALL
+message RecoveredOuter {
+  message RecoveredNested {}
+}
+`),
+			"acme/probe.proto": []byte(`edition = "2024";
+package acme.probe;
+export message Probe {
+  GoogleSecretLocal
+  SubSecretLocal
+  ShadowedStrictSecret
+  P2NestedHidden
+  AggSecretLocal
+  ExportedNested
+  RecoveredNested
+}
+`),
+		}),
+		Files: []string{
+			"google/sec.proto",
+			"google/protobuf/sub/sec.proto",
+			"foo/google/shadow.proto",
+			"acme/p2_export_ignored.proto",
+			"acme/p1_agg_wins.proto",
+			"acme/p1_export_wins.proto",
+			"acme/p1_export_recovered.proto",
+			"acme/probe.proto",
+		},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapTwoPass := wsTwoPassVis.Snapshot()
+	probeText := string([]byte(`edition = "2024";
+package acme.probe;
+export message Probe {
+  GoogleSecretLocal
+  SubSecretLocal
+  ShadowedStrictSecret
+  P2NestedHidden
+  AggSecretLocal
+  ExportedNested
+  RecoveredNested
+}
+`))
+	for _, hiddenTok := range []string{"GoogleSecretLocal", "SubSecretLocal", "ShadowedStrictSecret", "P2NestedHidden", "AggSecretLocal"} {
+		off := strings.Index(probeText, hiddenTok) + len(hiddenTok)
+		items, cErr := snapTwoPass.Completions("acme/probe.proto", off)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		for _, it := range items {
+			if strings.Contains(it.Label, hiddenTok) {
+				t.Fatalf("expected %s to remain VISIBILITY_LOCAL, leaked %+v", hiddenTok, it)
+			}
+		}
+	}
+	for _, expTok := range []string{"ExportedNested", "RecoveredNested"} {
+		expOff := strings.Index(probeText, expTok) + len(expTok)
+		expItems, cErr := snapTwoPass.Completions("acme/probe.proto", expOff)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		hasExp := false
+		for _, it := range expItems {
+			if strings.Contains(it.Label, expTok) {
+				hasExp = true
+			}
+		}
+		if !hasExp {
+			t.Fatalf("expected Pass-1 EXPORT_ALL to override earlier Pass-2 LOCAL_ALL for %s, got %v", expTok, expItems)
+		}
+	}
+
+	// Verify Edition 2024+ `import option` message-nested extension completions, inner-scope
+	// shadowing qualification, and transitive `import option` `SuggestedImports`.
+	itemOptSrc := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message RelWrap {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  RelWrap wrap_ext = 50054;
+}
+export message RelHolder {
+  string s = 1;
+  extend google.protobuf.MessageOptions {
+    RelHolder rel_ext = 50055;
+  }
+  extend RelWrap {
+    RelHolder rel_agg = 101;
+  }
+}
+`)
+	reexportOptSrc := []byte(`edition = "2024";
+package acme;
+import public "acme/item_opt.proto";
+`)
+	mainOptCompSrc := `edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+import option "acme/reexport_opt.proto";
+extend google.protobuf.MessageOptions {
+  string tag = 50061;
+}
+export message Outer {
+  string tag = 1;
+  export message InnerParen {
+    option (
+  }
+  export message InnerBrack {
+    option (wrap_ext) = { [Rel };
+  }
+  export message InnerSug {
+    option (RelHolder.rel_ext).s = "x";
+    option (acme.RelHolder.rel_ext).(RelHolder.s) = "x";
+  }
+}
+`
+	wsOptScope, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/item_opt.proto":     itemOptSrc,
+			"acme/reexport_opt.proto": reexportOptSrc,
+			"acme/main.proto":         []byte(mainOptCompSrc),
+		}),
+		Files:                  []string{"acme/item_opt.proto", "acme/reexport_opt.proto", "acme/main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapOptScope := wsOptScope.Snapshot()
+
+	parenOpenOff := strings.Index(mainOptCompSrc, "option (\n") + len("option (")
+	parenCompItems, err := snapOptScope.Completions("acme/main.proto", parenOpenOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasCompletionLabel(parenCompItems, "(RelHolder.rel_ext)") {
+		t.Fatalf("Completions emitted uncompilable unprefixed import-option container (RelHolder.rel_ext): %v", parenCompItems)
+	}
+	if !hasCompletionLabel(parenCompItems, "(acme.RelHolder.rel_ext)") {
+		t.Fatalf("Completions missing package-qualified (acme.RelHolder.rel_ext): %v", parenCompItems)
+	}
+	if hasCompletionLabel(parenCompItems, "(tag)") {
+		t.Fatalf("Completions emitted shadowed (tag) inside Outer: %v", parenCompItems)
+	}
+	if !hasCompletionLabel(parenCompItems, "(acme.tag)") {
+		t.Fatalf("Completions missing shadow-qualified (acme.tag): %v", parenCompItems)
+	}
+
+	brackOff := strings.Index(mainOptCompSrc, "[Rel") + len("[Rel")
+	brackItems, err := snapOptScope.Completions("acme/main.proto", brackOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasCompletionLabel(brackItems, "[RelHolder.rel_agg]") {
+		t.Fatalf("Completions emitted uncompilable unprefixed [RelHolder.rel_agg]: %v", brackItems)
+	}
+	if !hasCompletionLabel(brackItems, "[acme.RelHolder.rel_agg]") {
+		t.Fatalf("Completions missing package-qualified [acme.RelHolder.rel_agg]: %v", brackItems)
+	}
+
+	for _, needle := range []string{"(RelHolder.rel_ext)", "(RelHolder.s)"} {
+		off := strings.Index(mainOptCompSrc, needle) + 3
+		sugs, sErr := snapOptScope.SuggestedImports("acme/main.proto", off)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if !slices.Contains(sugs, "acme/item_opt.proto") {
+			t.Fatalf("SuggestedImports(%s) = %v, want acme/item_opt.proto", needle, sugs)
+		}
+	}
+}
+
+func TestOptionExtensionCompletionsCompileWhenSplicedRapid(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		pkg := rapid.SampledFrom([]string{"", "acme", "acme.sub"}).Draw(rt, "pkg")
+		depMode := rapid.IntRange(0, 2).Draw(rt, "depMode") // 0=regular import, 1=import option, 2=unimported
+		shadowField := rapid.Bool().Draw(rt, "shadowField")
+		shadowPkgMsg := pkg != "" && rapid.Bool().Draw(rt, "shadowPkgMsg")
+		inAggregate := rapid.Bool().Draw(rt, "inAggregate")
+
+		pkgHdr := ""
+		if pkg != "" {
+			pkgHdr = "package " + pkg + ";\n"
+		}
+		depSrc := fmt.Sprintf(`edition = "2024";
+%simport "google/protobuf/descriptor.proto";
+export message Box {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  Box box_opt = 50051;
+  int32 top_tag = 50052;
+}
+export message Holder {
+  int32 v = 1;
+  extend google.protobuf.MessageOptions {
+    int32 nested_tag = 50053;
+  }
+  extend Box {
+    int32 nested_box_tag = 101;
+  }
+}
+`, pkgHdr)
+
+		impLine := ""
+		switch depMode {
+		case 0:
+			impLine = "import \"dep.proto\";\n"
+		case 1:
+			impLine = "import option \"dep.proto\";\n"
+		}
+
+		var body strings.Builder
+		if shadowField {
+			body.WriteString("  string top_tag = 1;\n")
+		}
+		if shadowPkgMsg {
+			firstPkg, _, _ := strings.Cut(pkg, ".")
+			body.WriteString("  export message " + firstPkg + " {}\n")
+		}
+		body.WriteString("  export message Inner {\n")
+		var cursorMarker string
+		if inAggregate {
+			boxRef := "box_opt"
+			if pkg != "" && shadowPkgMsg {
+				boxRef = "." + pkg + ".box_opt"
+			} else if pkg != "" {
+				boxRef = "." + pkg + ".box_opt"
+			}
+			// Always import dep_box if depMode == 2 so enclosing Box aggregate resolves.
+			cursorMarker = fmt.Sprintf("    option (%s) = { [", boxRef)
+		} else {
+			cursorMarker = "    option ("
+		}
+		body.WriteString(cursorMarker + "\n  }\n")
+
+		extraBoxImp := ""
+		if inAggregate && depMode == 2 {
+			// Keep dep.proto unimported -> Box isn't resolved unless imported; test non-aggregate when depMode == 2.
+			inAggregate = false
+			body.Reset()
+			if shadowField {
+				body.WriteString("  string top_tag = 1;\n")
+			}
+			if shadowPkgMsg {
+				firstPkg, _, _ := strings.Cut(pkg, ".")
+				body.WriteString("  export message " + firstPkg + " {}\n")
+			}
+			cursorMarker = "    option ("
+			body.WriteString("  export message Inner {\n" + cursorMarker + "\n  }\n")
+		}
+		_ = extraBoxImp
+
+		styleOpt := ""
+		if shadowPkgMsg {
+			styleOpt = "option features.enforce_naming_style = STYLE_LEGACY;\n"
+		}
+		mainSrc := fmt.Sprintf("edition = \"2024\";\n%s%simport \"google/protobuf/descriptor.proto\";\n%sexport message Outer {\n%s}\n",
+			pkgHdr, styleOpt, impLine, body.String())
+		off := strings.Index(mainSrc, cursorMarker) + len(cursorMarker)
+
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"dep.proto":  []byte(depSrc),
+				"main.proto": []byte(mainSrc),
+			}),
+			Files:                  []string{"dep.proto", "main.proto"},
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		items, err := ws.Snapshot().Completions("main.proto", off)
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		checked := 0
+		for _, it := range items {
+			if !strings.Contains(it.Detail, "500") && !strings.Contains(it.Label, "tag") {
+				continue
+			}
+			if !strings.Contains(it.Label, "top_tag") && !strings.Contains(it.Label, "nested_tag") && !strings.Contains(it.Label, "nested_box_tag") {
+				continue
+			}
+			checked++
+			var spliced string
+			if inAggregate {
+				tail := "1 };"
+				if strings.HasSuffix(it.InsertText, ": ") {
+					tail = "1 };"
+				} else {
+					tail = ": 1 };"
+				}
+				spliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + tail + mainSrc[it.ReplaceSpan.End:]
+			} else {
+				spliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + " = 7;" + mainSrc[it.ReplaceSpan.End:]
+			}
+			if it.ImportPath != "" {
+				useOptImp := rapid.Bool().Draw(rt, "useOptImp")
+				kw := "import "
+				if useOptImp {
+					kw = "import option "
+				}
+				spliced = strings.Replace(spliced, "import \"google/protobuf/descriptor.proto\";\n",
+					"import \"google/protobuf/descriptor.proto\";\n"+kw+"\""+it.ImportPath+"\";\n", 1)
+			}
+			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"dep.proto":  []byte(depSrc),
+					"main.proto": []byte(spliced),
+				}),
+				IncludeStandardImports: true,
+			}); cErr != nil {
+				rt.Fatalf("spliced completion %+v failed Compile: %v\nspliced:\n%s", it, cErr, spliced)
+			}
+		}
+		if !inAggregate && !(shadowPkgMsg && inAggregate) && checked == 0 {
+			rt.Fatalf("expected custom extension completions, got 0 in %v\nmain:\n%s", items, mainSrc)
+		}
+	})
 }

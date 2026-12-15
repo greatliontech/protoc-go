@@ -9,6 +9,7 @@ import (
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/token"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -59,7 +60,9 @@ type Set struct {
 	files        []*File
 	byPath       map[string]*File
 	allDescFiles []protoreflect.FileDescriptor
+	allByPath    map[string]protoreflect.FileDescriptor
 	protoReg     *protoregistry.Files
+	extraByName  map[protoreflect.FullName]protoreflect.Descriptor
 	types        *Types
 }
 
@@ -117,7 +120,13 @@ func (s *Set) Types() *Types {
 // FindFileByPath satisfies FallbackResolver directly so a *Set can serve as a
 // fallback dependency pool for downstream BuildFileDescriptorSet calls.
 func (s *Set) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
-	if s == nil || s.protoReg == nil {
+	if s == nil {
+		return nil, protoregistry.NotFound
+	}
+	if fd, ok := s.allByPath[path]; ok && fd != nil {
+		return fd, nil
+	}
+	if s.protoReg == nil {
 		return nil, protoregistry.NotFound
 	}
 	return s.protoReg.FindFileByPath(path)
@@ -127,34 +136,43 @@ func (s *Set) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
 // transitive fallback imports) by fully qualified name without cloning s's
 // underlying file registry.
 func (s *Set) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
-	if s == nil || s.protoReg == nil {
+	if s == nil {
 		return nil, protoregistry.NotFound
 	}
-	return s.protoReg.FindDescriptorByName(name)
+	if s.protoReg != nil {
+		if d, err := s.protoReg.FindDescriptorByName(name); err == nil {
+			return d, nil
+		}
+	}
+	if d, ok := s.extraByName[name]; ok && d != nil {
+		return d, nil
+	}
+	return nil, protoregistry.NotFound
 }
 
 // File is a canonical-pointer implementation of protoreflect.FileDescriptor.
 type File struct {
 	fileDescPragma
 
-	path              string
-	pkg               protoreflect.FullName
-	ed                edition.Edition
-	syntax            protoreflect.Syntax
-	isPlaceholder     bool
-	opts              *descriptorpb.FileOptions
-	resolvedFeatures  *descriptorpb.FeatureSet
-	imports           fileImports
-	optionImports     fileImports
-	messages          messageDescriptors
-	enums             enumDescriptors
-	extensions        extensionDescriptors
-	services          serviceDescriptors
-	hasSourceCodeInfo bool
-	locations         sourceLocations
-	meta              SourceMeta
-	referencedSymbols []protoreflect.FullName
-	extResolver       protoregistry.ExtensionTypeResolver
+	path                   string
+	pkg                    protoreflect.FullName
+	ed                     edition.Edition
+	syntax                 protoreflect.Syntax
+	isPlaceholder          bool
+	opts                   *descriptorpb.FileOptions
+	resolvedFeatures       *descriptorpb.FeatureSet
+	imports                fileImports
+	optionImports          fileImports
+	messages               messageDescriptors
+	enums                  enumDescriptors
+	extensions             extensionDescriptors
+	services               serviceDescriptors
+	hasSourceCodeInfo      bool
+	locations              sourceLocations
+	meta                   SourceMeta
+	referencedSymbols      []protoreflect.FullName
+	pass2OnlyFeaturesPaths [][]int32
+	extResolver            protoregistry.ExtensionTypeResolver
 }
 
 func (f *File) ParentFile() protoreflect.FileDescriptor       { return f }
@@ -204,6 +222,21 @@ func (f *File) ReferencedSymbols() []protoreflect.FullName {
 		return nil
 	}
 	return slices.Clone(f.referencedSymbols)
+}
+
+// Pass2OnlyFeaturesPaths returns defensive copies of any FileDescriptorProto
+// `*Options` paths on f whose `Features` submessage was populated exclusively
+// during Pass-2 parenthesized option evaluation and therefore excluded from
+// Pass-1 `FeatureSet` resolution.
+func (f *File) Pass2OnlyFeaturesPaths() [][]int32 {
+	if f == nil || len(f.pass2OnlyFeaturesPaths) == 0 {
+		return nil
+	}
+	out := make([][]int32, len(f.pass2OnlyFeaturesPaths))
+	for i, p := range f.pass2OnlyFeaturesPaths {
+		out[i] = slices.Clone(p)
+	}
+	return out
 }
 
 // ToSourceProto serializes f into a lossless source-retention FileDescriptorProto.
@@ -383,7 +416,28 @@ func (f *Field) IsMap() bool {
 		return false
 	}
 	flds := f.msgDesc.Fields()
-	return flds.ByNumber(1) != nil && flds.ByNumber(2) != nil
+	kf, vf := flds.ByNumber(1), flds.ByNumber(2)
+	return kf != nil && vf != nil &&
+		kf.Cardinality() != protoreflect.Repeated &&
+		vf.Cardinality() != protoreflect.Repeated &&
+		IsValidMapKeyKind(kf.Kind()) &&
+		vf.Kind() != protoreflect.GroupKind
+}
+
+// IsValidMapKeyKind reports whether k is one of the 12 protobuf scalar kinds
+// permitted as a map entry key (all integer kinds, bool, and string).
+func IsValidMapKeyKind(k protoreflect.Kind) bool {
+	switch k {
+	case protoreflect.BoolKind,
+		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind,
+		protoreflect.StringKind:
+		return true
+	default:
+		return false
+	}
 }
 func (f *Field) HasDefault() bool                                   { return f.hasDefault }
 func (f *Field) DefaultEnumValue() protoreflect.EnumValueDescriptor { return f.defaultEnumVal }
@@ -943,4 +997,410 @@ func ResolveScopedName(
 		}
 		return candFirst, true, false
 	}
+}
+
+const (
+	// AnyFullName is the canonical full name of google.protobuf.Any.
+	AnyFullName protoreflect.FullName = "google.protobuf.Any"
+	// AnyTypeURLGoogleAPIs is the primary standard google.protobuf.Any type URL prefix.
+	AnyTypeURLGoogleAPIs = "type.googleapis.com/"
+	// AnyTypeURLGoogleProd is the secondary standard google.protobuf.Any type URL prefix.
+	AnyTypeURLGoogleProd = "type.googleprod.com/"
+)
+
+// IsStandardAnyTypeURLDomain reports whether domain is one of the standard
+// google.protobuf.Any type URL prefixes ("type.googleapis.com/" or "type.googleprod.com/").
+func IsStandardAnyTypeURLDomain(domain string) bool {
+	return domain == AnyTypeURLGoogleAPIs || domain == AnyTypeURLGoogleProd
+}
+
+// ParseStandardAnyTypeURL splits rawURL at its final '/' and validates that the
+// prefix is a standard google.protobuf.Any domain and the type suffix is non-empty,
+// stripping an optional leading '.'.
+func ParseStandardAnyTypeURL(rawURL string) (domain string, typeName protoreflect.FullName, ok bool) {
+	slash := strings.LastIndexByte(rawURL, '/')
+	if slash < 0 || slash+1 >= len(rawURL) {
+		return "", "", false
+	}
+	domain = rawURL[:slash+1]
+	if !IsStandardAnyTypeURLDomain(domain) {
+		return "", "", false
+	}
+	clean := strings.TrimPrefix(rawURL[slash+1:], ".")
+	if clean == "" {
+		return "", "", false
+	}
+	return domain, protoreflect.FullName(clean), true
+}
+
+// ForEachMessageInFile visits every top-level and nested MessageDescriptor declared
+// in fd in deterministic pre-order (bounded by maxDescriptorMessageDepth),
+// stopping early when yield returns false.
+func ForEachMessageInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.MessageDescriptor) bool) {
+	if fd == nil || fd.IsPlaceholder() {
+		return
+	}
+	var walkMsg func(md protoreflect.MessageDescriptor, depth int) bool
+	walkMsg = func(md protoreflect.MessageDescriptor, depth int) bool {
+		if md == nil || depth > maxDescriptorMessageDepth {
+			return true
+		}
+		if !yield(md) {
+			return false
+		}
+		nested := md.Messages()
+		for i := range nested.Len() {
+			if !walkMsg(nested.Get(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	msgs := fd.Messages()
+	for i := range msgs.Len() {
+		if !walkMsg(msgs.Get(i), 0) {
+			return
+		}
+	}
+}
+
+// ForEachEnumInFile visits every top-level and nested EnumDescriptor declared in
+// fd in deterministic pre-order (bounded by maxDescriptorMessageDepth), stopping
+// early when yield returns false.
+func ForEachEnumInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.EnumDescriptor) bool) {
+	if fd == nil || fd.IsPlaceholder() {
+		return
+	}
+	enums := fd.Enums()
+	for i := range enums.Len() {
+		if ed := enums.Get(i); ed != nil && !yield(ed) {
+			return
+		}
+	}
+	ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
+		mEnums := md.Enums()
+		for i := range mEnums.Len() {
+			if ed := mEnums.Get(i); ed != nil && !yield(ed) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// ForEachExtensionInFile visits every top-level and nested extension declared in
+// fd in deterministic pre-order (bounded by maxDescriptorMessageDepth), stopping
+// early when yield returns false.
+func ForEachExtensionInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.ExtensionDescriptor) bool) {
+	if fd == nil || fd.IsPlaceholder() {
+		return
+	}
+	exts := fd.Extensions()
+	for i := range exts.Len() {
+		if xd := exts.Get(i); xd != nil && !yield(xd) {
+			return
+		}
+	}
+	ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
+		mExts := md.Extensions()
+		for i := range mExts.Len() {
+			if xd := mExts.Get(i); xd != nil && !yield(xd) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// FindExtensionInFile returns the first extension in fd with FullName() == target, or nil.
+func FindExtensionInFile(fd protoreflect.FileDescriptor, target protoreflect.FullName) protoreflect.ExtensionDescriptor {
+	if target == "" {
+		return nil
+	}
+	var found protoreflect.ExtensionDescriptor
+	ForEachExtensionInFile(fd, func(xd protoreflect.ExtensionDescriptor) bool {
+		if xd.FullName() == target {
+			found = xd
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// FindExtensionByNumberInFile returns the first extension in fd extending message
+// with field number num, or nil.
+func FindExtensionByNumberInFile(
+	fd protoreflect.FileDescriptor,
+	message protoreflect.FullName,
+	num protoreflect.FieldNumber,
+) protoreflect.ExtensionDescriptor {
+	var found protoreflect.ExtensionDescriptor
+	ForEachExtensionInFile(fd, func(xd protoreflect.ExtensionDescriptor) bool {
+		if xd.Number() == num && xd.ContainingMessage() != nil && xd.ContainingMessage().FullName() == message {
+			found = xd
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// FindMessageInFile returns the top-level or nested MessageDescriptor in fd with
+// FullName() == target, or nil.
+func FindMessageInFile(fd protoreflect.FileDescriptor, target protoreflect.FullName) protoreflect.MessageDescriptor {
+	if target == "" {
+		return nil
+	}
+	var found protoreflect.MessageDescriptor
+	ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
+		if md.FullName() == target {
+			found = md
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// FindEnumInFile returns the top-level or nested EnumDescriptor in fd with
+// FullName() == target, or nil.
+func FindEnumInFile(fd protoreflect.FileDescriptor, target protoreflect.FullName) protoreflect.EnumDescriptor {
+	if target == "" {
+		return nil
+	}
+	var found protoreflect.EnumDescriptor
+	ForEachEnumInFile(fd, func(ed protoreflect.EnumDescriptor) bool {
+		if ed.FullName() == target {
+			found = ed
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// ResolveDescriptorsInFiles returns all descriptors (enums, enum values, messages,
+// fields, oneofs, extensions, services, and methods) across files whose FullName()
+// equals fn, preserving file and declaration order (including cross-enum sibling
+// EnumValueDescriptors or partial-set duplicate FullNames).
+func ResolveDescriptorsInFiles(files []protoreflect.FileDescriptor, fn protoreflect.FullName) []protoreflect.Descriptor {
+	if fn == "" || len(files) == 0 {
+		return nil
+	}
+	var out []protoreflect.Descriptor
+	checkEnum := func(ed protoreflect.EnumDescriptor) {
+		if ed.FullName() == fn {
+			out = append(out, ed)
+		}
+		vals := ed.Values()
+		for i := range vals.Len() {
+			ev := vals.Get(i)
+			if ev.FullName() == fn {
+				out = append(out, ev)
+			}
+		}
+	}
+	var checkMsg func(md protoreflect.MessageDescriptor, depth int)
+	checkMsg = func(md protoreflect.MessageDescriptor, depth int) {
+		if md == nil || depth > maxDescriptorMessageDepth {
+			return
+		}
+		if md.FullName() == fn {
+			out = append(out, md)
+		}
+		flds := md.Fields()
+		for i := range flds.Len() {
+			if flds.Get(i).FullName() == fn {
+				out = append(out, flds.Get(i))
+			}
+		}
+		oneofs := md.Oneofs()
+		for i := range oneofs.Len() {
+			if oneofs.Get(i).FullName() == fn {
+				out = append(out, oneofs.Get(i))
+			}
+		}
+		exts := md.Extensions()
+		for i := range exts.Len() {
+			if exts.Get(i).FullName() == fn {
+				out = append(out, exts.Get(i))
+			}
+		}
+		enums := md.Enums()
+		for i := range enums.Len() {
+			checkEnum(enums.Get(i))
+		}
+		nested := md.Messages()
+		for i := range nested.Len() {
+			checkMsg(nested.Get(i), depth+1)
+		}
+	}
+	for _, fd := range files {
+		if fd == nil {
+			continue
+		}
+		pkg := fd.Package()
+		if pkg != "" && fn != pkg && !strings.HasPrefix(string(fn), string(pkg)+".") {
+			continue
+		}
+		enums := fd.Enums()
+		for i := range enums.Len() {
+			checkEnum(enums.Get(i))
+		}
+		msgs := fd.Messages()
+		for i := range msgs.Len() {
+			checkMsg(msgs.Get(i), 0)
+		}
+		exts := fd.Extensions()
+		for i := range exts.Len() {
+			if exts.Get(i).FullName() == fn {
+				out = append(out, exts.Get(i))
+			}
+		}
+		svcs := fd.Services()
+		for i := range svcs.Len() {
+			sd := svcs.Get(i)
+			if sd.FullName() == fn {
+				out = append(out, sd)
+			}
+			meths := sd.Methods()
+			for j := range meths.Len() {
+				if meths.Get(j).FullName() == fn {
+					out = append(out, meths.Get(j))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// MapEntryName derives the synthesized Protocol Buffers MapEntry message name
+// (`UpperCamelCase(fieldName) + "Entry"`) for a map field named fieldName.
+func MapEntryName(fieldName string) string {
+	var b strings.Builder
+	b.Grow(len(fieldName) + 5)
+	capNext := true
+	for i := 0; i < len(fieldName); i++ {
+		c := fieldName[i]
+		if c == '_' {
+			capNext = true
+			continue
+		}
+		if capNext {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			b.WriteByte(c)
+			capNext = false
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	b.WriteString("Entry")
+	return b.String()
+}
+
+// JoinFullName appends name onto scope when both are non-empty, returning the
+// non-empty argument otherwise.
+func JoinFullName(scope protoreflect.FullName, name string) protoreflect.FullName {
+	if scope == "" {
+		return protoreflect.FullName(name)
+	}
+	if name == "" {
+		return scope
+	}
+	return scope.Append(protoreflect.Name(name))
+}
+
+// ScopeAnchor constructs a relativeTo lookup anchor for ResolveScopedName under
+// scope so the initial dot-chopped probe evaluates scope first, even when
+// declName is empty in an incomplete declaration or file-scope option.
+func ScopeAnchor(scope protoreflect.FullName, declName string) protoreflect.FullName {
+	if declName == "" {
+		if scope == "" {
+			return ""
+		}
+		return scope + "."
+	}
+	if scope == "" {
+		return protoreflect.FullName(declName)
+	}
+	return scope.Append(protoreflect.Name(declName))
+}
+
+// FirstScopeFromAnchor returns the initial lexical scope probed by
+// ResolveScopedName for anchor.
+func FirstScopeFromAnchor(anchor protoreflect.FullName) protoreflect.FullName {
+	s := string(anchor)
+	if lastDot := strings.LastIndexByte(s, '.'); lastDot >= 0 {
+		return protoreflect.FullName(s[:lastDot])
+	}
+	return ""
+}
+
+// IsDescriptorOptionExtendee reports whether fn names one of the nine standard
+// google.protobuf.*Options custom-option target messages.
+func IsDescriptorOptionExtendee(fn protoreflect.FullName) bool {
+	switch fn {
+	case "google.protobuf.FileOptions",
+		"google.protobuf.MessageOptions",
+		"google.protobuf.FieldOptions",
+		"google.protobuf.OneofOptions",
+		"google.protobuf.EnumOptions",
+		"google.protobuf.EnumValueOptions",
+		"google.protobuf.ServiceOptions",
+		"google.protobuf.MethodOptions",
+		"google.protobuf.ExtensionRangeOptions":
+		return true
+	default:
+		return false
+	}
+}
+
+// MatchStandardOptionField reports whether an OptionNamePart (`rawPart`,
+// `isExtension`) syntactically names a built-in regular field of optionsMsgFull
+// (such as `"google.protobuf.FileOptions"`, `"google.protobuf.MessageOptions"`,
+// `"google.protobuf.FieldOptions"`, or `"google.protobuf.FeatureSet"`),
+// validating identifier syntax and delegating parenthesized resolution to
+// non-backtracking [ResolveScopedName] across filePkg and optionsMsgFull.
+func MatchStandardOptionField(
+	optionsMsgFull protoreflect.FullName,
+	filePkg protoreflect.FullName,
+	rawPart string,
+	isExtension bool,
+) (string, bool) {
+	if rawPart == "" {
+		return "", false
+	}
+	if !isExtension {
+		if !token.IsIdent(rawPart) {
+			return "", false
+		}
+		return rawPart, true
+	}
+	pkgPrefixes := make(map[protoreflect.FullName]bool, 8)
+	for cur := filePkg; cur != ""; cur = cur.Parent() {
+		pkgPrefixes[cur] = true
+	}
+	for cur := optionsMsgFull.Parent(); cur != ""; cur = cur.Parent() {
+		pkgPrefixes[cur] = true
+	}
+	fullPrefix := string(optionsMsgFull) + "."
+	cand, _, _ := ResolveScopedName(rawPart, ScopeAnchor(filePkg, ""), false, func(fn protoreflect.FullName) ScopeSymbolClass {
+		if fn == optionsMsgFull {
+			return ScopeSymbolType
+		}
+		if rest, ok := strings.CutPrefix(string(fn), fullPrefix); ok && token.IsIdent(rest) {
+			return ScopeSymbolValue
+		}
+		if pkgPrefixes[fn] {
+			return ScopeSymbolAggregate
+		}
+		return ScopeSymbolNone
+	})
+	if rest, ok := strings.CutPrefix(string(cand), fullPrefix); ok && token.IsIdent(rest) {
+		return rest, true
+	}
+	return "", false
 }

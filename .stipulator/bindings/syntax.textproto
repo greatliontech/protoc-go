@@ -510,3 +510,23 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "b63b06bb5ab8b4a4dc32ce86dcd675838ef119577c79d30f69098fbc18f7beed"
 }
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
+  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.ParseSignedInt32Element"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3da6ba92fdb89a703c6a7c06cb415928beb100ba80787b67a90e0764248693ae"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
+  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.ParseSignedInt64Element"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "511c4107ba26997fff56f22cbf018707c7490c8078487e6df4de8973504e08c5"
+}

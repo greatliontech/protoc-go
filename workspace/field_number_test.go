@@ -369,4 +369,131 @@ func TestFieldNumberIncompleteStatementsAndTriviaGaps(t *testing.T) {
 			}
 		}
 	}
+
+	// 9. Negative field tags (`= -1;`, `= -1 [...]`, groups, recovered oneof, dangling `= -`, and same-line multi-statement).
+	for _, tc := range []struct {
+		name        string
+		src         string
+		probe       string
+		wantNext    int32
+		wantPatched string
+	}{
+		{
+			name:        "plain_negative_tag",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = -1;\n}\n",
+			probe:       "int32 x = -1",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 2;\n}\n",
+		},
+		{
+			name:        "negative_tag_with_compact_options",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 3;\n  int32 x = -1 [deprecated = true];\n}\n",
+			probe:       "int32 x = -1",
+			wantNext:    4,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 3;\n  int32 x = 4 [deprecated = true];\n}\n",
+		},
+		{
+			name:        "negative_group_tag",
+			src:         "syntax = \"proto2\";\nmessage M {\n  optional int32 a = 1;\n  optional group Grp = -4 {\n    optional int32 inner = 1;\n  }\n}\n",
+			probe:       "group Grp = -4",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto2\";\nmessage M {\n  optional int32 a = 1;\n  optional group Grp = 2 {\n    optional int32 inner = 1;\n  }\n}\n",
+		},
+		{
+			name:        "recovered_oneof_negative_tag_does_not_claim_positive_1",
+			src:         "syntax = \"proto3\";\nmessage M {\n  string stub\n  oneof u {\n    string s = -1;\n  }\n}\n",
+			probe:       "string s = -1",
+			wantNext:    1,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  string stub\n  oneof u {\n    string s = 1;\n  }\n}\n",
+		},
+		{
+			name:        "recovered_oneof_negative_tag_with_sibling_positive_tag",
+			src:         "syntax = \"proto3\";\nmessage M {\n  string stub\n  oneof u {\n    string s = -1;\n    int32 b = 2;\n  }\n}\n",
+			probe:       "string s = -1",
+			wantNext:    3,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  string stub\n  oneof u {\n    string s = 3;\n    int32 b = 2;\n  }\n}\n",
+		},
+		{
+			name:        "dangling_minus_without_digits",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = -\n}\n",
+			probe:       "int32 x = -",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 2;\n}\n",
+		},
+		{
+			name:        "same_line_valid_then_negative",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1; int32 b = -5;\n}\n",
+			probe:       "int32 b = -5",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1; int32 b = 2;\n}\n",
+		},
+		{
+			name:        "multiline_equals_newline_negative_tag",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x =\n    -1;\n}\n",
+			probe:       "int32 x =",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x =\n    2;\n}\n",
+		},
+		{
+			name:        "multiline_name_newline_equals_negative_tag_with_compact_opts",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x\n    = -1\n    [deprecated = true];\n}\n",
+			probe:       "= -1",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x\n    = 2\n    [deprecated = true];\n}\n",
+		},
+		{
+			name:        "multiline_proto2_group_equals_newline_negative_tag",
+			src:         "syntax = \"proto2\";\nmessage M {\n  optional int32 a = 1;\n  optional group Grp =\n    -4 {\n    optional int32 inner = 1;\n  }\n}\n",
+			probe:       "group Grp =",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto2\";\nmessage M {\n  optional int32 a = 1;\n  optional group Grp =\n    2 {\n    optional int32 inner = 1;\n  }\n}\n",
+		},
+		{
+			name:        "dangling_minus_before_next_line_valid_field",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = -\n  int32 y = 2;\n}\n",
+			probe:       "int32 x = -",
+			wantNext:    3,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 3;\n  int32 y = 2;\n}\n",
+		},
+		{
+			name:        "multiline_dangling_minus_cursor_on_header_line",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x =\n    -\n}\n",
+			probe:       "int32 x =",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 2;\n}\n",
+		},
+		{
+			name:        "multiline_dangling_minus_cursor_on_minus_line",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x =\n    -\n}\n",
+			probe:       "  -",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 2;\n}\n",
+		},
+		{
+			name:        "multiline_dangling_equals_minus_semi_cursor_on_second_line",
+			src:         "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x\n    = -;\n}\n",
+			probe:       "= -;",
+			wantNext:    2,
+			wantPatched: "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 x = 2;\n}\n",
+		},
+	} {
+		raw := []byte(tc.src)
+		off := strings.Index(tc.src, tc.probe) + 2
+		sug, ok := SuggestFieldNumberInSource("neg.proto", raw, off)
+		if !ok || !sug.NeedsQuickFix || sug.Number != tc.wantNext {
+			t.Fatalf("%s SuggestFieldNumberInSource = (%+v, %v), want Number=%d NeedsQuickFix=true", tc.name, sug, ok, tc.wantNext)
+		}
+		patched, pErr := ApplyEdits(raw, []TextEdit{sug.Edit})
+		if pErr != nil || string(patched) != tc.wantPatched {
+			t.Fatalf("%s patched =\n%s (err=%v)\nwant:\n%s", tc.name, patched, pErr, tc.wantPatched)
+		}
+	}
+	sameLineNeg := []byte("syntax = \"proto3\";\nmessage M {\n  int32 a = 1; int32 b = -5;\n}\n")
+	if sugValidA, okA := SuggestFieldNumberInSource("neg.proto", sameLineNeg, strings.Index(string(sameLineNeg), "int32 a = 1")+4); !okA || sugValidA.NeedsQuickFix {
+		t.Fatalf("same-line valid `int32 a = 1` before `int32 b = -5` falsely marked NeedsQuickFix: (%+v, %v)", sugValidA, okA)
+	}
+	negWithOpt := []byte("syntax = \"proto3\";\nmessage M {\n  int32 a = 3;\n  int32 x = -1 [deprecated = true];\n}\n")
+	if sugInOpt, okOpt := SuggestFieldNumberInSource("neg.proto", negWithOpt, strings.Index(string(negWithOpt), "deprecated")+2); okOpt {
+		t.Fatalf("cursor inside compact option `[deprecated = true]` on negative-tagged field falsely matched field slot: %+v", sugInOpt)
+	}
 }

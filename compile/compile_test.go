@@ -2,6 +2,7 @@ package compile
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,7 +83,7 @@ service BillingService {
 		t.Fatalf("ReferencedSymbols = %v, want Money and Timestamp", refs)
 	}
 
-	// Cross-file duplicate extension number emits a WARNING (not an error!).
+	// Cross-file duplicate extension number emits a WARNING (not an error).
 	extWarnMap := source.MustNewMap(map[string][]byte{
 		"base.proto": []byte(`syntax = "proto2"; package p; message Base { extensions 100 to 200; }`),
 		"ext1.proto": []byte(`syntax = "proto2"; package p; import "base.proto"; extend Base { optional int32 a = 100; }`),
@@ -105,8 +106,8 @@ service BillingService {
 		t.Fatalf("expected CodeExtensionDuplicate warning, got %v", extRes.Diagnostics())
 	}
 
-	// Partial mode Case 1: missing import ONLY (no broken field types in editor.proto) —
-	// BOTH dep.proto AND editor.proto must materialize non-nil *descriptor.File!
+	// Partial mode Case 1: missing import only (no broken field types in editor.proto) —
+	// both dep.proto and editor.proto must materialize non-nil *descriptor.File.
 	missingImpOnly := source.MustNewMap(map[string][]byte{
 		"dep.proto":    []byte(`syntax = "proto3"; package dep; message DepMsg { int32 id = 1; }`),
 		"editor.proto": []byte(`syntax = "proto3"; package app; import "dep.proto"; import "missing.proto"; message Live { dep.DepMsg ok = 1; }`),
@@ -128,7 +129,7 @@ service BillingService {
 		t.Fatalf("Partial mode Case 1 failed to materialize partial editor.proto Descriptor()")
 	}
 
-	// Partial mode Case 2: broken dependency + healthy sibling + incomplete `package app.` + unnamed field `Inner ` inside `Outer`!
+	// Partial mode Case 2: broken dependency + healthy sibling + incomplete `package app.` + unnamed field `Inner ` inside `Outer`.
 	brokenGraph := source.MustNewMap(map[string][]byte{
 		"bad_dep.proto": []byte(`syntax = "proto3"; package bad; message DepMsg { int32 ok = 1; Unfinished broken = 2; }`),
 		"healthy.proto": []byte(`syntax = "proto3"; package healthy; message Good { string name = 1; }`),
@@ -162,15 +163,15 @@ message Outer {
 	if badOuterOK || !goodOuterOK {
 		t.Fatalf("trailing dot on `package app.` produced corrupt symbol names: %+v", partRes2.Symbols().AllSymbols())
 	}
-	// Verify unnamed field `Inner ` inside `Outer` resolved `app.Outer.Inner` rather than dropping `Outer` scope!
+	// Verify unnamed field `Inner ` inside `Outer` resolved `app.Outer.Inner` rather than dropping `Outer` scope.
 	for _, d := range partRes2.Diagnostics() {
 		if d.Code == CodeSymbolUndefined && d.File == "app.proto" {
 			t.Fatalf("unnamed field `Inner ` inside Outer failed to search Outer scope: %v", d)
 		}
 	}
 
-	// Partial mode Case 3: `package app.` with NO semicolon swallowing the following line —
-	// both healthy.proto and app.proto still materialize non-nil *descriptor.File!
+	// Partial mode Case 3: `package app.` with no semicolon swallowing the following line —
+	// both healthy.proto and app.proto still materialize non-nil *descriptor.File.
 	noSemiGraph := source.MustNewMap(map[string][]byte{
 		"bad_dep.proto": []byte(`syntax = "proto3"; package bad; message DepMsg { int32 ok = 1; }`),
 		"healthy.proto": []byte(`syntax = "proto3"; package healthy; message Good { string name = 1; }`),
@@ -198,601 +199,10 @@ message Outer {
 		t.Fatalf("Partial mode Case 3 failed to materialize partial app.proto Descriptor()")
 	}
 
-	// Nil *CompiledFile receiver safety!
+	// Nil *CompiledFile receiver safety.
 	var nilCF *CompiledFile
 	if nilCF.Path() != "" || nilCF.IsDirectInput() || nilCF.Tree() != nil || nilCF.Summary() != nil || nilCF.Descriptor() != nil || nilCF.SourceProto() != nil || nilCF.RuntimeProto() != nil || nilCF.ReferencedSymbols() != nil {
 		t.Fatalf("nil *CompiledFile accessors returned non-zero values")
-	}
-}
-
-func TestCompileAgainstPrebuiltDescriptorSet(t *testing.T) {
-	t.Parallel()
-
-	// 1. Compile an upstream Edition 2024/2026 library (with SourceCodeInfo, real oneof,
-	// ExtensionRangeOptions.declaration, custom FileOptions, and valid custom FeatureSet
-	// extension) into a layered *descriptor.Set (`baseSet` -> `prebuiltSet`) so both
-	// direct `FileByPath` and fallback `FindFileByPath` entries are exercised!
-	upstreamRes, err := Compile([]string{"vendor/v1/reexport.proto", "vendor/v1/feat.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"common/v1/shared.proto": []byte(`edition = "2024";
-package common.v1;
-
-export message SharedTag {
-  int64 code = 1;
-}
-`),
-			"vendor/v1/base.proto": []byte(`edition = "2026";
-package vendor.v1;
-
-import "common/v1/shared.proto";
-import "google/protobuf/descriptor.proto";
-import "google/protobuf/timestamp.proto";
-
-export enum Tier {
-  TIER_UNSPECIFIED = 0;
-  TIER_PRO = 1;
-}
-
-local message InternalSecret {
-  string raw = 1;
-}
-
-export message VendorPayload {
-  string id = 1;
-  Tier tier = 2;
-  common.v1.SharedTag shared = 3;
-  google.protobuf.Timestamp created_at = 4;
-  oneof item {
-    string item_text = 5;
-  }
-  extensions 100 to 200 [
-    declaration = {
-      number: 100,
-      full_name: ".app.v1.payload_ext",
-      type: "string"
-    },
-    declaration = {
-      number: 101,
-      full_name: ".app.v1.has_item",
-      type: "int32"
-    }
-  ];
-}
-
-extend google.protobuf.FileOptions {
-  string vendor_owner = 50021;
-}
-`),
-			"vendor/v1/reexport.proto": []byte(`edition = "2026";
-package vendor.v1;
-import public "vendor/v1/base.proto";
-`),
-			"vendor/v1/feat.proto": []byte(`edition = "2024";
-package vendor.v1;
-import "google/protobuf/descriptor.proto";
-
-export message VendorFeatures {
-  bool strict = 1 [
-    retention = RETENTION_RUNTIME,
-    targets = TARGET_TYPE_FIELD,
-    targets = TARGET_TYPE_FILE,
-    feature_support = { edition_introduced: EDITION_2024 },
-    edition_defaults = { edition: EDITION_LEGACY, value: "false" },
-    edition_defaults = { edition: EDITION_2024, value: "true" }
-  ];
-}
-
-extend google.protobuf.FeatureSet {
-  VendorFeatures vfeat = 9991;
-}
-`),
-		}),
-		IncludeStandardImports: true,
-		IncludeImports:         true,
-		IncludeSourceInfo:      true,
-		RetainSourceOptions:    true,
-	})
-	if err != nil {
-		t.Fatalf("upstream Compile: %v", err)
-	}
-
-	rawFDS := upstreamRes.DescriptorSet()
-	var sharedFDP []*descriptorpb.FileDescriptorProto
-	var vendorFDPs []*descriptorpb.FileDescriptorProto
-	var vendorNoFeatFDPs []*descriptorpb.FileDescriptorProto
-	for _, fdp := range rawFDS.File {
-		if wkt.Contains(fdp.GetName()) {
-			continue
-		}
-		if fdp.GetName() == "vendor/v1/base.proto" {
-			fdp.OptionDependency = append(fdp.OptionDependency, "stripped/source_only_opts.proto")
-		}
-		if fdp.GetName() == "common/v1/shared.proto" {
-			sharedFDP = append(sharedFDP, fdp)
-			continue
-		}
-		vendorFDPs = append(vendorFDPs, fdp)
-		if fdp.GetName() != "vendor/v1/feat.proto" {
-			vendorNoFeatFDPs = append(vendorNoFeatFDPs, proto.Clone(fdp).(*descriptorpb.FileDescriptorProto))
-		}
-	}
-
-	// Build layered Fallback sets: `baseSet` holds `common/v1/shared.proto` + WKTs,
-	// while `prebuiltSet` and `prebuiltNoFeatSet` resolve `common/v1/shared.proto`
-	// and WKTs strictly via `Fallback` (`FindFileByPath`, not `FileByPath`)!
-	baseSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: sharedFDP}, descriptor.BuildOptions{
-		Fallback: wkt.FallbackResolver(),
-	})
-	if err != nil {
-		t.Fatalf("BuildFileDescriptorSet(baseSet): %v", err)
-	}
-	chainedFB := descriptor.FallbackFunc(func(p string) (protoreflect.FileDescriptor, error) {
-		if fd, err := baseSet.FindFileByPath(p); err == nil {
-			return fd, nil
-		}
-		return wkt.FallbackResolver().FindFileByPath(p)
-	})
-	prebuiltSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: vendorFDPs}, descriptor.BuildOptions{
-		Fallback: chainedFB,
-	})
-	if err != nil {
-		t.Fatalf("BuildFileDescriptorSet(prebuiltSet): %v", err)
-	}
-	prebuiltNoFeatSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: vendorNoFeatFDPs}, descriptor.BuildOptions{
-		Fallback: chainedFB,
-	})
-	if err != nil {
-		t.Fatalf("BuildFileDescriptorSet(prebuiltNoFeatSet): %v", err)
-	}
-
-	// 2a. Verify `IncludeStandardImports: false` + `canReuseBuilt == true` (`len(customFeatureExts) == 0`)
-	// resolves layered fallback imports (`common/v1/shared.proto` and WKTs) via `FindFileByPath`
-	// AND strips `SourceCodeInfo` without mutating caller's `prebuiltNoFeatSet`!
-	noStdRes, err := Compile([]string{"app/v1/light.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"app/v1/light.proto": []byte(`edition = "2026";
-package app.v1;
-import "vendor/v1/reexport.proto";
-option (vendor.v1.vendor_owner) = "core-team";
-export message Light {
-  vendor.v1.VendorPayload payload = 1;
-}
-`),
-		}),
-		Descriptors:            prebuiltNoFeatSet,
-		IncludeStandardImports: false,
-		IncludeImports:         true,
-		IncludeSourceInfo:      false,
-		RetainSourceOptions:    true,
-	})
-	if err != nil {
-		t.Fatalf("Compile with IncludeStandardImports=false against layered prebuiltNoFeatSet failed: %v", err)
-	}
-	origBaseDF, _ := prebuiltNoFeatSet.FileByPath("vendor/v1/base.proto")
-	if origBaseDF.SourceLocations().Len() == 0 {
-		t.Fatal("Compile(IncludeSourceInfo=false) mutated caller prebuiltNoFeatSet SourceLocations!")
-	}
-	compiledBaseCF, _ := noStdRes.FileByPath("vendor/v1/base.proto")
-	if compiledBaseCF.SourceProto().GetSourceCodeInfo() != nil {
-		t.Fatal("expected IncludeSourceInfo=false to omit SourceCodeInfo on emitted prebuilt SourceProto")
-	}
-
-	// 2b. Compile downstream .proto sources with valid custom FeatureSet extension (`len(customFeatureExts) > 0`,
-	// exercising both inherited `true` on `default_file.proto` and overridden `false` on `consumer.proto`)
-	// plus overriding `common/v1/shared.proto` via `Resolver`!
-	downstreamRes, err := Compile([]string{"app/v1/consumer.proto", "app/v1/default_feat.proto", "vendor/v1/reexport.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"common/v1/shared.proto": []byte(`edition = "2024";
-package common.v1;
-
-export message SharedTag {
-  int64 code = 1;
-}
-`),
-			"app/v1/consumer.proto": []byte(`edition = "2026";
-package app.v1;
-
-import "common/v1/shared.proto";
-import "vendor/v1/reexport.proto";
-import option "vendor/v1/feat.proto";
-
-option (vendor.v1.vendor_owner) = "billing-team";
-option features.(vendor.v1.vfeat).strict = false;
-
-extend vendor.v1.VendorPayload {
-  string payload_ext = 100;
-}
-
-export message Consumer {
-  vendor.v1.VendorPayload payload = 1;
-  vendor.v1.Tier tier = 2;
-  common.v1.SharedTag shared = 3;
-}
-`),
-			"app/v1/default_feat.proto": []byte(`edition = "2026";
-package app.v1;
-import option "vendor/v1/feat.proto";
-export message UsesDefaultFeat {
-  string id = 1;
-}
-`),
-		}),
-		Descriptors:            prebuiltSet,
-		IncludeStandardImports: true,
-		IncludeImports:         true,
-		IncludeSourceInfo:      true,
-		RetainSourceOptions:    true,
-	})
-	if err != nil {
-		t.Fatalf("downstream Compile against prebuiltSet failed: %v", err)
-	}
-
-	consDF, ok := downstreamRes.Set().FileByPath("app/v1/consumer.proto")
-	if !ok {
-		t.Fatal("missing app/v1/consumer.proto in downstream Result.Set()")
-	}
-	defFeatDF, ok := downstreamRes.Set().FileByPath("app/v1/default_feat.proto")
-	if !ok {
-		t.Fatal("missing app/v1/default_feat.proto in downstream Result.Set()")
-	}
-	baseDF, ok := downstreamRes.Set().FileByPath("vendor/v1/base.proto")
-	if !ok {
-		t.Fatal("missing vendor/v1/base.proto in downstream Result.Set()")
-	}
-	consSharedMD := consDF.Messages().ByName("Consumer").Fields().ByName("shared").Message()
-	baseSharedMD := baseDF.Messages().ByName("VendorPayload").Fields().ByName("shared").Message()
-	if consSharedMD != baseSharedMD {
-		t.Fatalf("canonical pointer identity broken between .proto and rebuilt prebuilt descriptor: %p != %p", consSharedMD, baseSharedMD)
-	}
-
-	// Verify decoded custom FileOptions (`vendor_owner`) AND custom FeatureSet (`vfeat.strict` inherited=true vs overridden=false)!
-	ownerXT, err := downstreamRes.Set().Types().FindExtensionByName("vendor.v1.vendor_owner")
-	if err != nil {
-		t.Fatalf("FindExtensionByName(vendor.v1.vendor_owner): %v", err)
-	}
-	if gotOwner := consDF.Options().ProtoReflect().Get(ownerXT.TypeDescriptor()).String(); gotOwner != "billing-team" {
-		t.Fatalf("decoded (vendor.v1.vendor_owner) = %q, want \"billing-team\"", gotOwner)
-	}
-	vfeatXT, err := downstreamRes.Set().Types().FindExtensionByName("vendor.v1.vfeat")
-	if err != nil {
-		t.Fatalf("FindExtensionByName(vendor.v1.vfeat): %v", err)
-	}
-	strictFD := vfeatXT.TypeDescriptor().Message().Fields().ByName("strict")
-	if gotOverridden := consDF.ResolvedFeatures().ProtoReflect().Get(vfeatXT.TypeDescriptor()).Message().Get(strictFD).Bool(); gotOverridden {
-		t.Fatalf("expected overridden vfeat.strict = false on consumer.proto, got true")
-	}
-	if gotInherited := defFeatDF.ResolvedFeatures().ProtoReflect().Get(vfeatXT.TypeDescriptor()).Message().Get(strictFD).Bool(); !gotInherited {
-		t.Fatalf("expected inherited EDITION_2024 default vfeat.strict = true on default_feat.proto, got false")
-	}
-
-	// 2c. Verify `Partial: true` mode preserves canonical pointer identity when `common/v1/shared.proto`
-	// is overridden with an incomplete in-editor buffer!
-	partRes, err := Compile([]string{"app/v1/consumer.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"common/v1/shared.proto": []byte(`edition = "2024";
-package common.v1;
-export message SharedTag {
-  int64 code = 1;
-  string
-}
-`),
-			"app/v1/consumer.proto": []byte(`edition = "2026";
-package app.v1;
-import "common/v1/shared.proto";
-import "vendor/v1/reexport.proto";
-export message Consumer {
-  vendor.v1.VendorPayload payload = 1;
-  common.v1.SharedTag shared = 2;
-}
-`),
-		}),
-		Descriptors:            prebuiltNoFeatSet,
-		IncludeStandardImports: true,
-		IncludeSourceInfo:      true,
-		Partial:                true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile failed: %v", err)
-	}
-	partSharedDF, _ := partRes.Set().FileByPath("common/v1/shared.proto")
-	partConsDF, _ := partRes.Set().FileByPath("app/v1/consumer.proto")
-	partBaseDF, _ := partRes.Set().FileByPath("vendor/v1/base.proto")
-	if partSharedDF == nil || partConsDF == nil || partBaseDF == nil {
-		t.Fatalf("Partial Compile missing descriptors: shared=%v cons=%v base=%v", partSharedDF, partConsDF, partBaseDF)
-	}
-	partSharedMD := partSharedDF.Messages().ByName("SharedTag")
-	if p1, p2 := partConsDF.Messages().ByName("Consumer").Fields().ByName("shared").Message(), partBaseDF.Messages().ByName("VendorPayload").Fields().ByName("shared").Message(); partSharedMD == nil || p1 != partSharedMD || p2 != partSharedMD {
-		t.Fatalf("Partial mode broke canonical pointer identity across prebuilt rebuild: shared=%p cons=%p base=%p", partSharedMD, p1, p2)
-	}
-
-	// 3. Cross-file Edition 2026 `local` visibility, extension declaration type, and `STYLE2026`
-	// `has_<oneof>` accessor collision checks MUST enforce against prebuilt descriptors!
-	_, visErr := Compile([]string{"app/v1/bad_local.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"app/v1/bad_local.proto": []byte(`edition = "2026";
-package app.v1;
-import "vendor/v1/base.proto";
-export message Bad {
-  vendor.v1.InternalSecret leaked = 1;
-}
-`),
-		}),
-		Descriptors:            prebuiltSet,
-		IncludeStandardImports: true,
-	})
-	if visErr == nil || !strings.Contains(visErr.Error(), "InternalSecret") {
-		t.Fatalf("expected local visibility rejection against prebuilt descriptor, got %v", visErr)
-	}
-
-	_, declErr := Compile([]string{"app/v1/bad_ext.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"app/v1/bad_ext.proto": []byte(`edition = "2026";
-package app.v1;
-import "vendor/v1/base.proto";
-extend vendor.v1.VendorPayload {
-  int32 payload_ext = 100;
-}
-`),
-		}),
-		Descriptors:            prebuiltSet,
-		IncludeStandardImports: true,
-	})
-	if declErr == nil || !strings.Contains(declErr.Error(), "expected to be type") {
-		t.Fatalf("expected extension declaration type rejection against prebuilt descriptor, got %v", declErr)
-	}
-
-	_, oneofCollErr := Compile([]string{"app/v1/bad_oneof_ext.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"app/v1/bad_oneof_ext.proto": []byte(`edition = "2026";
-package app.v1;
-import "vendor/v1/base.proto";
-extend vendor.v1.VendorPayload {
-  int32 has_item = 101;
-}
-`),
-		}),
-		Descriptors:            prebuiltSet,
-		IncludeStandardImports: true,
-	})
-	if oneofCollErr == nil || !strings.Contains(oneofCollErr.Error(), "has_item") {
-		t.Fatalf("expected STYLE2026 oneof accessor collision rejection against prebuilt extendee, got %v", oneofCollErr)
-	}
-
-	// 4. `AllowUnstable: false` MUST reject an `EDITION_UNSTABLE` prebuilt descriptor even on `canReuse == true`!
-	unstableEd := descriptorpb.Edition_EDITION_UNSTABLE
-	unstableSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
-		File: []*descriptorpb.FileDescriptorProto{{
-			Name:    proto.String("unstable/v1/u.proto"),
-			Package: proto.String("unstable.v1"),
-			Syntax:  proto.String("editions"),
-			Edition: &unstableEd,
-		}},
-	}, descriptor.BuildOptions{AllowUnstable: true})
-	if err != nil {
-		t.Fatalf("BuildFileDescriptorSet(unstableSet): %v", err)
-	}
-	if _, uErr := Compile([]string{"unstable/v1/u.proto"}, Options{
-		Descriptors:   unstableSet,
-		AllowUnstable: false,
-	}); uErr == nil || !strings.Contains(uErr.Error(), "UNSTABLE") {
-		t.Fatalf("expected AllowUnstable=false to reject EDITION_UNSTABLE prebuilt descriptor, got %v", uErr)
-	}
-
-	// 5. Duplicate symbol collision in `Partial: true` mode between `.proto` (`export message Dup`) and
-	// prebuilt (`local message Dup`) MUST NOT overwrite `cs.msgsByFull` with the unimported prebuilt symbol!
-	localVis := descriptorpb.SymbolVisibility_VISIBILITY_LOCAL
-	ed2026 := descriptorpb.Edition_EDITION_2026
-	dupPrebuiltSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
-		File: []*descriptorpb.FileDescriptorProto{{
-			Name:    proto.String("prebuilt/dup.proto"),
-			Package: proto.String("dup.v1"),
-			Syntax:  proto.String("editions"),
-			Edition: &ed2026,
-			MessageType: []*descriptorpb.DescriptorProto{{
-				Name:       proto.String("Dup"),
-				Visibility: &localVis,
-			}},
-		}},
-	}, descriptor.DefaultBuildOptions())
-	if err != nil {
-		t.Fatalf("BuildFileDescriptorSet(dupPrebuiltSet): %v", err)
-	}
-	dupPartRes, err := Compile([]string{"src/a.proto", "src/c.proto", "prebuilt/dup.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"src/a.proto": []byte("edition = \"2026\";\npackage dup.v1;\nexport message Dup {}\n"),
-			"src/c.proto": []byte("edition = \"2026\";\npackage consumer.v1;\nimport \"src/a.proto\";\nexport message Use { dup.v1.Dup d = 1; }\n"),
-		}),
-		Descriptors: dupPrebuiltSet,
-		Partial:     true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile(dup): %v", err)
-	}
-	for _, d := range dupPartRes.Diagnostics() {
-		if d.File == "src/c.proto" {
-			t.Fatalf("unexpected false visibility diagnostic on src/c.proto from colliding prebuilt symbol: %v", d)
-		}
-	}
-
-	// 5b. Cyclic Resolver override (`cyc/a.proto -> cyc/b.proto (prebuilt) -> cyc/a.proto`) in `Partial: true`
-	// MUST NOT leak shadowed prebuilt `cyc/a.proto` into `Result.Set()` via `buildFallbackResolver`, and
-	// colliding extension `FullName`s across `.proto` (first) and prebuilt (second) MUST NOT emit a
-	// self-colliding `CodeExtensionDuplicate` warning!
-	cycUpstream, err := Compile([]string{"cyc/b.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"cyc/a.proto": []byte("syntax = \"proto2\";\npackage cyc;\nmessage A { optional int32 x = 1; extensions 100 to 199; }\n"),
-			"cyc/b.proto": []byte("syntax = \"proto2\";\npackage cyc;\nimport \"cyc/a.proto\";\nmessage B { optional A a = 1; }\nextend A { optional int32 dup_ext = 100; }\n"),
-		}),
-		IncludeStandardImports: true,
-		IncludeImports:         true,
-	})
-	if err != nil {
-		t.Fatalf("Compile(cycUpstream): %v", err)
-	}
-	cycPartRes, err := Compile([]string{"cyc/a.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"cyc/a.proto": []byte("syntax = \"proto2\";\npackage cyc;\nimport \"cyc/b.proto\";\nmessage A { optional int32 x = 1; optional int32 y = 2; extensions 100 to 199; }\n"),
-		}),
-		Descriptors:            cycUpstream.Set(),
-		IncludeStandardImports: true,
-		Partial:                true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile(cycPartRes): %v", err)
-	}
-	byPathA, _ := cycPartRes.Set().FileByPath("cyc/a.proto")
-	findByPathA, _ := cycPartRes.Set().FindFileByPath("cyc/a.proto")
-	if byPathA == nil || findByPathA != byPathA {
-		t.Fatalf("cyclic Resolver override leaked shadowed prebuilt file into Set(): byPath=%p findByPath=%p", byPathA, findByPathA)
-	}
-	if byPathA.Messages().ByName("A").Fields().ByName("y") == nil {
-		t.Fatal("expected overridden A.y in cycPartRes.Set()")
-	}
-
-	extCollRes, err := Compile([]string{"cyc/ext_first.proto", "cyc/b.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"cyc/ext_first.proto": []byte("syntax = \"proto2\";\npackage cyc;\nimport \"cyc/a.proto\";\nextend A { optional int32 dup_ext = 100; }\n"),
-		}),
-		Descriptors:            cycUpstream.Set(),
-		IncludeStandardImports: true,
-		Partial:                true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile(extCollRes): %v", err)
-	}
-	for _, d := range extCollRes.Diagnostics() {
-		if d.Code == CodeExtensionDuplicate {
-			t.Fatalf("unexpected spurious CodeExtensionDuplicate on duplicate extension symbol: %v", d)
-		}
-	}
-
-	// 6. Incompatible Resolver override breaking a symbol depended on by a prebuilt file MUST fail!
-	_, brokenErr := Compile([]string{"app/v1/consumer.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"common/v1/shared.proto": []byte(`edition = "2024";
-package common.v1;
-export message RenamedAway {}
-`),
-			"app/v1/consumer.proto": []byte(`edition = "2026";
-package app.v1;
-import "vendor/v1/reexport.proto";
-export message Consumer {
-  vendor.v1.VendorPayload payload = 1;
-}
-`),
-		}),
-		Descriptors:            prebuiltSet,
-		IncludeStandardImports: true,
-	})
-	if brokenErr == nil {
-		t.Fatal("expected incompatible Resolver override of prebuilt dependency to fail")
-	}
-}
-
-func TestPartialModeSanitizeAvoidsMaxFieldCollisionAndPreservesMessageSetExtension(t *testing.T) {
-	t.Parallel()
-
-	res, err := Compile([]string{"partial_edge.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"partial_edge.proto": []byte(`syntax = "proto2";
-package edge;
-message M {
-  optional int32 max_field = 536870911;
-  optional int32 bad_zero = 0;
-  optional MissingType broken_ref = 2;
-  extensions 100 to max;
-}
-message ExtHolder {
-  extend M {
-    optional int32 nested_bad = 0;
-  }
-}
-extend M {
-  optional int32 top_max_ext = 536870911;
-}
-message MS {
-  option message_set_wire_format = true;
-  extensions 4 to max;
-}
-message Payload {
-  optional int32 v = 1;
-}
-extend MS {
-  optional Payload high_ext = 600000000;
-}
-`),
-		}),
-		IncludeStandardImports: true,
-		Partial:                true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile error: %v", err)
-	}
-	cf := res.DirectFiles()[0]
-	fd := cf.Descriptor()
-	if fd == nil {
-		t.Fatal("expected Partial mode to produce non-nil Descriptor() despite maxNormalFieldNumber collision")
-	}
-	mDesc := fd.Messages().ByName("M")
-	if mDesc == nil {
-		t.Fatal("missing message M in partial descriptor")
-	}
-	if mDesc.Fields().ByName("max_field").Number() != 536870911 {
-		t.Fatalf("max_field number = %d, want 536870911", mDesc.Fields().ByName("max_field").Number())
-	}
-	if mDesc.Fields().ByName("bad_zero").Number() == 536870911 {
-		t.Fatalf("bad_zero synthetic number collided with 536870911")
-	}
-	if nestedExt := fd.Messages().ByName("ExtHolder").Extensions().ByName("nested_bad"); nestedExt == nil || nestedExt.Number() == 536870911 {
-		t.Fatalf("nested_bad extension collided with top_max_ext 536870911: %v", nestedExt)
-	}
-	if topExt := fd.Extensions().ByName("top_max_ext"); topExt == nil || topExt.Number() != 536870911 {
-		t.Fatalf("top_max_ext = %v, want 536870911", topExt)
-	}
-	extDesc := fd.Extensions().ByName("high_ext")
-	if extDesc == nil || extDesc.Number() != 600000000 {
-		t.Fatalf("MessageSet extension high_ext = %v (num=%v), want 600000000", extDesc, func() any {
-			if extDesc == nil {
-				return nil
-			}
-			return extDesc.Number()
-		}())
-	}
-
-	// Dedicated test where nested_bad is the VERY FIRST invalid tag sanitized (so nextSynNum
-	// starts at 536870911) and must not collide with the file-level top_max_ext = 536870911.
-	extOnlyRes, err := Compile([]string{"ext_order.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"ext_order.proto": []byte(`syntax = "proto2";
-package extorder;
-message ExtHolder {
-  extend Target {
-    optional int32 nested_bad = 0;
-  }
-}
-message Target {
-  extensions 100 to max;
-}
-extend Target {
-  optional int32 top_max_ext = 536870911;
-}
-`),
-		}),
-		IncludeStandardImports: true,
-		Partial:                true,
-	})
-	if err != nil {
-		t.Fatalf("Partial Compile(ext_order.proto): %v", err)
-	}
-	extOnlyFD := extOnlyRes.DirectFiles()[0].Descriptor()
-	if extOnlyFD == nil {
-		t.Fatal("expected non-nil partial Descriptor() when nested_bad is sanitized before top_max_ext")
-	}
-	if nb := extOnlyFD.Messages().ByName("ExtHolder").Extensions().ByName("nested_bad"); nb == nil || nb.Number() == 536870911 {
-		t.Fatalf("nested_bad collided with file-level top_max_ext=536870911: %v", nb)
-	}
-	if tm := extOnlyFD.Extensions().ByName("top_max_ext"); tm == nil || tm.Number() != 536870911 {
-		t.Fatalf("top_max_ext = %v, want 536870911", tm)
 	}
 }
 
@@ -917,71 +327,686 @@ service LedgerService {
 	}
 }
 
-func TestPrebuiltDescriptorAtWKTPathNotOverwrittenByCanonicalBundle(t *testing.T) {
-	t.Parallel()
+func TestPerFileSymbolAndExtensionIsolation(t *testing.T) {
+	t.Run("Proto2EnumDefaultDoesNotResolveAcrossUnimportedCollidingEnum", func(t *testing.T) {
+		res, err := Compile([]string{"a_unimp.proto", "b_enum.proto", "c_use.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp.proto": []byte("syntax = \"proto2\";\npackage acme;\nenum Color { RED = 0; }\n"),
+				"b_enum.proto":  []byte("syntax = \"proto2\";\npackage acme;\nenum Color { BLUE = 0; }\n"),
+				"c_use.proto":   []byte("syntax = \"proto2\";\npackage app;\nimport \"b_enum.proto\";\nmessage M {\n  optional acme.Color c = 1 [default = RED];\n}\n"),
+			}),
+			Partial: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawDefaultInvalid := false
+		for _, dg := range res.Diagnostics() {
+			if dg.File == "c_use.proto" && dg.Code == CodeDefaultInvalid {
+				sawDefaultInvalid = true
+			}
+		}
+		if !sawDefaultInvalid {
+			t.Fatalf("expected CodeDefaultInvalid on c_use.proto for [default = RED] against b_enum.proto Color{BLUE}, got diagnostics: %+v", res.Diagnostics())
+		}
+		if cf, ok := res.FileByPath("c_use.proto"); ok {
+			if slices.Contains(cf.ReferencedSymbols(), protoreflect.FullName("acme.RED")) {
+				t.Fatalf("c_use.proto ReferencedSymbols leaked unimported a_unimp.proto enum value acme.RED: %v", cf.ReferencedSymbols())
+			}
+		}
+	})
 
-	// Build a custom prebuilt descriptor set containing a non-standard file at a WKT path.
-	customTSRes, err := Compile([]string{"google/protobuf/timestamp.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"google/protobuf/timestamp.proto": []byte(`edition = "2024";
-package google.protobuf;
-export message Timestamp {
-  int64 custom_epoch_millis = 42;
+	t.Run("IntraFileAndPrebuiltExtensionDuplicateTagWithCollidingNonExtensionSymbol", func(t *testing.T) {
+		res, err := Compile([]string{"a_msg.proto", "b_ext.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_msg.proto": []byte("syntax = \"proto2\";\npackage acme;\nmessage ext {}\n"),
+				"b_ext.proto": []byte("syntax = \"proto2\";\npackage acme;\nmessage Target { extensions 100 to 200; }\nextend Target {\n  optional int32 ext = 100;\n  optional string other = 100;\n}\n"),
+			}),
+			Partial: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawIntraFileExtDupErr := false
+		for _, dg := range res.Diagnostics() {
+			if dg.File == "b_ext.proto" && dg.Code == CodeExtensionDuplicate && dg.Severity == diag.SeverityError {
+				sawIntraFileExtDupErr = true
+			}
+		}
+		if !sawIntraFileExtDupErr {
+			t.Fatalf("expected error-severity CodeExtensionDuplicate on b_ext.proto, got: %+v", res.Diagnostics())
+		}
+
+		// Prebuilt descriptor extension tag tracking when an unimported buffer collides with a non-extension symbol:
+		preRes, err := Compile([]string{"pre_ext.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"pre_ext.proto": []byte("syntax = \"proto2\";\npackage acme;\nmessage Target { extensions 100 to 200; }\nextend Target {\n  optional int32 pre_ext = 100;\n}\n"),
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preDupRes, err := Compile([]string{"a_clash.proto", "c_ext.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_clash.proto": []byte("syntax = \"proto2\";\npackage acme;\nmessage pre_ext {}\n"),
+				"c_ext.proto":   []byte("syntax = \"proto2\";\npackage app;\nimport \"pre_ext.proto\";\nextend acme.Target {\n  optional string other_ext = 100;\n}\n"),
+			}),
+			Descriptors: preRes.Set(),
+			Partial:     true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawPrebuiltExtDupWarn := false
+		for _, dg := range preDupRes.Diagnostics() {
+			if dg.File == "c_ext.proto" && dg.Code == CodeExtensionDuplicate {
+				sawPrebuiltExtDupWarn = true
+			}
+		}
+		if !sawPrebuiltExtDupWarn {
+			t.Fatalf("expected CodeExtensionDuplicate warning on c_ext.proto against pre_ext.proto tag 100, got: %+v", preDupRes.Diagnostics())
+		}
+	})
+
+	t.Run("CustomFeatureExtensionAndOptionTargetIsolationUnderCrossFileCollision", func(t *testing.T) {
+		featSrcB := `edition = "2023";
+package acme.feat;
+import "google/protobuf/descriptor.proto";
+
+message MyFeatures {
+  bool custom_flag = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = {
+      edition_introduced: EDITION_2023,
+    },
+    edition_defaults = { edition: EDITION_2023, value: "false" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  MyFeatures my_feat = 9991;
+}
+`
+		// Unimported sibling collides on `acme.feat.my_feat` after `b_feat.proto` in entry order
+		// and also tests option target hydration collision on `google.protobuf.MessageOptions` tag 51234.
+		res, err := Compile([]string{"b_feat.proto", "z_clash.proto", "c_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"b_feat.proto": []byte(featSrcB + "\nextend google.protobuf.MessageOptions {\n  string msg_tag = 51234 [targets = TARGET_TYPE_MESSAGE];\n}\n"),
+				"z_clash.proto": []byte(`edition = "2023";
+package acme.feat;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string my_feat = 51233;
+  string wrong_target_same_num = 51234 [targets = TARGET_TYPE_SERVICE];
 }
 `),
-		}),
-		IncludeStandardImports: false,
-		IncludeImports:         true,
-		IncludeSourceInfo:      false,
-	})
-	if err != nil {
-		t.Fatalf("Compile(custom timestamp): %v", err)
-	}
-
-	appRes, err := Compile([]string{"acme/app.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"acme/app.proto": []byte(`edition = "2024";
-package acme;
-import "google/protobuf/timestamp.proto";
-export message Event {
-  google.protobuf.Timestamp at = 1;
+				"c_app.proto": []byte(`edition = "2023";
+package app;
+import "b_feat.proto";
+option features.(acme.feat.my_feat).custom_flag = true;
+message Order {
+  option (acme.feat.msg_tag) = "ok";
+  string id = 1;
 }
 `),
-		}),
-		Descriptors:            customTSRes.Set(),
-		IncludeStandardImports: false,
-		IncludeImports:         true,
-		IncludeSourceInfo:      true,
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dg := range res.Diagnostics() {
+			if dg.File == "c_app.proto" && dg.Severity == diag.SeverityError {
+				t.Fatalf("unexpected error diagnostic on c_app.proto due to unimported z_clash.proto: %+v", dg)
+			}
+		}
 	})
-	if err != nil {
-		t.Fatalf("Compile(app against prebuilt WKT path): %v", err)
-	}
 
-	tsCF, ok := appRes.FileByPath("google/protobuf/timestamp.proto")
-	if !ok || tsCF == nil {
-		t.Fatalf("missing google/protobuf/timestamp.proto in result")
-	}
-	checkFDP := func(label string, fdp *descriptorpb.FileDescriptorProto) {
-		t.Helper()
-		if fdp == nil {
-			t.Fatalf("%s: nil FileDescriptorProto", label)
-		}
-		if fdp.GetEdition() != descriptorpb.Edition_EDITION_2024 {
-			t.Fatalf("%s: edition = %v, want EDITION_2024 (canonical WKT overwrote prebuilt)", label, fdp.GetEdition())
-		}
-		if len(fdp.GetMessageType()) != 1 || len(fdp.GetMessageType()[0].GetField()) != 1 ||
-			fdp.GetMessageType()[0].GetField()[0].GetName() != "custom_epoch_millis" {
-			t.Fatalf("%s: unexpected Timestamp fields %v (canonical WKT overwrote prebuilt)", label, fdp.GetMessageType())
-		}
-		if fdp.GetSourceCodeInfo() != nil {
-			t.Fatalf("%s: unexpected SourceCodeInfo from built-in WKT bundle", label)
-		}
-	}
-	checkFDP("SourceProto", tsCF.SourceProto())
-	checkFDP("RuntimeProto", tsCF.RuntimeProto())
-	for _, fdp := range appRes.DescriptorSet().GetFile() {
-		if fdp.GetName() == "google/protobuf/timestamp.proto" {
-			checkFDP("DescriptorSet", fdp)
-		}
-	}
+	t.Run("Stage1SameFileCustomExtensionDuplicateOptionOverwrite", func(t *testing.T) {
+		_, err := Compile([]string{"self.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"base.proto": []byte(`syntax = "proto2";
+package base;
+import "google/protobuf/descriptor.proto";
+message Box { extensions 100 to 200; }
+extend google.protobuf.MessageOptions { optional Box box = 50000; }
+`),
+				"dep.proto": []byte(`syntax = "proto2";
+package dep;
+import "base.proto";
+extend base.Box { optional string clash_str = 100; }
+`),
+				"self.proto": []byte(`syntax = "proto2";
+package self;
+import "base.proto";
+import "dep.proto";
+message Sub { optional int32 x = 1; }
+extend base.Box { optional Sub self_sub = 100; }
+message M {
+  option (base.box) = { [self.self_sub]: { x: 1 } };
+  option (base.box).(self.self_sub).x = 2;
 }
+`),
+			}),
+			IncludeStandardImports: true,
+		})
+		compErr, ok := err.(*Error)
+		if !ok {
+			t.Fatalf("expected Compile error for duplicate singular-leaf option overwrite via same-file extension, got: %v", err)
+		}
+		sawOptDup := false
+		for _, dg := range compErr.Diagnostics() {
+			if dg.File == "self.proto" && dg.Code == CodeOptionDuplicate {
+				sawOptDup = true
+			}
+		}
+		if !sawOptDup {
+			t.Fatalf("expected CodeOptionDuplicate on self.proto, got diagnostics: %+v", compErr.Diagnostics())
+		}
+	})
+
+	t.Run("PrebuiltOptionImportEnumIsolatedFromUnimportedCollidingDebugRedact", func(t *testing.T) {
+		preRes, err := Compile([]string{"pre/opt.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"pre/opt.proto": []byte(`edition = "2024";
+package opt;
+import "google/protobuf/descriptor.proto";
+export enum Secret {
+  SECRET_UNSPECIFIED = 0;
+}
+extend google.protobuf.FieldOptions {
+  Secret my_opt = 50001;
+}
+`),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Compile([]string{"0_unrelated.proto", "app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"0_unrelated.proto": []byte(`edition = "2024";
+package opt;
+export enum Secret {
+  SECRET_UNSPECIFIED = 0;
+  REDACTED = 1 [debug_redact = true];
+}
+`),
+				"app.proto": []byte(`edition = "2024";
+package app;
+import option "pre/opt.proto";
+export message Box {
+  string x = 1 [(opt.my_opt) = SECRET_UNSPECIFIED];
+}
+`),
+			}),
+			Descriptors:            preRes.Set(),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dg := range res.Diagnostics() {
+			if dg.File == "app.proto" {
+				t.Fatalf("unexpected diagnostic on app.proto leaked from unimported 0_unrelated.proto: %+v", dg)
+			}
+		}
+	})
+
+	t.Run("EnumValueCustomJSONCollisionAndNonMessageExtensionNeverPanic", func(t *testing.T) {
+		res, err := Compile([]string{"a_clash.proto", "b_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_clash.proto": []byte("syntax = \"proto2\";\npackage pb.enumvalue;\nmessage M { extensions 1 to 10; }\nextend M { optional int32 json = 1; }\n"),
+				"b_app.proto":   []byte("syntax = \"proto3\";\npackage app;\nenum Status { STATUS_UNSPECIFIED = 0 [deprecated = true]; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil || res == nil {
+			t.Fatalf("Compile(a_clash.proto, b_app.proto) failed: %v", err)
+		}
+
+		// Single-file scalar `pb.enumvalue.json` extension on EnumValueOptions must not panic.
+		_, _ = Compile([]string{"scalar_json.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"scalar_json.proto": []byte("edition = \"2024\";\npackage pb.enumvalue;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.EnumValueOptions { string json = 50001; }\nexport enum Color { COLOR_UNSPECIFIED = 0 [(pb.enumvalue.json) = \"zero\"]; }\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+	})
+
+	t.Run("UnimportedDescriptorOptionsCollisionAndBrokenImportExtensionDoNotLeak", func(t *testing.T) {
+		res, err := Compile([]string{"a_clash.proto", "b_valid.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_clash.proto": []byte("syntax = \"proto3\";\npackage google.protobuf;\nmessage MessageOptions { int32 bogus = 1; }\n"),
+				"b_valid.proto": []byte("edition = \"2024\";\npackage app;\noption features.field_presence = IMPLICIT;\nexport message User {\n  option deprecated = true;\n  string name = 1;\n}\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dg := range res.Diagnostics() {
+			if dg.File == "b_valid.proto" {
+				t.Fatalf("unexpected diagnostic on b_valid.proto from unimported google.protobuf.MessageOptions clash: %+v", dg)
+			}
+		}
+
+		// Imported file with unmaterialized extension (`extend MissingExtendee`) must not fall back to unimported file's same-name extension.
+		brokenExtRes, err := Compile([]string{"a_unimp.proto", "b_broken.proto", "c_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp.proto":  []byte("syntax = \"proto2\";\npackage opt;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { optional int32 my_opt = 50001; }\n"),
+				"b_broken.proto": []byte("syntax = \"proto2\";\npackage opt;\nextend MissingExtendee { optional int32 my_opt = 50001; }\n"),
+				"c_app.proto":    []byte("syntax = \"proto2\";\npackage app;\nimport \"b_broken.proto\";\nmessage M { option (opt.my_opt) = 42; }\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawOptUnknown := false
+		for _, dg := range brokenExtRes.Diagnostics() {
+			if dg.File == "c_app.proto" && dg.Code == CodeOptionUnknown {
+				sawOptUnknown = true
+			}
+		}
+		if !sawOptUnknown {
+			t.Fatalf("expected CodeOptionUnknown on c_app.proto when imported b_broken.proto extension failed to materialize, got: %+v", brokenExtRes.Diagnostics())
+		}
+	})
+
+	t.Run("PerFileCustomFeatureDefaultsAndRetentionStrippingIsolation", func(t *testing.T) {
+		featIsoRes, err := Compile([]string{"a_unimp_feat.proto", "b_feat.proto", "c_plain.proto", "d_good.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp_feat.proto": []byte(`edition = "2023";
+package rogue;
+import "google/protobuf/descriptor.proto";
+message RogueFeat {
+  string bad_str = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_LEGACY, value: "'corrupted'" }
+  ];
+}
+extend google.protobuf.FeatureSet {
+  RogueFeat rogue_feat = 9991;
+}
+`),
+				"b_feat.proto": []byte(`edition = "2023";
+package good;
+import "google/protobuf/descriptor.proto";
+message GoodFeat {
+  bool ok_flag = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_LEGACY, value: "true" }
+  ];
+}
+extend google.protobuf.FeatureSet {
+  GoodFeat good_feat = 9991;
+}
+`),
+				"c_plain.proto": []byte("edition = \"2023\";\npackage plain;\nmessage Plain { int32 x = 1; }\n"),
+				"d_good.proto":  []byte("edition = \"2023\";\npackage app;\nimport \"b_feat.proto\";\nmessage Good { int32 x = 1; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatalf("Compile(per-file custom feature defaults isolation) failed: %v", err)
+		}
+		aRogueDF, _ := featIsoRes.Set().FileByPath("a_unimp_feat.proto")
+		rogueXT := descriptor.NewExtensionType(aRogueDF.Extensions().ByName("rogue_feat"))
+		rogueReg, _ := descriptor.NewTypes(aRogueDF)
+		plainDF, _ := featIsoRes.Set().FileByPath("c_plain.proto")
+		rawPlainFeats, _ := proto.Marshal(plainDF.ResolvedFeatures())
+		rehydratedPlain := &descriptorpb.FeatureSet{}
+		_ = (proto.UnmarshalOptions{Resolver: rogueReg}).Unmarshal(rawPlainFeats, rehydratedPlain)
+		if rehydratedPlain.ProtoReflect().Has(rogueXT.TypeDescriptor()) {
+			t.Fatalf("c_plain.proto ResolvedFeatures leaked unimported rogue_feat custom feature default")
+		}
+		bFeatDF, _ := featIsoRes.Set().FileByPath("b_feat.proto")
+		dGoodDF, _ := featIsoRes.Set().FileByPath("d_good.proto")
+		goodExt := bFeatDF.Extensions().ByName("good_feat")
+		goodXT := descriptor.NewExtensionType(goodExt)
+		dFeatsClone := proto.Clone(dGoodDF.ResolvedFeatures()).(*descriptorpb.FeatureSet)
+		rawFeats, _ := proto.Marshal(dFeatsClone)
+		rehydrated := &descriptorpb.FeatureSet{}
+		goodReg, _ := descriptor.NewTypes(bFeatDF)
+		if err := (proto.UnmarshalOptions{Resolver: goodReg}).Unmarshal(rawFeats, rehydrated); err != nil {
+			t.Fatalf("unmarshaling d_good.proto ResolvedFeatures with good_feat failed (corrupted by rogue_feat): %v", err)
+		}
+		subMsg := rehydrated.ProtoReflect().Get(goodXT.TypeDescriptor()).Message()
+		okFlagFD := subMsg.Descriptor().Fields().ByName("ok_flag")
+		if !subMsg.Get(okFlagFD).Bool() {
+			t.Fatalf("d_good.proto ResolvedFeatures good_feat.ok_flag = false, want true")
+		}
+
+		// Per-file RuntimeProto / DescriptorSet RETENTION_SOURCE stripping when an unimported file collides on the same tag with RETENTION_RUNTIME
+		// regardless of whether the unimported colliding file appears before or after the consumer in entry order:
+		for _, entries := range [][]string{
+			{"a_unimp_rt.proto", "c_app_src.proto"},
+			{"c_app_src.proto", "z_unimp_rt.proto"},
+		} {
+			stripRes, err := Compile(entries, Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"a_unimp_rt.proto": []byte("edition = \"2023\";\npackage unimp;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string keep_rt = 50000 [retention = RETENTION_RUNTIME]; }\n"),
+					"z_unimp_rt.proto": []byte("edition = \"2023\";\npackage unimp;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string keep_rt = 50000 [retention = RETENTION_RUNTIME]; }\n"),
+					"b_opt_src.proto":  []byte("edition = \"2023\";\npackage opt;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string secret_src = 50000 [retention = RETENTION_SOURCE]; }\n"),
+					"c_app_src.proto":  []byte("edition = \"2023\";\npackage app;\nimport \"b_opt_src.proto\";\nmessage M { option (opt.secret_src) = \"SECRET_VALUE\"; }\n"),
+				}),
+				IncludeStandardImports: true,
+				RetainSourceOptions:    false,
+			})
+			if err != nil {
+				t.Fatalf("Compile(RETENTION_SOURCE stripping isolation %v) failed: %v", entries, err)
+			}
+			appCF, _ := stripRes.FileByPath("c_app_src.proto")
+			rtBytes, _ := proto.Marshal(appCF.RuntimeProto())
+			if strings.Contains(string(rtBytes), "SECRET_VALUE") {
+				t.Fatalf("c_app_src.proto RuntimeProto leaked RETENTION_SOURCE option under entries=%v", entries)
+			}
+			fdsBytes, _ := proto.Marshal(stripRes.DescriptorSet())
+			if strings.Contains(string(fdsBytes), "SECRET_VALUE") {
+				t.Fatalf("Result.DescriptorSet() leaked RETENTION_SOURCE option under entries=%v", entries)
+			}
+		}
+
+		// Visible RuntimeDeps / OptionDeps RETENTION_SOURCE option must not be hijacked by a colliding tag number
+		// in a private non-public transitive import or a dependency's non-transitive `import option`.
+		for _, midImport := range []string{
+			"import \"priv_ext.proto\";",
+			"import option \"priv_ext.proto\";",
+		} {
+			privStripRes, err := Compile([]string{"app.proto"}, Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"real_ext.proto": []byte("edition = \"2024\";\npackage acme.real;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string src_tag = 50001 [retention = RETENTION_SOURCE]; }\n"),
+					"priv_ext.proto": []byte("edition = \"2024\";\npackage acme.priv;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string rt_tag = 50001; }\n"),
+					"mid.proto":      []byte("edition = \"2024\";\npackage acme.mid;\n" + midImport + "\nexport message MidMsg {}\n"),
+					"app.proto":      []byte("edition = \"2024\";\npackage acme.app;\nimport \"real_ext.proto\";\nimport \"mid.proto\";\nexport message AppMsg { option (acme.real.src_tag) = \"SECRET_VISIBLE_SRC\"; acme.mid.MidMsg m = 1; }\n"),
+				}),
+				IncludeStandardImports: true,
+				RetainSourceOptions:    false,
+			})
+			if err != nil {
+				t.Fatalf("Compile(private/option transitive #50001 isolation under %s) failed: %v", midImport, err)
+			}
+			appCF, _ := privStripRes.FileByPath("app.proto")
+			rtBytes, _ := proto.Marshal(appCF.RuntimeProto())
+			if strings.Contains(string(rtBytes), "SECRET_VISIBLE_SRC") {
+				t.Fatalf("app.proto RuntimeProto leaked RETENTION_SOURCE option under %s", midImport)
+			}
+			fdsBytes, _ := proto.Marshal(privStripRes.DescriptorSet())
+			if strings.Contains(string(fdsBytes), "SECRET_VISIBLE_SRC") {
+				t.Fatalf("Result.DescriptorSet() leaked RETENTION_SOURCE option under %s", midImport)
+			}
+		}
+
+		// Per-file target/lifetime option validation (`hydrateOptionsToDynamicForFile`) must not unmarshal
+		// a visible extension tag `#50001` (`targets = TARGET_TYPE_MESSAGE`) against an unimported colliding
+		// `#50001` extension (`targets = TARGET_TYPE_FILE`) built between the dependency and the consumer.
+		targetIsoRes, err := Compile([]string{"b_good_target.proto", "m_unimp_bad_target.proto", "z_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"b_good_target.proto":      []byte("edition = \"2023\";\npackage good;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string msg_opt = 50001 [targets = TARGET_TYPE_MESSAGE]; }\n"),
+				"m_unimp_bad_target.proto": []byte("edition = \"2023\";\npackage rogue;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { string file_only_opt = 50001 [targets = TARGET_TYPE_FILE]; }\n"),
+				"z_app.proto":              []byte("edition = \"2023\";\npackage app;\nimport \"b_good_target.proto\";\nmessage App { option (good.msg_opt) = \"ok\"; }\n"),
+			}),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatalf("Compile(per-file option target validation isolation) leaked unimported #50001 targets: %v", err)
+		}
+		if targetIsoRes.HasErrors() {
+			t.Fatalf("unexpected diagnostics on c_app.proto from unimported colliding #50001 target constraint: %+v", targetIsoRes.Diagnostics())
+		}
+
+		// Invalid custom FeatureSet extension payload (e.g. wire-encoded `#9991` bytes in
+		// `fdp.Options.Features` that fail first-wins submessage wire unmarshaling during merge)
+		// must be sanitized in `Partial: true` so `app.proto` still materializes its non-nil `*descriptor.File`.
+		badCustomFeatRes, err := Compile([]string{"app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"strict_feat.proto": []byte("edition = \"2023\";\npackage strict;\nimport \"google/protobuf/descriptor.proto\";\nmessage Sub {\n  int32 x = 1 [\n    retention = RETENTION_RUNTIME,\n    targets = TARGET_TYPE_FILE,\n    feature_support = { edition_introduced: EDITION_2023 },\n    edition_defaults = { edition: EDITION_LEGACY, value: \"0\" }\n  ];\n}\nmessage StrictFeat {\n  Sub sub = 1 [\n    retention = RETENTION_RUNTIME,\n    targets = TARGET_TYPE_FILE,\n    feature_support = { edition_introduced: EDITION_2023 },\n    edition_defaults = { edition: EDITION_LEGACY, value: \"{}\" }\n  ];\n}\nextend google.protobuf.FeatureSet {\n  StrictFeat sfeat = 9991;\n}\n"),
+				"raw_feat.proto":    []byte("edition = \"2023\";\npackage raw;\nimport \"google/protobuf/descriptor.proto\";\nmessage RawFeat {\n  bytes raw_bytes = 1 [\n    retention = RETENTION_RUNTIME,\n    targets = TARGET_TYPE_FILE,\n    feature_support = { edition_introduced: EDITION_2023 },\n    edition_defaults = { edition: EDITION_LEGACY, value: \"''\" }\n  ];\n}\nextend google.protobuf.FeatureSet {\n  RawFeat rfeat = 9991;\n}\n"),
+				"app.proto":         []byte("edition = \"2023\";\npackage app;\nimport \"strict_feat.proto\";\nimport \"raw_feat.proto\";\noption features.(raw.rfeat).raw_bytes = \"\\xff\";\nmessage Survivor {\n  int32 x = 1;\n}\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatalf("Partial Compile(invalid custom feature wire UTF-8 payload) returned error: %v", err)
+		}
+		if appCF, ok := badCustomFeatRes.FileByPath("app.proto"); !ok || appCF.Descriptor() == nil || appCF.Descriptor().Messages().ByName("Survivor") == nil {
+			t.Fatalf("Partial Compile dropped app.proto Descriptor() on invalid custom feature wire payload: ok=%v cf=%v", ok, appCF)
+		}
+
+		// Sanitized `Partial: true` files (`low.hadError == true`) must still inherit valid custom
+		// `FeatureSet` extension defaults via `descriptor.BuildFile`'s `ResolveImportedFeatureDefaults`.
+		partialInheritRes, err := Compile([]string{"app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"good_feat.proto": []byte("edition = \"2023\";\npackage good;\nimport \"google/protobuf/descriptor.proto\";\nmessage GoodFeat {\n  bool active = 1 [\n    retention = RETENTION_RUNTIME,\n    targets = TARGET_TYPE_FILE,\n    feature_support = { edition_introduced: EDITION_2023 },\n    edition_defaults = { edition: EDITION_LEGACY, value: \"true\" }\n  ];\n}\nextend google.protobuf.FeatureSet {\n  GoodFeat gfeat = 9993;\n}\n"),
+				"app.proto":       []byte("edition = \"2023\";\npackage app;\nimport \"good_feat.proto\";\nmessage PartialMsg {\n  int32 ok_fld = 1;\n  Missing broken_fld = 2;\n}\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if err != nil {
+			t.Fatalf("Partial Compile(custom feature default inheritance under sanitized error) failed: %v", err)
+		}
+		goodFeatCF, _ := partialInheritRes.FileByPath("good_feat.proto")
+		partialAppCF, _ := partialInheritRes.FileByPath("app.proto")
+		if goodFeatCF == nil || goodFeatCF.Descriptor() == nil || partialAppCF == nil || partialAppCF.Descriptor() == nil {
+			t.Fatalf("expected non-nil descriptors for good_feat.proto and app.proto, got good=%v app=%v", goodFeatCF, partialAppCF)
+		}
+		gfeatXD := goodFeatCF.Descriptor().Extensions().ByName("gfeat")
+		gfeatXT := descriptor.NewExtensionType(gfeatXD)
+		if !partialAppCF.Descriptor().ResolvedFeatures().ProtoReflect().Has(gfeatXT.TypeDescriptor()) {
+			t.Fatalf("sanitized Partial: true app.proto lost inherited custom FeatureSet extension default [good.gfeat]")
+		}
+
+		// Private non-public transitive custom FeatureSet extension defaults must not leak into downstream
+		// consumers (`Compile` ResolvedFeatures must match `descriptor.BuildFileDescriptorSet` and `Partial: true`).
+		privFeatRes, err := Compile([]string{"app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"priv_feat.proto": []byte("edition = \"2023\";\npackage priv;\nimport \"google/protobuf/descriptor.proto\";\nmessage PrivFeat {\n  bool active = 1 [\n    retention = RETENTION_RUNTIME,\n    targets = TARGET_TYPE_FILE,\n    feature_support = { edition_introduced: EDITION_2023 },\n    edition_defaults = { edition: EDITION_LEGACY, value: \"true\" }\n  ];\n}\nextend google.protobuf.FeatureSet {\n  PrivFeat pfeat = 9992;\n}\n"),
+				"mid.proto":       []byte("edition = \"2023\";\npackage mid;\nimport \"priv_feat.proto\";\nmessage Mid {}\n"),
+				"app.proto":       []byte("edition = \"2023\";\npackage app;\nimport \"mid.proto\";\nmessage Consumer { mid.Mid m = 1; }\n"),
+			}),
+			IncludeStandardImports: true,
+			IncludeImports:         true,
+		})
+		if err != nil {
+			t.Fatalf("Compile(private transitive custom feature) failed: %v", err)
+		}
+		rebuiltFDS, err := descriptor.BuildFileDescriptorSet(privFeatRes.DescriptorSet(), descriptor.BuildOptions{
+			Fallback: wkt.DescriptorSet(),
+		})
+		if err != nil {
+			t.Fatalf("BuildFileDescriptorSet(private transitive custom feature) failed: %v", err)
+		}
+		appBuiltDF, _ := privFeatRes.Set().FileByPath("app.proto")
+		appRebuiltDF, _ := rebuiltFDS.FileByPath("app.proto")
+		if !proto.Equal(appBuiltDF.ResolvedFeatures(), appRebuiltDF.ResolvedFeatures()) {
+			t.Fatalf("ResolvedFeatures mismatch between Compile and BuildFileDescriptorSet on private transitive feature:\ngot:  %v\nwant: %v", appBuiltDF.ResolvedFeatures(), appRebuiltDF.ResolvedFeatures())
+		}
+
+		// Enum-valued option sibling diagnostic must be strictly isolated from unimported workspace files:
+		// (1) unimported `enum Other { TYPO = 0; }` must not append `"sibling type"` hint on `b_app.proto`;
+		// (2) unimported `message TYPO {}` must not suppress `"sibling type"` hint when `b_app.proto` itself declares `enum LocalSib { TYPO = 0; }`.
+		enumDiagSingle, _ := Compile([]string{"b_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp.proto": []byte("syntax = \"proto3\";\npackage acme;\nenum Other { TYPO = 0; }\n"),
+				"b_app.proto":   []byte("syntax = \"proto3\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nenum OptEnum { OPT_ZERO = 0; }\nextend google.protobuf.MessageOptions { OptEnum my_opt = 50001; }\nmessage M { option (my_opt) = TYPO; }\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		enumDiagBatch, _ := Compile([]string{"a_unimp.proto", "b_app.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp.proto": []byte("syntax = \"proto3\";\npackage acme;\nenum Other { TYPO = 0; }\n"),
+				"b_app.proto":   []byte("syntax = \"proto3\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nenum OptEnum { OPT_ZERO = 0; }\nextend google.protobuf.MessageOptions { OptEnum my_opt = 50001; }\nmessage M { option (my_opt) = TYPO; }\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		if len(enumDiagSingle.Diagnostics()) != 1 || len(enumDiagBatch.Diagnostics()) != 1 ||
+			enumDiagSingle.Diagnostics()[0].Message != enumDiagBatch.Diagnostics()[0].Message ||
+			strings.Contains(enumDiagBatch.Diagnostics()[0].Message, "sibling type") {
+			t.Fatalf("unimported enum leaked into sibling option diagnostic:\nsingle=%+v\nbatch=%+v", enumDiagSingle.Diagnostics(), enumDiagBatch.Diagnostics())
+		}
+
+		enumDiagLocalSibBatch, _ := Compile([]string{"a_unimp_msg.proto", "b_app_sib.proto"}, Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"a_unimp_msg.proto": []byte("syntax = \"proto3\";\npackage acme;\nmessage TYPO {}\n"),
+				"b_app_sib.proto":   []byte("syntax = \"proto3\";\npackage acme;\nimport \"google/protobuf/descriptor.proto\";\nenum OptEnum { OPT_ZERO = 0; }\nenum LocalSib { TYPO = 0; }\nextend google.protobuf.MessageOptions { OptEnum my_opt = 50001; }\nmessage M { option (my_opt) = TYPO; }\n"),
+			}),
+			IncludeStandardImports: true,
+			Partial:                true,
+		})
+		sawSibHint := false
+		for _, dg := range enumDiagLocalSibBatch.Diagnostics() {
+			if dg.Code == CodeOptionType && strings.Contains(dg.Message, "sibling type") {
+				sawSibHint = true
+			}
+		}
+		if !sawSibHint {
+			t.Fatalf("unimported message TYPO suppressed local sibling enum hint: %+v", enumDiagLocalSibBatch.Diagnostics())
+		}
+
+		// Custom `protoreflect.FileDescriptor` admitted via `descriptor.BuildOptions.Fallback`
+		// with a cyclic `MessageDescriptor` graph must terminate cleanly across both
+		// `snapshotExtResolverForFile` and `sanitizePartialFileProto` (`descriptor.ForEachMessageInFile`).
+		cycFD := newCyclicTestFileDescriptor("cyclic_fb.proto", "cycpkg", "LoopMsg")
+		midSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+			File: []*descriptorpb.FileDescriptorProto{{
+				Name:             proto.String("mid.proto"),
+				Syntax:           proto.String("proto3"),
+				Package:          proto.String("mid"),
+				Dependency:       []string{"cyclic_fb.proto"},
+				PublicDependency: []int32{0},
+			}},
+		}, descriptor.BuildOptions{
+			Fallback: descriptor.FallbackFunc(func(path string) (protoreflect.FileDescriptor, error) {
+				if path == "cyclic_fb.proto" {
+					return cycFD, nil
+				}
+				return wkt.FallbackResolver().FindFileByPath(path)
+			}),
+		})
+		if err != nil {
+			t.Fatalf("BuildFileDescriptorSet(cyclic fallback message graph) failed: %v", err)
+		}
+		cycRes, err := Compile([]string{"clean_app.proto", "sanitized_app.proto"}, Options{
+			Descriptors: midSet,
+			Partial:     true,
+			Resolver: source.MustNewMap(map[string][]byte{
+				"clean_app.proto":     []byte("syntax = \"proto3\";\npackage app;\nimport \"mid.proto\";\nmessage CleanSurvivor { int32 a = 1; }\n"),
+				"sanitized_app.proto": []byte("syntax = \"proto3\";\npackage app;\nimport \"mid.proto\";\nmessage SanitizedSurvivor { int32 a = 1; UnknownType bad = 2; }\n"),
+			}),
+		})
+		if err != nil {
+			t.Fatalf("Partial Compile(cyclic fallback message graph) failed: %v", err)
+		}
+		for _, p := range []string{"clean_app.proto", "sanitized_app.proto"} {
+			if cf, ok := cycRes.FileByPath(p); !ok || cf.Descriptor() == nil {
+				t.Fatalf("Partial Compile(cyclic fallback) missing descriptor for %s: ok=%v cf=%v", p, ok, cf)
+			}
+		}
+	})
+}
+
+type cyclicTestFileDesc struct {
+	protoreflect.FileDescriptor
+	path string
+	pkg  protoreflect.FullName
+	msgs cyclicTestMsgList
+}
+
+func newCyclicTestFileDescriptor(path string, pkg, msgName protoreflect.Name) protoreflect.FileDescriptor {
+	base, _ := wkt.Lookup("google/protobuf/empty.proto")
+	f := &cyclicTestFileDesc{
+		FileDescriptor: base,
+		path:           path,
+		pkg:            protoreflect.FullName(pkg),
+	}
+	m := &cyclicTestMsgDesc{
+		MessageDescriptor: base.Messages().Get(0),
+		parent:            f,
+		name:              msgName,
+		fullName:          protoreflect.FullName(pkg).Append(msgName),
+	}
+	f.msgs.self = m
+	m.nested.self = m
+	return f
+}
+
+func (f *cyclicTestFileDesc) Path() string                                  { return f.path }
+func (f *cyclicTestFileDesc) Package() protoreflect.FullName                { return f.pkg }
+func (f *cyclicTestFileDesc) FullName() protoreflect.FullName               { return f.pkg }
+func (f *cyclicTestFileDesc) IsPlaceholder() bool                           { return false }
+func (f *cyclicTestFileDesc) Messages() protoreflect.MessageDescriptors     { return &f.msgs }
+func (f *cyclicTestFileDesc) Enums() protoreflect.EnumDescriptors           { return emptyTestEnums{} }
+func (f *cyclicTestFileDesc) Extensions() protoreflect.ExtensionDescriptors { return emptyTestExts{} }
+func (f *cyclicTestFileDesc) Services() protoreflect.ServiceDescriptors     { return emptyTestSvcs{} }
+func (f *cyclicTestFileDesc) Imports() protoreflect.FileImports             { return emptyTestImports{} }
+
+type cyclicTestMsgDesc struct {
+	protoreflect.MessageDescriptor
+	parent   protoreflect.FileDescriptor
+	name     protoreflect.Name
+	fullName protoreflect.FullName
+	nested   cyclicTestMsgList
+}
+
+func (m *cyclicTestMsgDesc) ParentFile() protoreflect.FileDescriptor       { return m.parent }
+func (m *cyclicTestMsgDesc) Name() protoreflect.Name                       { return m.name }
+func (m *cyclicTestMsgDesc) FullName() protoreflect.FullName               { return m.fullName }
+func (m *cyclicTestMsgDesc) Messages() protoreflect.MessageDescriptors     { return &m.nested }
+func (m *cyclicTestMsgDesc) Enums() protoreflect.EnumDescriptors           { return emptyTestEnums{} }
+func (m *cyclicTestMsgDesc) Extensions() protoreflect.ExtensionDescriptors { return emptyTestExts{} }
+
+type cyclicTestMsgList struct {
+	protoreflect.MessageDescriptors
+	self *cyclicTestMsgDesc
+}
+
+func (l *cyclicTestMsgList) Len() int                               { return 1 }
+func (l *cyclicTestMsgList) Get(int) protoreflect.MessageDescriptor { return l.self }
+func (l *cyclicTestMsgList) ByName(n protoreflect.Name) protoreflect.MessageDescriptor {
+	if n == l.self.name {
+		return l.self
+	}
+	return nil
+}
+
+type emptyTestEnums struct{ protoreflect.EnumDescriptors }
+
+func (emptyTestEnums) Len() int                                             { return 0 }
+func (emptyTestEnums) ByName(protoreflect.Name) protoreflect.EnumDescriptor { return nil }
+
+type emptyTestExts struct {
+	protoreflect.ExtensionDescriptors
+}
+
+func (emptyTestExts) Len() int                                                  { return 0 }
+func (emptyTestExts) ByName(protoreflect.Name) protoreflect.ExtensionDescriptor { return nil }
+
+type emptyTestSvcs struct {
+	protoreflect.ServiceDescriptors
+}
+
+func (emptyTestSvcs) Len() int                                                { return 0 }
+func (emptyTestSvcs) ByName(protoreflect.Name) protoreflect.ServiceDescriptor { return nil }
+
+type emptyTestImports struct{ protoreflect.FileImports }
+
+func (emptyTestImports) Len() int { return 0 }
