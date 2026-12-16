@@ -5,17 +5,18 @@ Thank you for contributing to `github.com/greatliontech/protoc-go`.
 ## Prerequisites
 
 - Go 1.27.2 or later (matching `go.mod`).
-- Optional: `task` (Taskfile runner), `git`, and `cmake` if you plan to run the opt-in differential reference-compiler oracle suite (`-tags=protocgo_oracle`).
+- Optional: `task` (Taskfile runner), `git`, `cmake`, and a C++ toolchain if you plan to build and run the opt-in differential reference-compiler oracle suite (`task test:oracle` / `-tags=protocgo_oracle`).
+- Optional: `stipulator` if you plan to verify specification bindings locally.
 
 ## Architecture and Contracts
 
 - Review [docs/architecture.md](docs/architecture.md) for the four-tier acyclic package layout, virtual I/O boundaries, and registry-isolation invariants.
-- Review [docs/specs/architecture.md](docs/specs/architecture.md) and the domain specifications under [docs/specs/](docs/specs/) before changing lexing, parsing, formatting, edition resolution, compilation, workspace queries, or plugin behavior.
+- Review [docs/specs/architecture.md](docs/specs/architecture.md) and the domain specifications indexed in [docs/architecture.md](docs/architecture.md#domain-specifications) before changing lexing, parsing, formatting, edition resolution, compilation, workspace queries, or plugin behavior.
 - Public packages follow a 1:1 `<unit>.go` and `<unit>_test.go` pairing rule (with `doc.go`, `example_test.go`, `fuzz_test.go`, and `oracle_test.go` exempt), mechanically checked by `internal/arch`.
 
 ## Verification
 
-Run the standard pure-Go checks before opening a pull request:
+Run the pure-Go checks before opening a pull request:
 
 ```sh
 gofmt -l .
@@ -38,12 +39,18 @@ GOOS=windows go vet -tags=protocgo_oracle ./...
 GOOS=freebsd go vet -tags=protocgo_oracle ./...
 ```
 
-When modifying lexers, parsers, formatters, wire decoders, path validators, or editor queries, run targeted fuzz smoke checks (Go requires `-fuzz` to match a single target per invocation):
+When modifying packages that define `fuzz_test.go` targets, run targeted fuzz smoke checks on the touched packages (Go requires `-fuzz` to match a single target per invocation):
 
 ```sh
+go test -run='^$' -fuzz='^FuzzLineIndexRoundTrip$' -fuzztime=5s ./span
 go test -run='^$' -fuzz='^FuzzLexerLosslessAndLiteralDecoders$' -fuzztime=5s ./token
+go test -run='^$' -fuzz='^FuzzCSTBuilderRedNavigationAndComments$' -fuzztime=5s ./cst
 go test -run='^$' -fuzz='^FuzzParseLosslessAndAggregateRecovery$' -fuzztime=5s ./syntax
 go test -run='^$' -fuzz='^FuzzFormatIdempotenceAndCommentConservation$' -fuzztime=5s ./format
+go test -run='^$' -fuzz='^FuzzValidatePathAndOverlay$' -fuzztime=5s ./source
+go test -run='^$' -fuzz='^FuzzHostFSParseFlagAndPathConfinement$' -fuzztime=5s ./source/hostfs
+go test -run='^$' -fuzz='^FuzzEditionHeadersAndFeatureSetWire$' -fuzztime=5s ./edition
+go test -run='^$' -fuzz='^FuzzBuildFileDescriptorSetAndRetentionWire$' -fuzztime=5s ./descriptor
 go test -run='^$' -fuzz='^FuzzCompileAndExtractSummary$' -fuzztime=5s ./compile
 go test -run='^$' -fuzz='^FuzzUnmarshalAndApplyPluginWire$' -fuzztime=5s ./plugin
 go test -run='^$' -fuzz='^FuzzWorkspaceEditorQueries$' -fuzztime=5s ./workspace
@@ -54,6 +61,12 @@ If you have `stipulator` installed, verify specification compilation and binding
 ```sh
 stipulator compile
 stipulator verify --no-test
+```
+
+If you have `task`, `git`, `cmake`, and a C++ toolchain installed, you can provision and run the differential reference-compiler oracle suite via `task test:oracle`, or run the full repository gate (including `stipulator`) in one command when `stipulator` is also installed:
+
+```sh
+task check
 ```
 
 ## Commits and Releases
