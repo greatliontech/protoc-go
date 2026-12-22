@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/format"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"pgregory.net/rapid"
 )
 
@@ -370,14 +371,14 @@ func TestIdempotenceAndWhitespacePerturbationProperty(t *testing.T) {
 	}
 	sort.Strings(names)
 
+	triviaOpts := protogen.DefaultTriviaOptions()
+	triviaOpts.AllowBOM = true
+
 	rapid.Check(t, func(rt *rapid.T) {
 		name := rapid.SampledFrom(names).Draw(rt, "pair")
 		in, want := pairs[name][0], pairs[name][1]
 
-		perturbed := perturbWhitespace(rt, string(in))
-		if rapid.Bool().Draw(rt, "prepend_bom") && !strings.HasPrefix(perturbed, "\xEF\xBB\xBF") {
-			perturbed = "\xEF\xBB\xBF" + perturbed
-		}
+		perturbed := protogen.PerturbTrivia(rt, string(in), triviaOpts)
 
 		got, err := format.FormatWithOptions([]byte(perturbed), format.Options{File: name})
 		if err != nil {
@@ -402,128 +403,8 @@ func TestIdempotenceAndWhitespacePerturbationProperty(t *testing.T) {
 	})
 }
 
-func perturbWhitespace(rt *rapid.T, s string) string {
-	s = strings.TrimPrefix(s, "\xEF\xBB\xBF")
-	type seg struct {
-		kind byte
-		text string
-	}
-	var segs []seg
-	scanProtoSurface(s, func(kind byte, text string) {
-		segs = append(segs, seg{kind: kind, text: text})
-	})
-
-	var b strings.Builder
-	horiz := rapid.SampledFrom([]string{"", " ", "  ", "\t", " \t "})
-	nlChoice := rapid.SampledFrom([]string{"\n", "\r\n"})
-
-	for idx, cur := range segs {
-		if cur.kind != 'w' {
-			b.WriteString(cur.text)
-			continue
-		}
-		nls := strings.Count(cur.text, "\n")
-		if nls > 1 {
-			nls = rapid.IntRange(2, 4).Draw(rt, "blank_lines")
-		}
-		if nls == 0 {
-			// Allow shrinking horizontal whitespace to "" after /* ... */ block
-			// comments when followed by a non-'/' token (before inline comments,
-			// c.ws != "" vs "" is preserved intentionally).
-			prevText, nextText := "", ""
-			if idx > 0 {
-				prevText = segs[idx-1].text
-			}
-			if idx+1 < len(segs) {
-				nextText = segs[idx+1].text
-			}
-			if strings.HasSuffix(prevText, "*/") && nextText != "" && !strings.HasPrefix(nextText, "/") {
-				b.WriteString(horiz.Draw(rt, "horiz_after_block_comment"))
-			} else {
-				b.WriteString(rapid.SampledFrom([]string{" ", "  ", "\t", " \t "}).Draw(rt, "horiz"))
-			}
-			continue
-		}
-		for range nls {
-			b.WriteString(horiz.Draw(rt, "ws_before_nl"))
-			b.WriteString(nlChoice.Draw(rt, "nl"))
-		}
-		b.WriteString(horiz.Draw(rt, "ws_after_nl"))
-	}
-	return b.String()
-}
-
 func extractComments(src []byte) []string {
-	var out []string
-	s := strings.TrimPrefix(string(src), "\xEF\xBB\xBF")
-	scanProtoSurface(s, func(kind byte, text string) {
-		if kind != 'c' {
-			return
-		}
-		text = strings.ReplaceAll(text, "\r\n", "\n")
-		text = strings.TrimRight(text, "\r")
-		text = strings.ReplaceAll(text, "\r", " ")
-		if after, ok := strings.CutPrefix(text, "//"); ok {
-			text = after
-		} else {
-			text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
-		}
-		lines := strings.Split(text, "\n")
-		for k := range lines {
-			lines[k] = strings.TrimSpace(lines[k])
-		}
-		out = append(out, strings.TrimSpace(strings.Join(lines, " ")))
-	})
-	sort.Strings(out)
-	return out
-}
-
-func scanProtoSurface(s string, visit func(kind byte, text string)) {
-	for k := 0; k < len(s); {
-		c := s[k]
-		switch {
-		case c == '"' || c == '\'':
-			q, from := c, k
-			for k++; k < len(s); k++ {
-				if s[k] == '\\' && k+1 < len(s) {
-					k++
-				} else if s[k] == q || s[k] == '\n' {
-					break
-				}
-			}
-			k++
-			visit('s', s[from:min(k, len(s))])
-		case c == '/' && k+1 < len(s) && s[k+1] == '/':
-			from := k
-			for k < len(s) && s[k] != '\n' {
-				k++
-			}
-			visit('c', s[from:k])
-		case c == '/' && k+1 < len(s) && s[k+1] == '*':
-			end := strings.Index(s[k+2:], "*/")
-			if end < 0 {
-				visit('c', s[k:])
-				return
-			}
-			visit('c', s[k:k+2+end+2])
-			k += 2 + end + 2
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			from := k
-			for k < len(s) && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
-				k++
-			}
-			visit('w', s[from:k])
-		default:
-			from := k
-			for k < len(s) && !strings.ContainsRune("\"'/ \t\n\r", rune(s[k])) {
-				k++
-			}
-			if k == from {
-				k++
-			}
-			visit('o', s[from:k])
-		}
-	}
+	return protogen.ExtractComments(string(src))
 }
 
 func firstDiff(got, want []byte) string {

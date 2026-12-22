@@ -80,12 +80,9 @@ func TestBagNilZeroValueIsolationAndCounts(t *testing.T) {
 func TestBagSortedPermutationInvarianceRapid(t *testing.T) {
 	t.Parallel()
 
+	diagsGen := rapid.SliceOfN(diagnosticGen(), 0, 16)
 	rapid.Check(t, func(t *rapid.T) {
-		n := rapid.IntRange(0, 16).Draw(t, "n")
-		ds := make([]Diagnostic, n)
-		for i := range ds {
-			ds[i] = genDiagnostic(t, "d")
-		}
+		ds := diagsGen.Draw(t, "diags")
 
 		var b1 Bag
 		b1.AddAll(ds...)

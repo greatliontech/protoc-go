@@ -34,6 +34,7 @@ const modulePrefix = "github.com/greatliontech/protoc-go"
 
 var allowedInternalPackages = []string{
 	"internal/arch",
+	"internal/protogen",
 	"internal/testoracle",
 	"internal/testoracle/provision",
 }
@@ -232,6 +233,13 @@ func TestPackageDependencyGraph(t *testing.T) {
 				"google.golang.org/protobuf/types/pluginpb",
 			},
 		},
+		modulePrefix + "/internal/protogen": {
+			ThirdParty: []string{
+				"google.golang.org/protobuf/proto",
+				"google.golang.org/protobuf/types/descriptorpb",
+				"pgregory.net/rapid",
+			},
+		},
 		modulePrefix + "/internal/testoracle": {
 			ThirdParty: []string{
 				"golang.org/x/sys/unix",
@@ -253,24 +261,46 @@ func TestInternalPackageConfinement(t *testing.T) {
 	t.Parallel()
 
 	structural.NoImport(t, modulePrefix+"/internal/testoracle", modulePrefix+"/internal/arch")
+	structural.NoImport(t, modulePrefix+"/internal/testoracle/...", modulePrefix+"/internal/protogen")
+	structural.NoImport(t, modulePrefix+"/internal/protogen", modulePrefix+"/internal/arch", modulePrefix+"/internal/testoracle/...")
 
 	root, err := testoracle.RepoRoot()
 	if err != nil {
 		t.Fatalf("RepoRoot() error: %v", err)
 	}
+	nonInternalProdPkgs := make(map[string]struct{})
 	err = walkAllRepoFiles(root, func(relSlash, _ string) error {
 		segments := strings.Split(relSlash, "/")
 		if !slices.Contains(segments, "internal") {
+			if strings.HasSuffix(relSlash, ".go") && !strings.HasSuffix(relSlash, "_test.go") {
+				dir := path.Dir(relSlash)
+				if dir == "." {
+					nonInternalProdPkgs[modulePrefix] = struct{}{}
+				} else {
+					nonInternalProdPkgs[modulePrefix+"/"+dir] = struct{}{}
+				}
+			}
 			return nil
 		}
 		pkgDir := path.Dir(relSlash)
 		if !slices.Contains(allowedInternalPackages, pkgDir) {
-			t.Errorf("unapproved internal file %q in package directory %q (AGENTS.md reserves internal/* strictly for internal/arch and internal/testoracle)", relSlash, pkgDir)
+			t.Errorf("unapproved internal file %q in package directory %q (AGENTS.md reserves internal/* strictly for internal/arch, internal/protogen, and internal/testoracle)", relSlash, pkgDir)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("scanning repository for internal/* confinement: %v", err)
+	}
+	if len(nonInternalProdPkgs) == 0 {
+		t.Fatalf("discovered zero non-internal production packages")
+	}
+	pkgs := make([]string, 0, len(nonInternalProdPkgs))
+	for pkg := range nonInternalProdPkgs {
+		pkgs = append(pkgs, pkg)
+	}
+	slices.Sort(pkgs)
+	for _, pkg := range pkgs {
+		structural.NoImport(t, pkg, modulePrefix+"/internal/protogen")
 	}
 }
 
@@ -571,11 +601,29 @@ func TestRootFacadeSurfaceAndPurity(t *testing.T) {
 		t.Fatalf("found zero production Go files in module root")
 	}
 
-	// Verify 1:1 <unit>.go <-> <unit>_test.go pairing and zero grab-bag types.go / rapid_test.go across all public packages.
+	// Verify 1:1 <unit>.go <-> <unit>_test.go pairing and zero grab-bag types.go / rapid_test.go across all public packages and internal/protogen.
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"protoc.go", true},
+		{"token/lexer.go", true},
+		{"internal/protogen/ast.go", true},
+		{"internal/protogen/trivia_test.go", true},
+		{"internal/arch/arch_test.go", false},
+		{"internal/testoracle/pin.go", false},
+		{"docs/architecture.md", false},
+		{"internal/protogen/README.md", false},
+	} {
+		if got := isPairedRepoGoFile(tc.path); got != tc.want {
+			t.Fatalf("isPairedRepoGoFile(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
 	prodByDir := make(map[string]map[string]bool)
 	testByDir := make(map[string]map[string]bool)
 	if err := walkAllRepoFiles(root, func(relSlash, _ string) error {
-		if !strings.HasSuffix(relSlash, ".go") || strings.HasPrefix(relSlash, "internal/") {
+		if !isPairedRepoGoFile(relSlash) {
 			return nil
 		}
 		dir := path.Dir(relSlash)
@@ -771,6 +819,13 @@ func TestOracleStructuralContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walking repository files: %v", err)
 	}
+}
+
+func isPairedRepoGoFile(relSlash string) bool {
+	if !strings.HasSuffix(relSlash, ".go") {
+		return false
+	}
+	return !strings.HasPrefix(relSlash, "internal/") || strings.HasPrefix(relSlash, "internal/protogen/")
 }
 
 func requiresBuildTag(fileAST *ast.File, tag string) bool {

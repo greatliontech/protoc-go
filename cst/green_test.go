@@ -255,30 +255,68 @@ func TestBuilderAndGreenPanics(t *testing.T) {
 	})
 }
 
+type greenTreePlan struct {
+	leafRun  int
+	children []greenTreePlan
+}
+
+func greenTreePlanGen(depth int) *rapid.Generator[greenTreePlan] {
+	leafGen := rapid.Custom(func(rt *rapid.T) greenTreePlan {
+		return greenTreePlan{leafRun: rapid.IntRange(1, 4).Draw(rt, "run")}
+	})
+	if depth >= 3 {
+		return leafGen
+	}
+	nestedGen := rapid.Custom(func(rt *rapid.T) greenTreePlan {
+		subGen := rapid.Deferred(func() *rapid.Generator[greenTreePlan] {
+			return greenTreePlanGen(depth + 1)
+		})
+		return greenTreePlan{
+			children: rapid.SliceOfN(subGen, 1, 4).Draw(rt, "children"),
+		}
+	})
+	return rapid.OneOf(leafGen, nestedGen)
+}
+
+func emitGreenTreePlans(b *cst.Builder, nonEOFToks []token.Token, cursor *int, plans []greenTreePlan) {
+	for _, p := range plans {
+		if *cursor >= len(nonEOFToks) {
+			return
+		}
+		if len(p.children) == 0 {
+			end := min(*cursor+max(p.leafRun, 1), len(nonEOFToks))
+			for *cursor < end {
+				b.AddToken(nonEOFToks[*cursor])
+				*cursor++
+			}
+			continue
+		}
+		b.StartNode(cst.KindError)
+		emitGreenTreePlans(b, nonEOFToks, cursor, p.children)
+		b.FinishNode()
+	}
+}
+
 func TestRapidGreenLosslessBytesAndSpans(t *testing.T) {
+	plansGen := rapid.SliceOfN(greenTreePlanGen(0), 0, 16)
 	rapid.Check(t, func(rt *rapid.T) {
 		src := rapid.SliceOfN(rapid.Byte(), 0, 256).Draw(rt, "src")
+		plans := plansGen.Draw(rt, "plans")
 		toks, _ := token.Lex(src, token.DefaultOptions())
 
 		b := cst.NewBuilder(src)
 		b.StartNode(cst.KindFile)
-		// Group non-EOF tokens into arbitrary nested chunks to exercise multi-level
-		// GreenNode fullLen/leadTrim/trimEnd precomputation.
-		inGroup := false
-		for i, tok := range toks {
-			if tok.Kind != token.KindEOF && !inGroup && rapid.Bool().Draw(rt, "open") {
-				b.StartNode(cst.KindError)
-				inGroup = true
-			}
-			b.AddToken(tok)
-			if inGroup && (i+1 == len(toks)-1 || rapid.Bool().Draw(rt, "close")) {
-				b.FinishNode()
-				inGroup = false
-			}
+		// Group non-EOF tokens into arbitrary multi-level nested chunks via a
+		// composable recursive plan to exercise GreenNode fullLen/leadTrim/trimEnd
+		// precomputation without coupling draws to token indices.
+		nonEOFToks := toks[:len(toks)-1]
+		cursor := 0
+		emitGreenTreePlans(b, nonEOFToks, &cursor, plans)
+		for cursor < len(nonEOFToks) {
+			b.AddToken(nonEOFToks[cursor])
+			cursor++
 		}
-		if inGroup {
-			b.FinishNode()
-		}
+		b.AddToken(toks[len(toks)-1])
 		root := b.FinishRoot()
 
 		if root.FullLen() != len(src) {

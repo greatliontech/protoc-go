@@ -2,6 +2,7 @@ package token
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"testing"
 
@@ -324,23 +325,43 @@ func TestCEscapeAndCUnescapeBytes(t *testing.T) {
 		t.Fatalf("CUnescapeBytes(\\77) = (%x, %v)", twoOct, err)
 	}
 
+	// Additional valid boundary escapes (\377, \xff, \U0010ffff).
+	maxBounds, err := CUnescapeBytes(`\377\xff\U0010ffff`)
+	if err != nil || !bytes.Equal(maxBounds, append([]byte{0xFF, 0xFF}, []byte("\U0010ffff")...)) {
+		t.Fatalf("CUnescapeBytes maxBounds = (%x, %v)", maxBounds, err)
+	}
+
 	// Error cases in CUnescapeBytes (unlike .proto string literals, >0xff octal/hex and surrogates fail!).
-	for _, bad := range []string{
-		`\`,
-		`\400`,
-		`\x`,
-		`\xz`,
-		`\x100`,
-		`\u12`,
-		`\u123z`,
-		`\ud800`,
-		`\U1234`,
-		`\U00110000`,
-		`\U0000dfff`,
-		`\q`,
+	for _, tc := range []struct {
+		in         string
+		wantOffset int
+	}{
+		{`\`, 0},
+		{`\400`, 0},
+		{`ab\400`, 2},
+		{`\x`, 0},
+		{`\xz`, 0},
+		{`z\x100`, 1},
+		{`\u12`, 0},
+		{`p\u123z`, 1},
+		{`pq\ud800`, 2},
+		{`\U1234`, 0},
+		{`a\U00110000`, 1},
+		{`abc\U0000dfff`, 3},
+		{`\n\q`, 2},
 	} {
-		if _, err := CUnescapeBytes(bad); err == nil {
-			t.Errorf("CUnescapeBytes(%q) unexpectedly succeeded", bad)
+		_, err := CUnescapeBytes(tc.in)
+		if !errors.Is(err, ErrInvalidEscape) {
+			t.Errorf("CUnescapeBytes(%q) err = %v, want errors.Is(_, ErrInvalidEscape)", tc.in, err)
+			continue
+		}
+		var ue *UnescapeError
+		if !errors.As(err, &ue) {
+			t.Errorf("CUnescapeBytes(%q) err = %T, want *UnescapeError", tc.in, err)
+			continue
+		}
+		if ue.Offset != tc.wantOffset {
+			t.Errorf("CUnescapeBytes(%q) Offset = %d, want %d", tc.in, ue.Offset, tc.wantOffset)
 		}
 	}
 

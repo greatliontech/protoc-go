@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-arch-internal-confinement"
-  content_hash: "81d9bcf2e24f4f1bdf8d14cf862053ac04607c8a76db4a726519656801032c17"
-  source_hash: "9753e39220445fd3598f46dea15c5f28f87753793413645d0e777c06d52bfd64"
+  content_hash: "f38c5508ba46f1887c33b0f032c3558aeec8e97b9a73e607a937aeb938eed15b"
+  source_hash: "b5ecbb77b0d8c087f2de8381e9cc8d1a94ceadb8eec7a0814234d084f4e62329"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/internal/arch.TestInternalPackageConfinement"
   role: BINDING_ROLE_PROVES

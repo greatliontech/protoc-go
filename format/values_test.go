@@ -2,12 +2,11 @@ package format_test
 
 import (
 	"bytes"
-	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/format"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"pgregory.net/rapid"
 )
 
@@ -197,8 +196,44 @@ option (m) = {
 func TestGeneratedProtoIdempotenceAndCommentConservation(t *testing.T) {
 	t.Parallel()
 
+	// Deterministic inline-comment, dual-trailing, negative-aggregate, and
+	// concatenated-string reserved-name transitions complementing FileASTGen.
+	edgeInputs := []string{
+		"// preamble-banner\n\nedition = \"2024\"; /* dt1 */ // dt2\n\n" +
+			"package /* mb1 */ gen // pb:ignore PKG\n.v1; /* dt3 */ // dt4\n" +
+			"// esc1 */ tail\nimport public \"a.proto\";\nimport option \"opt_dep.proto\";\n" +
+			"option ( /* mb2 */ gen.opt_0) = - /* mb3 */ { k: 1, arr: [1, -2], [// mc1\ngen.ext]: 9, sub < x: \"a\" \"b\" > ; };\n" +
+			"export /* mb4 */ message /* mb5 */ Item {\n  ; // lead-semi\n  int32 id = 1 [\n    (// mc2\n    gen.f) = -3,\n    deprecated = false\n  ];\n  reserved old_id, legacy_tag;\n} /* dt5 */ // dt6\nmessage Tail {}\n",
+		"syntax = \"proto2\";\nmessage Legacy {\n  ; /* empty-decl */\n  optional MyType u = 1 [default = VAL /* d-note */, deprecated = true];\n  reserved \"old_\" \"id\", 'legacy_tag';\n}\n",
+	}
+	for i, rawStr := range edgeInputs {
+		got, err := format.Format([]byte(rawStr))
+		if err != nil {
+			t.Fatalf("edge input %d Format error: %v\n%s", i, err, rawStr)
+		}
+		again, err := format.Format(got)
+		if err != nil || !bytes.Equal(again, got) {
+			t.Fatalf("edge input %d not idempotent: %v\n%s", i, err, firstDiff(again, got))
+		}
+		if a, b := extractComments([]byte(rawStr)), extractComments(got); !slices.Equal(a, b) {
+			t.Fatalf("edge input %d comments not conserved:\n  in:  %q\n  out: %q", i, a, b)
+		}
+	}
+
+	astCfg := protogen.DefaultASTConfig()
+	astCfg.AllowEmptyPackage = true
+	astCfg.AllowStandaloneImports = true
+	astCfg.MaxImports = 3
+	astCfg.AllowUninterpretedOptions = true
+	astCfg.IncludeComments = true
+	fileGen := protogen.FileASTGen(astCfg)
+
+	triviaOpts := protogen.DefaultTriviaOptions()
+	triviaOpts.AllowBOM = true
+
 	rapid.Check(t, func(rt *rapid.T) {
-		src := drawSyntheticProtoFile(rt)
+		gf := fileGen.Draw(rt, "file")
+		src := protogen.PerturbTrivia(rt, gf.Source, triviaOpts)
 		got, err := format.Format([]byte(src))
 		if err != nil {
 			rt.Fatalf("Format failed on generated valid .proto: %v\nsrc:\n%s", err, src)
@@ -214,132 +249,4 @@ func TestGeneratedProtoIdempotenceAndCommentConservation(t *testing.T) {
 			rt.Fatalf("comments not conserved:\n  in:  %q\n  out: %q\nsrc:\n%s", a, b, src)
 		}
 	})
-}
-
-func drawSyntheticProtoFile(rt *rapid.T) string {
-	var b strings.Builder
-	commentIdx := 0
-	nextLineOrBlockComment := func() string {
-		commentIdx++
-		switch rapid.IntRange(0, 2).Draw(rt, "comment_kind") {
-		case 0:
-			return fmt.Sprintf("// c%d\n", commentIdx)
-		case 1:
-			return fmt.Sprintf("/* b%d */ ", commentIdx)
-		default:
-			return fmt.Sprintf("// esc%d */ tail\n", commentIdx)
-		}
-	}
-	nextInlineTransition := func() string {
-		if !rapid.Bool().Draw(rt, "mid_comment") {
-			return " "
-		}
-		commentIdx++
-		switch rapid.IntRange(0, 5).Draw(rt, "mid_kind") {
-		case 0:
-			return fmt.Sprintf("// mc%d\n", commentIdx)
-		case 1:
-			return fmt.Sprintf(" // mc%d\n", commentIdx)
-		case 2:
-			return fmt.Sprintf("/* mb%d */\n", commentIdx)
-		case 3:
-			return fmt.Sprintf(" /* mb%d */ ", commentIdx)
-		case 4:
-			return fmt.Sprintf("// pb:ignore D%d\n", commentIdx)
-		default:
-			return fmt.Sprintf(" // pb:ignore D%d\n", commentIdx)
-		}
-	}
-	maybeDualTrailing := func() string {
-		if !rapid.Bool().Draw(rt, "dual_trailing") {
-			return "\n"
-		}
-		commentIdx += 2
-		sep := "\n"
-		if rapid.Bool().Draw(rt, "dual_blank_after") {
-			sep = "\n\n"
-		}
-		return fmt.Sprintf(" /* dt%d */ // dt%d%s", commentIdx-1, commentIdx, sep)
-	}
-
-	if rapid.Bool().Draw(rt, "has_preamble") {
-		b.WriteString("// preamble-banner\n\n")
-	}
-
-	edition := rapid.SampledFrom([]string{"proto2", "proto3", "2023", "2024", "2026"}).Draw(rt, "mode")
-	isEditions := edition == "2023" || edition == "2024" || edition == "2026"
-	is2024Plus := edition == "2024" || edition == "2026"
-
-	if isEditions {
-		b.WriteString(fmt.Sprintf("edition = %q;%s", edition, maybeDualTrailing()))
-	} else {
-		b.WriteString(fmt.Sprintf("syntax = %q;%s", edition, maybeDualTrailing()))
-	}
-	if rapid.Bool().Draw(rt, "has_pkg") {
-		b.WriteString("package" + nextInlineTransition() + "gen" + nextInlineTransition() + ".v1;" + maybeDualTrailing())
-	}
-
-	impCount := rapid.IntRange(0, 3).Draw(rt, "imp_count")
-	for i := range impCount {
-		if rapid.Bool().Draw(rt, "imp_comment") {
-			b.WriteString(nextLineOrBlockComment())
-		}
-		p := rapid.SampledFrom([]string{"a.proto", "b.proto", "c.proto"}).Draw(rt, fmt.Sprintf("imp_%d", i))
-		mod := rapid.SampledFrom([]string{"", "public "}).Draw(rt, fmt.Sprintf("imp_mod_%d", i))
-		b.WriteString(fmt.Sprintf("import %s%q;%s", mod, p, maybeDualTrailing()))
-	}
-	if is2024Plus && rapid.Bool().Draw(rt, "has_opt_imp") {
-		b.WriteString("import option \"opt_dep.proto\";" + maybeDualTrailing())
-	}
-
-	optCount := rapid.IntRange(0, 2).Draw(rt, "file_opts")
-	for i := range optCount {
-		if rapid.Bool().Draw(rt, fmt.Sprintf("opt_c_%d", i)) {
-			b.WriteString(nextLineOrBlockComment())
-		}
-		minusPrefix := ""
-		if rapid.Bool().Draw(rt, fmt.Sprintf("opt_minus_%d", i)) {
-			minusPrefix = "-" + nextInlineTransition()
-		}
-		openBrack := "[" + nextInlineTransition()
-		b.WriteString(fmt.Sprintf(
-			"option ("+nextInlineTransition()+"gen.opt_%d) = %s{ k: %d, arr: [1, -2], %sgen.ext]: 9, sub < x: \"a\" \"b\" > ; };%s",
-			i, minusPrefix, i+1, openBrack, maybeDualTrailing(),
-		))
-	}
-
-	vis := ""
-	if is2024Plus {
-		visChoice := rapid.SampledFrom([]string{"", "export", "local"}).Draw(rt, "msg_vis")
-		if visChoice != "" {
-			vis = visChoice + nextInlineTransition()
-		}
-	}
-	b.WriteString(fmt.Sprintf("%smessage%sItem {\n", vis, nextInlineTransition()))
-	if rapid.Bool().Draw(rt, "leading_empty_semi") {
-		b.WriteString("  ; " + nextLineOrBlockComment())
-	}
-	lbl := ""
-	if edition == "proto2" {
-		lbl = rapid.SampledFrom([]string{"optional ", "required ", "repeated "}).Draw(rt, "f_lbl")
-	} else if rapid.Bool().Draw(rt, "rep_lbl") {
-		lbl = "repeated "
-	}
-	b.WriteString(fmt.Sprintf("  %sint32 id = 1 [\n    ("+nextInlineTransition()+"gen.f) = %d,\n    deprecated = false\n  ];\n", lbl, rapid.IntRange(-10, 10).Draw(rt, "f_opt")))
-	if edition == "proto2" && rapid.Bool().Draw(rt, "sym_default") {
-		symDef := rapid.SampledFrom([]string{"-", "(", ")", "[", "<", ">", "VAL"}).Draw(rt, "sym_def_tok")
-		if rapid.Bool().Draw(rt, "sym_default_multi") {
-			b.WriteString(fmt.Sprintf("  optional MyType u = 2 [default = %s%s, deprecated = true];\n", symDef, nextInlineTransition()))
-		} else {
-			b.WriteString(fmt.Sprintf("  optional MyType u = 2 [default = %s];\n", symDef))
-		}
-	}
-	if isEditions {
-		b.WriteString("  reserved old_id, legacy_tag;\n")
-	} else {
-		b.WriteString("  reserved \"old_\" \"id\", 'legacy_tag';\n")
-	}
-	b.WriteString("}" + maybeDualTrailing())
-	b.WriteString("message Tail {}\n")
-	return b.String()
 }

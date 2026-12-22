@@ -30,6 +30,7 @@
 | **Tier 3** | `protoc` (root) | Thin, pure convenience entry points (`Compile`, `Parse`, `Format`, `NewWorkspace`) over virtual sources and byte slices. |
 | **Tier 3** | `source/hostfs` | Outer host filesystem `-I` include-directory and `<virtual>=<disk>` prefix-mapping `source.Resolver` with `os.Root` symlink confinement and shadowing detection. |
 | **Internal** | `internal/arch` | Mechanical tier-DAG, registry-isolation, ambient-I/O, and file-pairing proofs. |
+| **Internal** | `internal/protogen` | Shared test-only composable `rapid` property-testing generators for `.proto` trivia, ASTs, multi-file DAGs, descriptor multigraphs, and state machines. |
 | **Internal** | `internal/testoracle` | Pinned differential reference compiler provisioning and admission harness. |
 
 ## Compilation Pipeline
@@ -62,6 +63,6 @@ Authoritative behavioral and wire contracts live under `docs/specs/`:
 ## Verification Strategy
 
 - **Mechanical architecture proofs (`internal/arch`):** Unit tests parse repository ASTs to verify tier DAG boundaries, absence of `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes` access, ambient OS I/O confinement, and 1:1 file-to-test pairing.
-- **Unit, property, and fuzz suites:** Core packages pair deterministic boundary matrices with `rapid` property tests, and standalone default-build `fuzz_test.go` targets cover untrusted parser, codec, wire, path, and editor inputs.
+- **Unit, property, and fuzz suites:** Core packages pair deterministic boundary matrices with `rapid` property tests backed by shared shrink-monotonic generators in `internal/protogen`, and standalone default-build `fuzz_test.go` targets cover untrusted parser, codec, wire, path, and editor inputs.
 - **Differential conformance (`//go:build protocgo_oracle`):** Opt-in `oracle_test.go` suites compare emitted `FileDescriptorSet`, `SourceCodeInfo`, edition inheritance, `RETENTION_SOURCE` stripping, and plugin insertion-point output against a reproducibly built pinned reference compiler managed by `internal/testoracle`.
 - **Specification bindings (`.stipulator/`):** Authoritative behavioral contracts in `docs/specs/` are bound to their implementing symbols and witnessing tests via `.stipulator/`.

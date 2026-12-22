@@ -2,7 +2,6 @@ package syntax_test
 
 import (
 	"bytes"
-	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/syntax"
 	"pgregory.net/rapid"
 )
@@ -492,14 +492,25 @@ func TestRapidGrammarSoupLosslessAndPanicFree(t *testing.T) {
 	}
 
 	seps := []string{"", " ", "\n"}
+	type soupAtom struct {
+		tok string
+		sep string
+	}
+	atomGen := rapid.Custom(func(rt *rapid.T) soupAtom {
+		return soupAtom{
+			tok: rapid.SampledFrom(vocab).Draw(rt, "tok"),
+			sep: rapid.SampledFrom(seps).Draw(rt, "sep"),
+		}
+	})
+	soupGen := rapid.SliceOfN(atomGen, 0, 80)
 	rapid.Check(t, func(rt *rapid.T) {
-		parts := rapid.SliceOfN(rapid.SampledFrom(vocab), 0, 80).Draw(rt, "tokens")
+		atoms := soupGen.Draw(rt, "atoms")
 		var sb strings.Builder
-		for i, p := range parts {
+		for i, a := range atoms {
 			if i > 0 {
-				sb.WriteString(rapid.SampledFrom(seps).Draw(rt, "sep"))
+				sb.WriteString(a.sep)
 			}
-			sb.WriteString(p)
+			sb.WriteString(a.tok)
 		}
 		src := []byte(sb.String())
 		tr := syntax.Parse(src, syntax.Options{File: "soup.proto"})
@@ -1741,133 +1752,13 @@ message Holder {
 func TestRapidDifferentialDraftInjectionPreservesDeclarations(t *testing.T) {
 	t.Parallel()
 
-	type modeSpec struct {
-		hdr       string
-		vis       string
-		optLabel  string
-		resNames  string
-		allowOptI bool
-	}
-	modes := []modeSpec{
-		{hdr: `syntax = "proto2";`, vis: "", optLabel: "optional ", resNames: `reserved "r_one", "r_two";`},
-		{hdr: `syntax = "proto3";`, vis: "", optLabel: "", resNames: `reserved "r_one", "r_two";`},
-		{hdr: `edition = "2023";`, vis: "", optLabel: "", resNames: `reserved r_one, r_two;`},
-		{hdr: `edition = "2024";`, vis: "export ", optLabel: "", resNames: `reserved r_one, r_two;`, allowOptI: true},
-		{hdr: `edition = "2026";`, vis: "export ", optLabel: "", resNames: `reserved r_one, r_two;`, allowOptI: true},
-	}
-
-	topDrafts := []string{
-		"import",
-		"import \"unterminated",
-		"package",
-		"package broken.",
-		"option",
-		"option java_package =",
-		"option java_package = \"esc\\\"",
-		"extend broken.",
-		"message",
-		"enum",
-		"service",
-	}
-	msgDrafts := []string{
-		"string draft_field",
-		"repeated",
-		"dep.v1.",
-		"map<string,",
-		"int32 bad_opt = 99 [(",
-		"reserved",
-		"option",
-		"option deprecated =",
-		"oneof",
-	}
-	oneofDrafts := []string{
-		"string oneof_draft",
-		"int32 oneof_eq =",
-		"option (bad_oneof =",
-	}
-	enumDrafts := []string{
-		"DRAFT_VAL",
-		"DRAFT_EQ =",
-		"DRAFT_OPT = 99 [",
-		"reserved",
-		"option deprecated =",
-	}
-	svcDrafts := []string{
-		"rpc",
-		"rpc Draft(",
-		"rpc DraftStream(stream",
-		"option (svc_draft) =",
-	}
+	draftCfg := protogen.DefaultDraftConfig()
+	draftGen := protogen.SpliceDraftFaults(draftCfg)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		ms := rapid.SampledFrom(modes).Draw(rt, "mode")
-		impCount := rapid.IntRange(1, 3).Draw(rt, "imp_count")
-		msgCount := rapid.IntRange(1, 3).Draw(rt, "msg_count")
-		injectTop := rapid.Bool().Draw(rt, "inject_top")
-		injectMsg := rapid.Bool().Draw(rt, "inject_msg")
-		injectOneof := rapid.Bool().Draw(rt, "inject_oneof")
-		injectEnum := rapid.Bool().Draw(rt, "inject_enum")
-		injectSvc := rapid.Bool().Draw(rt, "inject_svc")
-		if !injectTop && !injectMsg && !injectOneof && !injectEnum && !injectSvc {
-			injectMsg = true
-		}
-
-		topDraft := rapid.SampledFrom(topDrafts).Draw(rt, "top_draft")
-		msgDraft := rapid.SampledFrom(msgDrafts).Draw(rt, "msg_draft")
-		oneofDraft := rapid.SampledFrom(oneofDrafts).Draw(rt, "oneof_draft")
-		enumDraft := rapid.SampledFrom(enumDrafts).Draw(rt, "enum_draft")
-		svcDraft := rapid.SampledFrom(svcDrafts).Draw(rt, "svc_draft")
-
-		buildFile := func(withDrafts bool) []byte {
-			var sb strings.Builder
-			sb.WriteString(ms.hdr + "\n")
-			sb.WriteString("package acme.gen.v1;\n")
-			for i := range impCount {
-				if ms.allowOptI && i == impCount-1 && impCount > 1 {
-					fmt.Fprintf(&sb, "import option \"dep_%d.proto\";\n", i)
-				} else {
-					fmt.Fprintf(&sb, "import \"dep_%d.proto\";\n", i)
-				}
-			}
-			if withDrafts && injectTop {
-				sb.WriteString(topDraft + "\n")
-			}
-			for i := range msgCount {
-				fmt.Fprintf(&sb, "%smessage Msg%d {\n", ms.vis, i)
-				fmt.Fprintf(&sb, "  %sint32 f_a = 1;\n", ms.optLabel)
-				if withDrafts && injectMsg && i == 0 {
-					sb.WriteString("  " + msgDraft + "\n")
-				}
-				sb.WriteString("  " + ms.resNames + "\n")
-				fmt.Fprintf(&sb, "  %sstring f_b = 2;\n", ms.optLabel)
-				fmt.Fprintf(&sb, "  %smessage Nested%d {\n    %sint32 id = 1;\n  }\n", ms.vis, i, ms.optLabel)
-				sb.WriteString("  oneof pick {\n")
-				if withDrafts && injectOneof && i == 0 {
-					sb.WriteString("    " + oneofDraft + "\n")
-				}
-				sb.WriteString("    string branch_a = 3;\n")
-				sb.WriteString("  }\n")
-				sb.WriteString("}\n")
-			}
-			fmt.Fprintf(&sb, "%senum Kind {\n", ms.vis)
-			sb.WriteString("  KIND_ZERO = 0;\n")
-			if withDrafts && injectEnum {
-				sb.WriteString("  " + enumDraft + "\n")
-			}
-			sb.WriteString("  KIND_ONE = 1;\n")
-			sb.WriteString("}\n")
-
-			sb.WriteString("service GenService {\n")
-			if withDrafts && injectSvc {
-				sb.WriteString("  " + svcDraft + "\n")
-			}
-			sb.WriteString("  rpc Execute(Msg0) returns (Msg0);\n")
-			sb.WriteString("}\n")
-			return []byte(sb.String())
-		}
-
-		cleanSrc := buildFile(false)
-		brokenSrc := buildFile(true)
+		draft := draftGen.Draw(rt, "draft")
+		cleanSrc := []byte(draft.CleanSource)
+		brokenSrc := []byte(draft.BrokenSource)
 
 		cleanTree := syntax.Parse(cleanSrc, syntax.Options{File: "clean.proto"})
 		if cleanTree.HasErrors() {
@@ -1882,73 +1773,113 @@ func TestRapidDifferentialDraftInjectionPreservesDeclarations(t *testing.T) {
 		}
 		assertNoZeroChildrenInteriorNodes(rt, brokenTree.Root())
 
-		// Every valid import, message, nested message, oneof, enum value, and RPC
-		// from cleanTree must survive intact in brokenTree.
+		// Every valid import, top-level message, nested message, field, oneof
+		// branch, enum value, and service RPC from cleanTree must survive intact
+		// in brokenTree.
 		for _, wantImp := range cleanTree.DeclaredImports() {
 			if !slices.Contains(brokenTree.DeclaredImports(), wantImp) {
 				rt.Fatalf("missing import %q in %v\n%s", wantImp, brokenTree.DeclaredImports(), brokenSrc)
 			}
 		}
-		wantMsgs := collectMessageNames(cleanTree.View())
-		gotMsgs := collectMessageNames(brokenTree.View())
-		for _, wm := range wantMsgs {
-			if !slices.Contains(gotMsgs, wm) {
-				rt.Fatalf("missing top-level message %q in %v\n%s", wm, gotMsgs, brokenSrc)
+
+		brokenMsgs := make(map[string]syntax.MessageDecl)
+		for bm := range brokenTree.View().Messages() {
+			if nm, ok := bm.NameToken(); ok {
+				brokenMsgs[nm.Text()] = bm
 			}
 		}
-		for m := range brokenTree.View().Messages() {
-			nm, ok := m.NameToken()
-			if !ok || !strings.HasPrefix(nm.Text(), "Msg") {
+		for cm := range cleanTree.View().Messages() {
+			nm, ok := cm.NameToken()
+			if !ok {
 				continue
 			}
-			flds := collectFieldNames(m)
-			if !slices.Contains(flds, "f_a") || !slices.Contains(flds, "f_b") {
-				rt.Fatalf("message %s fields = %v, missing f_a or f_b\n%s", nm.Text(), flds, brokenSrc)
+			bm, found := brokenMsgs[nm.Text()]
+			if !found {
+				rt.Fatalf("missing top-level message %q in broken tree\n%s", nm.Text(), brokenSrc)
 			}
-			if len(collectNestedMessageNames(m)) == 0 {
-				rt.Fatalf("message %s lost nested message\n%s", nm.Text(), brokenSrc)
-			}
-			oneofs := slices.Collect(m.Oneofs())
-			if len(oneofs) == 0 {
-				rt.Fatalf("message %s lost oneof\n%s", nm.Text(), brokenSrc)
-			}
-			var ooFields []string
-			for fd := range oneofs[len(oneofs)-1].Fields() {
-				if fn, ok := fd.NameToken(); ok {
-					ooFields = append(ooFields, fn.Text())
+			gotFields := collectFieldNames(bm)
+			for _, wf := range collectFieldNames(cm) {
+				if !slices.Contains(gotFields, wf) {
+					rt.Fatalf("message %s fields = %v, missing %q\n%s", nm.Text(), gotFields, wf, brokenSrc)
 				}
 			}
-			if !slices.Contains(ooFields, "branch_a") {
-				rt.Fatalf("message %s oneof fields = %v, missing branch_a\n%s", nm.Text(), ooFields, brokenSrc)
+			gotNested := collectNestedMessageNames(bm)
+			for _, wn := range collectNestedMessageNames(cm) {
+				if !slices.Contains(gotNested, wn) {
+					rt.Fatalf("message %s nested messages = %v, missing %q\n%s", nm.Text(), gotNested, wn, brokenSrc)
+				}
 			}
-		}
-
-		var enumVals []string
-		for en := range brokenTree.View().Enums() {
-			if nm, ok := en.NameToken(); ok && nm.Text() == "Kind" {
-				for ev := range en.Values() {
-					if vn, ok := ev.NameToken(); ok {
-						enumVals = append(enumVals, vn.Text())
+			var gotOneofBranches []string
+			for boo := range bm.Oneofs() {
+				for bfd := range boo.Fields() {
+					if fn, ok := bfd.NameToken(); ok {
+						gotOneofBranches = append(gotOneofBranches, fn.Text())
+					}
+				}
+			}
+			for coo := range cm.Oneofs() {
+				for cfd := range coo.Fields() {
+					if fn, ok := cfd.NameToken(); ok && !slices.Contains(gotOneofBranches, fn.Text()) {
+						rt.Fatalf("message %s oneof branches = %v, missing %q\n%s", nm.Text(), gotOneofBranches, fn.Text(), brokenSrc)
 					}
 				}
 			}
 		}
-		if !slices.Contains(enumVals, "KIND_ZERO") || !slices.Contains(enumVals, "KIND_ONE") {
-			rt.Fatalf("enum Kind values = %v, missing KIND_ZERO or KIND_ONE\n%s", enumVals, brokenSrc)
-		}
 
-		var rpcNames []string
-		for svc := range brokenTree.View().Services() {
-			if nm, ok := svc.NameToken(); ok && nm.Text() == "GenService" {
-				for meth := range svc.Methods() {
-					if mn, ok := meth.NameToken(); ok {
-						rpcNames = append(rpcNames, mn.Text())
+		brokenEnums := make(map[string][]string)
+		for ben := range brokenTree.View().Enums() {
+			if nm, ok := ben.NameToken(); ok {
+				var vals []string
+				for bev := range ben.Values() {
+					if vn, ok := bev.NameToken(); ok {
+						vals = append(vals, vn.Text())
 					}
+				}
+				brokenEnums[nm.Text()] = vals
+			}
+		}
+		for cen := range cleanTree.View().Enums() {
+			nm, ok := cen.NameToken()
+			if !ok {
+				continue
+			}
+			gotVals, found := brokenEnums[nm.Text()]
+			if !found {
+				rt.Fatalf("missing top-level enum %q in broken tree\n%s", nm.Text(), brokenSrc)
+			}
+			for cev := range cen.Values() {
+				if vn, ok := cev.NameToken(); ok && !slices.Contains(gotVals, vn.Text()) {
+					rt.Fatalf("enum %s values = %v, missing %q\n%s", nm.Text(), gotVals, vn.Text(), brokenSrc)
 				}
 			}
 		}
-		if !slices.Contains(rpcNames, "Execute") {
-			rt.Fatalf("service GenService methods = %v, missing Execute\n%s", rpcNames, brokenSrc)
+
+		brokenSvcs := make(map[string][]string)
+		for bsvc := range brokenTree.View().Services() {
+			if nm, ok := bsvc.NameToken(); ok {
+				var methods []string
+				for bm := range bsvc.Methods() {
+					if mn, ok := bm.NameToken(); ok {
+						methods = append(methods, mn.Text())
+					}
+				}
+				brokenSvcs[nm.Text()] = methods
+			}
+		}
+		for csvc := range cleanTree.View().Services() {
+			nm, ok := csvc.NameToken()
+			if !ok {
+				continue
+			}
+			gotMethods, found := brokenSvcs[nm.Text()]
+			if !found {
+				rt.Fatalf("missing service %q in broken tree\n%s", nm.Text(), brokenSrc)
+			}
+			for cmeth := range csvc.Methods() {
+				if mn, ok := cmeth.NameToken(); ok && !slices.Contains(gotMethods, mn.Text()) {
+					rt.Fatalf("service %s methods = %v, missing %q\n%s", nm.Text(), gotMethods, mn.Text(), brokenSrc)
+				}
+			}
 		}
 	})
 }

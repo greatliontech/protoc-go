@@ -1,0 +1,490 @@
+package protogen_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"pgregory.net/rapid"
+)
+
+func TestMultigraphNilSafety(t *testing.T) {
+	t.Parallel()
+
+	var nilGraph *protogen.GeneratedMultigraph
+	if fds := nilGraph.FileDescriptorSet(true); len(fds.GetFile()) != 0 {
+		t.Fatalf("nil GeneratedMultigraph.FileDescriptorSet non-empty: %v", fds)
+	}
+	oracle := protogen.ComputeMultigraphOracle(nil)
+	if oracle.HasCycle || len(oracle.Paths) != 0 {
+		t.Fatalf("ComputeMultigraphOracle(nil) = %+v", oracle)
+	}
+
+	var nilOracle *protogen.MultigraphOracle
+	if nilOracle.ReachableClosure([]string{"a.proto"}) != nil {
+		t.Fatalf("nilOracle.ReachableClosure != nil")
+	}
+	if nilOracle.ReachableUnresolved([]string{"a.proto"}) != nil {
+		t.Fatalf("nilOracle.ReachableUnresolved != nil")
+	}
+	if nilOracle.VisibleImports("a.proto") != nil {
+		t.Fatalf("nilOracle.VisibleImports != nil")
+	}
+	if err := nilOracle.ValidatePostOrder(nil, nil); err != nil {
+		t.Fatalf("nilOracle.ValidatePostOrder(nil, nil) = %v", err)
+	}
+	if err := nilOracle.ValidatePostOrder(nil, []string{"a.proto"}); err == nil {
+		t.Fatalf("nilOracle.ValidatePostOrder(nil, non-empty) unexpectedly succeeded")
+	}
+}
+
+func TestMultigraphGenDifferentialAgainstDescriptorSetAndTopologicalClosure(t *testing.T) {
+	t.Parallel()
+
+	cfg := protogen.DefaultMultigraphConfig()
+	cfg.MinNodes = 1
+	cfg.MaxNodes = 6
+	cfg.MaxEdges = 12
+	gen := protogen.MultigraphGen(cfg)
+
+	sawPublic := false
+	sawWeak := false
+	sawOption := false
+
+	rapid.Check(t, func(rt *rapid.T) {
+		g := gen.Draw(rt, "graph")
+		oracle := protogen.ComputeMultigraphOracle(g)
+		if oracle.HasCycle {
+			rt.Fatalf("acyclic MultigraphConfig produced cycle: %v", oracle.CycleNodes)
+		}
+		for _, e := range g.Edges {
+			if (e.IsPublic && e.IsWeak) || (e.IsPublic && e.IsOption) || (e.IsWeak && e.IsOption) {
+				rt.Fatalf("non-exclusive edge modifiers: %+v", e)
+			}
+			fromSyntax := g.ByPath[e.From].Syntax
+			if e.IsOption && !fromSyntax.SupportsOptionImport() {
+				rt.Fatalf("IsOption edge emitted from %s (%s)", e.From, fromSyntax)
+			}
+			if e.IsWeak && !fromSyntax.SupportsWeakImport() {
+				rt.Fatalf("IsWeak edge emitted from %s (%s)", e.From, fromSyntax)
+			}
+			sawPublic = sawPublic || e.IsPublic
+			sawWeak = sawWeak || e.IsWeak
+			sawOption = sawOption || e.IsOption
+		}
+
+		fds := g.FileDescriptorSet(false)
+		set, err := descriptor.BuildFileDescriptorSet(fds, descriptor.DefaultBuildOptions())
+		if err != nil {
+			rt.Fatalf("BuildFileDescriptorSet failed on acyclic multigraph: %v", err)
+		}
+
+		allOrder := make([]string, 0, len(set.Files()))
+		allEntries := make([]protoreflect.FileDescriptor, 0, len(set.Files()))
+		for _, f := range set.Files() {
+			allOrder = append(allOrder, f.Path())
+			allEntries = append(allEntries, f)
+		}
+		if err := oracle.ValidatePostOrder(oracle.Paths, allOrder); err != nil {
+			rt.Fatalf("Set.Files() violated oracle post-order: %v", err)
+		}
+
+		// Differential check of TopologicalClosure and VisibleImportedFiles on every node.
+		for _, nd := range g.Nodes {
+			f, ok := set.FileByPath(nd.Path)
+			if !ok {
+				rt.Fatalf("missing built file %q", nd.Path)
+			}
+			closure := descriptor.TopologicalClosure([]protoreflect.FileDescriptor{f}, nil)
+			closurePaths := make([]string, 0, len(closure))
+			for _, cf := range closure {
+				closurePaths = append(closurePaths, cf.Path())
+			}
+			if err := oracle.ValidatePostOrder([]string{nd.Path}, closurePaths); err != nil {
+				rt.Fatalf("TopologicalClosure(%s) violated oracle post-order: %v", nd.Path, err)
+			}
+
+			var regImps []protoreflect.FileImport
+			for i := 0; i < f.Imports().Len(); i++ {
+				regImps = append(regImps, f.Imports().Get(i))
+			}
+			var optImps []protoreflect.FileImport
+			oimps := descriptor.OptionImports(f)
+			for i := 0; i < oimps.Len(); i++ {
+				optImps = append(optImps, oimps.Get(i))
+			}
+			vis := descriptor.VisibleImportedFiles(regImps, optImps)
+			gotVis := make([]string, 0, len(vis))
+			for _, vf := range vis {
+				gotVis = append(gotVis, vf.Path())
+			}
+			slices.Sort(gotVis)
+			wantVis := oracle.VisibleImports(nd.Path)
+			if !slices.Equal(gotVis, wantVis) {
+				rt.Fatalf("VisibleImportedFiles(%s) = %v, want oracle %v", nd.Path, gotVis, wantVis)
+			}
+		}
+		_ = allEntries
+	})
+	if !sawPublic || !sawWeak || !sawOption {
+		t.Fatalf("expected coverage of public (%v), weak (%v), and option (%v) edges",
+			sawPublic, sawWeak, sawOption)
+	}
+}
+
+func TestMultigraphGenCyclesParallelUnresolvedAndConflicts(t *testing.T) {
+	t.Parallel()
+
+	type fatalTB interface {
+		Helper()
+		Fatalf(string, ...any)
+	}
+
+	type buildOutcome struct {
+		cleanBuild              bool
+		hasParallel             bool
+		hasUnresOption          bool
+		hasUnresRuntime         bool
+		hasUnresWeak            bool
+		conflictRejectedCleanly bool
+	}
+
+	checkMultigraphAgainstDescriptorSet := func(tb fatalTB, g *protogen.GeneratedMultigraph) buildOutcome {
+		tb.Helper()
+		oracle := protogen.ComputeMultigraphOracle(g)
+		fdsWithConflicts := g.FileDescriptorSet(true)
+		if len(fdsWithConflicts.GetFile()) != len(g.Nodes)+len(g.Conflicts) {
+			tb.Fatalf("FileDescriptorSet(true) len = %d, want %d",
+				len(fdsWithConflicts.GetFile()), len(g.Nodes)+len(g.Conflicts))
+		}
+
+		type parallelKey struct {
+			from   string
+			to     string
+			option bool
+		}
+		seenEdgeKeys := make(map[parallelKey]bool, len(g.Edges))
+		var out buildOutcome
+		var unresOptionEdges []protogen.MultigraphEdge
+
+		for _, e := range g.Edges {
+			if (e.IsPublic && e.IsWeak) || (e.IsPublic && e.IsOption) || (e.IsWeak && e.IsOption) {
+				tb.Fatalf("non-exclusive edge modifiers: %+v", e)
+			}
+			fromSyntax := g.ByPath[e.From].Syntax
+			if e.IsOption && !fromSyntax.SupportsOptionImport() {
+				tb.Fatalf("IsOption edge emitted from %s (%s)", e.From, fromSyntax)
+			}
+			if e.IsWeak && !fromSyntax.SupportsWeakImport() {
+				tb.Fatalf("IsWeak edge emitted from %s (%s)", e.From, fromSyntax)
+			}
+			pk := parallelKey{from: e.From, to: e.To, option: e.IsOption}
+			if seenEdgeKeys[pk] {
+				out.hasParallel = true
+			}
+			seenEdgeKeys[pk] = true
+
+			if e.Unresolved {
+				if e.IsOption {
+					out.hasUnresOption = true
+					unresOptionEdges = append(unresOptionEdges, e)
+				} else {
+					out.hasUnresRuntime = true
+					if e.IsWeak {
+						out.hasUnresWeak = true
+					}
+				}
+			}
+		}
+
+		set, err := descriptor.BuildFileDescriptorSet(g.FileDescriptorSet(false), descriptor.DefaultBuildOptions())
+		if oracle.HasCycle || out.hasUnresRuntime {
+			if err == nil {
+				tb.Fatalf("BuildFileDescriptorSet unexpectedly succeeded (cycle=%v unresRuntime=%v edges=%+v)",
+					oracle.HasCycle, out.hasUnresRuntime, g.Edges)
+			}
+			if oracle.HasCycle {
+				if postErr := oracle.ValidatePostOrder(oracle.Paths, oracle.Paths); postErr == nil {
+					tb.Fatalf("ValidatePostOrder unexpectedly succeeded on cyclic graph %v", oracle.CycleNodes)
+				}
+			}
+		} else {
+			if err != nil {
+				tb.Fatalf("BuildFileDescriptorSet failed on clean graph (parallel=%v unresOpt=%v): %v",
+					out.hasParallel, out.hasUnresOption, err)
+			}
+			out.cleanBuild = true
+			builtOrder := make([]string, 0, len(set.Files()))
+			for _, f := range set.Files() {
+				builtOrder = append(builtOrder, f.Path())
+			}
+			if postErr := oracle.ValidatePostOrder(oracle.Paths, builtOrder); postErr != nil {
+				tb.Fatalf("Set.Files() violated oracle post-order: %v", postErr)
+			}
+			for _, e := range unresOptionEdges {
+				f, ok := set.FileByPath(e.From)
+				if !ok {
+					tb.Fatalf("missing built file %q", e.From)
+				}
+				foundPlaceholder := false
+				oimps := descriptor.OptionImports(f)
+				for i := 0; i < oimps.Len(); i++ {
+					oi := oimps.Get(i)
+					if oi.Path() == e.To && oi.IsPlaceholder() {
+						foundPlaceholder = true
+						break
+					}
+				}
+				if !foundPlaceholder {
+					tb.Fatalf("missing placeholder OptionImport %q on %q", e.To, e.From)
+				}
+			}
+		}
+
+		if len(g.Conflicts) > 0 {
+			if _, confErr := descriptor.BuildFileDescriptorSet(fdsWithConflicts, descriptor.DefaultBuildOptions()); confErr == nil {
+				tb.Fatalf("BuildFileDescriptorSet(includeConflicts=true) unexpectedly succeeded with %d conflicts",
+					len(g.Conflicts))
+			}
+			if out.cleanBuild {
+				out.conflictRejectedCleanly = true
+			}
+		}
+		return out
+	}
+
+	fullCfg := protogen.DefaultMultigraphConfig()
+	fullCfg.MinNodes = 1
+	fullCfg.MaxNodes = 5
+	fullCfg.MaxEdges = 10
+	fullCfg.AllowCycles = true
+	fullCfg.AllowParallelEdges = true
+	fullCfg.AllowUnresolved = true
+	fullCfg.MaxUnresolved = 3
+	fullCfg.AllowConflicts = true
+	fullCfg.MaxConflicts = 2
+	fullGen := protogen.MultigraphGen(fullCfg)
+
+	sawCycleOnlyReject := false
+	rapid.Check(t, func(rt *rapid.T) {
+		g := fullGen.Draw(rt, "full_graph")
+		out := checkMultigraphAgainstDescriptorSet(rt, g)
+		if !out.cleanBuild && !out.hasUnresRuntime {
+			sawCycleOnlyReject = true
+		}
+	})
+	if !sawCycleOnlyReject {
+		t.Fatalf("expected cyclic multigraph sweep to exercise pure cycle rejection")
+	}
+
+	acyclicCfg := protogen.DefaultMultigraphConfig()
+	acyclicCfg.MinNodes = 2
+	acyclicCfg.MaxNodes = 5
+	acyclicCfg.MaxEdges = 14
+	acyclicCfg.AllowCycles = false
+	acyclicCfg.AllowParallelEdges = true
+	acyclicCfg.AllowUnresolved = true
+	acyclicCfg.MaxUnresolved = 3
+	acyclicCfg.AllowConflicts = true
+	acyclicCfg.MaxConflicts = 2
+	acyclicGen := protogen.MultigraphGen(acyclicCfg)
+
+	var (
+		sawCleanParallel        bool
+		sawCleanUnresOption     bool
+		sawUnresRuntimeReject   bool
+		sawUnresWeak            bool
+		sawConflictOnlyRejected bool
+	)
+	rapid.Check(t, func(rt *rapid.T) {
+		g := acyclicGen.Draw(rt, "acyclic_parallel_graph")
+		out := checkMultigraphAgainstDescriptorSet(rt, g)
+		if out.cleanBuild && out.hasParallel {
+			sawCleanParallel = true
+		}
+		if out.cleanBuild && out.hasUnresOption {
+			sawCleanUnresOption = true
+		}
+		if out.hasUnresRuntime {
+			sawUnresRuntimeReject = true
+		}
+		if out.hasUnresWeak {
+			sawUnresWeak = true
+		}
+		if out.conflictRejectedCleanly {
+			sawConflictOnlyRejected = true
+		}
+	})
+	if !sawCleanParallel || !sawCleanUnresOption || !sawUnresRuntimeReject || !sawUnresWeak || !sawConflictOnlyRejected {
+		t.Fatalf("incomplete acyclic multigraph regime coverage: cleanParallel=%v cleanUnresOption=%v unresRuntime=%v unresWeak=%v conflictOnly=%v",
+			sawCleanParallel, sawCleanUnresOption, sawUnresRuntimeReject, sawUnresWeak, sawConflictOnlyRejected)
+	}
+
+	plainGen := protogen.MultigraphGen(protogen.MultigraphConfig{
+		MinNodes:        2,
+		MaxNodes:        4,
+		MaxEdges:        8,
+		AllowUnresolved: true,
+		MaxUnresolved:   2,
+	})
+	rapid.Check(t, func(rt *rapid.T) {
+		g := plainGen.Draw(rt, "plain_graph")
+		for _, e := range g.Edges {
+			if e.IsPublic || e.IsWeak || e.IsOption {
+				rt.Fatalf("plain MultigraphConfig emitted modified edge: %+v", e)
+			}
+		}
+	})
+}
+
+func TestMultigraphOraclePostOrderRejectsInvalidOrders(t *testing.T) {
+	t.Parallel()
+
+	twoNode := &protogen.GeneratedMultigraph{
+		Nodes: []protogen.MultigraphNode{
+			{Index: 0, Path: "node_0.proto", Package: "graph.n0", Syntax: protogen.Proto3},
+			{Index: 1, Path: "node_1.proto", Package: "graph.n1", Syntax: protogen.Proto3},
+		},
+		Edges: []protogen.MultigraphEdge{
+			{From: "node_1.proto", To: "node_0.proto"},
+		},
+	}
+	oracle := protogen.ComputeMultigraphOracle(twoNode)
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto", "node_0.proto"}); err == nil {
+		t.Fatalf("expected duplicate rejection")
+	}
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto"}); err == nil {
+		t.Fatalf("expected missing node rejection")
+	}
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_1.proto", "node_0.proto"}); err == nil {
+		t.Fatalf("expected reversed dependency order rejection")
+	}
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto", "node_1.proto"}); err != nil {
+		t.Fatalf("valid post-order rejected: %v", err)
+	}
+}
+
+func TestMultigraphGenShrinksToMinimalCounterexamples(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	t.Run("cycle_property_shrinks_to_1_or_2_nodes_and_minimal_edges", func(t *testing.T) {
+		cfg := protogen.DefaultMultigraphConfig()
+		cfg.MinNodes = 1
+		cfg.MaxNodes = 6
+		cfg.MaxEdges = 12
+		cfg.AllowCycles = true
+		gen := protogen.MultigraphGen(cfg)
+
+		var shrunk *protogen.GeneratedMultigraph
+		capTB := &shrinkCaptureTB{name: "TestMultigraphCycleShrink"}
+		rapid.Check(capTB, func(rt *rapid.T) {
+			g := gen.Draw(rt, "graph")
+			shrunk = g
+			oracle := protogen.ComputeMultigraphOracle(g)
+			if oracle.HasCycle {
+				rt.Fatalf("cycle detected")
+			}
+		})
+		if !capTB.Failed() || shrunk == nil {
+			t.Fatalf("expected cycle to be found")
+		}
+		if len(shrunk.Nodes) > 2 || len(shrunk.Edges) > len(shrunk.Nodes) || len(shrunk.Edges) == 0 {
+			t.Fatalf("cycle counterexample did not shrink to minimal 1-2 node cycle: nodes=%d edges=%+v",
+				len(shrunk.Nodes), shrunk.Edges)
+		}
+		for _, e := range shrunk.Edges {
+			if e.IsPublic || e.IsWeak || e.IsOption {
+				t.Fatalf("shrunk cycle edge retained unnecessary modifier flags: %+v", e)
+			}
+		}
+	})
+
+	t.Run("distinct_reachability_shrinks_to_2_nodes_1_edge", func(t *testing.T) {
+		cfg := protogen.DefaultMultigraphConfig()
+		cfg.MinNodes = 1
+		cfg.MaxNodes = 6
+		cfg.MaxEdges = 12
+		gen := protogen.MultigraphGen(cfg)
+
+		var shrunk *protogen.GeneratedMultigraph
+		capTB := &shrinkCaptureTB{name: "TestMultigraphEdgeShrink"}
+		rapid.Check(capTB, func(rt *rapid.T) {
+			g := gen.Draw(rt, "graph")
+			shrunk = g
+			oracle := protogen.ComputeMultigraphOracle(g)
+			for u := range len(oracle.Paths) {
+				for v := range len(oracle.Paths) {
+					if u != v && oracle.AllReach[u][v] {
+						rt.Fatalf("distinct reachability")
+					}
+				}
+			}
+		})
+		if !capTB.Failed() || shrunk == nil {
+			t.Fatalf("expected distinct reachability to be found")
+		}
+		if len(shrunk.Nodes) != 2 || len(shrunk.Edges) != 1 {
+			t.Fatalf("shrunk graph = (%d nodes, %d edges), want (2 nodes, 1 edge)",
+				len(shrunk.Nodes), len(shrunk.Edges))
+		}
+		if e := shrunk.Edges[0]; e.IsPublic || e.IsWeak || e.IsOption {
+			t.Fatalf("shrunk reachability edge retained modifier flags: %+v", e)
+		}
+	})
+
+	t.Run("edition_2024_plus_option_edge_shrinks_to_plain_import", func(t *testing.T) {
+		cfg := protogen.DefaultMultigraphConfig()
+		cfg.MinNodes = 2
+		cfg.MaxNodes = 6
+		cfg.MaxEdges = 12
+		gen := protogen.MultigraphGen(cfg)
+
+		var shrunk *protogen.GeneratedMultigraph
+		startedFromOption := false
+		capTB := &shrinkCaptureTB{name: "TestMultigraphEdition2024OptionEdgeShrink"}
+		rapid.Check(capTB, func(rt *rapid.T) {
+			g := gen.Draw(rt, "graph")
+			if !startedFromOption {
+				hasOpt := false
+				for _, e := range g.Edges {
+					if e.IsOption {
+						hasOpt = true
+						break
+					}
+				}
+				if !hasOpt {
+					return
+				}
+				startedFromOption = true
+			}
+			oracle := protogen.ComputeMultigraphOracle(g)
+			for u, p := range oracle.Paths {
+				if !g.ByPath[p].Syntax.SupportsOptionImport() {
+					continue
+				}
+				for v := range len(oracle.Paths) {
+					if u != v && oracle.AllReach[u][v] {
+						shrunk = g
+						rt.Fatalf("edition 2024+ reachability")
+					}
+				}
+			}
+		})
+		if !capTB.Failed() || shrunk == nil {
+			t.Fatalf("expected Edition 2024+ option-import counterexample to be found")
+		}
+		if len(shrunk.Nodes) != 2 || len(shrunk.Edges) != 1 {
+			t.Fatalf("shrunk graph = (%d nodes, %d edges), want (2 nodes, 1 edge)",
+				len(shrunk.Nodes), len(shrunk.Edges))
+		}
+		e := shrunk.Edges[0]
+		if fromSyntax := shrunk.ByPath[e.From].Syntax; fromSyntax != protogen.Edition2024 {
+			t.Fatalf("shrunk importer syntax = %s, want 2024", fromSyntax)
+		}
+		if e.IsPublic || e.IsWeak || e.IsOption {
+			t.Fatalf("shrunk Edition 2024+ edge retained modifier flags: %+v", e)
+		}
+	})
+}

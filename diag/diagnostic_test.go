@@ -121,30 +121,44 @@ func TestDiagnosticFormattingSingleAndCrossFile(t *testing.T) {
 	}
 }
 
-func genDiagnostic(t *rapid.T, label string) Diagnostic {
+func labelGen() *rapid.Generator[Label] {
+	files := []string{"", "a.proto", "b.proto"}
+	msgs := []string{"m1", "m2"}
+	return rapid.Custom(func(rt *rapid.T) Label {
+		return Label{
+			File: rapid.SampledFrom(files).Draw(rt, "file"),
+			Span: span.Span{
+				Start: rapid.IntRange(0, 5).Draw(rt, "start"),
+				End:   rapid.IntRange(0, 5).Draw(rt, "end"),
+			},
+			Message: rapid.SampledFrom(msgs).Draw(rt, "msg"),
+		}
+	})
+}
+
+func diagnosticGen() *rapid.Generator[Diagnostic] {
 	files := []string{"", "a.proto", "b.proto"}
 	codes := []Code{"c1", "c2", "c3"}
 	msgs := []string{"m1", "m2"}
-	nLabels := rapid.IntRange(0, 2).Draw(t, label+".nLabels")
-	var labels []Label
-	if nLabels > 0 {
-		labels = make([]Label, nLabels)
-		for i := range labels {
-			labels[i] = Label{
-				File:    rapid.SampledFrom(files).Draw(t, label+".lfile"),
-				Span:    span.Span{Start: rapid.IntRange(0, 5).Draw(t, label+".ls"), End: rapid.IntRange(0, 5).Draw(t, label+".le")},
-				Message: rapid.SampledFrom(msgs).Draw(t, label+".lmsg"),
-			}
+	sevs := []Severity{SeverityError, SeverityWarning}
+	lblGen := labelGen()
+	return rapid.Custom(func(rt *rapid.T) Diagnostic {
+		labels := rapid.SliceOfN(lblGen, 0, 2).Draw(rt, "labels")
+		if len(labels) == 0 {
+			labels = nil
 		}
-	}
-	return Diagnostic{
-		Severity: Severity(rapid.IntRange(0, 1).Draw(t, label+".sev")),
-		Code:     rapid.SampledFrom(codes).Draw(t, label+".code"),
-		File:     rapid.SampledFrom(files).Draw(t, label+".file"),
-		Span:     span.Span{Start: rapid.IntRange(0, 8).Draw(t, label+".s"), End: rapid.IntRange(0, 8).Draw(t, label+".e")},
-		Message:  rapid.SampledFrom(msgs).Draw(t, label+".msg"),
-		Labels:   labels,
-	}
+		return Diagnostic{
+			Severity: rapid.SampledFrom(sevs).Draw(rt, "sev"),
+			Code:     rapid.SampledFrom(codes).Draw(rt, "code"),
+			File:     rapid.SampledFrom(files).Draw(rt, "file"),
+			Span: span.Span{
+				Start: rapid.IntRange(0, 8).Draw(rt, "start"),
+				End:   rapid.IntRange(0, 8).Draw(rt, "end"),
+			},
+			Message: rapid.SampledFrom(msgs).Draw(rt, "msg"),
+			Labels:  labels,
+		}
+	})
 }
 
 func TestCompareTotalOrderRapid(t *testing.T) {
@@ -198,10 +212,11 @@ func TestCompareTotalOrderRapid(t *testing.T) {
 		}
 	}
 
+	gen := diagnosticGen()
 	rapid.Check(t, func(t *rapid.T) {
-		a := genDiagnostic(t, "a")
-		b := genDiagnostic(t, "b")
-		c := genDiagnostic(t, "c")
+		a := gen.Draw(t, "a")
+		b := gen.Draw(t, "b")
+		c := gen.Draw(t, "c")
 
 		if Compare(a, a) != 0 {
 			t.Fatalf("irreflexive Compare(a, a) != 0")

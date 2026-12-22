@@ -345,9 +345,10 @@ func CUnescapeBytes(escaped string) ([]byte, error) {
 			dst = append(dst, c)
 			continue
 		}
+		slashOffset := i
 		i++
 		if i >= len(escaped) {
-			return nil, errors.New("trailing backslash in C-escaped bytes")
+			return nil, unescapeErr(slashOffset, "trailing backslash in C-escaped bytes")
 		}
 		switch escaped[i] {
 		case 'a':
@@ -383,12 +384,12 @@ func CUnescapeBytes(escaped string) ([]byte, error) {
 				val = val*8 + int(escaped[i]-'0')
 			}
 			if val > 0xFF {
-				return nil, fmt.Errorf("octal escape \\%o exceeds 0xff", val)
+				return nil, unescapeErr(slashOffset, fmt.Sprintf("octal escape \\%o exceeds 0xff", val))
 			}
 			dst = append(dst, byte(val))
 		case 'x', 'X':
 			if i+1 >= len(escaped) || !isHexDigit(escaped[i+1]) {
-				return nil, errors.New("missing hex digits after \\x")
+				return nil, unescapeErr(slashOffset, "missing hex digits after \\x")
 			}
 			val := 0
 			for i+1 < len(escaped) && isHexDigit(escaped[i+1]) {
@@ -396,34 +397,34 @@ func CUnescapeBytes(escaped string) ([]byte, error) {
 				d, _ := digitValue(escaped[i])
 				val = (val << 4) + d
 				if val > 0xFF {
-					return nil, errors.New("hex escape exceeds 0xff")
+					return nil, unescapeErr(slashOffset, "hex escape exceeds 0xff")
 				}
 			}
 			dst = append(dst, byte(val))
 		case 'u':
 			cp, ok := readFixedHex(escaped[i+1:], 4)
 			if !ok {
-				return nil, errors.New("invalid \\u escape in C-escaped bytes")
+				return nil, unescapeErr(slashOffset, "invalid \\u escape in C-escaped bytes")
 			}
 			i += 4
 			r := rune(cp)
 			if !utf8.ValidRune(r) {
-				return nil, fmt.Errorf("surrogate rune U+%04X invalid in C-escaped bytes", cp)
+				return nil, unescapeErr(slashOffset, fmt.Sprintf("surrogate rune U+%04X invalid in C-escaped bytes", cp))
 			}
 			dst = utf8.AppendRune(dst, r)
 		case 'U':
 			cp, ok := readFixedHex(escaped[i+1:], 8)
 			if !ok || cp > 0x10FFFF {
-				return nil, errors.New("invalid \\U escape in C-escaped bytes")
+				return nil, unescapeErr(slashOffset, "invalid \\U escape in C-escaped bytes")
 			}
 			i += 8
 			r := rune(cp)
 			if !utf8.ValidRune(r) {
-				return nil, fmt.Errorf("surrogate rune U+%04X invalid in C-escaped bytes", cp)
+				return nil, unescapeErr(slashOffset, fmt.Sprintf("surrogate rune U+%04X invalid in C-escaped bytes", cp))
 			}
 			dst = utf8.AppendRune(dst, r)
 		default:
-			return nil, fmt.Errorf("unknown escape sequence \\%c", escaped[i])
+			return nil, unescapeErr(slashOffset, fmt.Sprintf("unknown escape sequence \\%c", escaped[i]))
 		}
 	}
 	return dst, nil
