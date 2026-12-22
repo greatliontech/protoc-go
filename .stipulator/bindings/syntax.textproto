@@ -383,8 +383,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.Parse"
   role: BINDING_ROLE_IMPLEMENTS
@@ -393,8 +393,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.ParseAggregate"
   role: BINDING_ROLE_IMPLEMENTS
@@ -403,8 +403,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.ParseEditionName"
   role: BINDING_ROLE_IMPLEMENTS
@@ -413,8 +413,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestHeaderSyntaxAndEditionRules"
   role: BINDING_ROLE_TESTS
@@ -423,8 +423,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestImportModifiersAndOrderingAcrossEditions"
   role: BINDING_ROLE_TESTS
@@ -433,8 +433,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestVisibilityLookaheadDisambiguationMatrix"
   role: BINDING_ROLE_TESTS
@@ -443,8 +443,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestMapTwoTokenLookaheadAndNestingDepth"
   role: BINDING_ROLE_TESTS
@@ -453,8 +453,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestLabelsGroupsOneofsReservedEnumsAndOptions"
   role: BINDING_ROLE_TESTS
@@ -463,8 +463,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestErrorRecoveryPreservesSurroundingDeclarations"
   role: BINDING_ROLE_TESTS
@@ -473,8 +473,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestParseAggregateValidAndStandaloneTextFormat"
   role: BINDING_ROLE_TESTS
@@ -483,8 +483,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestAggregateDiagnosticsAndOuterProtoIsolation"
   role: BINDING_ROLE_TESTS
@@ -493,8 +493,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestOracleIncludeProtoCorpusLosslessAndCleanParse"
   role: BINDING_ROLE_TESTS
@@ -503,8 +503,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.TestOracleDifferentialSyntaxAcceptanceAndRejection"
   role: BINDING_ROLE_TESTS
@@ -513,8 +513,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.ParseSignedInt32Element"
   role: BINDING_ROLE_IMPLEMENTS
@@ -523,10 +523,90 @@ bindings {
 
 bindings {
   requirement_id: "REQ-syntax-grammar-and-recovery"
-  content_hash: "aaff940a1dcc6255a8ffb4a9db59c7cc7092542ef0fea68f4271f0c2ed59eff3"
-  source_hash: "41825a193b547bd868f12d84a74b2b09e015a1b42334740b86f66863a2c9575e"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
   backend: "go"
   symbol: "github.com/greatliontech/protoc-go/syntax.ParseSignedInt64Element"
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "511c4107ba26997fff56f22cbf018707c7490c8078487e6df4de8973504e08c5"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.IsTerminatedString"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "13678698c2f1fcc047d4358d2bcf142b2718c32568a7bd69e4b1a4306bab000c"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lexing-and-literals"
+  content_hash: "db230c1d185c87f3372d64f3e58df744e051aa6006589cfa36a34139f278c06a"
+  source_hash: "20fab2d8407228310eacb86373876fdd3648ceccd85207278f60fcf5aad6d132"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/token.TestIsTerminatedString"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "56cdb2609c00a6732d56107db23ff25eba0ba3afe9965109207fa396d352ef7e"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lossless-cst"
+  content_hash: "48ae1a7c7d756b0b41e82c18ddb785d8607932766340fe1674b674dd3ccf44ff"
+  source_hash: "fab8c792899a5a6fdbc237276699573e2cf7db13e81702adbf1e62da8304c110"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.StringLiteral.IsTerminated"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a4796975d56829e283b1f5156faa5813480e25634fe7e30f8dfeadc3d03c1bfc"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-lossless-cst"
+  content_hash: "48ae1a7c7d756b0b41e82c18ddb785d8607932766340fe1674b674dd3ccf44ff"
+  source_hash: "fab8c792899a5a6fdbc237276699573e2cf7db13e81702adbf1e62da8304c110"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestStringLiteralIsTerminated"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d62e7e1e029c179b6ab1b9777ff51260b558bd3b3a910cb87fd9e264185c8da2"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestNewlineSynchronizationPositiveRecoveryMatrix"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "700423778343959c2d27d453e9dfdce3e33f6a72fa4fbf5d91a5d4ea2a9c91d8"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestValidMultilineNegativeControls"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "930bede027fe1633917d149887162f2b6036c29245712a96dd35075ac50bab88"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestRapidDifferentialDraftInjectionPreservesDeclarations"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b609b62666390ca318bff8d17a666d25591ead590f3a18f5bdf4a4af845bb210"
+}
+
+bindings {
+  requirement_id: "REQ-syntax-grammar-and-recovery"
+  content_hash: "6b713145a56425cfedcd4163f46415bb984035f740c4e53f25d635b99cad9da7"
+  source_hash: "2ee791f361307612d0ab863046be22153ba57053259e58d84d6c55d3d65ac53a"
+  backend: "go"
+  symbol: "github.com/greatliontech/protoc-go/syntax.TestMultilineDottedChainLookaheadLinearScaling"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bcc74349fcba9a674719391ea67639f7a63d42fc6ff4050b4dfa550bee7aea65"
 }

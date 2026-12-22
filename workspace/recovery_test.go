@@ -30,8 +30,8 @@ export message Outer {
 `)
 	tree := syntax.Parse(src, syntax.Options{File: "acme/broken.proto"})
 	layout := buildCursorTreeLayout(tree)
-	if len(layout.blanked) == 0 {
-		t.Fatalf("expected buildCursorTreeLayout to blank pre-block incomplete stubs")
+	if msgs := slices.Collect(tree.View().Messages()); len(msgs) != 1 || len(slices.Collect(msgs[0].Messages())) != 1 || len(layout.blanked) != 0 {
+		t.Fatalf("expected parser to recover Outer.SwallowedInner directly without blanking (blanked=%d)", len(layout.blanked))
 	}
 
 	var pkgs []protoreflect.FullName

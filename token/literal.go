@@ -18,11 +18,11 @@ const maxFloat32Clamp = 3.4028235677973366e+38
 // IsIdent reports whether s is a non-empty ASCII lexical identifier matching
 // [A-Za-z_][A-Za-z0-9_]*.
 func IsIdent(s string) bool {
-	if len(s) == 0 || !isIdentStart(s[0]) {
+	if len(s) == 0 || !IsIdentStart(s[0]) {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
-		if !isIdentContinue(s[i]) {
+		if !IsIdentContinue(s[i]) {
 			return false
 		}
 	}
@@ -169,6 +169,19 @@ func NarrowFloat32(v float64) float32 {
 	return float32(v)
 }
 
+// IsTerminatedString reports whether raw is a single- or double-quoted string
+// literal slice closed by a matching unescaped delimiter byte.
+func IsTerminatedString(raw []byte) bool {
+	if len(raw) < 2 || (raw[0] != '\'' && raw[0] != '"') || raw[len(raw)-1] != raw[0] {
+		return false
+	}
+	backslashes := 0
+	for i := len(raw) - 2; i >= 1 && raw[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes%2 == 0
+}
+
 // UnescapeString decodes a single- or double-quoted .proto / textformat string
 // token slice into raw bytes:
 //   - Standard escapes: \a \b \f \n \r \t \v \\ \? \' \"
@@ -222,11 +235,11 @@ func AppendUnescapedString(dst, raw []byte) []byte {
 			case esc == 'x' || esc == 'X':
 				code := 0
 				if i+1 < len(raw) {
-					if d, ok := hexValue(raw[i+1]); ok {
+					if d, ok := digitValue(raw[i+1]); ok {
 						i++
 						code = d
 						if i+1 < len(raw) {
-							if d2, ok2 := hexValue(raw[i+1]); ok2 {
+							if d2, ok2 := digitValue(raw[i+1]); ok2 {
 								i++
 								code = code*16 + d2
 							}
@@ -380,7 +393,7 @@ func CUnescapeBytes(escaped string) ([]byte, error) {
 			val := 0
 			for i+1 < len(escaped) && isHexDigit(escaped[i+1]) {
 				i++
-				d, _ := hexValue(escaped[i])
+				d, _ := digitValue(escaped[i])
 				val = (val << 4) + d
 				if val > 0xFF {
 					return nil, errors.New("hex escape exceeds 0xff")
@@ -473,7 +486,7 @@ func readFixedHex[S ~string | ~[]byte](s S, n int) (uint32, bool) {
 	}
 	var out uint32
 	for i := range n {
-		d, ok := hexValue(s[i])
+		d, ok := digitValue(s[i])
 		if !ok {
 			return 0, false
 		}
@@ -493,10 +506,6 @@ func digitValue(b byte) (int, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func hexValue(b byte) (int, bool) {
-	return digitValue(b)
 }
 
 func translateSimpleEscape(c byte) byte {

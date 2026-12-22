@@ -305,16 +305,18 @@ func (p *parser) parseMessageFieldName(outerBraceDepth int) (isAnyURL bool, ok b
 	if p.atSymbol("[") {
 		nMark := p.b.Mark()
 		openSpan := p.cur.Span
-		// Because p.peek() is never called on '[', p.hasPeek is guaranteed false
-		// and p.lex is positioned immediately after '[' (and its trailing trivia).
-		p.b.AddToken(p.cur)
-		p.tokenCount++
+		// Because lookahead past '[' is never buffered inside aggregate fields,
+		// p.peekQueue is guaranteed empty and p.lex is positioned immediately
+		// after '[' (and its trailing trivia).
+		if len(p.peekQueue) != 0 {
+			panic("syntax: non-empty lookahead queue before URL token scan")
+		}
+		p.addCurToken()
 		p.cur = p.lex.NextURLToken()
 
 		var sb strings.Builder
 		for p.cur.Kind == token.KindURLChars {
-			gt := p.b.AddToken(p.cur)
-			p.tokenCount++
+			gt := p.addCurToken()
 			sb.WriteString(gt.Text())
 			p.cur = p.lex.NextURLToken()
 		}
@@ -325,14 +327,12 @@ func (p *parser) parseMessageFieldName(outerBraceDepth int) (isAnyURL bool, ok b
 			// wrapping skipped tokens in KindError and switching back to standard mode.
 			errMark := p.b.Mark()
 			for !p.atEOF() && !p.atSymbol("]") && !(outerBraceDepth > 0 && p.atSymbol("}")) {
-				p.b.AddToken(p.cur)
-				p.tokenCount++
+				p.addCurToken()
 				p.cur = p.lex.NextURLToken()
 			}
 			p.finishNonEmpty(errMark, cst.KindError)
 			if p.atSymbol("]") {
-				p.b.AddToken(p.cur)
-				p.tokenCount++
+				p.addCurToken()
 				p.cur = p.lex.Next()
 			} else if p.atEOF() {
 				// Keep cur at EOF.
@@ -347,8 +347,7 @@ func (p *parser) parseMessageFieldName(outerBraceDepth int) (isAnyURL bool, ok b
 
 		closeSpan := p.cur.Span
 		// Consume ']' and resume standard token scanning for the token after ']'.
-		p.b.AddToken(p.cur)
-		p.tokenCount++
+		p.addCurToken()
 		p.cur = p.lex.Next()
 
 		p.b.StartNodeAt(nMark, cst.KindMessageFieldName)
@@ -424,7 +423,10 @@ func (p *parser) parseAggregateValue(hasColon bool, outerBraceDepth int) bool {
 	case p.cur.Kind == token.KindString:
 		sMark := p.b.Mark()
 		for p.cur.Kind == token.KindString {
-			p.bump()
+			gt := p.bump()
+			if !token.IsTerminatedString([]byte(gt.Text())) {
+				break
+			}
 		}
 		p.b.StartNodeAt(sMark, cst.KindStringLiteral)
 		p.b.FinishNode()

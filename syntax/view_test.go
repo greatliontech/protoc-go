@@ -796,3 +796,98 @@ func TestMethodNamedReturnsKeywordDistinction(t *testing.T) {
 		t.Fatalf("ReturnsKeyword() span %v did not follow NameToken() span %v", retTok.Span(), nameTok.Span())
 	}
 }
+
+func TestStringLiteralIsTerminated(t *testing.T) {
+	t.Parallel()
+
+	var zero syntax.StringLiteral
+	if zero.IsTerminated() {
+		t.Fatal("zero StringLiteral.IsTerminated() = true, want false")
+	}
+
+	validTree := syntax.Parse([]byte("syntax = \"proto3\";\nimport 'dep.proto';\noption (doc) = \"hello \"\n  'world\\'s \"best\"\\\\';\n"), syntax.DefaultOptions())
+	if validTree.HasErrors() {
+		t.Fatalf("unexpected parse errors: %v", validTree.Diagnostics())
+	}
+	synDecl, ok := validTree.View().Syntax()
+	if !ok {
+		t.Fatal("missing SyntaxDecl")
+	}
+	if synLit, ok := synDecl.Value(); !ok || !synLit.IsTerminated() {
+		t.Fatalf("SyntaxDecl.Value().IsTerminated() = %v (ok=%v), want true", synLit.IsTerminated(), ok)
+	}
+	imps := slices.Collect(validTree.View().Imports())
+	if len(imps) != 1 {
+		t.Fatalf("imports = %d, want 1", len(imps))
+	}
+	if pathLit, ok := imps[0].Path(); !ok || !pathLit.IsTerminated() {
+		t.Fatalf("ImportDecl.Path().IsTerminated() = %v (ok=%v), want true", pathLit.IsTerminated(), ok)
+	}
+	opts := slices.Collect(validTree.View().Options())
+	if len(opts) != 1 {
+		t.Fatalf("options = %d, want 1", len(opts))
+	}
+	optVal, ok := opts[0].ValueElement()
+	if !ok {
+		t.Fatal("missing OptionDecl.ValueElement()")
+	}
+	optNode, _ := optVal.AsNode()
+	optLit, ok := syntax.CastStringLiteral(optNode)
+	if !ok || !optLit.IsTerminated() {
+		t.Fatalf("concatenated OptionDecl StringLiteral.IsTerminated() = %v (ok=%v), want true", optLit.IsTerminated(), ok)
+	}
+
+	// Unterminated single-part and multi-part string literals must report
+	// IsTerminated() == false and stop before concatenating subsequent lines.
+	untermProto := syntax.Parse([]byte("syntax = \"proto3\";\nimport \"typing_incomplete\nimport \"ok.proto\";\noption (a) = \"head \" \"tail_unterm\noption (b) = \"esc\\\"\nmessage Survived {}\n"), syntax.DefaultOptions())
+	if !untermProto.HasProtoErrors() {
+		t.Fatal("expected errors on unterminated strings")
+	}
+	uImps := slices.Collect(untermProto.View().Imports())
+	if len(uImps) != 2 {
+		t.Fatalf("recovered imports = %d, want 2", len(uImps))
+	}
+	uPath0, _ := uImps[0].Path()
+	uPath1, _ := uImps[1].Path()
+	if uPath0.IsTerminated() {
+		t.Fatal("unterminated import path reported IsTerminated() == true")
+	}
+	if !uPath1.IsTerminated() {
+		t.Fatal("following valid import path reported IsTerminated() == false")
+	}
+	if p1, _ := uPath1.Unescaped(); p1 != "ok.proto" {
+		t.Fatalf("second import path = %q, want \"ok.proto\"", p1)
+	}
+	uOpts := slices.Collect(untermProto.View().Options())
+	if len(uOpts) != 2 {
+		t.Fatalf("recovered options = %d, want 2", len(uOpts))
+	}
+	for i, uOpt := range uOpts {
+		el, ok := uOpt.ValueElement()
+		if !ok {
+			t.Fatalf("uOpts[%d] missing ValueElement", i)
+		}
+		nd, _ := el.AsNode()
+		sl, ok := syntax.CastStringLiteral(nd)
+		if !ok || sl.IsTerminated() {
+			t.Fatalf("uOpts[%d] StringLiteral.IsTerminated() = %v (ok=%v), want false", i, sl.IsTerminated(), ok)
+		}
+	}
+	if len(slices.Collect(untermProto.View().Messages())) != 1 {
+		t.Fatal("expected message Survived after unterminated option strings")
+	}
+
+	// Aggregate unterminated string literal boundary.
+	aggTree := syntax.ParseAggregate([]byte("first: \"unterminated\nsecond: \"intact\"\n"), syntax.DefaultOptions())
+	aggFields := slices.Collect(aggTree.View().MessageFields())
+	if len(aggFields) != 2 {
+		t.Fatalf("aggregate fields = %d, want 2", len(aggFields))
+	}
+	nd0, _ := mustValueNode(t, aggFields[0])
+	sl0, _ := syntax.CastStringLiteral(nd0)
+	nd1, _ := mustValueNode(t, aggFields[1])
+	sl1, _ := syntax.CastStringLiteral(nd1)
+	if sl0.IsTerminated() || !sl1.IsTerminated() {
+		t.Fatalf("aggregate IsTerminated = (%v, %v), want (false, true)", sl0.IsTerminated(), sl1.IsTerminated())
+	}
+}

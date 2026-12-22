@@ -290,6 +290,27 @@ func TestContextualKeywordsNumbersAdjacencyAndStrings(t *testing.T) {
 		}
 	})
 
+	assertLexTokensAndCodes := func(t *testing.T, src string, mode Mode, wantKinds []Kind, wantCodes []diag.Code) {
+		t.Helper()
+		b := []byte(src)
+		toks, diags := Lex(b, Options{Mode: mode})
+		verifyLosslessPartition(t, b, toks)
+		var gotKinds []Kind
+		for _, tok := range toks {
+			gotKinds = append(gotKinds, tok.Kind)
+		}
+		if !slices.Equal(gotKinds, wantKinds) {
+			t.Fatalf("kinds = %v, want %v", gotKinds, wantKinds)
+		}
+		var gotCodes []diag.Code
+		for _, d := range diags {
+			gotCodes = append(gotCodes, d.Code)
+		}
+		if !slices.Equal(gotCodes, wantCodes) {
+			t.Fatalf("codes = %v, want %v (diags=%+v)", gotCodes, wantCodes, diags)
+		}
+	}
+
 	t.Run("adjacency errors: 123foo, 1.0f in proto vs textformat, and a.1 vs a .1", func(t *testing.T) {
 		cases := []struct {
 			name      string
@@ -312,23 +333,7 @@ func TestContextualKeywordsNumbersAdjacencyAndStrings(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				b := []byte(tc.src)
-				toks, diags := Lex(b, Options{Mode: tc.mode})
-				verifyLosslessPartition(t, b, toks)
-				var gotKinds []Kind
-				for _, tok := range toks {
-					gotKinds = append(gotKinds, tok.Kind)
-				}
-				if !slices.Equal(gotKinds, tc.wantKinds) {
-					t.Fatalf("kinds = %v, want %v", gotKinds, tc.wantKinds)
-				}
-				var gotCodes []diag.Code
-				for _, d := range diags {
-					gotCodes = append(gotCodes, d.Code)
-				}
-				if !slices.Equal(gotCodes, tc.wantCodes) {
-					t.Fatalf("codes = %v, want %v (diags=%+v)", gotCodes, tc.wantCodes, diags)
-				}
+				assertLexTokensAndCodes(t, tc.src, tc.mode, tc.wantKinds, tc.wantCodes)
 			})
 		}
 	})
@@ -357,23 +362,7 @@ func TestContextualKeywordsNumbersAdjacencyAndStrings(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.src, func(t *testing.T) {
-				b := []byte(tc.src)
-				toks, diags := Lex(b, DefaultOptions())
-				verifyLosslessPartition(t, b, toks)
-				var gotKinds []Kind
-				for _, tok := range toks {
-					gotKinds = append(gotKinds, tok.Kind)
-				}
-				if !slices.Equal(gotKinds, tc.wantKinds) {
-					t.Fatalf("kinds = %v, want %v", gotKinds, tc.wantKinds)
-				}
-				var gotCodes []diag.Code
-				for _, d := range diags {
-					gotCodes = append(gotCodes, d.Code)
-				}
-				if !slices.Equal(gotCodes, tc.wantCodes) {
-					t.Fatalf("codes = %v, want %v (diags=%+v)", gotCodes, tc.wantCodes, diags)
-				}
+				assertLexTokensAndCodes(t, tc.src, ModeProto, tc.wantKinds, tc.wantCodes)
 			})
 		}
 	})

@@ -238,17 +238,60 @@ const (
 	fieldCtxExtend
 )
 
-type parser struct {
-	file       string
-	lexMode    token.Mode
-	lex        *token.Lexer
-	bag        *diag.Bag
-	b          *cst.Builder
-	cur        token.Token
-	peekTok    token.Token
-	hasPeek    bool
-	tokenCount int
+type parseScope uint8
 
+const (
+	scopeFile parseScope = iota
+	scopeMessage
+	scopeOneof
+	scopeExtend
+	scopeEnum
+	scopeService
+	scopeMethod
+)
+
+type typeRefContext uint8
+
+const (
+	typeCtxField typeRefContext = iota
+	typeCtxMapKey
+	typeCtxMapValue
+	typeCtxExtend
+	typeCtxMethod
+)
+
+func (c typeRefContext) userDefinedOnly() bool {
+	return c == typeCtxExtend || c == typeCtxMethod
+}
+
+type optionContext uint8
+
+const (
+	optCtxDecl optionContext = iota
+	optCtxCompact
+)
+
+type parser struct {
+	file        string
+	lexMode     token.Mode
+	lex         *token.Lexer
+	bag         *diag.Bag
+	b           *cst.Builder
+	cur         token.Token
+	peekScratch [16]token.Token
+	peekQueue   []token.Token
+	peekOnHeap  bool
+	prevEnd     int
+	tokenCount  int
+	parenDepth  int
+
+	identChainFrom int
+	identChainEnd  int
+	optChainFrom   int
+	optChainEnd    int
+	optChainDepth  int
+
+	scope             parseScope
 	mode              SyntaxMode
 	requireHeader     bool
 	sawPackage        bool
@@ -279,6 +322,7 @@ func newParser(src []byte, opts Options, lexMode token.Mode) *parser {
 		requireHeader:     opts.RequireSyntaxIdentifier,
 		msgDepthRemaining: maxMessageDeclarationDepth,
 	}
+	p.peekQueue = p.peekScratch[:0]
 	return p
 }
 
@@ -295,7 +339,7 @@ func Parse(src []byte, opts Options) *Tree {
 	for !p.atEOF() {
 		before := p.tokenCount
 		if !p.parseTopLevelStatement() {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeFile)
 			if p.atSymbol("}") {
 				p.errorCurrent(CodeUnmatchedBrace, "Unmatched \"}\".")
 				p.b.StartNode(cst.KindError)
@@ -303,7 +347,7 @@ func Parse(src []byte, opts Options) *Tree {
 				p.b.FinishNode()
 			}
 		} else if p.tokenCount == before && !p.atEOF() {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeFile)
 		}
 	}
 
@@ -339,20 +383,158 @@ func (p *parser) atSymbol(sym string) bool {
 	return p.cur.Kind == token.KindSymbol && p.curText() == sym
 }
 
-func (p *parser) peek() token.Token {
-	if !p.hasPeek {
-		p.peekTok = p.lex.Next()
-		p.hasPeek = true
+func (p *parser) nth(k int) token.Token {
+	if k <= 0 {
+		return p.cur
 	}
-	return p.peekTok
+	idx := k - 1
+	for len(p.peekQueue) <= idx {
+		spillingToHeap := false
+		if !p.peekOnHeap && len(p.peekQueue) == cap(p.peekQueue) {
+			if len(p.peekQueue) < len(p.peekScratch) {
+				n := copy(p.peekScratch[:], p.peekQueue)
+				clear(p.peekScratch[n:])
+				p.peekQueue = p.peekScratch[:n]
+			} else {
+				p.peekOnHeap = true
+				spillingToHeap = true
+			}
+		}
+		p.peekQueue = append(p.peekQueue, p.lex.Next())
+		if spillingToHeap {
+			clear(p.peekScratch[:])
+		}
+	}
+	return p.peekQueue[idx]
+}
+
+func (p *parser) nthIsIdent(k int, word string) bool {
+	tok := p.nth(k)
+	return tok.Kind == token.KindIdent && p.lexText(tok) == word
+}
+
+func (p *parser) nthIsSymbol(k int, sym string) bool {
+	tok := p.nth(k)
+	return tok.Kind == token.KindSymbol && p.lexText(tok) == sym
+}
+
+// scanIdentChainFrom scans `[.] <Ident> { . <Ident> }` across arbitrary trivia
+// and line breaks starting at lookahead offset startK, returning the lookahead
+// index immediately following the chain. Maximal spans are memoized in absolute
+// token coordinates so multi-line dotted chains parse and recover in linear time.
+func (p *parser) scanIdentChainFrom(startK int) (nextK int, ok bool) {
+	absStart := p.tokenCount + startK
+	if absStart >= p.identChainFrom && absStart < p.identChainEnd {
+		return p.identChainEnd - p.tokenCount, true
+	}
+	k := startK
+	if p.nthIsSymbol(k, ".") {
+		k++
+	}
+	if p.nth(k).Kind != token.KindIdent {
+		return startK, false
+	}
+	k++
+	for p.nthIsSymbol(k, ".") && p.nth(k+1).Kind == token.KindIdent {
+		k += 2
+	}
+	p.identChainFrom = absStart
+	p.identChainEnd = p.tokenCount + k
+	return k, true
+}
+
+func (p *parser) scanOptionNamePartFrom(startK int) (nextK int, ok bool) {
+	if p.nthIsSymbol(startK, "(") {
+		endIdentK, ok := p.scanIdentChainFrom(startK + 1)
+		if !ok || !p.nthIsSymbol(endIdentK, ")") {
+			return startK, false
+		}
+		return endIdentK + 1, true
+	}
+	if p.nth(startK).Kind == token.KindIdent {
+		return startK + 1, true
+	}
+	return startK, false
+}
+
+// scanOptionNameChainFrom scans `<OptionNamePart> { . <OptionNamePart> }`
+// across arbitrary trivia and line breaks starting at lookahead offset startK,
+// returning the lookahead index immediately following the OptionName. Maximal
+// outer spans are memoized in absolute token coordinates with parenthesis depth
+// so multi-line multipart option names parse in linear time.
+func (p *parser) scanOptionNameChainFrom(startK int) (nextK int, ok bool) {
+	if startK == 0 {
+		absStart := p.tokenCount
+		if absStart >= p.optChainFrom &&
+			absStart < p.optChainEnd &&
+			p.parenDepth == p.optChainDepth &&
+			(p.cur.Kind == token.KindIdent || p.atSymbol("(")) {
+			return p.optChainEnd - p.tokenCount, true
+		}
+	}
+	k, ok := p.scanOptionNamePartFrom(startK)
+	if !ok {
+		return startK, false
+	}
+	for p.nthIsSymbol(k, ".") {
+		partEndK, partOK := p.scanOptionNamePartFrom(k + 1)
+		if !partOK {
+			return startK, false
+		}
+		k = partEndK
+	}
+	if startK == 0 {
+		p.optChainFrom = p.tokenCount
+		p.optChainEnd = p.tokenCount + k
+		p.optChainDepth = p.parenDepth
+	}
+	return k, true
+}
+
+func (p *parser) betweenHasNewline(endA, startB int) bool {
+	return startB > endA && strings.IndexByte(p.b.Slice(span.Span{Start: endA, End: startB}), '\n') >= 0
+}
+
+func (p *parser) atNewLine() bool {
+	return p.tokenCount > 0 && p.betweenHasNewline(p.prevEnd, p.cur.Span.Start)
+}
+
+func (p *parser) lineBreakBeforeNth(k int) bool {
+	if k <= 0 {
+		return p.atNewLine()
+	}
+	prev := p.nth(k - 1)
+	next := p.nth(k)
+	return p.betweenHasNewline(prev.Span.End, next.Span.Start)
+}
+
+func (p *parser) addCurToken() *cst.GreenToken {
+	if p.atSymbol("(") {
+		p.parenDepth++
+	} else if p.atSymbol(")") && p.parenDepth > 0 {
+		p.parenDepth--
+	}
+	p.prevEnd = p.cur.Span.End
+	gt := p.b.AddToken(p.cur)
+	p.tokenCount++
+	return gt
 }
 
 func (p *parser) bump() *cst.GreenToken {
-	gt := p.b.AddToken(p.cur)
-	p.tokenCount++
-	if p.hasPeek {
-		p.cur = p.peekTok
-		p.hasPeek = false
+	gt := p.addCurToken()
+	if len(p.peekQueue) > 0 {
+		p.cur = p.peekQueue[0]
+		p.peekQueue[0] = token.Token{}
+		p.peekQueue = p.peekQueue[1:]
+		if len(p.peekQueue) == 0 {
+			p.peekQueue = p.peekScratch[:0]
+			p.peekOnHeap = false
+		} else if p.peekOnHeap && len(p.peekQueue) <= len(p.peekScratch)/2 {
+			n := copy(p.peekScratch[:], p.peekQueue)
+			clear(p.peekScratch[n:])
+			p.peekQueue = p.peekScratch[:n]
+			p.peekOnHeap = false
+		}
 	} else {
 		p.cur = p.lex.Next()
 	}
@@ -395,6 +577,13 @@ func (p *parser) expectSymbol(sym string, code diag.Code, errMsg string) bool {
 	return false
 }
 
+func (p *parser) expectSemicolon() bool {
+	if p.expectSymbol(";", CodeUnexpectedToken, "") {
+		return true
+	}
+	return p.atNewLine() || (p.scope != scopeFile && p.atSymbol("}")) || p.atEOF()
+}
+
 func (p *parser) expectIdent(code diag.Code, errMsg string) (string, token.Token, bool) {
 	if p.cur.Kind == token.KindIdent {
 		tok := p.cur
@@ -405,16 +594,118 @@ func (p *parser) expectIdent(code diag.Code, errMsg string) (string, token.Token
 	return "", p.cur, false
 }
 
-// skipStatement synchronizes after a failed statement onto `;`, a balanced
-// `{ ... }` block, or just before an enclosing `}` (wrapping any skipped tokens
-// in a KindError node so the CST remains 100% lossless).
-func (p *parser) skipStatement(stmtStartCount int) {
+func (p *parser) expectGuardedIdent(allowAtNewLine func() bool, errMsg string) (string, token.Token, bool) {
+	if allowAtNewLine != nil && p.atNewLine() && p.cur.Kind == token.KindIdent && !allowAtNewLine() {
+		p.errorCurrent(CodeUnexpectedToken, errMsg)
+		return "", p.cur, false
+	}
+	return p.expectIdent(CodeUnexpectedToken, errMsg)
+}
+
+func (p *parser) expectBlockDeclName(cp cst.Checkpoint, declKind cst.NodeKind, errMsg string) (string, bool) {
+	name, _, ok := p.expectGuardedIdent(func() bool { return p.nthIsSymbol(1, "{") }, errMsg)
+	if !ok {
+		p.b.StartNodeAt(cp, declKind)
+		p.b.FinishNode()
+		return "", false
+	}
+	return name, true
+}
+
+func (p *parser) canStartTypeLedFieldAtNewLine() bool {
+	if p.atSymbol(".") {
+		return p.nth(1).Kind == token.KindIdent && !p.lineBreakBeforeNth(1)
+	}
+	if p.cur.Kind != token.KindIdent {
+		return false
+	}
+	if _, repl, ok := LookupScalarForMode(p.curText(), p.mode); ok || repl != "" {
+		return true
+	}
+	return p.nthIsSymbol(1, ".") ||
+		p.nth(1).Kind == token.KindIdent ||
+		p.lineBreakBeforeNth(1) ||
+		p.nthIsSymbol(1, "}") ||
+		p.nth(1).Kind == token.KindEOF
+}
+
+// canStartStatementAtNewLine reports whether p.cur (positioned after a `\n`
+// line break) can unambiguously begin a new statement or close the enclosing
+// block in scope.
+func (p *parser) canStartStatementAtNewLine(scope parseScope) bool {
+	if scope != scopeFile && p.atSymbol("}") {
+		return true
+	}
+	if p.atSymbol(";") && scope != scopeOneof && scope != scopeExtend {
+		return true
+	}
+	switch scope {
+	case scopeFile:
+		if p.cur.Kind != token.KindIdent {
+			return false
+		}
+		switch p.curText() {
+		case "syntax", "edition", "package", "import", "option",
+			"message", "enum", "service", "extend", "export", "local":
+			return true
+		default:
+			return false
+		}
+
+	case scopeService:
+		return p.atIdent("rpc") || p.atIdent("option")
+
+	case scopeMethod:
+		return p.atIdent("option")
+
+	case scopeEnum:
+		if p.atIdent("option") || p.atIdent("reserved") {
+			return true
+		}
+		return p.cur.Kind == token.KindIdent &&
+			(p.nthIsSymbol(1, "=") || p.lineBreakBeforeNth(1) || p.nthIsSymbol(1, "}") || p.nth(1).Kind == token.KindEOF)
+
+	case scopeMessage:
+		if p.cur.Kind == token.KindIdent {
+			switch p.curText() {
+			case "message", "enum", "oneof", "extend", "extensions", "reserved",
+				"option", "optional", "repeated", "required", "export", "local",
+				"group", "map":
+				return true
+			}
+		}
+		return p.canStartTypeLedFieldAtNewLine()
+
+	case scopeOneof:
+		return p.atIdent("option") || p.canStartTypeLedFieldAtNewLine()
+
+	case scopeExtend:
+		return p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required") || p.canStartTypeLedFieldAtNewLine()
+
+	default:
+		return false
+	}
+}
+
+// skipStatement synchronizes after a failed statement onto `;`, an unambiguous
+// newline-separated statement starter in scope, a balanced `{ ... }` block, or
+// just before an enclosing `}` (wrapping any skipped tokens in a KindError node
+// so the CST remains 100% lossless).
+func (p *parser) skipStatement(stmtStartCount int, scope parseScope) {
 	if p.atEOF() {
 		return
+	}
+	if p.tokenCount > stmtStartCount {
+		if (scope != scopeFile && p.atSymbol("}")) || (p.atNewLine() && p.canStartStatementAtNewLine(scope)) {
+			return
+		}
 	}
 	cp := p.b.Mark()
 	skipped := 0
 	for !p.atEOF() {
+		if (skipped > 0 || p.tokenCount > stmtStartCount) && p.atNewLine() && p.canStartStatementAtNewLine(scope) {
+			break
+		}
 		if p.cur.Kind == token.KindSymbol {
 			switch p.curText() {
 			case ";":
@@ -434,8 +725,6 @@ func (p *parser) skipStatement(stmtStartCount int) {
 				if skipped > 0 {
 					p.b.StartNodeAt(cp, cst.KindError)
 					p.b.FinishNode()
-				} else if p.tokenCount == stmtStartCount {
-					// Caller did not advance before hitting '}'; caller handles '}'.
 				}
 				return
 			}
@@ -547,9 +836,12 @@ func (p *parser) finishNonEmpty(cp cst.Checkpoint, kind cst.NodeKind) {
 
 func (p *parser) finishRecoveredDecl(cp cst.Checkpoint, kind cst.NodeKind) {
 	for !p.atEOF() && !p.atSymbol(";") && !p.atSymbol("{") && !p.atSymbol("}") {
+		if p.atNewLine() && p.canStartStatementAtNewLine(scopeFile) {
+			break
+		}
 		p.bump()
 	}
-	if p.atSymbol(";") {
+	if p.atSymbol(";") && !p.atNewLine() {
 		p.bump()
 	}
 	p.b.StartNodeAt(cp, kind)
@@ -625,6 +917,18 @@ func (p *parser) parseVisibility() (VisibilityKind, bool) {
 	return vis, true
 }
 
+func (p *parser) canContinuePackageIdentAtNewLine() bool {
+	nextK, ok := p.scanIdentChainFrom(0)
+	if !ok {
+		return false
+	}
+	if p.nthIsSymbol(nextK, ";") {
+		return true
+	}
+	return (p.lineBreakBeforeNth(nextK) || p.nth(nextK).Kind == token.KindEOF) &&
+		!p.canStartStatementAtNewLine(scopeFile)
+}
+
 func (p *parser) parsePackageDecl(cp cst.Checkpoint) bool {
 	if p.sawPackage {
 		p.errorCurrent(CodeDuplicatePackage, "Multiple package definitions.")
@@ -633,14 +937,14 @@ func (p *parser) parsePackageDecl(cp cst.Checkpoint) bool {
 	p.bump() // "package"
 
 	qMark := p.b.Mark()
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+	if _, _, ok := p.expectGuardedIdent(p.canContinuePackageIdentAtNewLine, "Expected identifier."); !ok {
 		p.b.StartNodeAt(cp, cst.KindPackageDecl)
 		p.b.FinishNode()
 		return false
 	}
 	for p.atSymbol(".") {
 		p.bump()
-		if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+		if _, _, ok := p.expectGuardedIdent(p.canContinuePackageIdentAtNewLine, "Expected identifier."); !ok {
 			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
 			p.b.FinishNode()
 			p.b.StartNodeAt(cp, cst.KindPackageDecl)
@@ -651,50 +955,46 @@ func (p *parser) parsePackageDecl(cp cst.Checkpoint) bool {
 	p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
 	p.b.FinishNode()
 
-	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	ok := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindPackageDecl)
 	p.b.FinishNode()
 	return ok
+}
+
+func (p *parser) canConsumeImportModifier() bool {
+	return !p.atNewLine() || p.nth(1).Kind == token.KindString
 }
 
 func (p *parser) parseImportDecl(cp cst.Checkpoint) bool {
 	importTok := p.cur
 	p.bump() // "import"
 
-	if p.atIdent("option") {
+	isOptionImport := false
+	if p.atIdent("option") && p.canConsumeImportModifier() {
 		if !p.mode.AtLeastEdition2024() {
 			p.errorCurrent(CodeOptionImportEdition, "option import is not supported before edition 2024.")
 		}
 		p.bump() // "option"
-		if _, ok := p.parseStringLiteral("Expected a string naming the file to import."); !ok {
-			p.b.StartNodeAt(cp, cst.KindImportDecl)
-			p.b.FinishNode()
-			return false
-		}
-		p.sawOptionImport = true
-		ok := p.expectSymbol(";", CodeUnexpectedToken, "")
-		p.b.StartNodeAt(cp, cst.KindImportDecl)
-		p.b.FinishNode()
-		return ok
-	}
-
-	if p.sawOptionImport {
-		p.errorAt(
-			importTok.Span,
-			CodeImportOrder,
-			"imports should precede any option imports to ensure proto files can roundtrip.",
-		)
-	}
-	if p.atIdent("public") {
-		p.bump()
-	} else if p.atIdent("weak") {
-		if p.mode.AtLeastEdition2024() {
-			p.errorCurrent(
-				CodeWeakImportEdition,
-				"weak import is not supported in edition 2024 and above. Consider using option import instead.",
+		isOptionImport = true
+	} else {
+		if p.sawOptionImport {
+			p.errorAt(
+				importTok.Span,
+				CodeImportOrder,
+				"imports should precede any option imports to ensure proto files can roundtrip.",
 			)
 		}
-		p.bump()
+		if p.atIdent("public") && p.canConsumeImportModifier() {
+			p.bump()
+		} else if p.atIdent("weak") && p.canConsumeImportModifier() {
+			if p.mode.AtLeastEdition2024() {
+				p.errorCurrent(
+					CodeWeakImportEdition,
+					"weak import is not supported in edition 2024 and above. Consider using option import instead.",
+				)
+			}
+			p.bump()
+		}
 	}
 
 	if _, ok := p.parseStringLiteral("Expected a string naming the file to import."); !ok {
@@ -702,7 +1002,10 @@ func (p *parser) parseImportDecl(cp cst.Checkpoint) bool {
 		p.b.FinishNode()
 		return false
 	}
-	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	if isOptionImport {
+		p.sawOptionImport = true
+	}
+	ok := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindImportDecl)
 	p.b.FinishNode()
 	return ok
@@ -718,9 +1021,7 @@ func (p *parser) parseMessageDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
 	}
 
 	p.bump() // "message"
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected message name."); !ok {
-		p.b.StartNodeAt(cp, cst.KindMessageDecl)
-		p.b.FinishNode()
+	if _, ok := p.expectBlockDeclName(cp, cst.KindMessageDecl, "Expected message name."); !ok {
 		return false
 	}
 	ok := p.parseMessageBody("message")
@@ -733,6 +1034,10 @@ func (p *parser) parseMessageBody(blockLabel string) bool {
 	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
 		return false
 	}
+	prevScope := p.scope
+	p.scope = scopeMessage
+	defer func() { p.scope = prevScope }()
+
 	var mapEntryOptSpan span.Span
 	hasMapEntryOpt := false
 
@@ -743,9 +1048,9 @@ func (p *parser) parseMessageBody(blockLabel string) bool {
 		}
 		before := p.tokenCount
 		if !p.parseMessageStatement(&hasMapEntryOpt, &mapEntryOptSpan) {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeMessage)
 		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeMessage)
 		}
 	}
 	p.bump() // "}"
@@ -805,8 +1110,37 @@ func (p *parser) parseMessageStatement(hasMapEntryOpt *bool, mapEntryOptSpan *sp
 	}
 }
 
+func isDeclKeywordAfterLabel(word string) bool {
+	switch word {
+	case "message", "enum", "oneof", "extend", "extensions", "reserved",
+		"option", "optional", "repeated", "required", "export", "local",
+		"service", "rpc":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *parser) canStartFieldTypeAfterLabelAtNewLine() bool {
+	if p.atIdent("map") && p.nthIsSymbol(1, "<") {
+		return false
+	}
+	nextK, ok := p.scanIdentChainFrom(0)
+	if !ok {
+		return false
+	}
+	if p.nth(nextK).Kind == token.KindIdent && p.nthIsSymbol(nextK+1, "=") {
+		if nextK == 1 && p.atIdent("option") {
+			return p.nth(nextK+2).Kind == token.KindInt
+		}
+		return true
+	}
+	return !isDeclKeywordAfterLabel(p.curText())
+}
+
 func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 	hasLabel := false
+	sawLabel := false
 	if ctx != fieldCtxOneof {
 		if p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required") {
 			if p.mode.IsEdition() {
@@ -823,6 +1157,7 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 				}
 			}
 			hasLabel = true
+			sawLabel = true
 			p.bump()
 		}
 	} else if p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required") {
@@ -830,7 +1165,15 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 			CodeOneofFieldLabel,
 			"Fields in oneofs must not have labels (required / optional / repeated).",
 		)
+		sawLabel = true
 		p.bump()
+	}
+
+	if sawLabel && p.atNewLine() && !p.canStartFieldTypeAfterLabelAtNewLine() {
+		p.errorCurrent(CodeUnexpectedToken, "Expected type name.")
+		p.b.StartNodeAt(cp, cst.KindFieldDecl)
+		p.b.FinishNode()
+		return false
 	}
 
 	isMap := false
@@ -840,8 +1183,7 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 	// If "map" is followed by "<", parse MapType; otherwise "map" is consumed
 	// alone as a user-defined TypeRef without consuming ".SubType"!
 	if p.atIdent("map") {
-		nextTok := p.peek()
-		if nextTok.Kind == token.KindSymbol && p.lexText(nextTok) == "<" {
+		if p.nthIsSymbol(1, "<") {
 			isMap = true
 			if !p.parseMapType(ctx, hasLabel) {
 				p.finishNonEmpty(cp, cst.KindFieldDecl)
@@ -861,7 +1203,7 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 			p.errorCurrent(CodeMissingLabel, "Expected \"required\", \"optional\", or \"repeated\".")
 		}
 		var ok bool
-		scalar, ok = p.parseTypeRef(false)
+		scalar, ok = p.parseTypeRef(typeCtxField)
 		if !ok {
 			p.finishNonEmpty(cp, cst.KindFieldDecl)
 			return false
@@ -873,7 +1215,7 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 		fieldKind = cst.KindGroupDecl
 	}
 
-	nameStr, nameTok, ok := p.expectIdent(CodeUnexpectedToken, "Expected field name.")
+	nameStr, nameTok, ok := p.expectGuardedIdent(func() bool { return p.nthIsSymbol(1, "=") }, "Expected field name.")
 	if !ok {
 		p.b.StartNodeAt(cp, fieldKind)
 		p.b.FinishNode()
@@ -929,7 +1271,7 @@ func (p *parser) parseFieldOrGroup(cp cst.Checkpoint, ctx fieldContext) bool {
 		return bodyOK
 	}
 
-	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	semiOK := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindFieldDecl)
 	p.b.FinishNode()
 	return semiOK
@@ -956,7 +1298,7 @@ func (p *parser) parseMapType(ctx fieldContext, hasLabel bool) bool {
 		p.b.FinishNode()
 		return false
 	}
-	if _, ok := p.parseTypeRef(false); !ok {
+	if _, ok := p.parseTypeRef(typeCtxMapKey); !ok {
 		p.b.StartNodeAt(mMark, cst.KindMapType)
 		p.b.FinishNode()
 		return false
@@ -966,7 +1308,7 @@ func (p *parser) parseMapType(ctx fieldContext, hasLabel bool) bool {
 		p.b.FinishNode()
 		return false
 	}
-	if _, ok := p.parseTypeRef(false); !ok {
+	if _, ok := p.parseTypeRef(typeCtxMapValue); !ok {
 		p.b.StartNodeAt(mMark, cst.KindMapType)
 		p.b.FinishNode()
 		return false
@@ -977,14 +1319,42 @@ func (p *parser) parseMapType(ctx fieldContext, hasLabel bool) bool {
 	return ok
 }
 
-// parseTypeRef parses a TypeRef node. When userDefinedOnly is true (used in
-// `extend` and `rpc`), built-in scalar/group keywords without a leading '.'
-// emit "Expected message type." and recover by consuming the keyword.
-func (p *parser) parseTypeRef(userDefinedOnly bool) (ScalarType, bool) {
+func (p *parser) canContinueTypeRefIdentAtNewLine(tctx typeRefContext) bool {
+	nextK, ok := p.scanIdentChainFrom(0)
+	if !ok {
+		return false
+	}
+	switch tctx {
+	case typeCtxExtend:
+		return p.nthIsSymbol(nextK, "{")
+	case typeCtxMethod:
+		return p.nthIsSymbol(nextK, ")")
+	case typeCtxMapKey:
+		return p.nthIsSymbol(nextK, ",")
+	case typeCtxMapValue:
+		return p.nthIsSymbol(nextK, ">")
+	case typeCtxField:
+		if p.nth(nextK).Kind != token.KindIdent || !p.nthIsSymbol(nextK+1, "=") {
+			return false
+		}
+		return !(nextK == 1 && p.atIdent("option") && p.nth(nextK+2).Kind != token.KindInt)
+	default:
+		return false
+	}
+}
+
+// parseTypeRef parses a TypeRef node in tctx. When tctx.userDefinedOnly() is
+// true (in `extend` and `rpc`), built-in scalar/group keywords without a
+// leading '.' emit "Expected message type." and recover by consuming the keyword.
+func (p *parser) parseTypeRef(tctx typeRefContext) (ScalarType, bool) {
 	tMark := p.b.Mark()
+	if tctx != typeCtxField && p.atNewLine() && (p.cur.Kind == token.KindIdent || p.atSymbol(".")) && !p.canContinueTypeRefIdentAtNewLine(tctx) {
+		p.errorCurrent(CodeUnexpectedToken, "Expected type name.")
+		return ScalarNone, false
+	}
 	if p.cur.Kind == token.KindIdent {
 		txt := p.curText()
-		if userDefinedOnly {
+		if tctx.userDefinedOnly() {
 			if _, ok := LookupScalar(txt); ok {
 				p.errorCurrent(CodeUnexpectedToken, "Expected message type.")
 				p.bump()
@@ -1020,17 +1390,24 @@ func (p *parser) parseTypeRef(userDefinedOnly bool) (ScalarType, bool) {
 	}
 
 	qMark := p.b.Mark()
+	hasLeadingDot := false
 	if p.atSymbol(".") {
+		hasLeadingDot = true
 		p.bump()
 	}
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected type name."); !ok {
+	allowIdent := func() bool { return p.canContinueTypeRefIdentAtNewLine(tctx) }
+	firstGuard := allowIdent
+	if !hasLeadingDot && tctx == typeCtxField {
+		firstGuard = nil
+	}
+	if _, _, ok := p.expectGuardedIdent(firstGuard, "Expected type name."); !ok {
 		p.finishNonEmpty(qMark, cst.KindQualifiedIdent)
 		p.finishNonEmpty(tMark, cst.KindTypeRef)
 		return ScalarNone, false
 	}
 	for p.atSymbol(".") {
 		p.bump()
-		if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier."); !ok {
+		if _, _, ok := p.expectGuardedIdent(allowIdent, "Expected identifier."); !ok {
 			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
 			p.b.FinishNode()
 			p.b.StartNodeAt(tMark, cst.KindTypeRef)
@@ -1045,44 +1422,41 @@ func (p *parser) parseTypeRef(userDefinedOnly bool) (ScalarType, bool) {
 	return ScalarNone, true
 }
 
-func (p *parser) parseOneofDecl(cp cst.Checkpoint) bool {
-	p.bump() // "oneof"
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected oneof name."); !ok {
-		p.b.StartNodeAt(cp, cst.KindOneofDecl)
-		p.b.FinishNode()
-		return false
-	}
+func (p *parser) parseBracedMemberLoop(
+	cp cst.Checkpoint,
+	declKind cst.NodeKind,
+	blockName string,
+	scope parseScope,
+	parseMember func(itemMark cst.Checkpoint) bool,
+) bool {
 	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
-		p.b.StartNodeAt(cp, cst.KindOneofDecl)
+		p.b.StartNodeAt(cp, declKind)
 		p.b.FinishNode()
 		return false
 	}
 
-	// `oneof` uses a do-while loop requiring at least one item (`option` or field).
+	prevScope := p.scope
+	p.scope = scope
+	defer func() { p.scope = prevScope }()
+
 	for {
 		if p.atEOF() {
-			p.errorCurrent(CodeMissingBrace, "Reached end of input in oneof definition (missing '}').")
-			p.b.StartNodeAt(cp, cst.KindOneofDecl)
+			p.errorCurrent(CodeMissingBrace, fmt.Sprintf("Reached end of input in %s definition (missing '}').", blockName))
+			p.b.StartNodeAt(cp, declKind)
 			p.b.FinishNode()
 			return false
 		}
 		before := p.tokenCount
 		itemMark := p.b.Mark()
-		if p.atIdent("option") {
-			if _, _, ok := p.parseOptionDecl(itemMark); !ok {
-				p.skipStatement(before)
-			}
-		} else {
-			if !p.parseFieldOrGroup(itemMark, fieldCtxOneof) {
-				p.skipStatement(before)
-			}
+		if !parseMember(itemMark) {
+			p.skipStatement(before, scope)
 		}
 		if p.atSymbol("}") {
 			p.bump()
 			break
 		}
 		if p.tokenCount == before && !p.atEOF() {
-			p.skipStatement(before)
+			p.skipStatement(before, scope)
 			if p.atSymbol("}") {
 				p.bump()
 				break
@@ -1090,7 +1464,76 @@ func (p *parser) parseOneofDecl(cp cst.Checkpoint) bool {
 		}
 	}
 
-	p.b.StartNodeAt(cp, cst.KindOneofDecl)
+	p.b.StartNodeAt(cp, declKind)
+	p.b.FinishNode()
+	return true
+}
+
+func (p *parser) parseOneofDecl(cp cst.Checkpoint) bool {
+	p.bump() // "oneof"
+	if _, ok := p.expectBlockDeclName(cp, cst.KindOneofDecl, "Expected oneof name."); !ok {
+		return false
+	}
+	return p.parseBracedMemberLoop(cp, cst.KindOneofDecl, "oneof", scopeOneof, func(itemMark cst.Checkpoint) bool {
+		if p.atIdent("option") {
+			_, _, ok := p.parseOptionDecl(itemMark)
+			return ok
+		}
+		return p.parseFieldOrGroup(itemMark, fieldCtxOneof)
+	})
+}
+
+func (p *parser) canConsumeUnsignedRangeTo() bool {
+	return p.atIdent("to") && (!p.atNewLine() || p.nthIsIdent(1, "max") || p.nth(1).Kind == token.KindInt)
+}
+
+func (p *parser) canConsumeRangeMax() bool {
+	return p.atIdent("max") && (!p.atNewLine() || p.nthIsSymbol(1, ",") || p.nthIsSymbol(1, ";") || p.nthIsSymbol(1, "["))
+}
+
+func (p *parser) parseFieldNumberRange(
+	cp, rMark cst.Checkpoint,
+	declKind, rangeKind cst.NodeKind,
+	startErrMsg string,
+) bool {
+	startVal, startSpan, ok := p.consumeInt32(startErrMsg)
+	if !ok {
+		p.b.StartNodeAt(cp, declKind)
+		p.b.FinishNode()
+		return false
+	}
+	if startVal == math.MaxInt32 {
+		p.errorAt(startSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+		p.b.StartNodeAt(rMark, rangeKind)
+		p.b.FinishNode()
+		p.b.StartNodeAt(cp, declKind)
+		p.b.FinishNode()
+		return false
+	}
+	if p.canConsumeUnsignedRangeTo() {
+		p.bump()
+		if p.canConsumeRangeMax() {
+			p.bump()
+		} else {
+			endVal, endSpan, ok := p.consumeInt32("Expected integer.")
+			if !ok {
+				p.b.StartNodeAt(rMark, rangeKind)
+				p.b.FinishNode()
+				p.b.StartNodeAt(cp, declKind)
+				p.b.FinishNode()
+				return false
+			}
+			if endVal == math.MaxInt32 {
+				p.errorAt(endSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
+				p.b.StartNodeAt(rMark, rangeKind)
+				p.b.FinishNode()
+				p.b.StartNodeAt(cp, declKind)
+				p.b.FinishNode()
+				return false
+			}
+		}
+	}
+	p.b.StartNodeAt(rMark, rangeKind)
 	p.b.FinishNode()
 	return true
 }
@@ -1099,45 +1542,9 @@ func (p *parser) parseExtensionsDecl(cp cst.Checkpoint) bool {
 	p.bump() // "extensions"
 	for {
 		rMark := p.b.Mark()
-		startVal, startSpan, ok := p.consumeInt32("Expected field number range.")
-		if !ok {
-			p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
-			p.b.FinishNode()
+		if !p.parseFieldNumberRange(cp, rMark, cst.KindExtensionsDecl, cst.KindExtensionRange, "Expected field number range.") {
 			return false
 		}
-		if startVal == math.MaxInt32 {
-			p.errorAt(startSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
-			p.b.StartNodeAt(rMark, cst.KindExtensionRange)
-			p.b.FinishNode()
-			p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
-			p.b.FinishNode()
-			return false
-		}
-		if p.atIdent("to") {
-			p.bump()
-			if p.atIdent("max") {
-				p.bump()
-			} else {
-				endVal, endSpan, ok := p.consumeInt32("Expected integer.")
-				if !ok {
-					p.b.StartNodeAt(rMark, cst.KindExtensionRange)
-					p.b.FinishNode()
-					p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
-					p.b.FinishNode()
-					return false
-				}
-				if endVal == math.MaxInt32 {
-					p.errorAt(endSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
-					p.b.StartNodeAt(rMark, cst.KindExtensionRange)
-					p.b.FinishNode()
-					p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
-					p.b.FinishNode()
-					return false
-				}
-			}
-		}
-		p.b.StartNodeAt(rMark, cst.KindExtensionRange)
-		p.b.FinishNode()
 		if !p.atSymbol(",") {
 			break
 		}
@@ -1152,7 +1559,7 @@ func (p *parser) parseExtensionsDecl(cp cst.Checkpoint) bool {
 		}
 	}
 
-	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	ok := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindExtensionsDecl)
 	p.b.FinishNode()
 	return ok
@@ -1160,6 +1567,11 @@ func (p *parser) parseExtensionsDecl(cp cst.Checkpoint) bool {
 
 func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 	p.bump() // "reserved"
+
+	firstErrMsg := "Expected field name or number range."
+	if inEnum {
+		firstErrMsg = "Expected enum value or number range."
+	}
 
 	switch p.cur.Kind {
 	case token.KindString:
@@ -1198,11 +1610,16 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 		}
 
 	case token.KindIdent:
+		canContinueIdent := func() bool { return p.nthIsSymbol(1, ",") || p.nthIsSymbol(1, ";") }
 		if !p.mode.IsEdition() {
-			p.errorCurrent(
-				CodeReservedIdentPreEditions,
-				"Reserved names must be string literals. (Only editions supports identifiers.)",
-			)
+			if p.atNewLine() && !canContinueIdent() && p.canStartStatementAtNewLine(p.scope) {
+				p.errorCurrent(CodeUnexpectedToken, firstErrMsg)
+			} else {
+				p.errorCurrent(
+					CodeReservedIdentPreEditions,
+					"Reserved names must be string literals. (Only editions supports identifiers.)",
+				)
+			}
 			p.b.StartNodeAt(cp, cst.KindReservedDecl)
 			p.b.FinishNode()
 			return false
@@ -1211,12 +1628,18 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 		if inEnum {
 			errMsg = "Expected enum value identifier."
 		}
+		first := true
 		for {
-			if _, _, ok := p.expectIdent(CodeUnexpectedToken, errMsg); !ok {
+			expectMsg := errMsg
+			if first {
+				expectMsg = firstErrMsg
+			}
+			if _, _, ok := p.expectGuardedIdent(canContinueIdent, expectMsg); !ok {
 				p.b.StartNodeAt(cp, cst.KindReservedDecl)
 				p.b.FinishNode()
 				return false
 			}
+			first = false
 			if !p.atSymbol(",") {
 				break
 			}
@@ -1230,16 +1653,16 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 			if inEnum {
 				errMsg := "Expected enum number range."
 				if first {
-					errMsg = "Expected enum value or number range."
+					errMsg = firstErrMsg
 				}
 				if _, ok := p.parseSignedInt32Element(errMsg); !ok {
 					p.b.StartNodeAt(cp, cst.KindReservedDecl)
 					p.b.FinishNode()
 					return false
 				}
-				if p.atIdent("to") {
+				if p.atIdent("to") && (!p.atNewLine() || p.nthIsIdent(1, "max") || p.nth(1).Kind == token.KindInt || (p.nthIsSymbol(1, "-") && p.nth(2).Kind == token.KindInt)) {
 					p.bump()
-					if p.atIdent("max") {
+					if p.canConsumeRangeMax() {
 						p.bump()
 					} else if _, ok := p.parseSignedInt32Element("Expected integer."); !ok {
 						p.b.StartNodeAt(rMark, cst.KindReservedRange)
@@ -1249,51 +1672,17 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 						return false
 					}
 				}
+				p.b.StartNodeAt(rMark, cst.KindReservedRange)
+				p.b.FinishNode()
 			} else {
 				errMsg := "Expected field number range."
 				if first {
-					errMsg = "Expected field name or number range."
+					errMsg = firstErrMsg
 				}
-				startVal, startSpan, ok := p.consumeInt32(errMsg)
-				if !ok {
-					p.b.StartNodeAt(cp, cst.KindReservedDecl)
-					p.b.FinishNode()
+				if !p.parseFieldNumberRange(cp, rMark, cst.KindReservedDecl, cst.KindReservedRange, errMsg) {
 					return false
-				}
-				if startVal == math.MaxInt32 {
-					p.errorAt(startSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
-					p.b.StartNodeAt(rMark, cst.KindReservedRange)
-					p.b.FinishNode()
-					p.b.StartNodeAt(cp, cst.KindReservedDecl)
-					p.b.FinishNode()
-					return false
-				}
-				if p.atIdent("to") {
-					p.bump()
-					if p.atIdent("max") {
-						p.bump()
-					} else {
-						endVal, endSpan, ok := p.consumeInt32("Expected integer.")
-						if !ok {
-							p.b.StartNodeAt(rMark, cst.KindReservedRange)
-							p.b.FinishNode()
-							p.b.StartNodeAt(cp, cst.KindReservedDecl)
-							p.b.FinishNode()
-							return false
-						}
-						if endVal == math.MaxInt32 {
-							p.errorAt(endSpan, CodeFieldNumberOutOfBounds, "Field number out of bounds.")
-							p.b.StartNodeAt(rMark, cst.KindReservedRange)
-							p.b.FinishNode()
-							p.b.StartNodeAt(cp, cst.KindReservedDecl)
-							p.b.FinishNode()
-							return false
-						}
-					}
 				}
 			}
-			p.b.StartNodeAt(rMark, cst.KindReservedRange)
-			p.b.FinishNode()
 			first = false
 			if !p.atSymbol(",") {
 				break
@@ -1302,7 +1691,7 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 		}
 	}
 
-	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	ok := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindReservedDecl)
 	p.b.FinishNode()
 	return ok
@@ -1310,54 +1699,20 @@ func (p *parser) parseReservedDecl(cp cst.Checkpoint, inEnum bool) bool {
 
 func (p *parser) parseExtendDecl(cp cst.Checkpoint) bool {
 	p.bump() // "extend"
-	if _, ok := p.parseTypeRef(true); !ok {
+	if _, ok := p.parseTypeRef(typeCtxExtend); !ok {
 		p.b.StartNodeAt(cp, cst.KindExtendDecl)
 		p.b.FinishNode()
 		return false
 	}
-	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
-		p.b.StartNodeAt(cp, cst.KindExtendDecl)
-		p.b.FinishNode()
-		return false
-	}
-
-	// `extend` uses a do-while loop requiring at least one field/group.
-	for {
-		if p.atEOF() {
-			p.errorCurrent(CodeMissingBrace, "Reached end of input in extend definition (missing '}').")
-			p.b.StartNodeAt(cp, cst.KindExtendDecl)
-			p.b.FinishNode()
-			return false
-		}
-		before := p.tokenCount
-		fMark := p.b.Mark()
-		if !p.parseFieldOrGroup(fMark, fieldCtxExtend) {
-			p.skipStatement(before)
-		}
-		if p.atSymbol("}") {
-			p.bump()
-			break
-		}
-		if p.tokenCount == before && !p.atEOF() {
-			p.skipStatement(before)
-			if p.atSymbol("}") {
-				p.bump()
-				break
-			}
-		}
-	}
-
-	p.b.StartNodeAt(cp, cst.KindExtendDecl)
-	p.b.FinishNode()
-	return true
+	return p.parseBracedMemberLoop(cp, cst.KindExtendDecl, "extend", scopeExtend, func(itemMark cst.Checkpoint) bool {
+		return p.parseFieldOrGroup(itemMark, fieldCtxExtend)
+	})
 }
 
 func (p *parser) parseEnumDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
 	p.bump() // "enum"
-	enumName, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected enum name.")
+	enumName, ok := p.expectBlockDeclName(cp, cst.KindEnumDecl, "Expected enum name.")
 	if !ok {
-		p.b.StartNodeAt(cp, cst.KindEnumDecl)
-		p.b.FinishNode()
 		return false
 	}
 	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
@@ -1365,6 +1720,10 @@ func (p *parser) parseEnumDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
 		p.b.FinishNode()
 		return false
 	}
+
+	prevScope := p.scope
+	p.scope = scopeEnum
+	defer func() { p.scope = prevScope }()
 
 	seenAllowAlias := false
 	allowAliasTrue := false
@@ -1416,9 +1775,9 @@ func (p *parser) parseEnumDecl(cp cst.Checkpoint, _ VisibilityKind) bool {
 		}
 
 		if !stmtOK {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeEnum)
 		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeEnum)
 		}
 	}
 	p.bump() // "}"
@@ -1463,7 +1822,7 @@ func (p *parser) parseEnumValueDecl(cp cst.Checkpoint) (int32, bool) {
 			return 0, false
 		}
 	}
-	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	semiOK := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindEnumValueDecl)
 	p.b.FinishNode()
 	return num, semiOK
@@ -1471,9 +1830,7 @@ func (p *parser) parseEnumValueDecl(cp cst.Checkpoint) (int32, bool) {
 
 func (p *parser) parseServiceDecl(cp cst.Checkpoint) bool {
 	p.bump() // "service"
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected service name."); !ok {
-		p.b.StartNodeAt(cp, cst.KindServiceDecl)
-		p.b.FinishNode()
+	if _, ok := p.expectBlockDeclName(cp, cst.KindServiceDecl, "Expected service name."); !ok {
 		return false
 	}
 	if !p.expectSymbol("{", CodeUnexpectedToken, "") {
@@ -1481,6 +1838,10 @@ func (p *parser) parseServiceDecl(cp cst.Checkpoint) bool {
 		p.b.FinishNode()
 		return false
 	}
+
+	prevScope := p.scope
+	p.scope = scopeService
+	defer func() { p.scope = prevScope }()
 
 	for !p.atSymbol("}") {
 		if p.atEOF() {
@@ -1505,9 +1866,9 @@ func (p *parser) parseServiceDecl(cp cst.Checkpoint) bool {
 			stmtOK = p.parseMethodDecl(mMark)
 		}
 		if !stmtOK {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeService)
 		} else if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
-			p.skipStatement(before)
+			p.skipStatement(before, scopeService)
 		}
 	}
 	p.bump() // "}"
@@ -1523,7 +1884,7 @@ func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
 	}
 	p.bump() // "rpc"
 
-	if _, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected method name."); !ok {
+	if _, _, ok := p.expectGuardedIdent(func() bool { return p.nthIsSymbol(1, "(") }, "Expected method name."); !ok {
 		p.b.StartNodeAt(cp, cst.KindMethodDecl)
 		p.b.FinishNode()
 		return false
@@ -1549,6 +1910,9 @@ func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
 
 	if p.atSymbol("{") {
 		p.bump() // "{"
+		prevScope := p.scope
+		p.scope = scopeMethod
+		defer func() { p.scope = prevScope }()
 		for !p.atSymbol("}") {
 			if p.atEOF() {
 				p.errorCurrent(CodeMissingBrace, "Reached end of input in method options (missing '}').")
@@ -1564,14 +1928,14 @@ func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
 			} else if p.atIdent("option") {
 				oMark := p.b.Mark()
 				if _, _, ok := p.parseOptionDecl(oMark); !ok {
-					p.skipStatement(before)
+					p.skipStatement(before, scopeMethod)
 				}
 			} else {
 				p.errorCurrent(CodeUnexpectedToken, "Expected \"option\" or \"}\".")
-				p.skipStatement(before)
+				p.skipStatement(before, scopeMethod)
 			}
 			if p.tokenCount == before && !p.atEOF() && !p.atSymbol("}") {
-				p.skipStatement(before)
+				p.skipStatement(before, scopeMethod)
 			}
 		}
 		p.bump() // "}"
@@ -1580,7 +1944,7 @@ func (p *parser) parseMethodDecl(cp cst.Checkpoint) bool {
 		return true
 	}
 
-	ok := p.expectSymbol(";", CodeUnexpectedToken, "")
+	ok := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindMethodDecl)
 	p.b.FinishNode()
 	return ok
@@ -1594,7 +1958,7 @@ func (p *parser) parseMethodType() bool {
 	if p.atIdent("stream") {
 		p.bump()
 	}
-	if _, ok := p.parseTypeRef(true); !ok {
+	if _, ok := p.parseTypeRef(typeCtxMethod); !ok {
 		p.b.StartNodeAt(mtMark, cst.KindMethodType)
 		p.b.FinishNode()
 		return false
@@ -1615,17 +1979,33 @@ type parsedOptionMeta struct {
 func (p *parser) parseOptionDecl(cp cst.Checkpoint) (parsedOptionMeta, span.Span, bool) {
 	optStart := p.cur.Span.Start
 	p.bump() // "option"
-	meta, ok := p.parseOptionNameAndValue()
+	meta, ok := p.parseOptionNameAndValue(optCtxDecl)
 	if !ok {
 		p.b.StartNodeAt(cp, cst.KindOptionDecl)
 		p.b.FinishNode()
 		return meta, span.Span{}, false
 	}
-	endSpan := p.cur.Span
-	semiOK := p.expectSymbol(";", CodeUnexpectedToken, "")
+	endOffset := p.prevEnd
+	if p.atSymbol(";") {
+		endOffset = p.cur.Span.End
+	}
+	semiOK := p.expectSemicolon()
 	p.b.StartNodeAt(cp, cst.KindOptionDecl)
 	p.b.FinishNode()
-	return meta, span.Span{Start: optStart, End: endSpan.End}, semiOK
+	return meta, span.Span{Start: optStart, End: endOffset}, semiOK
+}
+
+func (p *parser) isEnumOrFieldAssignAtNewLine() bool {
+	if p.cur.Kind != token.KindIdent || !p.nthIsSymbol(1, "=") {
+		return false
+	}
+	if p.nth(2).Kind == token.KindInt {
+		return p.nthIsSymbol(3, ";") || p.nthIsSymbol(3, "[")
+	}
+	if p.nthIsSymbol(2, "-") && p.nth(3).Kind == token.KindInt {
+		return p.nthIsSymbol(4, ";") || p.nthIsSymbol(4, "[")
+	}
+	return false
 }
 
 func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap bool) bool {
@@ -1636,9 +2016,15 @@ func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap
 	seenJSONName := false
 
 	for {
+		if p.atNewLine() && p.isEnumOrFieldAssignAtNewLine() {
+			p.errorCurrent(CodeUnexpectedToken, "Expected option assignment.")
+			p.b.StartNodeAt(coMark, cst.KindCompactOptions)
+			p.b.FinishNode()
+			return false
+		}
 		aMark := p.b.Mark()
 		switch {
-		case isField && p.atIdent("default"):
+		case isField && p.atIdent("default") && (!p.atNewLine() || p.nthIsSymbol(1, "=")):
 			if seenDefault {
 				p.errorCurrent(CodeDuplicateDefault, "Already set option \"default\".")
 			}
@@ -1648,7 +2034,7 @@ func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap
 				return false
 			}
 
-		case isField && p.atIdent("json_name"):
+		case isField && p.atIdent("json_name") && (!p.atNewLine() || p.nthIsSymbol(1, "=")):
 			if seenJSONName {
 				p.errorCurrent(CodeDuplicateJSONName, "Already set option \"json_name\".")
 			}
@@ -1659,7 +2045,7 @@ func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap
 			}
 
 		default:
-			if _, ok := p.parseOptionNameAndValue(); !ok {
+			if _, ok := p.parseOptionNameAndValue(optCtxCompact); !ok {
 				p.finishNonEmpty(aMark, cst.KindOptionAssign)
 				p.recoverCompactOptions(coMark)
 				return false
@@ -1680,11 +2066,69 @@ func (p *parser) parseCompactOptions(isField bool, fieldScalar ScalarType, isMap
 	return ok
 }
 
+func (p *parser) isTypedFieldAssignAtNewLine() bool {
+	nextK, ok := p.scanIdentChainFrom(0)
+	return ok && p.nth(nextK).Kind == token.KindIdent && p.nthIsSymbol(nextK+1, "=")
+}
+
+func (p *parser) canEscapeCompactOptionsAtNewLine(scope parseScope) bool {
+	notOptAssign := !p.nthIsSymbol(1, "=") && !p.nthIsSymbol(1, ".")
+	switch scope {
+	case scopeEnum:
+		if (p.atIdent("option") || p.atIdent("reserved")) && notOptAssign {
+			return true
+		}
+		return p.cur.Kind == token.KindIdent && p.nthIsSymbol(1, "=")
+
+	case scopeMessage:
+		if p.cur.Kind == token.KindIdent {
+			switch p.curText() {
+			case "message", "enum", "oneof", "extensions", "reserved",
+				"option", "optional", "repeated", "required":
+				if notOptAssign {
+					return true
+				}
+			case "extend":
+				if notOptAssign {
+					return true
+				}
+				if nextK, ok := p.scanIdentChainFrom(1); ok && p.nthIsSymbol(nextK, "{") {
+					return true
+				}
+			case "export", "local":
+				if p.nthIsIdent(1, "message") || p.nthIsIdent(1, "enum") {
+					return true
+				}
+			case "map":
+				if p.nthIsSymbol(1, "<") {
+					return true
+				}
+			}
+		}
+		return p.isTypedFieldAssignAtNewLine()
+
+	case scopeOneof:
+		return (p.atIdent("option") && notOptAssign) || p.isTypedFieldAssignAtNewLine()
+
+	case scopeExtend:
+		if (p.atIdent("optional") || p.atIdent("repeated") || p.atIdent("required")) && notOptAssign {
+			return true
+		}
+		return p.isTypedFieldAssignAtNewLine()
+
+	default:
+		return false
+	}
+}
+
 func (p *parser) recoverCompactOptions(coMark cst.Checkpoint) {
 	errMark := p.b.Mark()
 	bracketDepth := 1
 	for !p.atEOF() && bracketDepth > 0 {
 		if p.atSymbol(";") || p.atSymbol("{") || p.atSymbol("}") {
+			break
+		}
+		if p.atNewLine() && !p.atSymbol("]") && p.canEscapeCompactOptionsAtNewLine(p.scope) {
 			break
 		}
 		if p.atSymbol("[") {
@@ -1716,15 +2160,17 @@ func (p *parser) parseDefaultOptionAssign(aMark cst.Checkpoint, fieldScalar Scal
 
 	if fieldScalar == ScalarNone && !isMap {
 		// Unresolved user-defined type_name: consume single value token unless at
-		// EOF or an enclosing synchronization delimiter (semantic linking validates
-		// whether the type is an enum vs message or undefined).
+		// EOF, an enclosing synchronization delimiter, or a new-line statement
+		// starter not terminated by ',' or ']' (semantic linking validates whether
+		// the type is an enum vs message or undefined).
 		if p.atEOF() {
 			p.errorCurrent(CodeInvalidDefault, "Unexpected end of stream while parsing default value.")
 			p.b.StartNodeAt(aMark, cst.KindOptionAssign)
 			p.b.FinishNode()
 			return false
 		}
-		if p.atSymbol("]") || p.atSymbol(",") || p.atSymbol(";") || p.atSymbol("{") || p.atSymbol("}") {
+		if p.atSymbol("]") || p.atSymbol(",") || p.atSymbol(";") || p.atSymbol("{") || p.atSymbol("}") ||
+			(p.atNewLine() && !p.nthIsSymbol(1, ",") && !p.nthIsSymbol(1, "]") && (p.cur.Kind == token.KindIdent || p.canStartStatementAtNewLine(p.scope))) {
 			p.errorCurrent(CodeInvalidDefault, "Expected identifier or literal for field default value.")
 			p.b.StartNodeAt(aMark, cst.KindOptionAssign)
 			p.b.FinishNode()
@@ -1756,7 +2202,7 @@ func (p *parser) parseDefaultOptionAssign(aMark cst.Checkpoint, fieldScalar Scal
 	case ScalarFloat, ScalarDouble:
 		ok = p.parseFloatDefault()
 	case ScalarBool:
-		if p.atIdent("true") || p.atIdent("false") {
+		if (p.atIdent("true") || p.atIdent("false")) && (!p.atNewLine() || p.nthIsSymbol(1, ",") || p.nthIsSymbol(1, "]")) {
 			p.bump()
 		} else {
 			p.errorCurrent(CodeInvalidDefault, "Expected \"true\" or \"false\".")
@@ -1841,8 +2287,16 @@ func (p *parser) parseFloatDefault() bool {
 		neg = true
 		p.bump()
 	}
+	if p.atNewLine() && p.cur.Kind == token.KindIdent && !p.nthIsSymbol(1, ",") && !p.nthIsSymbol(1, "]") {
+		if neg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
+		p.errorCurrent(CodeUnexpectedToken, "Expected number.")
+		return false
+	}
 	ok := p.consumeProtoNumber("Expected number.")
-	if ok && neg {
+	if neg {
 		p.b.StartNodeAt(vMark, cst.KindSignedNumber)
 		p.b.FinishNode()
 	}
@@ -1872,7 +2326,14 @@ func (p *parser) wrapSingleIdentOptionName() {
 	p.b.FinishNode()
 }
 
-func (p *parser) parseOptionNameAndValue() (parsedOptionMeta, bool) {
+func (p *parser) canContinueOptionValueIdentAtNewLine(octx optionContext) bool {
+	if octx == optCtxCompact {
+		return p.nthIsSymbol(1, ",") || p.nthIsSymbol(1, "]")
+	}
+	return p.nthIsSymbol(1, ";") || (p.lineBreakBeforeNth(1) && !p.canStartStatementAtNewLine(p.scope))
+}
+
+func (p *parser) parseOptionNameAndValue(octx optionContext) (parsedOptionMeta, bool) {
 	var meta parsedOptionMeta
 	nMark := p.b.Mark()
 	firstName, firstExt, ok := p.parseOptionNamePart()
@@ -1908,10 +2369,22 @@ func (p *parser) parseOptionNameAndValue() (parsedOptionMeta, bool) {
 
 	switch p.cur.Kind {
 	case token.KindEOF:
+		if isNeg {
+			p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+			p.b.FinishNode()
+		}
 		p.errorCurrent(CodeUnexpectedToken, "Unexpected end of stream while parsing option value.")
 		return meta, false
 
 	case token.KindIdent:
+		if p.atNewLine() && !p.canContinueOptionValueIdentAtNewLine(octx) {
+			if isNeg {
+				p.b.StartNodeAt(vMark, cst.KindSignedNumber)
+				p.b.FinishNode()
+			}
+			p.errorCurrent(CodeUnexpectedToken, "Expected option value.")
+			return meta, false
+		}
 		identTok := p.cur
 		txt := p.curText()
 		p.bump()
@@ -1986,16 +2459,20 @@ func (p *parser) parseOptionNamePart() (name string, isExt bool, ok bool) {
 		qMark := p.b.Mark()
 		var sb strings.Builder
 		hasTokens := false
-		if p.cur.Kind == token.KindIdent {
+		canContinueExtChain := func() bool {
+			nextK, ok := p.scanIdentChainFrom(0)
+			return ok && p.nthIsSymbol(nextK, ")")
+		}
+		if p.cur.Kind == token.KindIdent && (!p.atNewLine() || canContinueExtChain()) {
 			sb.WriteString(p.curText())
 			p.bump()
 			hasTokens = true
 		}
-		for p.atSymbol(".") {
+		for p.atSymbol(".") && (hasTokens || !p.atNewLine() || canContinueExtChain()) {
 			sb.WriteByte('.')
 			p.bump()
 			hasTokens = true
-			seg, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier.")
+			seg, _, ok := p.expectGuardedIdent(canContinueExtChain, "Expected identifier.")
 			if !ok {
 				p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
 				p.b.FinishNode()
@@ -2015,7 +2492,10 @@ func (p *parser) parseOptionNamePart() (name string, isExt bool, ok bool) {
 		return sb.String(), true, rpOK
 	}
 
-	ident, _, ok := p.expectIdent(CodeUnexpectedToken, "Expected identifier.")
+	ident, _, ok := p.expectGuardedIdent(func() bool {
+		nextK, ok := p.scanOptionNameChainFrom(0)
+		return ok && p.nthIsSymbol(nextK, "=")
+	}, "Expected identifier.")
 	if !ok {
 		return "", false, false
 	}
@@ -2033,7 +2513,11 @@ func (p *parser) parseStringLiteral(errMsg string) (string, bool) {
 	var buf []byte
 	for p.cur.Kind == token.KindString {
 		gt := p.bump()
-		buf = token.AppendUnescapedString(buf, []byte(gt.Text()))
+		raw := []byte(gt.Text())
+		buf = token.AppendUnescapedString(buf, raw)
+		if !token.IsTerminatedString(raw) {
+			break
+		}
 	}
 	p.b.StartNodeAt(sMark, cst.KindStringLiteral)
 	p.b.FinishNode()

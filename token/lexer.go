@@ -222,9 +222,9 @@ func (l *Lexer) nextToken(urlMode bool) Token {
 	} else {
 		b := l.src[l.pos]
 		switch {
-		case isIdentStart(b):
+		case IsIdentStart(b):
 			l.pos++
-			for l.pos < len(l.src) && isIdentContinue(l.src[l.pos]) {
+			for l.pos < len(l.src) && IsIdentContinue(l.src[l.pos]) {
 				l.pos++
 			}
 			kind = KindIdent
@@ -287,10 +287,10 @@ func (l *Lexer) scanLeadingTrivia() []Trivia {
 	for l.pos < len(l.src) {
 		b := l.src[l.pos]
 		switch {
-		case isHorizontalWhitespace(b):
+		case IsHorizontalWhitespace(b):
 			s := l.pos
 			l.pos++
-			for l.pos < len(l.src) && isHorizontalWhitespace(l.src[l.pos]) {
+			for l.pos < len(l.src) && IsHorizontalWhitespace(l.src[l.pos]) {
 				l.pos++
 			}
 			l.pushTrivia(&start, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: s, End: l.pos}})
@@ -342,10 +342,10 @@ func (l *Lexer) scanTrailingTrivia() []Trivia {
 			l.pushTrivia(&start, Trivia{Kind: TriviaNewline, Span: span.Span{Start: s, End: l.pos}})
 			return l.finishTrivia(start)
 
-		case isHorizontalWhitespace(b):
+		case IsHorizontalWhitespace(b):
 			s := l.pos
 			l.pos++
-			for l.pos < len(l.src) && isHorizontalWhitespace(l.src[l.pos]) {
+			for l.pos < len(l.src) && IsHorizontalWhitespace(l.src[l.pos]) {
 				l.pos++
 			}
 			l.pushTrivia(&start, Trivia{Kind: TriviaWhitespace, Span: span.Span{Start: s, End: l.pos}})
@@ -412,7 +412,7 @@ func (l *Lexer) consumeBlockComment(start int) Trivia {
 		switch l.src[l.pos] {
 		case '\n':
 			l.pos++
-			for l.pos < len(l.src) && isHorizontalWhitespace(l.src[l.pos]) {
+			for l.pos < len(l.src) && IsHorizontalWhitespace(l.src[l.pos]) {
 				l.pos++
 			}
 			if l.pos < len(l.src) && l.src[l.pos] == '*' {
@@ -606,7 +606,7 @@ func (l *Lexer) consumeNumber(startedWithZero, startedWithDot bool) Kind {
 
 	if l.pos < len(l.src) {
 		switch {
-		case isIdentStart(l.src[l.pos]):
+		case IsIdentStart(l.src[l.pos]):
 			l.emitError(span.At(l.pos), CodeNumberIdentAdjacent, "Need space between number and identifier.")
 		case l.src[l.pos] == '.':
 			dotSpan := span.Span{Start: l.pos, End: l.pos + 1}
@@ -649,10 +649,6 @@ func IsHorizontalWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\v' || b == '\f' || b == '\r'
 }
 
-func isHorizontalWhitespace(b byte) bool {
-	return IsHorizontalWhitespace(b)
-}
-
 func isInvalidControl(b byte) bool {
 	// 0x00..0x1F except '\t'(0x09), '\n'(0x0A), '\v'(0x0B), '\f'(0x0C), '\r'(0x0D).
 	return b < 0x20 && (b < 0x09 || b > 0x0D)
@@ -664,18 +660,10 @@ func IsIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
-func isIdentStart(b byte) bool {
-	return IsIdentStart(b)
-}
-
 // IsIdentContinue reports whether b can continue an ASCII Protocol Buffers
 // identifier ([A-Za-z0-9_]).
 func IsIdentContinue(b byte) bool {
 	return IsIdentStart(b) || isDecimalDigit(b)
-}
-
-func isIdentContinue(b byte) bool {
-	return IsIdentContinue(b)
 }
 
 func isDecimalDigit(b byte) bool {
@@ -711,7 +699,7 @@ func (l *Lexer) canScanURLChar(pos int) bool {
 }
 
 func isURLChar(b byte) bool {
-	if isIdentContinue(b) {
+	if IsIdentContinue(b) {
 		return true
 	}
 	switch b {

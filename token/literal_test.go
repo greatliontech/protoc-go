@@ -225,6 +225,79 @@ func TestUnescapeStringConcatStringsAndSurrogates(t *testing.T) {
 	}
 }
 
+func TestIsTerminatedString(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{"nil", nil, false},
+		{"empty", []byte{}, false},
+		{"single_double_quote", []byte(`"`), false},
+		{"single_single_quote", []byte(`'`), false},
+		{"empty_double_quoted", []byte(`""`), true},
+		{"empty_single_quoted", []byte(`''`), true},
+		{"terminated_double", []byte(`"hello"`), true},
+		{"terminated_single", []byte(`'hello'`), true},
+		{"mismatched_double_to_single", []byte(`"hello'`), false},
+		{"mismatched_single_to_double", []byte(`'hello"`), false},
+		{"escaped_trailing_backslash_double", []byte(`"abc\\"`), true},
+		{"escaped_trailing_backslash_single", []byte(`'abc\\'`), true},
+		{"three_backslashes_unterminated", []byte(`"abc\\\"`), false},
+		{"three_backslashes_plus_closing_quote_terminated", []byte(`"abc\\\""`), true},
+		{"four_backslashes_terminated", []byte(`"abc\\\\"`), true},
+		{"unterminated_escaped_double_quote", []byte(`"esc\"`), false},
+		{"unterminated_escaped_single_quote", []byte(`'esc\'`), false},
+		{"unterminated_trailing_backslash", []byte(`"abc\`), false},
+		{"unterminated_plain", []byte(`"typing_incomplete`), false},
+		{"unterminated_single_plain", []byte(`'typing_incomplete`), false},
+		{"escaped_inner_quote_terminated", []byte(`"a\"b"`), true},
+		{"non_string_ident", []byte(`message`), false},
+		{"non_string_int", []byte(`12345`), false},
+		{"non_string_matching_first_last", []byte(`aba`), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsTerminatedString(tc.raw); got != tc.want {
+				t.Fatalf("IsTerminatedString(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	// Differential check against Lexer string diagnostics over escaped/unterminated runs.
+	t.Run("rapid_differential", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			quote := rapid.SampledFrom([]byte{'"', '\''}).Draw(rt, "quote")
+			body := rapid.SliceOfN(rapid.SampledFrom([]byte{'a', 'b', '\\'}), 0, 12).Draw(rt, "body")
+			closeWithQuote := rapid.Bool().Draw(rt, "close_quote")
+
+			var raw []byte
+			raw = append(raw, quote)
+			raw = append(raw, body...)
+			if closeWithQuote {
+				raw = append(raw, quote)
+			}
+			toks, diags := Lex(raw, DefaultOptions())
+			if len(toks) != 2 || toks[0].Kind != KindString || toks[1].Kind != KindEOF {
+				return
+			}
+			hasUnterm := false
+			for _, d := range diags {
+				if d.Code == CodeUnterminatedString || d.Code == CodeMultilineString {
+					hasUnterm = true
+				}
+			}
+			got := IsTerminatedString(toks[0].Bytes(raw))
+			if got == hasUnterm {
+				rt.Fatalf("raw=%q IsTerminatedString=%v but hasUnterm=%v (diags=%+v)", raw, got, hasUnterm, diags)
+			}
+		})
+	})
+}
+
 func TestCEscapeAndCUnescapeBytes(t *testing.T) {
 	t.Parallel()
 

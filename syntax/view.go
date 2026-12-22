@@ -613,6 +613,19 @@ func (v StringLiteral) Parts() iter.Seq[cst.Token] {
 	}
 }
 
+// IsTerminated reports whether v contains at least one KindString token and
+// every KindString token in v is closed by a matching unescaped delimiter.
+func (v StringLiteral) IsTerminated() bool {
+	hasPart := false
+	for tok := range v.Parts() {
+		hasPart = true
+		if !token.IsTerminatedString([]byte(tok.Text())) {
+			return false
+		}
+	}
+	return hasPart
+}
+
 // Unescaped decodes and concatenates all KindString tokens in v.
 func (v StringLiteral) Unescaped() (string, bool) {
 	var buf []byte

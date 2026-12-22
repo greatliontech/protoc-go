@@ -214,6 +214,68 @@ message M {
 			},
 			wantValid: false,
 		},
+		{
+			name:  "multiline_labeled_contextual_keyword_qualified_types_valid",
+			entry: "labeled_ctx.proto",
+			files: map[string][]byte{
+				"labeled_ctx.proto": []byte(`syntax = "proto2";
+message local { message Sub { optional int32 id = 1; } }
+message option { message Sub { optional int32 id = 1; } }
+message message { message Sub { optional int32 id = 1; } }
+message Holder {
+  repeated
+    local.Sub items = 1;
+  optional
+    option.Sub f = 2;
+  repeated
+    message.Sub f2 = 3;
+}
+`),
+			},
+			wantValid: true,
+		},
+		{
+			name:  "multiline_dotted_scalar_and_option_named_message_types_valid",
+			entry: "dotted_scalar.proto",
+			files: map[string][]byte{
+				"root_string.proto": []byte(`syntax = "proto3";
+message string { int32 v = 1; }
+`),
+				"dotted_scalar.proto": []byte(`syntax = "proto3";
+package acme;
+import "root_string.proto";
+message string { int32 v = 1; }
+message option { int32 v = 1; }
+message Holder {
+  .acme.
+    string a = 1;
+  acme.
+    option b = 2;
+  .
+    string c = 3;
+}
+`),
+			},
+			wantValid: true,
+		},
+		{
+			name:  "multiline_dotted_optional_package_segment_type_valid",
+			entry: "dotted_opt_seg.proto",
+			files: map[string][]byte{
+				"dotted_opt_seg.proto": []byte(`edition = "2023";
+package acme.optional;
+message Item {
+  int32 id = 1;
+}
+message Holder {
+  .acme.
+    optional
+    .Item x = 1;
+}
+`),
+			},
+			wantValid: true,
+		},
 	}
 
 	for _, tc := range cases {
