@@ -74,7 +74,11 @@ func CheckStrictNestedMessageExport(
 		return nil
 	}
 	if explicit == descriptorpb.SymbolVisibility_VISIBILITY_EXPORT {
-		return fmt.Errorf("%q is a nested message and cannot be `export` with STRICT default_symbol_visibility. It must be moved to top-level, ideally in its own file in order to be `export`.", string(fullName))
+		return &Error{
+			Symbol:  string(fullName),
+			Message: fmt.Sprintf("%q is a nested message and cannot be `export` with STRICT default_symbol_visibility. It must be moved to top-level, ideally in its own file in order to be `export`.", string(fullName)),
+			Err:     ErrStrictVisibility,
+		}
 	}
 	return nil
 }
@@ -95,12 +99,16 @@ func CheckStrictNestedEnumExport(
 	if explicit != descriptorpb.SymbolVisibility_VISIBILITY_EXPORT || parentIsEnumNamespace {
 		return nil
 	}
-	return fmt.Errorf(
-		"%q is a nested enum and cannot be marked `export` with STRICT default_symbol_visibility. It must be moved to top-level, ideally in its own file in order to be `export`. For C++ namespacing of enums in a messages use: `local message %s { export enum %s {...} reserved 1 to max; }`",
-		string(enumFullName),
-		string(parentName),
-		string(enumFullName),
-	)
+	return &Error{
+		Symbol: string(enumFullName),
+		Message: fmt.Sprintf(
+			"%q is a nested enum and cannot be marked `export` with STRICT default_symbol_visibility. It must be moved to top-level, ideally in its own file in order to be `export`. For C++ namespacing of enums in a messages use: `local message %s { export enum %s {...} reserved 1 to max; }`",
+			string(enumFullName),
+			string(parentName),
+			string(enumFullName),
+		),
+		Err: ErrStrictVisibility,
+	}
 }
 
 // VisibilityUsage identifies how a cross-file type reference is used when
@@ -136,12 +144,16 @@ func CheckCrossFileVisibility(
 	} else {
 		reason = fmt.Sprintf("It defaulted to local from file-level 'option features.default_symbol_visibility = '%s';", defaultVis.String())
 	}
-	return fmt.Errorf(
-		"Symbol %q, defined in %q %sis not visible from %q. %s and cannot be accessed outside its own file",
-		string(fullName),
-		definingFile,
-		usageText,
-		referencingFile,
-		reason,
-	)
+	return &Error{
+		Symbol: string(fullName),
+		Message: fmt.Sprintf(
+			"Symbol %q, defined in %q %sis not visible from %q. %s and cannot be accessed outside its own file",
+			string(fullName),
+			definingFile,
+			usageText,
+			referencingFile,
+			reason,
+		),
+		Err: ErrCrossFileVisibility,
+	}
 }

@@ -64,16 +64,16 @@ func TestValidatePathBoundaryMatrix(t *testing.T) {
 func TestValidatePathRapidProperties(t *testing.T) {
 	t.Parallel()
 
+	pathGen := rapid.OneOf(
+		rapid.StringOf(rapid.OneOf(
+			rapid.RuneFrom([]rune("abc./\\\x00-_01")),
+			rapid.Rune(),
+		)),
+		rapid.Map(rapid.SliceOf(rapid.Byte()), func(b []byte) string { return string(b) }),
+	)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		var s string
-		if rapid.Bool().Draw(rt, "rawBytes") {
-			s = string(rapid.SliceOf(rapid.Byte()).Draw(rt, "bytes"))
-		} else {
-			s = rapid.StringOf(rapid.OneOf(
-				rapid.RuneFrom([]rune("abc./\\\x00-_01")),
-				rapid.Rune(),
-			)).Draw(rt, "path")
-		}
+		s := pathGen.Draw(rt, "path")
 
 		err := ValidatePath(s)
 		if err == nil {
@@ -89,8 +89,14 @@ func TestValidatePathRapidProperties(t *testing.T) {
 			if strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") || strings.Contains(s, "//") {
 				rt.Fatalf("ValidatePath(%q) accepted non-canonical slash boundary", s)
 			}
-		} else if !errors.Is(err, ErrInvalidPath) {
-			rt.Fatalf("ValidatePath(%q) error %v does not wrap ErrInvalidPath", s, err)
+		} else {
+			if !errors.Is(err, ErrInvalidPath) {
+				rt.Fatalf("ValidatePath(%q) error %v does not wrap ErrInvalidPath", s, err)
+			}
+			var pe *PathError
+			if !errors.As(err, &pe) || pe.Path != s {
+				rt.Fatalf("ValidatePath(%q) error %v did not populate *PathError.Path", s, err)
+			}
 		}
 	})
 }

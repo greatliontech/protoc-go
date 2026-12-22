@@ -1,7 +1,7 @@
 package edition
 
 import (
-	"strings"
+	"errors"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -19,7 +19,7 @@ func TestSymbolVisibilityAndEnumNamespaceRules(t *testing.T) {
 		t.Fatalf("nested EXPORT_TOP_LEVEL = %v, want LOCAL", got)
 	}
 
-	// STRICT (Edition 2026 default): both unmarked top-level and nested -> LOCAL; explicit overrides win.
+	// STRICT (Edition 2026 default): both unmarked top-level and nested -> LOCAL, and explicit overrides win.
 	if got := EffectiveVisibility(descriptorpb.SymbolVisibility_VISIBILITY_UNSET, false, descriptorpb.FeatureSet_VisibilityFeature_STRICT); got != descriptorpb.SymbolVisibility_VISIBILITY_LOCAL {
 		t.Fatalf("top-level STRICT = %v, want LOCAL", got)
 	}
@@ -28,13 +28,18 @@ func TestSymbolVisibilityAndEnumNamespaceRules(t *testing.T) {
 	}
 
 	// STRICT nested message export is unconditionally forbidden.
-	if err := CheckStrictNestedMessageExport(
+	msgErr := CheckStrictNestedMessageExport(
 		"acme.Outer.Inner",
 		true,
 		descriptorpb.SymbolVisibility_VISIBILITY_EXPORT,
 		descriptorpb.FeatureSet_VisibilityFeature_STRICT,
-	); err == nil || !strings.Contains(err.Error(), "nested message and cannot be `export` with STRICT") {
-		t.Fatalf("CheckStrictNestedMessageExport = %v, want STRICT nested message error", err)
+	)
+	if !errors.Is(msgErr, ErrStrictVisibility) {
+		t.Fatalf("CheckStrictNestedMessageExport = %v, want ErrStrictVisibility", msgErr)
+	}
+	var msgEdErr *Error
+	if !errors.As(msgErr, &msgEdErr) || msgEdErr.Symbol != "acme.Outer.Inner" {
+		t.Fatalf("CheckStrictNestedMessageExport structured error = %+v, want Symbol=acme.Outer.Inner", msgEdErr)
 	}
 
 	// Enum-namespace message caveat under STRICT.
@@ -64,18 +69,23 @@ func TestSymbolVisibilityAndEnumNamespaceRules(t *testing.T) {
 	); err != nil {
 		t.Fatalf("enum inside qualifying enum-namespace message rejected: %v", err)
 	}
-	if err := CheckStrictNestedEnumExport(
+	enumErr := CheckStrictNestedEnumExport(
 		"acme.BadNs.Code",
 		"BadNs",
 		true,
 		descriptorpb.SymbolVisibility_VISIBILITY_EXPORT,
 		descriptorpb.FeatureSet_VisibilityFeature_STRICT,
 		false,
-	); err == nil || !strings.Contains(err.Error(), "For C++ namespacing of enums") {
-		t.Fatalf("enum inside non-qualifying message = %v, want STRICT nested enum error", err)
+	)
+	if !errors.Is(enumErr, ErrStrictVisibility) {
+		t.Fatalf("enum inside non-qualifying message = %v, want ErrStrictVisibility", enumErr)
+	}
+	var enumEdErr *Error
+	if !errors.As(enumErr, &enumEdErr) || enumEdErr.Symbol != "acme.BadNs.Code" {
+		t.Fatalf("CheckStrictNestedEnumExport structured error = %+v, want Symbol=acme.BadNs.Code", enumEdErr)
 	}
 
-	// Cross-file visibility: same file always allowed; cross-file local rejected even in same package!
+	// Cross-file visibility: same file always allowed, cross-file local rejected even in same package.
 	if err := CheckCrossFileVisibility(
 		"acme.LocalMsg",
 		"acme/a.proto",
@@ -96,7 +106,11 @@ func TestSymbolVisibilityAndEnumNamespaceRules(t *testing.T) {
 		descriptorpb.FeatureSet_VisibilityFeature_STRICT,
 		VisibilityUsageExtendTarget,
 	)
-	if err == nil || !strings.Contains(err.Error(), "target of extend") || !strings.Contains(err.Error(), "STRICT") {
-		t.Fatalf("cross-file extend target visibility error = %v", err)
+	if !errors.Is(err, ErrCrossFileVisibility) {
+		t.Fatalf("cross-file extend target visibility error = %v, want ErrCrossFileVisibility", err)
+	}
+	var crossEdErr *Error
+	if !errors.As(err, &crossEdErr) || crossEdErr.Symbol != "acme.LocalMsg" {
+		t.Fatalf("CheckCrossFileVisibility structured error = %+v, want Symbol=acme.LocalMsg", crossEdErr)
 	}
 }

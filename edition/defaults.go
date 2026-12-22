@@ -2,6 +2,7 @@ package edition
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -59,11 +60,15 @@ func CompileDefaults(
 	customExtensions ...protoreflect.ExtensionDescriptor,
 ) (*descriptorpb.FeatureSetDefaults, error) {
 	if opts.MinimumEdition > opts.MaximumEdition {
-		return nil, fmt.Errorf(
-			"Invalid edition range, edition %s is newer than edition %s",
-			opts.MinimumEdition.ShortName(),
-			opts.MaximumEdition.ShortName(),
-		)
+		return nil, &Error{
+			Edition: opts.MinimumEdition.ToProto(),
+			Message: fmt.Sprintf(
+				"Invalid edition range, edition %s is newer than edition %s",
+				opts.MinimumEdition.ShortName(),
+				opts.MaximumEdition.ShortName(),
+			),
+			Err: ErrInvalidFeatureDefaults,
+		}
 	}
 
 	schema := getBuiltInSchema()
@@ -116,14 +121,22 @@ func CompileDefaults(
 		if len(editions) > 0 {
 			first = editions[0]
 		}
-		return nil, fmt.Errorf("Minimum edition %s is not EDITION_LEGACY", first.ShortName())
+		return nil, &Error{
+			Edition: first.ToProto(),
+			Message: fmt.Sprintf("Minimum edition %s is not EDITION_LEGACY", first.ShortName()),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	if editions[0] > opts.MinimumEdition {
-		return nil, fmt.Errorf(
-			"Minimum edition %s is earlier than the oldest valid edition %s",
-			opts.MinimumEdition.ShortName(),
-			editions[0].ShortName(),
-		)
+		return nil, &Error{
+			Edition: opts.MinimumEdition.ToProto(),
+			Message: fmt.Sprintf(
+				"Minimum edition %s is earlier than the oldest valid edition %s",
+				opts.MinimumEdition.ShortName(),
+				editions[0].ShortName(),
+			),
+			Err: ErrInvalidFeatureDefaults,
+		}
 	}
 
 	out := &descriptorpb.FeatureSetDefaults{
@@ -152,16 +165,31 @@ func CompileDefaults(
 
 		fixedWire, err := marshalOpts.Marshal(fixedDyn)
 		if err != nil {
-			return nil, fmt.Errorf("edition: marshaling fixed_features for %s: %w", ed.ShortName(), err)
+			return nil, &Error{
+				Edition: ed.ToProto(),
+				Message: fmt.Sprintf("edition: marshaling fixed_features for %s: %v", ed.ShortName(), err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		overWire, err := marshalOpts.Marshal(overDyn)
 		if err != nil {
-			return nil, fmt.Errorf("edition: marshaling overridable_features for %s: %w", ed.ShortName(), err)
+			return nil, &Error{
+				Edition: ed.ToProto(),
+				Message: fmt.Sprintf("edition: marshaling overridable_features for %s: %v", ed.ShortName(), err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 
 		fixedPB := &descriptorpb.FeatureSet{}
 		if err := unmarshalOpts.Unmarshal(fixedWire, fixedPB); err != nil {
-			return nil, fmt.Errorf("edition: unmarshaling fixed_features for %s: %w", ed.ShortName(), err)
+			return nil, &Error{
+				Edition: ed.ToProto(),
+				Message: fmt.Sprintf("edition: unmarshaling fixed_features for %s: %v", ed.ShortName(), err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		fixedPB, err = mergeFeatureSetsRaw(fixedPB)
 		if err != nil {
@@ -169,7 +197,12 @@ func CompileDefaults(
 		}
 		overPB := &descriptorpb.FeatureSet{}
 		if err := unmarshalOpts.Unmarshal(overWire, overPB); err != nil {
-			return nil, fmt.Errorf("edition: unmarshaling overridable_features for %s: %w", ed.ShortName(), err)
+			return nil, &Error{
+				Edition: ed.ToProto(),
+				Message: fmt.Sprintf("edition: unmarshaling overridable_features for %s: %v", ed.ShortName(), err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		overPB, err = mergeFeatureSetsRaw(overPB)
 		if err != nil {
@@ -194,27 +227,55 @@ func ValidateFeatureSupport(support *descriptorpb.FieldOptions_FeatureSupport, f
 	}
 	if support.EditionDeprecated != nil {
 		if support.GetEditionDeprecated() < support.GetEditionIntroduced() {
-			return fmt.Errorf("%s was deprecated before it was introduced.", fullName)
+			return &Error{
+				Symbol:  fullName,
+				Message: fmt.Sprintf("%s was deprecated before it was introduced.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 		if support.DeprecationWarning == nil {
-			return fmt.Errorf("%s is deprecated but does not specify a deprecation warning.", fullName)
+			return &Error{
+				Symbol:  fullName,
+				Message: fmt.Sprintf("%s is deprecated but does not specify a deprecation warning.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 	} else if support.DeprecationWarning != nil {
-		return fmt.Errorf("%s specifies a deprecation warning but is not marked deprecated in any edition.", fullName)
+		return &Error{
+			Symbol:  fullName,
+			Message: fmt.Sprintf("%s specifies a deprecation warning but is not marked deprecated in any edition.", fullName),
+			Err:     ErrInvalidFeatureSupport,
+		}
 	}
 
 	if support.EditionRemoved != nil {
 		if support.EditionDeprecated != nil && support.GetEditionDeprecated() >= support.GetEditionRemoved() {
-			return fmt.Errorf("%s was deprecated after it was removed.", fullName)
+			return &Error{
+				Symbol:  fullName,
+				Message: fmt.Sprintf("%s was deprecated after it was removed.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 		if support.GetEditionRemoved() < support.GetEditionIntroduced() {
-			return fmt.Errorf("%s was removed before it was introduced.", fullName)
+			return &Error{
+				Symbol:  fullName,
+				Message: fmt.Sprintf("%s was removed before it was introduced.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 		if support.GetEditionIntroduced() != support.GetEditionRemoved() && support.RemovalError == nil {
-			return fmt.Errorf("%s has been removed but does not specify a removal error.", fullName)
+			return &Error{
+				Symbol:  fullName,
+				Message: fmt.Sprintf("%s has been removed but does not specify a removal error.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 	} else if support.RemovalError != nil {
-		return fmt.Errorf("%s specifies a removal error but is not marked removed in any edition.", fullName)
+		return &Error{
+			Symbol:  fullName,
+			Message: fmt.Sprintf("%s specifies a removal error but is not marked removed in any edition.", fullName),
+			Err:     ErrInvalidFeatureSupport,
+		}
 	}
 	return nil
 }
@@ -237,16 +298,35 @@ func ValidateEnumValueFeatureSupport(
 	proto.Merge(merged, vopts.FeatureSupport)
 	valName := string(val.FullName())
 	if err := ValidateFeatureSupport(merged, valName); err != nil {
+		var edErr *Error
+		if errors.As(err, &edErr) {
+			edErr.Field = fieldFullName
+		}
 		return err
 	}
 	if merged.GetEditionIntroduced() < parent.GetEditionIntroduced() {
-		return fmt.Errorf("value %s was introduced before %s was.", valName, fieldFullName)
+		return &Error{
+			Symbol:  valName,
+			Field:   fieldFullName,
+			Message: fmt.Sprintf("value %s was introduced before %s was.", valName, fieldFullName),
+			Err:     ErrInvalidFeatureSupport,
+		}
 	}
 	if parent.EditionRemoved != nil && merged.GetEditionRemoved() > parent.GetEditionRemoved() {
-		return fmt.Errorf("value %s was removed after %s was.", valName, fieldFullName)
+		return &Error{
+			Symbol:  valName,
+			Field:   fieldFullName,
+			Message: fmt.Sprintf("value %s was removed after %s was.", valName, fieldFullName),
+			Err:     ErrInvalidFeatureSupport,
+		}
 	}
 	if parent.EditionDeprecated != nil && merged.GetEditionDeprecated() > parent.GetEditionDeprecated() {
-		return fmt.Errorf("value %s was deprecated after %s was.", valName, fieldFullName)
+		return &Error{
+			Symbol:  valName,
+			Field:   fieldFullName,
+			Message: fmt.Sprintf("value %s was deprecated after %s was.", valName, fieldFullName),
+			Err:     ErrInvalidFeatureSupport,
+		}
 	}
 	return nil
 }
@@ -264,56 +344,125 @@ func IsValidFeatureExtension(ext protoreflect.ExtensionDescriptor) bool {
 
 func validateFeatureExtension(ext protoreflect.ExtensionDescriptor) error {
 	if ext == nil || !ext.IsExtension() {
-		return fmt.Errorf("Unknown extension of google.protobuf.FeatureSet.")
+		var sym string
+		if ext != nil {
+			sym = string(ext.FullName())
+		}
+		return &Error{
+			Symbol:  sym,
+			Message: "Unknown extension of google.protobuf.FeatureSet.",
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
+	extSym := string(ext.FullName())
 	if ext.ContainingMessage() == nil || ext.ContainingMessage().FullName() != "google.protobuf.FeatureSet" {
-		return fmt.Errorf("Extension %s is not an extension of google.protobuf.FeatureSet.", ext.FullName())
+		return &Error{
+			Symbol:  extSym,
+			Message: fmt.Sprintf("Extension %s is not an extension of google.protobuf.FeatureSet.", ext.FullName()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	if ext.Number() < 1000 || ext.Number() > 10000 {
-		return fmt.Errorf("\"google.protobuf.FeatureSet\" does not declare %d as an extension number.", ext.Number())
+		return &Error{
+			Symbol:  extSym,
+			Message: fmt.Sprintf("\"google.protobuf.FeatureSet\" does not declare %d as an extension number.", ext.Number()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	if ext.Message() == nil || ext.Kind() != protoreflect.MessageKind {
-		return fmt.Errorf("FeatureSet extension %s is not of message type.  Feature extensions should always use messages to allow for evolution.", ext.FullName())
+		return &Error{
+			Symbol:  extSym,
+			Message: fmt.Sprintf("FeatureSet extension %s is not of message type.  Feature extensions should always use messages to allow for evolution.", ext.FullName()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	if ext.Cardinality() == protoreflect.Repeated {
-		return fmt.Errorf("Only singular features extensions are supported.  Found repeated extension %s", ext.FullName())
+		return &Error{
+			Symbol:  extSym,
+			Message: fmt.Sprintf("Only singular features extensions are supported.  Found repeated extension %s", ext.FullName()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	msg := ext.Message()
 	if msg.Extensions().Len() > 0 || msg.ExtensionRanges().Len() > 0 {
-		return fmt.Errorf("Nested extensions in feature extension %s are not supported.", ext.FullName())
+		return &Error{
+			Symbol:  extSym,
+			Message: fmt.Sprintf("Nested extensions in feature extension %s are not supported.", ext.FullName()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	return nil
 }
 
 func validateFeatureMessage(md protoreflect.MessageDescriptor) error {
+	msgSym := string(md.FullName())
 	if md.Oneofs().Len() > 0 {
-		return fmt.Errorf("Type %s contains unsupported oneof feature fields.", md.FullName())
+		return &Error{
+			Symbol:  msgSym,
+			Message: fmt.Sprintf("Type %s contains unsupported oneof feature fields.", md.FullName()),
+			Err:     ErrInvalidFeatureSchema,
+		}
 	}
 	fields := md.Fields()
 	for i := range fields.Len() {
 		fd := fields.Get(i)
 		fullName := string(fd.FullName())
 		if fd.Cardinality() == protoreflect.Required {
-			return fmt.Errorf("Feature field %s is an unsupported required field.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s is an unsupported required field.", fullName),
+				Err:     ErrInvalidFeatureSchema,
+			}
 		}
 		if fd.Cardinality() == protoreflect.Repeated {
-			return fmt.Errorf("Feature field %s is an unsupported repeated field.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s is an unsupported repeated field.", fullName),
+				Err:     ErrInvalidFeatureSchema,
+			}
 		}
 		if fd.Kind() != protoreflect.BoolKind && fd.Kind() != protoreflect.EnumKind {
-			return fmt.Errorf("Feature field %s is not an enum or boolean.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s is not an enum or boolean.", fullName),
+				Err:     ErrInvalidFeatureSchema,
+			}
 		}
 		fopts, _ := fd.Options().(*descriptorpb.FieldOptions)
 		if len(fopts.GetTargets()) == 0 {
-			return fmt.Errorf("Feature field %s has no target specified.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s has no target specified.", fullName),
+				Err:     ErrInvalidFeatureSchema,
+			}
 		}
 		if fopts.GetFeatureSupport() == nil {
-			return fmt.Errorf("Feature field %s has no feature support specified.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s has no feature support specified.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 		support := fopts.GetFeatureSupport()
 		if support.EditionIntroduced == nil {
-			return fmt.Errorf("Feature field %s does not specify the edition it was introduced in.", fullName)
+			return &Error{
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s does not specify the edition it was introduced in.", fullName),
+				Err:     ErrInvalidFeatureSupport,
+			}
 		}
 		if err := ValidateFeatureSupport(support, fullName); err != nil {
+			var edErr *Error
+			if errors.As(err, &edErr) {
+				edErr.Symbol = msgSym
+				edErr.Field = fullName
+			}
 			return err
 		}
 		if fd.Kind() == protoreflect.EnumKind && fd.Enum() != nil {
@@ -335,14 +484,32 @@ func validateFeatureMessage(md protoreflect.MessageDescriptor) error {
 				continue
 			}
 			if ded < FromProto(support.GetEditionIntroduced()) {
-				return fmt.Errorf("Feature field %s has a default specified for edition %s, before it was introduced.", fullName, ded.ShortName())
+				return &Error{
+					Edition: ded.ToProto(),
+					Symbol:  msgSym,
+					Field:   fullName,
+					Message: fmt.Sprintf("Feature field %s has a default specified for edition %s, before it was introduced.", fullName, ded.ShortName()),
+					Err:     ErrInvalidFeatureDefaults,
+				}
 			}
 			if support.EditionRemoved != nil && ded > FromProto(support.GetEditionRemoved()) {
-				return fmt.Errorf("Feature field %s has a default specified for edition %s, after it was removed.", fullName, ded.ShortName())
+				return &Error{
+					Edition: ded.ToProto(),
+					Symbol:  msgSym,
+					Field:   fullName,
+					Message: fmt.Sprintf("Feature field %s has a default specified for edition %s, after it was removed.", fullName, ded.ShortName()),
+					Err:     ErrInvalidFeatureDefaults,
+				}
 			}
 		}
 		if !hasLegacy {
-			return fmt.Errorf("Feature field %s has no default specified for EDITION_LEGACY, before it was introduced.", fullName)
+			return &Error{
+				Edition: Legacy.ToProto(),
+				Symbol:  msgSym,
+				Field:   fullName,
+				Message: fmt.Sprintf("Feature field %s has no default specified for EDITION_LEGACY, before it was introduced.", fullName),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 	}
 	return nil
@@ -401,13 +568,26 @@ func fillMessageDefaults(ed Edition, fixed, overridable protoreflect.Message) er
 			}
 		}
 		if matchedIdx < 0 {
-			return fmt.Errorf("No valid default found for edition %s in feature field %s", ed.ShortName(), fd.FullName())
+			return &Error{
+				Edition: ed.ToProto(),
+				Symbol:  string(md.FullName()),
+				Field:   string(fd.FullName()),
+				Message: fmt.Sprintf("No valid default found for edition %s in feature field %s", ed.ShortName(), fd.FullName()),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 
 		rawVal := defs[matchedIdx].GetValue()
 		parsedVal, err := parseFeatureDefaultScalar(fd, rawVal)
 		if err != nil {
-			return fmt.Errorf("Parsing error in edition_defaults for feature field %s. Could not parse: %s", fd.FullName(), rawVal)
+			return &Error{
+				Edition: ed.ToProto(),
+				Symbol:  string(md.FullName()),
+				Field:   string(fd.FullName()),
+				Message: fmt.Sprintf("Parsing error in edition_defaults for feature field %s. Could not parse: %s", fd.FullName(), rawVal),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		target.Set(fd, parsedVal)
 	}
@@ -415,9 +595,14 @@ func fillMessageDefaults(ed Edition, fixed, overridable protoreflect.Message) er
 }
 
 func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (protoreflect.Value, error) {
+	fieldName := string(fd.FullName())
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return protoreflect.Value{}, fmt.Errorf("empty value")
+		return protoreflect.Value{}, &Error{
+			Field:   fieldName,
+			Message: "empty value",
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	switch fd.Kind() {
 	case protoreflect.BoolKind:
@@ -427,7 +612,11 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 		case "false", "False", "f", "0":
 			return protoreflect.ValueOfBool(false), nil
 		default:
-			return protoreflect.Value{}, fmt.Errorf("invalid bool %q", raw)
+			return protoreflect.Value{}, &Error{
+				Field:   fieldName,
+				Message: fmt.Sprintf("invalid bool %q", raw),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 	case protoreflect.EnumKind:
 		ed := fd.Enum()
@@ -442,7 +631,11 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 				return protoreflect.ValueOfEnum(num), nil
 			}
 		}
-		return protoreflect.Value{}, fmt.Errorf("invalid enum %q", raw)
+		return protoreflect.Value{}, &Error{
+			Field:   fieldName,
+			Message: fmt.Sprintf("invalid enum %q", raw),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		n, err := parseProtoSignedInt(s, 32)
 		if err != nil {
@@ -477,11 +670,20 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 			return protoreflect.ValueOfFloat32(float32(math.NaN())), nil
 		}
 		if strings.ContainsAny(s, "_pP") {
-			return protoreflect.Value{}, fmt.Errorf("invalid float %q", raw)
+			return protoreflect.Value{}, &Error{
+				Field:   fieldName,
+				Message: fmt.Sprintf("invalid float %q", raw),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 		n, err := strconv.ParseFloat(s, 32)
 		if err != nil {
-			return protoreflect.Value{}, err
+			return protoreflect.Value{}, &Error{
+				Field:   fieldName,
+				Message: fmt.Sprint(err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		return protoreflect.ValueOfFloat32(float32(n)), nil
 	case protoreflect.DoubleKind:
@@ -494,11 +696,20 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 			return protoreflect.ValueOfFloat64(math.NaN()), nil
 		}
 		if strings.ContainsAny(s, "_pP") {
-			return protoreflect.Value{}, fmt.Errorf("invalid double %q", raw)
+			return protoreflect.Value{}, &Error{
+				Field:   fieldName,
+				Message: fmt.Sprintf("invalid double %q", raw),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 		n, err := strconv.ParseFloat(s, 64)
 		if err != nil {
-			return protoreflect.Value{}, err
+			return protoreflect.Value{}, &Error{
+				Field:   fieldName,
+				Message: fmt.Sprint(err),
+				Err:     ErrInvalidFeatureDefaults,
+				Cause:   err,
+			}
 		}
 		return protoreflect.ValueOfFloat64(n), nil
 	case protoreflect.StringKind:
@@ -506,7 +717,11 @@ func parseFeatureDefaultScalar(fd protoreflect.FieldDescriptor, raw string) (pro
 	case protoreflect.BytesKind:
 		return protoreflect.ValueOfBytes([]byte(raw)), nil
 	default:
-		return protoreflect.Value{}, fmt.Errorf("unsupported kind %v", fd.Kind())
+		return protoreflect.Value{}, &Error{
+			Field:   fieldName,
+			Message: fmt.Sprintf("unsupported kind %v", fd.Kind()),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 }
 
@@ -531,11 +746,17 @@ func parseProtoSignedInt(s string, bits int) (int64, error) {
 		}
 	}
 	if digits == "" || digits == "0x" || digits == "0X" {
-		return 0, fmt.Errorf("invalid integer %q", s)
+		return 0, &Error{
+			Message: fmt.Sprintf("invalid integer %q", s),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	mag, ok := token.ParseUintLiteral(digits, maxMag)
 	if !ok {
-		return 0, fmt.Errorf("invalid integer %q", s)
+		return 0, &Error{
+			Message: fmt.Sprintf("invalid integer %q", s),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	if neg {
 		if mag == 1<<63 {
@@ -548,18 +769,24 @@ func parseProtoSignedInt(s string, bits int) (int64, error) {
 
 func parseProtoUnsignedInt(s string, maxVal uint64) (uint64, error) {
 	if s == "" || s == "0x" || s == "0X" {
-		return 0, fmt.Errorf("invalid unsigned integer %q", s)
+		return 0, &Error{
+			Message: fmt.Sprintf("invalid unsigned integer %q", s),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	v, ok := token.ParseUintLiteral(s, maxVal)
 	if !ok {
-		return 0, fmt.Errorf("invalid unsigned integer %q", s)
+		return 0, &Error{
+			Message: fmt.Sprintf("invalid unsigned integer %q", s),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	return v, nil
 }
 
 // FeatureParent returns the immediate lexical feature-inheritance parent of d:
 // for a non-extension FieldDescriptor belonging to a non-synthetic oneof, its
-// ContainingOneof(); otherwise d.Parent().
+// ContainingOneof(), otherwise d.Parent().
 func FeatureParent(d protoreflect.Descriptor) protoreflect.Descriptor {
 	if d == nil {
 		return nil
@@ -596,7 +823,18 @@ func ResolveFieldEditionDefault(fd protoreflect.FieldDescriptor, ed Edition) (pr
 	}
 	v, err := parseFeatureDefaultScalar(fd, best.GetValue())
 	if err != nil {
-		return protoreflect.Value{}, true, fmt.Errorf("edition_defaults for %s: %w", fd.FullName(), err)
+		var sym string
+		if cm := fd.ContainingMessage(); cm != nil {
+			sym = string(cm.FullName())
+		}
+		return protoreflect.Value{}, true, &Error{
+			Edition: ed.ToProto(),
+			Symbol:  sym,
+			Field:   string(fd.FullName()),
+			Message: fmt.Sprintf("edition_defaults for %s: %v", fd.FullName(), err),
+			Err:     ErrInvalidFeatureDefaults,
+			Cause:   err,
+		}
 	}
 	return v, true, nil
 }

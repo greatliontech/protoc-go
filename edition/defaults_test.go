@@ -1,9 +1,9 @@
 package edition
 
 import (
+	"errors"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -186,41 +186,41 @@ func TestCustomFeatureSetExtensionAndValidationErrors(t *testing.T) {
 			},
 		},
 	})
-	if _, err := CompileDefaults(DefaultCompileOptions(), noLegacyExt); err == nil || !strings.Contains(err.Error(), "EDITION_LEGACY") {
-		t.Fatalf("missing EDITION_LEGACY default = %v, want EDITION_LEGACY error", err)
+	_, noLegacyErr := CompileDefaults(DefaultCompileOptions(), noLegacyExt)
+	if !errors.Is(noLegacyErr, ErrInvalidFeatureDefaults) {
+		t.Fatalf("missing EDITION_LEGACY default = %v, want ErrInvalidFeatureDefaults", noLegacyErr)
+	}
+	var noLegacyEdErr *Error
+	if !errors.As(noLegacyErr, &noLegacyEdErr) ||
+		noLegacyEdErr.Edition != Legacy.ToProto() ||
+		noLegacyEdErr.Symbol != "acme.BadFeatures" ||
+		noLegacyEdErr.Field != "acme.BadFeatures.flag" {
+		t.Fatalf("missing EDITION_LEGACY structured error = %+v", noLegacyEdErr)
 	}
 
 	// ValidateFeatureSupport consistency checks.
-	badSupports := []struct {
-		support *descriptorpb.FieldOptions_FeatureSupport
-		substr  string
-	}{
+	badSupports := []*descriptorpb.FieldOptions_FeatureSupport{
 		{
-			support: &descriptorpb.FieldOptions_FeatureSupport{
-				EditionIntroduced: Edition2024.ToProto().Enum(),
-				EditionDeprecated: Edition2023.ToProto().Enum(),
-			},
-			substr: "deprecated before it was introduced",
+			EditionIntroduced: Edition2024.ToProto().Enum(),
+			EditionDeprecated: Edition2023.ToProto().Enum(),
 		},
 		{
-			support: &descriptorpb.FieldOptions_FeatureSupport{
-				EditionIntroduced: Edition2023.ToProto().Enum(),
-				EditionDeprecated: Edition2024.ToProto().Enum(),
-			},
-			substr: "does not specify a deprecation warning",
+			EditionIntroduced: Edition2023.ToProto().Enum(),
+			EditionDeprecated: Edition2024.ToProto().Enum(),
 		},
 		{
-			support: &descriptorpb.FieldOptions_FeatureSupport{
-				EditionIntroduced: Edition2023.ToProto().Enum(),
-				EditionRemoved:    Edition2026.ToProto().Enum(),
-			},
-			substr: "does not specify a removal error",
+			EditionIntroduced: Edition2023.ToProto().Enum(),
+			EditionRemoved:    Edition2026.ToProto().Enum(),
 		},
 	}
-	for _, tc := range badSupports {
-		err := ValidateFeatureSupport(tc.support, "acme.feat")
-		if err == nil || !strings.Contains(err.Error(), tc.substr) {
-			t.Errorf("ValidateFeatureSupport = %v, want substring %q", err, tc.substr)
+	for i, sup := range badSupports {
+		err := ValidateFeatureSupport(sup, "acme.feat")
+		if !errors.Is(err, ErrInvalidFeatureSupport) {
+			t.Errorf("case %d: ValidateFeatureSupport = %v, want ErrInvalidFeatureSupport", i, err)
+		}
+		var edErr *Error
+		if !errors.As(err, &edErr) || edErr.Symbol != "acme.feat" {
+			t.Errorf("case %d: ValidateFeatureSupport structured error = %+v, want Symbol=acme.feat", i, edErr)
 		}
 	}
 
@@ -273,8 +273,13 @@ func TestCustomFeatureSetExtensionAndValidationErrors(t *testing.T) {
 				},
 			},
 		})
-		if _, err := CompileDefaults(DefaultCompileOptions(), badHexExt); err == nil {
-			t.Errorf("CompileDefaults(enum default %q) succeeded, want error", badHex)
+		_, hexErr := CompileDefaults(DefaultCompileOptions(), badHexExt)
+		if !errors.Is(hexErr, ErrInvalidFeatureDefaults) {
+			t.Errorf("CompileDefaults(enum default %q) = %v, want ErrInvalidFeatureDefaults", badHex, hexErr)
+		}
+		var hexEdErr *Error
+		if !errors.As(hexErr, &hexEdErr) || hexEdErr.Field != "acme.HexFeatures.mode" {
+			t.Errorf("CompileDefaults(enum default %q) structured error = %+v", badHex, hexEdErr)
 		}
 	}
 }
@@ -484,8 +489,13 @@ func TestResolveFieldEditionDefaultAllScalarKindsAndCustomFeatureValue(t *testin
 		if bErr != nil {
 			t.Fatalf("protodesc.NewFile(bad %q): %v", bad.val, bErr)
 		}
-		if _, _, dErr := ResolveFieldEditionDefault(badFD.Messages().Get(0).Fields().Get(0), Edition2024); dErr == nil {
-			t.Fatalf("expected error for Go-syntax literal %q (%v), got nil", bad.val, bad.typ)
+		_, _, dErr := ResolveFieldEditionDefault(badFD.Messages().Get(0).Fields().Get(0), Edition2024)
+		if !errors.Is(dErr, ErrInvalidFeatureDefaults) {
+			t.Fatalf("expected ErrInvalidFeatureDefaults for Go-syntax literal %q (%v), got %v", bad.val, bad.typ, dErr)
+		}
+		var dEdErr *Error
+		if !errors.As(dErr, &dEdErr) || dEdErr.Edition != Edition2024.ToProto() || dEdErr.Field != "test.BadDef.f" {
+			t.Fatalf("structured error for %q = %+v", bad.val, dEdErr)
 		}
 	}
 }

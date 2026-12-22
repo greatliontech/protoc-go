@@ -98,13 +98,24 @@ func newResolverWithDefaults(ed Edition, defaults *descriptorpb.FeatureSetDefaul
 	minEd := FromProto(defaults.GetMinimumEdition())
 	maxEd := FromProto(defaults.GetMaximumEdition())
 	if ed < minEd {
-		return nil, fmt.Errorf("Edition %s is earlier than the minimum supported edition %s", ed.ShortName(), minEd.ShortName())
+		return nil, &Error{
+			Edition: ed.ToProto(),
+			Message: fmt.Sprintf("Edition %s is earlier than the minimum supported edition %s", ed.ShortName(), minEd.ShortName()),
+			Err:     ErrUnsupportedEdition,
+		}
 	}
 	if ed > maxEd && ed != Unstable {
-		return nil, fmt.Errorf("Edition %s is later than the maximum supported edition %s", ed.ShortName(), maxEd.ShortName())
+		return nil, &Error{
+			Edition: ed.ToProto(),
+			Message: fmt.Sprintf("Edition %s is later than the maximum supported edition %s", ed.ShortName(), maxEd.ShortName()),
+			Err:     ErrUnsupportedEdition,
+		}
 	}
 	if len(defaults.GetDefaults()) == 0 {
-		return nil, fmt.Errorf("No edition defaults specified.")
+		return nil, &Error{
+			Message: "No edition defaults specified.",
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 
 	prevEd := Unknown
@@ -112,14 +123,22 @@ func newResolverWithDefaults(ed Edition, defaults *descriptorpb.FeatureSetDefaul
 	for _, entry := range defaults.GetDefaults() {
 		entryEd := FromProto(entry.GetEdition())
 		if entryEd == Unknown {
-			return nil, fmt.Errorf("Invalid edition %s specified.", entryEd.ShortName())
+			return nil, &Error{
+				Edition: entryEd.ToProto(),
+				Message: fmt.Sprintf("Invalid edition %s specified.", entryEd.ShortName()),
+				Err:     ErrInvalidFeatureDefaults,
+			}
 		}
 		if prevEd != Unknown && entryEd <= prevEd {
-			return nil, fmt.Errorf(
-				"Feature set defaults are not strictly increasing.  Edition %s is greater than or equal to edition %s.",
-				prevEd.ShortName(),
-				entryEd.ShortName(),
-			)
+			return nil, &Error{
+				Edition: entryEd.ToProto(),
+				Message: fmt.Sprintf(
+					"Feature set defaults are not strictly increasing.  Edition %s is greater than or equal to edition %s.",
+					prevEd.ShortName(),
+					entryEd.ShortName(),
+				),
+				Err: ErrInvalidFeatureDefaults,
+			}
 		}
 		mergedEntry, err := mergeFeatureSetsRaw(entry.GetFixedFeatures(), entry.GetOverridableFeatures())
 		if err != nil {
@@ -134,7 +153,11 @@ func newResolverWithDefaults(ed Edition, defaults *descriptorpb.FeatureSetDefaul
 		prevEd = entryEd
 	}
 	if matched == nil {
-		return nil, fmt.Errorf("No valid default found for edition %s.", ed.ShortName())
+		return nil, &Error{
+			Edition: ed.ToProto(),
+			Message: fmt.Sprintf("No valid default found for edition %s.", ed.ShortName()),
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 
 	base, err := mergeFeatureSetsRaw(matched.GetFixedFeatures(), matched.GetOverridableFeatures())
@@ -375,7 +398,10 @@ func (r *Resolver) Baseline() *descriptorpb.FeatureSet {
 // that all nine core FeatureSet enum fields resolve to known non-zero values.
 func (r *Resolver) Merge(parent, child *descriptorpb.FeatureSet) (*descriptorpb.FeatureSet, error) {
 	if r == nil || r.baseline == nil {
-		return nil, fmt.Errorf("edition: nil Resolver")
+		return nil, &Error{
+			Message: "edition: nil Resolver",
+			Err:     ErrInvalidFeatureDefaults,
+		}
 	}
 	if parent == nil && child == nil {
 		return proto.Clone(r.baseline).(*descriptorpb.FeatureSet), nil
@@ -414,49 +440,49 @@ func (r *Resolver) Merge(parent, child *descriptorpb.FeatureSet) (*descriptorpb.
 // Zero (*_UNKNOWN / *_UNSPECIFIED) values on extension feature messages remain valid.
 func ValidateMergedFeatures(fs *descriptorpb.FeatureSet) error {
 	if fs == nil {
-		return fmt.Errorf("Feature field `field_presence` must resolve to a known value, found FIELD_PRESENCE_UNKNOWN")
+		return unknownFeatureValueError("field_presence", "FIELD_PRESENCE_UNKNOWN")
 	}
 	switch fs.GetFieldPresence() {
 	case descriptorpb.FeatureSet_EXPLICIT,
 		descriptorpb.FeatureSet_IMPLICIT,
 		descriptorpb.FeatureSet_LEGACY_REQUIRED:
 	default:
-		return fmt.Errorf("Feature field `field_presence` must resolve to a known value, found FIELD_PRESENCE_UNKNOWN")
+		return unknownFeatureValueError("field_presence", "FIELD_PRESENCE_UNKNOWN")
 	}
 
 	switch fs.GetEnumType() {
 	case descriptorpb.FeatureSet_OPEN,
 		descriptorpb.FeatureSet_CLOSED:
 	default:
-		return fmt.Errorf("Feature field `enum_type` must resolve to a known value, found ENUM_TYPE_UNKNOWN")
+		return unknownFeatureValueError("enum_type", "ENUM_TYPE_UNKNOWN")
 	}
 
 	switch fs.GetRepeatedFieldEncoding() {
 	case descriptorpb.FeatureSet_PACKED,
 		descriptorpb.FeatureSet_EXPANDED:
 	default:
-		return fmt.Errorf("Feature field `repeated_field_encoding` must resolve to a known value, found REPEATED_FIELD_ENCODING_UNKNOWN")
+		return unknownFeatureValueError("repeated_field_encoding", "REPEATED_FIELD_ENCODING_UNKNOWN")
 	}
 
 	switch fs.GetUtf8Validation() {
 	case descriptorpb.FeatureSet_VERIFY,
 		descriptorpb.FeatureSet_NONE:
 	default:
-		return fmt.Errorf("Feature field `utf8_validation` must resolve to a known value, found UTF8_VALIDATION_UNKNOWN")
+		return unknownFeatureValueError("utf8_validation", "UTF8_VALIDATION_UNKNOWN")
 	}
 
 	switch fs.GetMessageEncoding() {
 	case descriptorpb.FeatureSet_LENGTH_PREFIXED,
 		descriptorpb.FeatureSet_DELIMITED:
 	default:
-		return fmt.Errorf("Feature field `message_encoding` must resolve to a known value, found MESSAGE_ENCODING_UNKNOWN")
+		return unknownFeatureValueError("message_encoding", "MESSAGE_ENCODING_UNKNOWN")
 	}
 
 	switch fs.GetJsonFormat() {
 	case descriptorpb.FeatureSet_ALLOW,
 		descriptorpb.FeatureSet_LEGACY_BEST_EFFORT:
 	default:
-		return fmt.Errorf("Feature field `json_format` must resolve to a known value, found JSON_FORMAT_UNKNOWN")
+		return unknownFeatureValueError("json_format", "JSON_FORMAT_UNKNOWN")
 	}
 
 	switch fs.GetEnforceNamingStyle() {
@@ -464,7 +490,7 @@ func ValidateMergedFeatures(fs *descriptorpb.FeatureSet) error {
 		descriptorpb.FeatureSet_STYLE_LEGACY,
 		Style2026:
 	default:
-		return fmt.Errorf("Feature field `enforce_naming_style` must resolve to a known value, found ENFORCE_NAMING_STYLE_UNKNOWN")
+		return unknownFeatureValueError("enforce_naming_style", "ENFORCE_NAMING_STYLE_UNKNOWN")
 	}
 
 	switch fs.GetDefaultSymbolVisibility() {
@@ -473,17 +499,17 @@ func ValidateMergedFeatures(fs *descriptorpb.FeatureSet) error {
 		descriptorpb.FeatureSet_VisibilityFeature_LOCAL_ALL,
 		descriptorpb.FeatureSet_VisibilityFeature_STRICT:
 	default:
-		return fmt.Errorf("Feature field `default_symbol_visibility` must resolve to a known value, found DEFAULT_SYMBOL_VISIBILITY_UNKNOWN")
+		return unknownFeatureValueError("default_symbol_visibility", "DEFAULT_SYMBOL_VISIBILITY_UNKNOWN")
 	}
 
 	limits, hasLimits := GetEnforceProtoLimits(fs)
 	if !hasLimits {
-		return fmt.Errorf("Feature field `enforce_proto_limits` must resolve to a known value, found PROTO_LIMITS_UNKNOWN")
+		return unknownFeatureValueError("enforce_proto_limits", "PROTO_LIMITS_UNKNOWN")
 	}
 	switch limits {
 	case LegacyNoExplicitLimits, ProtoLimits2026:
 	default:
-		return fmt.Errorf("Feature field `enforce_proto_limits` must resolve to a known value, found PROTO_LIMITS_UNKNOWN")
+		return unknownFeatureValueError("enforce_proto_limits", "PROTO_LIMITS_UNKNOWN")
 	}
 
 	return nil
@@ -709,14 +735,23 @@ func mergeFeatureSetsRaw(layers ...*descriptorpb.FeatureSet) (*descriptorpb.Feat
 		})
 		for _, fd := range layerKnown {
 			if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() {
-				return nil, fmt.Errorf("edition: feature extension %s must be a singular message", fd.FullName())
+				return nil, &Error{
+					Symbol:  string(fd.FullName()),
+					Message: fmt.Sprintf("edition: feature extension %s must be a singular message", fd.FullName()),
+					Err:     ErrInvalidFeatureSchema,
+				}
 			}
 			entry := ensureExt(fd.Number())
 			extKnownDesc[fd.Number()] = fd
 			subMsg := m.Get(fd).Message()
 			wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(subMsg.Interface())
 			if err != nil {
-				return nil, fmt.Errorf("edition: marshaling feature extension %s: %w", fd.FullName(), err)
+				return nil, &Error{
+					Symbol:  string(fd.FullName()),
+					Message: fmt.Sprintf("edition: marshaling feature extension %s: %v", fd.FullName(), err),
+					Err:     ErrInvalidFeatureSchema,
+					Cause:   err,
+				}
 			}
 			mergeWireBytesIntoExtSubfields(entry, wire)
 		}
@@ -774,7 +809,12 @@ func mergeFeatureSetsRaw(layers ...*descriptorpb.FeatureSet) (*descriptorpb.Feat
 			payload = append(payload, entry.rawOther...)
 			subMsg := outReflect.Mutable(kd).Message()
 			if err := (proto.UnmarshalOptions{Resolver: emptyExtResolver{}}).Unmarshal(payload, subMsg.Interface()); err != nil {
-				return nil, fmt.Errorf("edition: unmarshaling merged feature extension %s: %w", kd.FullName(), err)
+				return nil, &Error{
+					Symbol:  string(kd.FullName()),
+					Message: fmt.Sprintf("edition: unmarshaling merged feature extension %s: %v", kd.FullName(), err),
+					Err:     ErrInvalidFeatureSchema,
+					Cause:   err,
+				}
 			}
 			continue
 		}

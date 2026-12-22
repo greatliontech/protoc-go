@@ -1,9 +1,10 @@
 package edition
 
 import (
-	"strings"
+	"errors"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -20,8 +21,13 @@ func TestHeaderParsingAndFileDescriptorDerivation(t *testing.T) {
 		t.Fatalf("ParseSyntaxHeader(proto3) = (%v, %v), want (Proto3, nil)", ed, err)
 	}
 	for _, bad := range []string{"", "editions", "2023", "proto1", "PROTO2"} {
-		if _, err := ParseSyntaxHeader(bad); err == nil || !strings.Contains(err.Error(), "Unrecognized syntax identifier") {
-			t.Errorf("ParseSyntaxHeader(%q) = %v, want unrecognized syntax error", bad, err)
+		_, err := ParseSyntaxHeader(bad)
+		if !errors.Is(err, ErrUnrecognizedSyntax) {
+			t.Errorf("ParseSyntaxHeader(%q) = %v, want ErrUnrecognizedSyntax", bad, err)
+		}
+		var edErr *Error
+		if !errors.As(err, &edErr) || edErr.Err != ErrUnrecognizedSyntax {
+			t.Errorf("ParseSyntaxHeader(%q) did not return *Error wrapping ErrUnrecognizedSyntax: %v", bad, err)
 		}
 	}
 
@@ -46,8 +52,13 @@ func TestHeaderParsingAndFileDescriptorDerivation(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", "UNKNOWN", "PROTO2", "PROTO3", "proto2", "proto3", "2022", "2025", "2027", "editions"} {
-		if _, err := ParseEditionHeader(bad); err == nil || !strings.Contains(err.Error(), "Unknown edition") {
-			t.Errorf("ParseEditionHeader(%q) = %v, want Unknown edition error", bad, err)
+		_, err := ParseEditionHeader(bad)
+		if !errors.Is(err, ErrUnknownEdition) {
+			t.Errorf("ParseEditionHeader(%q) = %v, want ErrUnknownEdition", bad, err)
+		}
+		var edErr *Error
+		if !errors.As(err, &edErr) || edErr.Err != ErrUnknownEdition {
+			t.Errorf("ParseEditionHeader(%q) did not return *Error wrapping ErrUnknownEdition: %v", bad, err)
 		}
 	}
 
@@ -125,8 +136,13 @@ func TestHeaderParsingAndFileDescriptorDerivation(t *testing.T) {
 		}
 	}
 
-	if _, err := FromFileDescriptorProto(&descriptorpb.FileDescriptorProto{Syntax: proto.String("editions")}); err == nil {
-		t.Fatalf("syntax=editions without edition field must fail")
+	_, fdpErr := FromFileDescriptorProto(&descriptorpb.FileDescriptorProto{Syntax: proto.String("editions")})
+	if !errors.Is(fdpErr, ErrUnrecognizedSyntax) {
+		t.Fatalf("syntax=editions without edition field = %v, want ErrUnrecognizedSyntax", fdpErr)
+	}
+	var fdpEdErr *Error
+	if !errors.As(fdpErr, &fdpEdErr) || fdpEdErr.Err != ErrUnrecognizedSyntax {
+		t.Fatalf("FromFileDescriptorProto error = %T, want *Error wrapping ErrUnrecognizedSyntax", fdpErr)
 	}
 }
 
@@ -141,32 +157,57 @@ func TestCheckSupportedAdmissionWindow(t *testing.T) {
 
 	for _, early := range []Edition{Unknown, TestOnly1, TestOnly2, Legacy, Edition(997)} {
 		err := CheckSupported(early, DefaultAdmissionOptions())
-		if err == nil || !strings.Contains(err.Error(), "earlier than the minimum supported edition PROTO2") {
-			t.Errorf("CheckSupported(%v) = %v, want minimum edition error", early, err)
+		if !errors.Is(err, ErrUnsupportedEdition) {
+			t.Errorf("CheckSupported(%v) = %v, want ErrUnsupportedEdition", early, err)
+		}
+		var edErr *Error
+		if !errors.As(err, &edErr) || edErr.Edition != early.ToProto() {
+			t.Errorf("CheckSupported(%v) structured error = %+v, want Edition=%v", early, edErr, early.ToProto())
 		}
 	}
 
 	for _, late := range []Edition{Edition(1003), Unstable, TestOnly99997, TestOnly99998, TestOnly99999, Max} {
 		err := CheckSupported(late, DefaultAdmissionOptions())
-		if err == nil || !strings.Contains(err.Error(), "later than the maximum supported edition 2026") {
-			t.Errorf("CheckSupported(%v) = %v, want maximum edition error", late, err)
+		if !errors.Is(err, ErrUnsupportedEdition) {
+			t.Errorf("CheckSupported(%v) = %v, want ErrUnsupportedEdition", late, err)
+		}
+		var edErr *Error
+		if !errors.As(err, &edErr) || edErr.Edition != late.ToProto() {
+			t.Errorf("CheckSupported(%v) structured error = %+v, want Edition=%v", late, edErr, late.ToProto())
 		}
 	}
 
 	if err := CheckSupported(Unstable, AdmissionOptions{AllowUnstable: true}); err != nil {
 		t.Fatalf("CheckSupported(Unstable, AllowUnstable: true) unexpected error: %v", err)
 	}
-	if err := CheckSupported(TestOnly99997, AdmissionOptions{AllowUnstable: true}); err == nil {
-		t.Fatalf("AllowUnstable must not admit non-UNSTABLE future test editions")
+	if err := CheckSupported(TestOnly99997, AdmissionOptions{AllowUnstable: true}); !errors.Is(err, ErrUnsupportedEdition) {
+		t.Fatalf("AllowUnstable must not admit non-UNSTABLE future test editions: %v", err)
 	}
 
+	edGen := rapid.OneOf(
+		rapid.Map(protogen.EditionGen(), FromProto),
+		rapid.SampledFrom([]Edition{
+			Unknown, TestOnly1, TestOnly2, Legacy, Edition(997),
+			Edition(1003), Unstable, TestOnly99997, TestOnly99998, TestOnly99999, Max,
+		}),
+		rapid.Map(rapid.Int32(), func(v int32) Edition { return Edition(v) }),
+	)
 	rapid.Check(t, func(rt *rapid.T) {
-		raw := Edition(rapid.Int32().Draw(rt, "ed"))
+		raw := edGen.Draw(rt, "ed")
 		allowUnstable := rapid.Bool().Draw(rt, "allowUnstable")
 		err := CheckSupported(raw, AdmissionOptions{AllowUnstable: allowUnstable})
 		wantOK := (raw >= Proto2 && raw <= Edition2026) || (allowUnstable && raw == Unstable)
 		if (err == nil) != wantOK {
 			rt.Fatalf("CheckSupported(%d, allowUnstable=%v) err=%v, wantOK=%v", raw, allowUnstable, err, wantOK)
+		}
+		if !wantOK {
+			if !errors.Is(err, ErrUnsupportedEdition) {
+				rt.Fatalf("CheckSupported(%d) err=%v, want ErrUnsupportedEdition", raw, err)
+			}
+			var edErr *Error
+			if !errors.As(err, &edErr) || edErr.Edition != raw.ToProto() {
+				rt.Fatalf("CheckSupported(%d) structured error=%+v, want Edition=%v", raw, edErr, raw.ToProto())
+			}
 		}
 	})
 }

@@ -155,7 +155,10 @@ func ParseSyntaxHeader(lit string) (Edition, error) {
 	case "proto3":
 		return Proto3, nil
 	default:
-		return Unknown, fmt.Errorf("Unrecognized syntax identifier %q.  This parser only recognizes \"proto2\" and \"proto3\".", lit)
+		return Unknown, &Error{
+			Message: fmt.Sprintf("Unrecognized syntax identifier %q.  This parser only recognizes \"proto2\" and \"proto3\".", lit),
+			Err:     ErrUnrecognizedSyntax,
+		}
 	}
 }
 
@@ -165,7 +168,10 @@ func ParseSyntaxHeader(lit string) (Edition, error) {
 func ParseEditionHeader(lit string) (Edition, error) {
 	mode, ok := syntax.ParseEditionName(lit)
 	if !ok {
-		return Unknown, fmt.Errorf("Unknown edition %q.", lit)
+		return Unknown, &Error{
+			Message: fmt.Sprintf("Unknown edition %q.", lit),
+			Err:     ErrUnknownEdition,
+		}
 	}
 	return FromSyntaxMode(mode), nil
 }
@@ -184,7 +190,10 @@ func FromFileDescriptorProto(fdp *descriptorpb.FileDescriptorProto) (Edition, er
 	case "proto3":
 		return Proto3, nil
 	default:
-		return Unknown, fmt.Errorf("Unrecognized syntax: %s", s)
+		return Unknown, &Error{
+			Message: fmt.Sprintf("Unrecognized syntax: %s", s),
+			Err:     ErrUnrecognizedSyntax,
+		}
 	}
 }
 
@@ -203,13 +212,21 @@ func DefaultAdmissionOptions() AdmissionOptions {
 // [Proto2, Edition2026] (or equals Unstable when opts.AllowUnstable is true).
 func CheckSupported(ed Edition, opts AdmissionOptions) error {
 	if ed < Minimum {
-		return fmt.Errorf("Edition %s is earlier than the minimum supported edition %s", ed.ShortName(), Minimum.ShortName())
+		return &Error{
+			Edition: ed.ToProto(),
+			Message: fmt.Sprintf("Edition %s is earlier than the minimum supported edition %s", ed.ShortName(), Minimum.ShortName()),
+			Err:     ErrUnsupportedEdition,
+		}
 	}
 	if ed > Maximum {
 		if ed == Unstable && opts.AllowUnstable {
 			return nil
 		}
-		return fmt.Errorf("Edition %s is later than the maximum supported edition %s", ed.ShortName(), Maximum.ShortName())
+		return &Error{
+			Edition: ed.ToProto(),
+			Message: fmt.Sprintf("Edition %s is later than the maximum supported edition %s", ed.ShortName(), Maximum.ShortName()),
+			Err:     ErrUnsupportedEdition,
+		}
 	}
 	return nil
 }
