@@ -1,10 +1,11 @@
 package compile
 
 import (
-	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
@@ -198,63 +199,71 @@ extend google.protobuf.MessageOptions {
 func TestSourceCodeInfoSpanBoundsAndMonotonicityRapid(t *testing.T) {
 	t.Parallel()
 
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.IncludeComments = true
+	dagCfg.AllowOptionImports = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
+
+	triviaOpts := protogen.DefaultTriviaOptions()
+	triviaOpts.AllowBOM = true
+
 	rapid.Check(t, func(rt *rapid.T) {
-		hasDetached := rapid.Bool().Draw(rt, "detached")
-		hasLeading := rapid.Bool().Draw(rt, "leading")
-		hasTrailing := rapid.Bool().Draw(rt, "trailing")
-		nFields := rapid.IntRange(1, 5).Draw(rt, "n_fields")
+		dag := dagGen.Draw(rt, "dag")
+		retainOptions := rapid.Bool().Draw(rt, "retain_options")
+		files := dag.SourceMap()
+		sinkPath := dag.EntryPaths[len(dag.EntryPaths)-1]
+		files[sinkPath] = []byte(protogen.PerturbTrivia(rt, string(files[sinkPath]), triviaOpts))
 
-		var sb []byte
-		if hasDetached {
-			sb = append(sb, "// detached preamble\n\n"...)
-		}
-		sb = append(sb, "edition = \"2024\";\npackage acme.sci;\n\n"...)
-		if hasLeading {
-			sb = append(sb, "// Message doc\n"...)
-		}
-		sb = append(sb, "export message Item {\n  option deprecated = true;\n"...)
-		letters := []string{"a", "b", "c", "d", "e"}
-		for i := range nFields {
-			line := fmt.Sprintf("\tstring field_%s = %d [json_name = \"f%d\"];", letters[i], i+1, i+1)
-			if hasTrailing {
-				line += " // inline note"
-			}
-			sb = append(sb, (line + "\n")...)
-		}
-		sb = append(sb, "}\n"...)
-
-		res, err := Compile([]string{"item.proto"}, Options{
-			Resolver:               source.MustNewMap(map[string][]byte{"item.proto": sb}),
+		res, err := Compile(dag.EntryPaths, Options{
+			Resolver:               source.MustNewMap(files),
 			IncludeStandardImports: true,
 			IncludeImports:         false,
 			IncludeSourceInfo:      true,
-			RetainSourceOptions:    true,
+			RetainSourceOptions:    retainOptions,
 		})
 		if err != nil {
 			rt.Fatalf("Compile failed: %v", err)
 		}
-		sci := res.DescriptorSet().GetFile()[0].GetSourceCodeInfo()
-		if len(sci.GetLocation()) == 0 {
-			rt.Fatal("expected non-empty SourceCodeInfo")
+		if len(res.DescriptorSet().GetFile()) != len(dag.EntryPaths) {
+			rt.Fatalf("emitted file count = %d, want %d", len(res.DescriptorSet().GetFile()), len(dag.EntryPaths))
 		}
-		for idx, loc := range sci.GetLocation() {
-			sp := loc.GetSpan()
-			if len(sp) != 3 && len(sp) != 4 {
-				rt.Fatalf("loc[%d] invalid span len %d: %v", idx, len(sp), sp)
+		for _, fdp := range res.DescriptorSet().GetFile() {
+			rawSrc := string(files[fdp.GetName()])
+			lineCount := strings.Count(rawSrc, "\n") + 1
+			sci := fdp.GetSourceCodeInfo()
+			if len(sci.GetLocation()) == 0 {
+				rt.Fatalf("%s: expected non-empty SourceCodeInfo", fdp.GetName())
 			}
-			for _, v := range sp {
-				if v < 0 {
-					rt.Fatalf("loc[%d] negative span coordinate: %v", idx, sp)
+			sawAttachedComment := false
+			for idx, loc := range sci.GetLocation() {
+				sp := loc.GetSpan()
+				if len(sp) != 3 && len(sp) != 4 {
+					rt.Fatalf("%s loc[%d] invalid span len %d: %v", fdp.GetName(), idx, len(sp), sp)
+				}
+				for _, v := range sp {
+					if v < 0 {
+						rt.Fatalf("%s loc[%d] negative span coordinate: %v", fdp.GetName(), idx, sp)
+					}
+				}
+				if int(sp[0]) >= lineCount {
+					rt.Fatalf("%s loc[%d] start_line %d >= lineCount %d", fdp.GetName(), idx, sp[0], lineCount)
+				}
+				if len(sp) == 3 && sp[2] < sp[1] {
+					rt.Fatalf("%s loc[%d] end_col < start_col on single-line span: %v", fdp.GetName(), idx, sp)
+				}
+				if len(sp) == 4 && (sp[2] < sp[0] || int(sp[2]) >= lineCount) {
+					rt.Fatalf("%s loc[%d] invalid multi-line span (lineCount=%d): %v", fdp.GetName(), idx, lineCount, sp)
+				}
+				if slices.Contains(loc.GetPath(), 999) {
+					rt.Fatalf("%s loc[%d] unrewritten path 999 survived: %v", fdp.GetName(), idx, loc.GetPath())
+				}
+				if loc.LeadingComments != nil || loc.TrailingComments != nil || len(loc.GetLeadingDetachedComments()) > 0 {
+					sawAttachedComment = true
 				}
 			}
-			if len(sp) == 3 && sp[2] < sp[1] {
-				rt.Fatalf("loc[%d] end_col < start_col on single-line span: %v", idx, sp)
-			}
-			if len(sp) == 4 && sp[2] < sp[0] {
-				rt.Fatalf("loc[%d] end_line < start_line on multi-line span: %v", idx, sp)
-			}
-			if slices.Contains(loc.GetPath(), 999) {
-				rt.Fatalf("loc[%d] unrewritten path 999 survived: %v", idx, loc.GetPath())
+			if len(protogen.ExtractComments(rawSrc)) > 0 && !sawAttachedComment {
+				rt.Fatalf("%s had source comments %v but zero attached SourceCodeInfo comments\n%s",
+					fdp.GetName(), protogen.ExtractComments(rawSrc), rawSrc)
 			}
 		}
 	})

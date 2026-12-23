@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/internal/testoracle"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/wkt"
@@ -21,23 +22,28 @@ import (
 	"pgregory.net/rapid"
 )
 
+type oracleTB interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
 func hydrateFDS(
-	t *testing.T,
+	tb oracleTB,
 	fds *descriptorpb.FileDescriptorSet,
 	resolver protoregistry.ExtensionTypeResolver,
 ) *descriptorpb.FileDescriptorSet {
-	t.Helper()
+	tb.Helper()
 	out := &descriptorpb.FileDescriptorSet{
 		File: make([]*descriptorpb.FileDescriptorProto, len(fds.GetFile())),
 	}
 	for i, fdp := range fds.GetFile() {
 		wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(fdp)
 		if err != nil {
-			t.Fatalf("Marshal(%s): %v", fdp.GetName(), err)
+			tb.Fatalf("Marshal(%s): %v", fdp.GetName(), err)
 		}
 		hydrated := &descriptorpb.FileDescriptorProto{}
 		if err := (proto.UnmarshalOptions{Resolver: resolver}).Unmarshal(wire, hydrated); err != nil {
-			t.Fatalf("Unmarshal(%s): %v", fdp.GetName(), err)
+			tb.Fatalf("Unmarshal(%s): %v", fdp.GetName(), err)
 		}
 		out.File[i] = hydrated
 	}
@@ -45,15 +51,15 @@ func hydrateFDS(
 }
 
 func assertDescriptorSetsEqual(
-	t *testing.T,
+	tb oracleTB,
 	label string,
 	gotRaw *descriptorpb.FileDescriptorSet,
 	wantRaw *descriptorpb.FileDescriptorSet,
 	resolver protoregistry.ExtensionTypeResolver,
 ) {
-	t.Helper()
-	got := hydrateFDS(t, gotRaw, resolver)
-	want := hydrateFDS(t, wantRaw, resolver)
+	tb.Helper()
+	got := hydrateFDS(tb, gotRaw, resolver)
+	want := hydrateFDS(tb, wantRaw, resolver)
 	if len(got.GetFile()) != len(want.GetFile()) {
 		var gotNames, wantNames []string
 		for _, f := range got.GetFile() {
@@ -62,13 +68,13 @@ func assertDescriptorSetsEqual(
 		for _, f := range want.GetFile() {
 			wantNames = append(wantNames, f.GetName())
 		}
-		t.Fatalf("%s: file count/order mismatch:\ngot:  %v\nwant: %v", label, gotNames, wantNames)
+		tb.Fatalf("%s: file count/order mismatch:\ngot:  %v\nwant: %v", label, gotNames, wantNames)
 	}
 	for i := range got.GetFile() {
 		gf := got.GetFile()[i]
 		wf := want.GetFile()[i]
 		if gf.GetName() != wf.GetName() {
-			t.Fatalf("%s: file[%d] name = %q, want %q", label, i, gf.GetName(), wf.GetName())
+			tb.Fatalf("%s: file[%d] name = %q, want %q", label, i, gf.GetName(), wf.GetName())
 		}
 		// Compare non-SourceCodeInfo fields first for pinpoint diagnostics.
 		gfNoSCI := proto.Clone(gf).(*descriptorpb.FileDescriptorProto)
@@ -76,7 +82,7 @@ func assertDescriptorSetsEqual(
 		gfNoSCI.SourceCodeInfo = nil
 		wfNoSCI.SourceCodeInfo = nil
 		if !proto.Equal(gfNoSCI, wfNoSCI) {
-			t.Fatalf("%s (%s): FileDescriptorProto (excluding SourceCodeInfo) mismatch:\ngot:  %v\nwant: %v", label, gf.GetName(), gfNoSCI, wfNoSCI)
+			tb.Fatalf("%s (%s): FileDescriptorProto (excluding SourceCodeInfo) mismatch:\ngot:  %v\nwant: %v", label, gf.GetName(), gfNoSCI, wfNoSCI)
 		}
 		if !proto.Equal(gf.GetSourceCodeInfo(), wf.GetSourceCodeInfo()) {
 			gLocs := gf.GetSourceCodeInfo().GetLocation()
@@ -84,13 +90,13 @@ func assertDescriptorSetsEqual(
 			limit := min(len(gLocs), len(wLocs))
 			for j := range limit {
 				if !proto.Equal(gLocs[j], wLocs[j]) {
-					t.Fatalf(
+					tb.Fatalf(
 						"%s (%s): SourceCodeInfo.Location[%d] mismatch (got %d locs, want %d locs):\ngot:  %v\nwant: %v",
 						label, gf.GetName(), j, len(gLocs), len(wLocs), gLocs[j], wLocs[j],
 					)
 				}
 			}
-			t.Fatalf(
+			tb.Fatalf(
 				"%s (%s): SourceCodeInfo location count mismatch: got %d, want %d",
 				label, gf.GetName(), len(gLocs), len(wLocs),
 			)
@@ -827,139 +833,47 @@ func TestOracleDifferentialRapidSchemas(t *testing.T) {
 
 	oracle := testoracle.Require(t)
 
-	headers := []struct {
-		header     string
-		isEditions bool
-		is2024Plus bool
-		isProto2   bool
-		isProto3   bool
-	}{
-		{`syntax = "proto2";`, false, false, true, false},
-		{`syntax = "proto3";`, false, false, false, true},
-		{`edition = "2023";`, true, false, false, false},
-		{`edition = "2024";`, true, true, false, false},
-		{`edition = "2026";`, true, true, false, false},
-	}
-
-	scalars := []string{"int32", "int64", "uint32", "string", "bytes", "bool", "double"}
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.IncludeComments = true
+	dagCfg.AllowOptionImports = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		mode := rapid.SampledFrom(headers).Draw(rt, "mode")
-		var sb strings.Builder
+		dag := dagGen.Draw(rt, "dag")
+		includeImports := rapid.Bool().Draw(rt, "include_imports")
+		retainOptions := rapid.Bool().Draw(rt, "retain_options")
+		allTargets := rapid.Bool().Draw(rt, "all_targets")
 
-		if rapid.Bool().Draw(rt, "preamble") {
-			sb.WriteString("// File preamble comment\n\n")
-		}
-		if rapid.Bool().Draw(rt, "lead_header") {
-			sb.WriteString("/* header block comment */\n")
-		}
-		sb.WriteString(mode.header + "\n\n")
-		sb.WriteString("package gen.v1;\n\n")
-
-		if rapid.Bool().Draw(rt, "file_opt") {
-			sb.WriteString("// File option doc\n")
-			sb.WriteString("option go_package = \"example.com/gen/v1\"; // inline opt\n\n")
+		files := dag.SourceMap()
+		targets := []string{dag.EntryPaths[len(dag.EntryPaths)-1]}
+		if allTargets {
+			targets = dag.EntryPaths
 		}
 
-		visPrefix := ""
-		if mode.is2024Plus && rapid.Bool().Draw(rt, "export_top") {
-			visPrefix = "export "
-		}
-
-		sb.WriteString("// Status enum comment\n")
-		sb.WriteString(visPrefix + "enum Status {\n")
-		sb.WriteString("\tSTATUS_UNSPECIFIED = 0; // zero val\n")
-		valCount := rapid.IntRange(1, 3).Draw(rt, "enum_vals")
-		for i := 1; i <= valCount; i++ {
-			fmt.Fprintf(&sb, "  STATUS_KIND_%c = %d;\n", 'A'+i-1, i)
-		}
-		if mode.isEditions {
-			sb.WriteString("  reserved OLD_STATUS;\n")
-		} else {
-			sb.WriteString("  reserved \"OLD_STATUS\";\n")
-		}
-		sb.WriteString("}\n\n")
-
-		msgCount := rapid.IntRange(1, 2).Draw(rt, "msg_count")
-		for m := 0; m < msgCount; m++ {
-			msgName := fmt.Sprintf("Record%c", 'A'+m)
-			if rapid.Bool().Draw(rt, fmt.Sprintf("msg_doc_%d", m)) {
-				fmt.Fprintf(&sb, "// Doc for %s\n", msgName)
-			}
-			fmt.Fprintf(&sb, "%smessage %s {\n", visPrefix, msgName)
-			fCount := rapid.IntRange(1, 4).Draw(rt, fmt.Sprintf("f_count_%d", m))
-			tag := 1
-			for f := 0; f < fCount; f++ {
-				sc := rapid.SampledFrom(scalars).Draw(rt, fmt.Sprintf("sc_%d_%d", m, f))
-				fName := fmt.Sprintf("field_%c", 'a'+f)
-				lbl := ""
-				if mode.isProto2 {
-					lbl = rapid.SampledFrom([]string{"optional ", "repeated "}).Draw(rt, fmt.Sprintf("lbl2_%d_%d", m, f))
-				} else if mode.isProto3 {
-					lbl = rapid.SampledFrom([]string{"", "optional ", "repeated "}).Draw(rt, fmt.Sprintf("lbl3_%d_%d", m, f))
-				} else if rapid.Bool().Draw(rt, fmt.Sprintf("rep_ed_%d_%d", m, f)) {
-					lbl = "repeated "
-				}
-				fmt.Fprintf(&sb, "  %s%s %s = %d;\n", lbl, sc, fName, tag)
-				tag++
-			}
-			if rapid.Bool().Draw(rt, fmt.Sprintf("use_enum_%d", m)) {
-				lbl := ""
-				if mode.isProto2 {
-					lbl = "optional "
-				}
-				fmt.Fprintf(&sb, "  %sStatus status = %d;\n", lbl, tag)
-				tag++
-			}
-			if rapid.Bool().Draw(rt, fmt.Sprintf("use_map_%d", m)) {
-				fmt.Fprintf(&sb, "  map<string, int32> attrs = %d;\n", tag)
-				tag++
-			}
-			if rapid.Bool().Draw(rt, fmt.Sprintf("use_oneof_%d", m)) {
-				sb.WriteString("  oneof choice {\n")
-				fmt.Fprintf(&sb, "    string choice_text = %d;\n", tag)
-				tag++
-				fmt.Fprintf(&sb, "    int32 choice_num = %d;\n", tag)
-				tag++
-				sb.WriteString("  }\n")
-			}
-			sb.WriteString("}\n\n")
-		}
-
-		if rapid.Bool().Draw(rt, "has_svc") {
-			sb.WriteString("service GenService {\n")
-			sb.WriteString("  // Call RPC comment\n")
-			sb.WriteString("  rpc Call(RecordA) returns (RecordA);\n")
-			sb.WriteString("}\n")
-		}
-
-		files := map[string][]byte{
-			"gen/schema.proto": []byte(sb.String()),
-		}
-		res, err := compile.Compile([]string{"gen/schema.proto"}, compile.Options{
+		res, err := compile.Compile(targets, compile.Options{
 			Resolver:               source.MustNewMap(files),
 			IncludeStandardImports: true,
-			IncludeImports:         false,
+			IncludeImports:         includeImports,
 			IncludeSourceInfo:      true,
-			RetainSourceOptions:    false,
+			RetainSourceOptions:    retainOptions,
 		})
 		if err != nil {
-			rt.Fatalf("compile.Compile failed on generated schema:\n%s\nerr: %v", sb.String(), err)
+			rt.Fatalf("compile.Compile failed on generated DAG (targets=%v):\nerr: %v", targets, err)
 		}
 
 		oracleFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
 			Files:             files,
-			Targets:           []string{"gen/schema.proto"},
+			Targets:           targets,
 			StandardImports:   testoracle.StandardImportsBefore,
-			IncludeImports:    false,
+			IncludeImports:    includeImports,
 			IncludeSourceInfo: true,
-			RetainOptions:     false,
+			RetainOptions:     retainOptions,
 		})
 		if err != nil {
-			rt.Fatalf("oracle failed on generated schema:\n%s\nerr: %v (%s)", sb.String(), err, stderr)
+			rt.Fatalf("oracle failed on generated DAG (targets=%v):\nerr: %v (%s)", targets, err, stderr)
 		}
 
-		assertDescriptorSetsEqual(t, "rapid-schema", res.DescriptorSet(), oracleFDS, res.Set().Types())
+		assertDescriptorSetsEqual(rt, "rapid-dag", res.DescriptorSet(), oracleFDS, res.Set().Types())
 	})
 }
 

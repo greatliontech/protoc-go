@@ -1,12 +1,40 @@
 package compile
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 )
+
+type fatalTB interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+func requireCompileErrorDiag(tb fatalTB, err error, wantCode diag.Code, wantFile string) []diag.Diagnostic {
+	tb.Helper()
+	var compErr *Error
+	if !errors.As(err, &compErr) {
+		tb.Fatalf("expected *compile.Error (%v), got %v", wantCode, err)
+	}
+	var matched []diag.Diagnostic
+	for _, dg := range compErr.Diagnostics() {
+		if dg.Severity != diag.SeverityError || dg.Code != wantCode {
+			continue
+		}
+		if wantFile != "" && dg.File != wantFile {
+			continue
+		}
+		matched = append(matched, dg)
+	}
+	if len(matched) == 0 {
+		tb.Fatalf("missing error diagnostic code %v (file=%q) in %+v", wantCode, wantFile, compErr.Diagnostics())
+	}
+	return matched
+}
 
 func TestErrorFormattingAndCloning(t *testing.T) {
 	t.Parallel()

@@ -575,7 +575,14 @@ func (b *sourceInfoBuilder) emitMessageBodyChildren(msgPath []int32, bodyNode cs
 
 		case cst.KindReservedDecl:
 			rd, _ := syntax.CastReservedDecl(ch)
-			b.emitMessageReservedDecl(msgPath, &resRangeIdx, &resNameIdx, rd)
+			b.emitReservedDecl(
+				msgPath,
+				descriptor.PathMessageReservedRange,
+				descriptor.PathMessageReservedName,
+				&resRangeIdx,
+				&resNameIdx,
+				rd,
+			)
 		}
 	}
 }
@@ -773,8 +780,10 @@ func (b *sourceInfoBuilder) emitExtensionsDecl(
 	}
 }
 
-func (b *sourceInfoBuilder) emitMessageReservedDecl(
-	msgPath []int32,
+func (b *sourceInfoBuilder) emitReservedDecl(
+	parentPath []int32,
+	rangeField int32,
+	nameField int32,
 	resRangeIdx *int32,
 	resNameIdx *int32,
 	rd syntax.ReservedDecl,
@@ -785,7 +794,7 @@ func (b *sourceInfoBuilder) emitMessageReservedDecl(
 		break
 	}
 	if hasRanges {
-		basePath := append(slices.Clone(msgPath), descriptor.PathMessageReservedRange)
+		basePath := append(slices.Clone(parentPath), rangeField)
 		stmtLoc := b.allocLoc(basePath, b.spanOfNode(rd.Node()))
 		for rng := range rd.Ranges() {
 			rIdx := *resRangeIdx
@@ -799,7 +808,11 @@ func (b *sourceInfoBuilder) emitMessageReservedDecl(
 			if endEl, hasEnd := rng.EndElement(); hasEnd {
 				b.allocLoc(append(slices.Clone(rPath), 2), b.spanFromByteSpan(endEl.Span()))
 			} else if hasStart {
-				b.allocLoc(append(slices.Clone(rPath), 2), b.spanFromByteSpan(stEl.Span()))
+				// Unsigned single-number ranges carry a single KindInt token so
+				// FirstToken() spans the full literal, whereas negative single-number
+				// enum ranges carry KindSignedNumber whose FirstToken() spans only `-`.
+				firstTok, _ := stEl.FirstToken()
+				b.allocLoc(append(slices.Clone(rPath), 2), b.spanOfToken(firstTok))
 			}
 		}
 		if semi, ok := rd.Semicolon(); ok {
@@ -808,55 +821,7 @@ func (b *sourceInfoBuilder) emitMessageReservedDecl(
 		return
 	}
 
-	basePath := append(slices.Clone(msgPath), descriptor.PathMessageReservedName)
-	stmtLoc := b.allocLoc(basePath, b.spanOfNode(rd.Node()))
-	b.emitReservedNames(basePath, resNameIdx, rd)
-	if semi, ok := rd.Semicolon(); ok {
-		applyAttachedComments(stmtLoc, b.ct.OnDeclarationEnd(semi, b.nextToken(semi)))
-	}
-}
-
-func (b *sourceInfoBuilder) emitEnumReservedDecl(
-	enumPath []int32,
-	resRangeIdx *int32,
-	resNameIdx *int32,
-	rd syntax.ReservedDecl,
-) {
-	hasRanges := false
-	for range rd.Ranges() {
-		hasRanges = true
-		break
-	}
-	if hasRanges {
-		basePath := append(slices.Clone(enumPath), descriptor.PathEnumReservedRange)
-		stmtLoc := b.allocLoc(basePath, b.spanOfNode(rd.Node()))
-		for rng := range rd.Ranges() {
-			rIdx := *resRangeIdx
-			*resRangeIdx++
-			rPath := append(slices.Clone(basePath), rIdx)
-			b.allocLoc(rPath, b.spanOfNode(rng.Node()))
-			stEl, hasStart := rng.StartElement()
-			if hasStart {
-				b.allocLoc(append(slices.Clone(rPath), 1), b.spanFromByteSpan(stEl.Span()))
-			}
-			if endEl, hasEnd := rng.EndElement(); hasEnd {
-				b.allocLoc(append(slices.Clone(rPath), 2), b.spanFromByteSpan(endEl.Span()))
-			} else if hasStart {
-				// Single negative enum reserved quirk (`reserved -5;`): `end`
-				// spans only the initial `-` token because the saved start
-				// token was captured before `-` was consumed!
-				if firstTok, ok := stEl.FirstToken(); ok {
-					b.allocLoc(append(slices.Clone(rPath), 2), b.spanOfToken(firstTok))
-				}
-			}
-		}
-		if semi, ok := rd.Semicolon(); ok {
-			applyAttachedComments(stmtLoc, b.ct.OnDeclarationEnd(semi, b.nextToken(semi)))
-		}
-		return
-	}
-
-	basePath := append(slices.Clone(enumPath), descriptor.PathEnumReservedName)
+	basePath := append(slices.Clone(parentPath), nameField)
 	stmtLoc := b.allocLoc(basePath, b.spanOfNode(rd.Node()))
 	b.emitReservedNames(basePath, resNameIdx, rd)
 	if semi, ok := rd.Semicolon(); ok {
@@ -920,7 +885,14 @@ func (b *sourceInfoBuilder) emitEnumDecl(enumPath []int32, ed syntax.EnumDecl) {
 			b.emitEnumValueDecl(vPath, ev)
 		case cst.KindReservedDecl:
 			rd, _ := syntax.CastReservedDecl(ch)
-			b.emitEnumReservedDecl(enumPath, &resRangeIdx, &resNameIdx, rd)
+			b.emitReservedDecl(
+				enumPath,
+				descriptor.PathEnumReservedRange,
+				descriptor.PathEnumReservedName,
+				&resRangeIdx,
+				&resNameIdx,
+				rd,
+			)
 		}
 	}
 

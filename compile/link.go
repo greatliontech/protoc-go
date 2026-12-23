@@ -263,20 +263,7 @@ func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum
 		}
 	}
 
-	seenResName := make(map[string]bool, len(le.proto.GetReservedName()))
-	for i, rn := range le.proto.GetReservedName() {
-		sp := le.nameSpan
-		if i < len(le.resNameSpans) {
-			sp = le.resNameSpans[i]
-		}
-		if len(rn) > maxReservedNameBytes {
-			cs.addError(low, sp, CodeReservedNameInvalid, "Reserved name exceeds maximum length of 65535 bytes.")
-		}
-		if seenResName[rn] {
-			cs.addError(low, sp, CodeReservedConflict, fmt.Sprintf("Reserved name %q is reserved multiple times.", rn))
-		}
-		seenResName[rn] = true
-	}
+	seenResName := cs.validateReservedNames(low, le.nameSpan, le.proto.GetReservedName(), le.resNameSpans)
 
 	for _, ev := range le.values {
 		num := ev.proto.GetNumber()
@@ -293,6 +280,29 @@ func (cs *compilerState) validateEnumStructure(low *loweredFile, le *loweredEnum
 			))
 		}
 	}
+}
+
+func (cs *compilerState) validateReservedNames(
+	low *loweredFile,
+	fallbackSpan span.Span,
+	names []string,
+	spans []span.Span,
+) map[string]bool {
+	seenResName := make(map[string]bool, len(names))
+	for i, rn := range names {
+		sp := fallbackSpan
+		if i < len(spans) {
+			sp = spans[i]
+		}
+		if len(rn) > maxReservedNameBytes {
+			cs.addError(low, sp, CodeReservedNameInvalid, "Reserved name exceeds maximum length of 65535 bytes.")
+		}
+		if seenResName[rn] {
+			cs.addError(low, sp, CodeReservedConflict, fmt.Sprintf("Reserved name %q is reserved multiple times.", rn))
+		}
+		seenResName[rn] = true
+	}
+	return seenResName
 }
 
 func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredMessage) {
@@ -339,20 +349,7 @@ func (cs *compilerState) validateMessageStructure(low *loweredFile, lm *loweredM
 		}
 	}
 
-	seenResName := make(map[string]bool, len(lm.proto.GetReservedName()))
-	for i, rn := range lm.proto.GetReservedName() {
-		sp := lm.nameSpan
-		if i < len(lm.resNameSpans) {
-			sp = lm.resNameSpans[i]
-		}
-		if len(rn) > maxReservedNameBytes {
-			cs.addError(low, sp, CodeReservedNameInvalid, "Reserved name exceeds maximum length of 65535 bytes.")
-		}
-		if seenResName[rn] {
-			cs.addError(low, sp, CodeReservedConflict, fmt.Sprintf("Reserved name %q is reserved multiple times.", rn))
-		}
-		seenResName[rn] = true
-	}
+	seenResName := cs.validateReservedNames(low, lm.nameSpan, lm.proto.GetReservedName(), lm.resNameSpans)
 
 	// Extension ranges `[start, end)` half-open (indexed as closed `[start, end-1]`).
 	maxExcl := maxNormalRangeExclusive

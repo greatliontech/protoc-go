@@ -7,7 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -223,7 +226,7 @@ export message ValidTarget {
 		t.Fatalf("FindMessageByName(consumer.OpenHolder): %v", err)
 	}
 	holderMsg := dynamicpb.NewMessage(openHolderType.Descriptor())
-	if err := proto.Unmarshal(anyBytes, holderMsg); err != nil {
+	if err := (proto.UnmarshalOptions{Resolver: res.Set().Types()}).Unmarshal(anyBytes, holderMsg); err != nil {
 		t.Fatalf("Unmarshal(OpenHolder): %v", err)
 	}
 	if got := holderMsg.Get(holderMsg.Descriptor().Fields().ByName("st")).Enum(); got != 777 {
@@ -287,69 +290,71 @@ extend google.protobuf.MessageOptions {
 `)
 
 	cases := []struct {
-		name    string
-		body    string
-		wantSub string
+		name     string
+		body     string
+		wantCode diag.Code
+		wantLine int
 	}{
 		{
-			name:    "duplicate_singular_field_in_aggregate",
-			body:    `single: 1, single: 2`,
-			wantSub: `Non-repeated field "single" is specified multiple times.`,
+			name:     "duplicate_singular_field_in_aggregate",
+			body:     `single: 1, single: 2`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "duplicate_oneof_members_in_aggregate",
-			body:    `c1: 1, c2: "two"`,
-			wantSub: `another member of oneof "choice"`,
+			name:     "duplicate_oneof_members_in_aggregate",
+			body:     `c1: 1, c2: "two"`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "hex_int_forbidden_for_double_in_aggregate",
-			body:    `dbl: 0x10`,
-			wantSub: `Invalid double value for field "dbl".`,
+			name:     "hex_int_forbidden_for_double_in_aggregate",
+			body:     `dbl: 0x10`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "octal_int_forbidden_for_double_in_aggregate",
-			body:    `dbl: 077`,
-			wantSub: `Invalid double value for field "dbl".`,
+			name:     "octal_int_forbidden_for_double_in_aggregate",
+			body:     `dbl: 077`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "unknown_numeric_value_for_closed_enum",
-			body:    `ce: 99`,
-			wantSub: `Unknown enumeration value of 99 for closed field "ce".`,
+			name:     "unknown_numeric_value_for_closed_enum",
+			body:     `ce: 99`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "unknown_field_name_rejected",
-			body:    `no_such_field: 1`,
-			wantSub: `has no field named "no_such_field"`,
+			name:     "unknown_field_name_rejected",
+			body:     `no_such_field: 1`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "singular_field_initialized_with_list_rejected",
-			body:    `single: [1, 2]`,
-			wantSub: `cannot be initialized with a list`,
+			name:     "singular_field_initialized_with_list_rejected",
+			body:     `single: [1, 2]`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "invalid_any_domain_prefix_rejected",
-			body:    `any_val: { [example.com/agg.ReqPayload] { req_id: "x" } }`,
-			wantSub: `Could not find type "example.com/agg.ReqPayload" stored in google.protobuf.Any.`,
+			name:     "invalid_any_domain_prefix_rejected",
+			body:     `any_val: { [example.com/agg.ReqPayload] { req_id: "x" } }`,
+			wantCode: CodeAnyTypeNotFound,
 		},
 		{
-			name:    "multi_segment_any_prefix_rejected",
-			body:    `any_val: { [type.googleapis.com/sub/agg.ReqPayload] { req_id: "x" } }`,
-			wantSub: `Could not find type "type.googleapis.com/sub/agg.ReqPayload" stored in google.protobuf.Any.`,
+			name:     "multi_segment_any_prefix_rejected",
+			body:     `any_val: { [type.googleapis.com/sub/agg.ReqPayload] { req_id: "x" } }`,
+			wantCode: CodeAnyTypeNotFound,
 		},
 		{
-			name:    "missing_required_field_inside_any_payload_rejected",
-			body:    `any_val: { [type.googleapis.com/agg.ReqPayload] {} }`,
-			wantSub: `Message missing required fields: req_id`,
+			name:     "missing_required_field_inside_any_payload_rejected",
+			body:     `any_val: { [type.googleapis.com/agg.ReqPayload] {} }`,
+			wantCode: CodeRequiredUninitialized,
 		},
 		{
-			name:    "duplicate_any_expansion_rejected",
-			body:    `any_val: { [type.googleapis.com/agg.ReqPayload] { req_id: "1" } [type.googleprod.com/agg.ReqPayload] { req_id: "2" } }`,
-			wantSub: `google.protobuf.Any value is specified multiple times.`,
+			name:     "duplicate_any_expansion_rejected",
+			body:     `any_val: { [type.googleapis.com/agg.ReqPayload] { req_id: "1" } [type.googleprod.com/agg.ReqPayload] { req_id: "2" } }`,
+			wantCode: CodeAggregateInvalid,
 		},
 		{
-			name:    "interior_aggregate_syntax_error_reports_shifted_line",
-			body:    "\n    single 123\n  ",
-			wantSub: `main.proto:6:`,
+			name:     "interior_aggregate_syntax_error_reports_shifted_line",
+			body:     "\n    single 123\n  ",
+			wantCode: syntax.CodeAggregateSyntax,
+			wantLine: 6,
 		},
 	}
 
@@ -364,11 +369,13 @@ extend google.protobuf.MessageOptions {
 				}),
 				IncludeStandardImports: true,
 			})
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
-			}
-			if !strings.Contains(err.Error(), tc.wantSub) {
-				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			matched := requireCompileErrorDiag(t, err, tc.wantCode, "main.proto")
+			if tc.wantLine > 0 {
+				lineIdx := span.NewLineIndex([]byte(mainSrc))
+				pos, ok := lineIdx.OffsetToPos(matched[0].Span.Start)
+				if !ok || pos.Line+1 != tc.wantLine {
+					t.Fatalf("diagnostic 1-based start line = %d (ok=%v, span=%v), want %d", pos.Line+1, ok, matched[0].Span, tc.wantLine)
+				}
 			}
 		})
 	}
@@ -391,34 +398,221 @@ extend google.protobuf.MessageOptions {
 	}
 }
 
+type aggMapEntrySpec struct {
+	key      int32
+	val      string
+	useAngle bool
+}
+
+type aggNamedEntrySpec struct {
+	key      string
+	val      aggNodeSpec
+	useAngle bool
+}
+
+type aggNodeSpec struct {
+	tag      int32
+	items    []aggMapEntrySpec
+	children []aggNodeSpec
+	named    []aggNamedEntrySpec
+	useAngle bool
+}
+
+func (n aggNodeSpec) format(isRoot bool) string {
+	openCh, closeCh := "{", "}"
+	if !isRoot && n.useAngle {
+		openCh, closeCh = "<", ">"
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("tag: %d", n.tag))
+	if len(n.items) > 0 {
+		entries := make([]string, 0, len(n.items))
+		for _, e := range n.items {
+			eo, ec := "{", "}"
+			if e.useAngle {
+				eo, ec = "<", ">"
+			}
+			entries = append(entries, fmt.Sprintf("%s key: %d, value: %q %s", eo, e.key, e.val, ec))
+		}
+		parts = append(parts, "items: ["+strings.Join(entries, ", ")+"]")
+	}
+	if len(n.children) > 0 {
+		chParts := make([]string, 0, len(n.children))
+		for _, ch := range n.children {
+			chParts = append(chParts, ch.format(false))
+		}
+		parts = append(parts, "children: ["+strings.Join(chParts, ", ")+"]")
+	}
+	if len(n.named) > 0 {
+		nmParts := make([]string, 0, len(n.named))
+		for _, ne := range n.named {
+			eo, ec := "{", "}"
+			if ne.useAngle {
+				eo, ec = "<", ">"
+			}
+			nmParts = append(nmParts, fmt.Sprintf("%s key: %q, value: %s %s", eo, ne.key, ne.val.format(false), ec))
+		}
+		parts = append(parts, "named: ["+strings.Join(nmParts, ", ")+"]")
+	}
+	return openCh + " " + strings.Join(parts, ", ") + " " + closeCh
+}
+
+func aggNodeSpecGen(depth, maxDepth int) *rapid.Generator[aggNodeSpec] {
+	entryGen := rapid.Custom(func(rt *rapid.T) aggMapEntrySpec {
+		return aggMapEntrySpec{
+			key:      rapid.Int32Range(-5, 5).Draw(rt, "key"),
+			val:      rapid.SampledFrom([]string{"a", "bb", "ccc", "dddd"}).Draw(rt, "val"),
+			useAngle: rapid.Bool().Draw(rt, "entry_angle"),
+		}
+	})
+	if depth >= maxDepth {
+		return rapid.Custom(func(rt *rapid.T) aggNodeSpec {
+			return aggNodeSpec{
+				tag:      rapid.Int32Range(-20, 20).Draw(rt, "leaf_tag"),
+				items:    rapid.SliceOfN(entryGen, 1, 5).Draw(rt, "leaf_items"),
+				useAngle: rapid.Bool().Draw(rt, "leaf_angle"),
+			}
+		})
+	}
+	childGen := rapid.Deferred(func() *rapid.Generator[aggNodeSpec] {
+		return aggNodeSpecGen(depth+1, maxDepth)
+	})
+	namedGen := rapid.Custom(func(rt *rapid.T) aggNamedEntrySpec {
+		return aggNamedEntrySpec{
+			key:      rapid.SampledFrom([]string{"k1", "k2", "k3", "k4"}).Draw(rt, "named_key"),
+			val:      childGen.Draw(rt, "named_val"),
+			useAngle: rapid.Bool().Draw(rt, "named_angle"),
+		}
+	})
+	return rapid.Custom(func(rt *rapid.T) aggNodeSpec {
+		return aggNodeSpec{
+			tag:      rapid.Int32Range(-20, 20).Draw(rt, "tag"),
+			items:    rapid.SliceOfN(entryGen, 1, 6).Draw(rt, "items"),
+			children: rapid.SliceOfN(childGen, 0, 2).Draw(rt, "children"),
+			named:    rapid.SliceOfN(namedGen, 0, 3).Draw(rt, "named"),
+			useAngle: rapid.Bool().Draw(rt, "node_angle"),
+		}
+	})
+}
+
+func verifyAggNodeWire(rt *rapid.T, raw []byte, spec aggNodeSpec) {
+	var gotTag int32
+	var gotKeys []int32
+	gotMap := make(map[int32]string)
+	var gotChildren [][]byte
+	var gotNamedKeys []string
+	gotNamed := make(map[string][]byte)
+
+	for rem := raw; len(rem) > 0; {
+		num, wtyp, tlen := protowire.ConsumeTag(rem)
+		vlen := protowire.ConsumeFieldValue(num, wtyp, rem[tlen:])
+		switch {
+		case num == 1 && wtyp == protowire.VarintType:
+			v, _ := protowire.ConsumeVarint(rem[tlen:])
+			gotTag = int32(v)
+		case num == 2 && wtyp == protowire.BytesType:
+			eb, _ := protowire.ConsumeBytes(rem[tlen:])
+			var ek int32
+			var ev string
+			for erem := eb; len(erem) > 0; {
+				enum, ewtyp, etlen := protowire.ConsumeTag(erem)
+				evlen := protowire.ConsumeFieldValue(enum, ewtyp, erem[etlen:])
+				if enum == 1 && ewtyp == protowire.VarintType {
+					kv, _ := protowire.ConsumeVarint(erem[etlen:])
+					ek = int32(kv)
+				} else if enum == 2 && ewtyp == protowire.BytesType {
+					sb, _ := protowire.ConsumeBytes(erem[etlen:])
+					ev = string(sb)
+				}
+				erem = erem[etlen+evlen:]
+			}
+			gotKeys = append(gotKeys, ek)
+			gotMap[ek] = ev
+		case num == 3 && wtyp == protowire.BytesType:
+			cb, _ := protowire.ConsumeBytes(rem[tlen:])
+			gotChildren = append(gotChildren, cb)
+		case num == 4 && wtyp == protowire.BytesType:
+			eb, _ := protowire.ConsumeBytes(rem[tlen:])
+			var nk string
+			var nv []byte
+			for erem := eb; len(erem) > 0; {
+				enum, ewtyp, etlen := protowire.ConsumeTag(erem)
+				evlen := protowire.ConsumeFieldValue(enum, ewtyp, erem[etlen:])
+				if enum == 1 && ewtyp == protowire.BytesType {
+					sb, _ := protowire.ConsumeBytes(erem[etlen:])
+					nk = string(sb)
+				} else if enum == 2 && ewtyp == protowire.BytesType {
+					vb, _ := protowire.ConsumeBytes(erem[etlen:])
+					nv = vb
+				}
+				erem = erem[etlen+evlen:]
+			}
+			gotNamedKeys = append(gotNamedKeys, nk)
+			gotNamed[nk] = nv
+		}
+		rem = rem[tlen+vlen:]
+	}
+
+	if gotTag != spec.tag {
+		rt.Fatalf("gotTag = %d, want %d", gotTag, spec.tag)
+	}
+
+	wantItems := make(map[int32]string, len(spec.items))
+	for _, e := range spec.items {
+		wantItems[e.key] = e.val
+	}
+	if !slices.IsSorted(gotKeys) || len(gotKeys) != len(wantItems) {
+		rt.Fatalf("gotKeys = %v, want strictly sorted unique keys matching %v", gotKeys, wantItems)
+	}
+	for k, wantV := range wantItems {
+		if gotMap[k] != wantV {
+			rt.Fatalf("items[%d] = %q, want last-entry-wins %q", k, gotMap[k], wantV)
+		}
+	}
+
+	if len(gotChildren) != len(spec.children) {
+		rt.Fatalf("children len = %d, want %d", len(gotChildren), len(spec.children))
+	}
+	for i, chSpec := range spec.children {
+		verifyAggNodeWire(rt, gotChildren[i], chSpec)
+	}
+
+	wantNamed := make(map[string]aggNodeSpec, len(spec.named))
+	for _, ne := range spec.named {
+		wantNamed[ne.key] = ne.val
+	}
+	if !slices.IsSorted(gotNamedKeys) || len(gotNamedKeys) != len(wantNamed) {
+		rt.Fatalf("gotNamedKeys = %v, want strictly sorted unique keys matching %d entries", gotNamedKeys, len(wantNamed))
+	}
+	for k, wantSpec := range wantNamed {
+		verifyAggNodeWire(rt, gotNamed[k], wantSpec)
+	}
+}
+
 func TestAggregateMapLastEntryWinsAndDeterministicWireRapid(t *testing.T) {
 	t.Parallel()
 
 	mapOptSchema := []byte(`syntax = "proto3";
 package mopt;
 import "google/protobuf/descriptor.proto";
-message MapBox {
-  map<int32, string> items = 1;
+message AggNode {
+  int32 tag = 1;
+  map<int32, string> items = 2;
+  repeated AggNode children = 3;
+  map<string, AggNode> named = 4;
 }
 extend google.protobuf.MessageOptions {
-  MapBox box = 50000;
+  AggNode box = 50000;
 }
 `)
 
-	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(1, 8).Draw(rt, "n")
-		expected := make(map[int32]string, n)
-		var entries []string
-		for i := range n {
-			k := int32(rapid.IntRange(-5, 5).Draw(rt, fmt.Sprintf("k_%d", i)))
-			v := rapid.SampledFrom([]string{"a", "bb", "ccc", "dddd"}).Draw(rt, fmt.Sprintf("v_%d", i))
-			expected[k] = v
-			entries = append(entries, fmt.Sprintf("{ key: %d, value: %q }", k, v))
-		}
+	rootGen := aggNodeSpecGen(0, 2)
 
+	rapid.Check(t, func(rt *rapid.T) {
+		rootSpec := rootGen.Draw(rt, "root_agg")
 		mainSrc := fmt.Sprintf(
-			"syntax = \"proto3\";\npackage app;\nimport \"mopt.proto\";\nmessage M {\n  option (mopt.box) = { items: [%s] };\n}\n",
-			strings.Join(entries, ", "),
+			"syntax = \"proto3\";\npackage app;\nimport \"mopt.proto\";\nmessage M {\n  option (mopt.box) = %s;\n}\n",
+			rootSpec.format(true),
 		)
 		res, err := Compile([]string{"main.proto"}, Options{
 			Resolver: source.MustNewMap(map[string][]byte{
@@ -429,11 +623,11 @@ extend google.protobuf.MessageOptions {
 			RetainSourceOptions:    true,
 		})
 		if err != nil {
-			rt.Fatalf("Compile failed: %v", err)
+			rt.Fatalf("Compile failed: %v\n%s", err, mainSrc)
 		}
 
 		// Inspect raw unknown wire bytes directly without re-marshaling to prove
-		// deterministic sorted key emission and last-entry-wins deduplication!
+		// deterministic sorted key emission and last-entry-wins deduplication at all depths.
 		rawUnknown := res.DirectFiles()[0].SourceProto().GetMessageType()[0].GetOptions().ProtoReflect().GetUnknown()
 		var boxBytes []byte
 		for rem := rawUnknown; len(rem) > 0; {
@@ -445,41 +639,6 @@ extend google.protobuf.MessageOptions {
 			}
 			rem = rem[tlen+vlen:]
 		}
-
-		var gotKeys []int32
-		gotMap := make(map[int32]string)
-		for rem := boxBytes; len(rem) > 0; {
-			num, wtyp, tlen := protowire.ConsumeTag(rem)
-			vlen := protowire.ConsumeFieldValue(num, wtyp, rem[tlen:])
-			if num == 1 && wtyp == protowire.BytesType {
-				eb, _ := protowire.ConsumeBytes(rem[tlen:])
-				var ek int32
-				var ev string
-				for erem := eb; len(erem) > 0; {
-					enum, ewtyp, etlen := protowire.ConsumeTag(erem)
-					evlen := protowire.ConsumeFieldValue(enum, ewtyp, erem[etlen:])
-					if enum == 1 && ewtyp == protowire.VarintType {
-						kv, _ := protowire.ConsumeVarint(erem[etlen:])
-						ek = int32(kv)
-					} else if enum == 2 && ewtyp == protowire.BytesType {
-						sb, _ := protowire.ConsumeBytes(erem[etlen:])
-						ev = string(sb)
-					}
-					erem = erem[etlen+evlen:]
-				}
-				gotKeys = append(gotKeys, ek)
-				gotMap[ek] = ev
-			}
-			rem = rem[tlen+vlen:]
-		}
-
-		if !slices.IsSorted(gotKeys) || len(gotKeys) != len(expected) {
-			rt.Fatalf("gotKeys = %v, want strictly sorted unique keys matching %v", gotKeys, expected)
-		}
-		for k, wantV := range expected {
-			if gotMap[k] != wantV {
-				rt.Fatalf("map[%d] = %q, want last-entry-wins %q", k, gotMap[k], wantV)
-			}
-		}
+		verifyAggNodeWire(rt, boxBytes, rootSpec)
 	})
 }

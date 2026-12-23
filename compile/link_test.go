@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -13,29 +15,34 @@ func TestLowerValidationErrorsMatrix(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name    string
-		src     string
-		wantSub string
+		name         string
+		src          string
+		wantCode     diag.Code
+		wantSpanText string
 	}{
 		{
-			name:    "reserved_impl_19000",
-			src:     `syntax = "proto3"; message M { int32 x = 19000; }`,
-			wantSub: "19000 through 19999",
+			name:         "reserved_impl_19000",
+			src:          `syntax = "proto3"; message M { int32 x = 19000; }`,
+			wantCode:     CodeFieldNumberReservedImpl,
+			wantSpanText: "19000",
 		},
 		{
-			name:    "map_enum_key",
-			src:     `syntax = "proto3"; enum E { E0 = 0; } message M { map<E, string> m = 1; }`,
-			wantSub: "Key in map fields cannot be enum types.",
+			name:         "map_enum_key",
+			src:          `syntax = "proto3"; enum E { E0 = 0; } message M { map<E, string> m = 1; }`,
+			wantCode:     CodeMapKeyInvalid,
+			wantSpanText: "E",
 		},
 		{
-			name:    "map_float_key",
-			src:     `syntax = "proto3"; message M { map<float, string> m = 1; }`,
-			wantSub: "Key in map fields cannot be float/double, bytes or message types.",
+			name:         "map_float_key",
+			src:          `syntax = "proto3"; message M { map<float, string> m = 1; }`,
+			wantCode:     CodeMapKeyInvalid,
+			wantSpanText: "float",
 		},
 		{
-			name:    "map_value_nonzero_first_enum",
-			src:     `syntax = "proto2"; enum E { ONE = 1; } message M { map<string, E> m = 1; }`,
-			wantSub: "Enum value in map must define 0 as the first value.",
+			name:         "map_value_nonzero_first_enum",
+			src:          `syntax = "proto2"; enum E { ONE = 1; } message M { map<string, E> m = 1; }`,
+			wantCode:     CodeMapEnumZero,
+			wantSpanText: "E",
 		},
 		{
 			name: "direct_synthetic_map_entry_use_with_outer_hint",
@@ -46,7 +53,8 @@ message M {
   map<string, int32> items = 1;
   ItemsEntry bad = 2;
 }`,
-			wantSub: `Maybe you meant ".p.ItemsEntry"?`,
+			wantCode:     CodeMapEntryDirectUse,
+			wantSpanText: "ItemsEntry",
 		},
 		{
 			name: "map_entry_collision_with_nested_message",
@@ -55,7 +63,7 @@ message M {
   message FooEntry {}
   map<string, int32> foo = 1;
 }`,
-			wantSub: "Expanded map entry type FooEntry conflicts with an existing nested message type.",
+			wantCode: CodeMapEntryConflict,
 		},
 		{
 			name: "map_entry_collision_map_before_nested_message",
@@ -64,7 +72,7 @@ message M {
   map<string, int32> foo = 1;
   message FooEntry {}
 }`,
-			wantSub: "Expanded map entry type FooEntry conflicts with an existing nested message type.",
+			wantCode: CodeMapEntryConflict,
 		},
 		{
 			name: "map_entry_collision_map_before_field",
@@ -73,29 +81,31 @@ message M {
   map<string, int32> foo = 1;
   int32 FooEntry = 2;
 }`,
-			wantSub: "Expanded map entry type FooEntry conflicts with an existing field.",
+			wantCode: CodeMapEntryConflict,
 		},
 		{
-			name:    "proto3_nonzero_first_enum_value",
-			src:     `syntax = "proto3"; enum E { ONE = 1; }`,
-			wantSub: "The first enum value must be zero for open enums.",
+			name:         "proto3_nonzero_first_enum_value",
+			src:          `syntax = "proto3"; enum E { ONE = 1; }`,
+			wantCode:     CodeEnumFirstZero,
+			wantSpanText: "1",
 		},
 		{
-			name:    "message_reserved_half_open_vs_enum_inclusive",
-			src:     `syntax = "proto3"; enum E { E0 = 0; E5 = -5; reserved -10 to -5; }`,
-			wantSub: `uses reserved number -5`,
+			name:         "message_reserved_half_open_vs_enum_inclusive",
+			src:          `syntax = "proto3"; enum E { E0 = 0; E5 = -5; reserved -10 to -5; }`,
+			wantCode:     CodeReservedConflict,
+			wantSpanText: "-5",
 		},
 		{
-			name:    "custom_bracketed_json_name_forbidden",
-			src:     `syntax = "proto3"; message M { int32 x = 1 [json_name = "[ext]"]; }`,
-			wantSub: "JSON names may not start with '[' and end with ']'",
+			name:     "custom_bracketed_json_name_forbidden",
+			src:      `syntax = "proto3"; message M { int32 x = 1 [json_name = "[ext]"]; }`,
+			wantCode: CodeJSONNameInvalid,
 		},
 		{
 			name: "extension_custom_json_name_forbidden",
 			src: `syntax = "proto2";
 message M { extensions 10 to 20; }
 extend M { optional int32 ext_field = 10 [json_name = "custom"]; }`,
-			wantSub: "option json_name is not allowed on extension fields",
+			wantCode: CodeJSONNameInvalid,
 		},
 		{
 			name: "rpc_method_self_shadowing_unrestricted_lookup",
@@ -106,7 +116,8 @@ message Bar {}
 service S {
   rpc Foo(Foo) returns (Bar);
 }`,
-			wantSub: `"Foo" is not a message type.`,
+			wantCode:     CodeSymbolNotMessage,
+			wantSpanText: "Foo",
 		},
 		{
 			name: "proto3_non_option_extend_forbidden",
@@ -114,23 +125,26 @@ service S {
 import "google/protobuf/descriptor.proto";
 message Target {}
 extend Target { int32 x = 1; }`,
-			wantSub: "Extensions in proto3 are only allowed for defining options.",
+			wantCode:     CodeProto3Restriction,
+			wantSpanText: "Target",
 		},
 	}
 
 	for _, tc := range cases {
-		_, err := Compile([]string{"test.proto"}, Options{
-			Resolver:               source.MustNewMap(map[string][]byte{"test.proto": []byte(tc.src)}),
-			IncludeStandardImports: true,
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Compile([]string{"test.proto"}, Options{
+				Resolver:               source.MustNewMap(map[string][]byte{"test.proto": []byte(tc.src)}),
+				IncludeStandardImports: true,
+			})
+			matched := requireCompileErrorDiag(t, err, tc.wantCode, "test.proto")
+			if tc.wantSpanText != "" {
+				dg := matched[0]
+				if got := tc.src[dg.Span.Start:dg.Span.End]; got != tc.wantSpanText {
+					t.Fatalf("diagnostic span text = %q (%v), want %q", got, dg.Span, tc.wantSpanText)
+				}
+			}
 		})
-		if err == nil {
-			t.Errorf("%s: Compile succeeded, want error containing %q", tc.name, tc.wantSub)
-			continue
-		}
-		var compErr *Error
-		if !errors.As(err, &compErr) || !strings.Contains(err.Error(), tc.wantSub) {
-			t.Errorf("%s: got error %v, want substring %q", tc.name, err, tc.wantSub)
-		}
 	}
 
 	// Verify 31 nested messages succeed, while a synthetic MapEntry at depth 32 inside M31 fails.
@@ -157,11 +171,10 @@ extend Target { int32 x = 1; }`,
 	for i := 1; i <= 31; i++ {
 		b32Map.WriteString("}\n")
 	}
-	if _, err := Compile([]string{"d32.proto"}, Options{
+	_, d32Err := Compile([]string{"d32.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{"d32.proto": []byte(b32Map.String())}),
-	}); err == nil || !strings.Contains(err.Error(), "Reached maximum recursion limit for nested messages.") {
-		t.Fatalf("MapEntry at depth 32 = %v, want recursion limit error", err)
-	}
+	})
+	requireCompileErrorDiag(t, d32Err, CodeFieldCountLimit, "d32.proto")
 
 	// Verify error-recovered `2147483647` range and overflowed field tag neither wrap End to negative nor emit bogus secondary <= 0 errors.
 	partOverflow, err := Compile([]string{"ovf.proto"}, Options{
@@ -190,9 +203,7 @@ extend Target { int32 x = 1; }`,
 			"a.proto":      []byte(`syntax = "proto3"; package a; import "shared.proto"; message Use { s.Shared x = 1; }`),
 		}),
 	})
-	if diaErr == nil || !strings.Contains(diaErr.Error(), "19000 through 19999") {
-		t.Fatalf("diamond direct entry failed to enforce 19000..19999: %v", diaErr)
-	}
+	requireCompileErrorDiag(t, diaErr, CodeFieldNumberReservedImpl, "shared.proto")
 
 	// Verify unresolved user-defined field type with `[default = ...]` does not
 	// fall through to Proto2's default `TYPE_DOUBLE` (`fdp.Type == nil`).
@@ -305,5 +316,162 @@ func TestInt32RangeIndexWideRangeParity(t *testing.T) {
 				t.Fatalf("overlaps(%+v)[%d] = %+v, want %+v", q, i, got[i], want[i])
 			}
 		}
+	}
+}
+
+func TestReservedNameLengthBoundsAndDiagnosticSpans(t *testing.T) {
+	t.Parallel()
+
+	name65535 := strings.Repeat("a", 65535)
+	name65536 := strings.Repeat("b", 65536)
+
+	// 1. Exact 65535-byte reserved name is accepted without CodeReservedNameInvalid on both message and enum.
+	okSrc := "syntax = \"proto3\";\npackage bounds;\n" +
+		"message OkMsg {\n  reserved \"lead_m\", \"" + name65535 + "\";\n  int32 id = 1;\n}\n" +
+		"enum OkEnum {\n  OK_ZERO = 0;\n  reserved \"lead_e\", \"" + name65535 + "\";\n}\n"
+	okRes, err := Compile([]string{"ok_bounds.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{"ok_bounds.proto": []byte(okSrc)}),
+	})
+	if err != nil {
+		t.Fatalf("65535-byte reserved names unexpectedly failed Compile: %v", err)
+	}
+	for _, dg := range okRes.Diagnostics() {
+		if dg.Code == CodeReservedNameInvalid || dg.Code == CodeReservedConflict {
+			t.Fatalf("unexpected reserved-name diagnostic on 65535-byte names: %+v", dg)
+		}
+	}
+
+	// 2. 65536-byte reserved name is rejected with CodeReservedNameInvalid anchored at the offending
+	// reserved-name span (not the enclosing message/enum name span or an earlier reserved name).
+	for _, tc := range []struct {
+		name string
+		src  string
+		lit  string
+	}{
+		{
+			name: "message_65536_string_reserved",
+			src:  "syntax = \"proto3\";\nmessage HostMsg {\n  reserved \"short_ok\", \"" + name65536 + "\";\n}\n",
+			lit:  "\"" + name65536 + "\"",
+		},
+		{
+			name: "enum_65536_string_reserved",
+			src:  "syntax = \"proto3\";\nenum HostEnum {\n  HE_ZERO = 0;\n  reserved \"short_ok\", \"" + name65536 + "\";\n}\n",
+			lit:  "\"" + name65536 + "\"",
+		},
+		{
+			name: "editions_message_65536_ident_reserved",
+			src:  "edition = \"2023\";\nmessage EdHostMsg {\n  reserved short_ok, " + name65536 + ";\n}\n",
+			lit:  name65536,
+		},
+		{
+			name: "editions_enum_65536_ident_reserved",
+			src:  "edition = \"2023\";\nenum EdHostEnum {\n  EHE_ZERO = 0;\n  reserved short_ok, " + name65536 + ";\n}\n",
+			lit:  name65536,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, cErr := Compile([]string{"too_long.proto"}, Options{
+				Resolver: source.MustNewMap(map[string][]byte{"too_long.proto": []byte(tc.src)}),
+			})
+			var compErr *Error
+			if !errors.As(cErr, &compErr) {
+				t.Fatalf("expected *compile.Error for 65536-byte reserved name, got %v", cErr)
+			}
+			wantStart := strings.Index(tc.src, tc.lit)
+			if wantStart < 0 {
+				t.Fatalf("missing literal in test source")
+			}
+			wantSpan := span.Span{Start: wantStart, End: wantStart + len(tc.lit)}
+
+			var matched int
+			for _, dg := range compErr.Diagnostics() {
+				if dg.Code == CodeReservedNameInvalid && dg.Severity == diag.SeverityError {
+					matched++
+					if dg.Span != wantSpan {
+						t.Fatalf("CodeReservedNameInvalid Span = %v (%q), want offending reserved-name span %v",
+							dg.Span, tc.src[dg.Span.Start:dg.Span.End], wantSpan)
+					}
+				}
+			}
+			if matched != 1 {
+				t.Fatalf("CodeReservedNameInvalid count = %d, want 1 (diags=%v)", matched, compErr.Diagnostics())
+			}
+		})
+	}
+
+	// 3. Duplicate reserved names emit CodeReservedConflict anchored at the second duplicate's span
+	// on both message and enum (for both string and Editions identifier reserved names).
+	for _, tc := range []struct {
+		name string
+		src  string
+		tok  string
+	}{
+		{
+			name: "message_duplicate_string_reserved",
+			src:  "syntax = \"proto3\";\nmessage DupMsg {\n  reserved \"unique_a\", \"dup_slot\", \"dup_slot\";\n}\n",
+			tok:  "\"dup_slot\"",
+		},
+		{
+			name: "enum_duplicate_string_reserved",
+			src:  "syntax = \"proto3\";\nenum DupEnum {\n  DE_ZERO = 0;\n  reserved \"unique_a\", \"dup_slot\", \"dup_slot\";\n}\n",
+			tok:  "\"dup_slot\"",
+		},
+		{
+			name: "editions_message_duplicate_ident_reserved",
+			src:  "edition = \"2023\";\nmessage EdDupMsg {\n  reserved unique_a, dup_slot, dup_slot;\n}\n",
+			tok:  "dup_slot",
+		},
+		{
+			name: "editions_enum_duplicate_ident_reserved",
+			src:  "edition = \"2023\";\nenum EdDupEnum {\n  EDE_ZERO = 0;\n  reserved unique_a, dup_slot, dup_slot;\n}\n",
+			tok:  "dup_slot",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, cErr := Compile([]string{"dup_res.proto"}, Options{
+				Resolver: source.MustNewMap(map[string][]byte{"dup_res.proto": []byte(tc.src)}),
+			})
+			var compErr *Error
+			if !errors.As(cErr, &compErr) {
+				t.Fatalf("expected *compile.Error for duplicate reserved name, got %v", cErr)
+			}
+			firstIdx := strings.Index(tc.src, tc.tok)
+			secondIdx := strings.LastIndex(tc.src, tc.tok)
+			if firstIdx < 0 || secondIdx <= firstIdx {
+				t.Fatalf("failed to locate distinct duplicate occurrences in %q", tc.src)
+			}
+			wantSecondSpan := span.Span{Start: secondIdx, End: secondIdx + len(tc.tok)}
+
+			var matched int
+			for _, dg := range compErr.Diagnostics() {
+				if dg.Code == CodeReservedConflict && dg.Severity == diag.SeverityError {
+					matched++
+					if dg.Span != wantSecondSpan {
+						t.Fatalf("CodeReservedConflict Span = %v (%q), want second duplicate span %v (%q)",
+							dg.Span, tc.src[dg.Span.Start:dg.Span.End], wantSecondSpan, tc.tok)
+					}
+				}
+			}
+			if matched != 1 {
+				t.Fatalf("CodeReservedConflict count = %d, want 1 (diags=%v)", matched, compErr.Diagnostics())
+			}
+		})
+	}
+
+	// 4. Direct guard check when len(spans) < len(names): out-of-range index falls back to fallbackSpan cleanly.
+	bag := &diag.Bag{}
+	cs := &compilerState{bag: bag}
+	low := &loweredFile{lf: &loadedFile{Path: "fallback_span.proto"}}
+	fallback := span.Span{Start: 4, End: 11}
+	firstSpan := span.Span{Start: 20, End: 25}
+	seen := cs.validateReservedNames(low, fallback, []string{"dup", "dup"}, []span.Span{firstSpan})
+	if !seen["dup"] {
+		t.Fatal("validateReservedNames failed to record seen reserved name")
+	}
+	diags := bag.Sorted()
+	if len(diags) != 1 || diags[0].Code != CodeReservedConflict || diags[0].Span != fallback {
+		t.Fatalf("fallback span diagnostic = %+v, want single CodeReservedConflict at %v", diags, fallback)
 	}
 }

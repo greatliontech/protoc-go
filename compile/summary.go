@@ -303,13 +303,7 @@ func ExtractSummary(tree *syntax.Tree) *FileSummary {
 		}
 	}
 
-	for pkgDecl := range fv.Packages() {
-		if s.pkg == "" {
-			if q, ok := pkgDecl.Name(); ok {
-				s.pkg = q.Text()
-			}
-		}
-	}
+	s.pkg = string(EffectivePackage(tree))
 
 	for impDecl := range fv.Imports() {
 		p, ok := impDecl.UnquotedPath()
@@ -363,13 +357,12 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 	}
 	st.Visibility = ed.Visibility()
 	var enumOptHash summaryHasher
-	for ch := range ed.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
+	WalkEnumMembers(ed, EnumMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			st.HasOptions = true
-			hashNodeTokens(&enumOptHash, ch)
-		case cst.KindEnumValueDecl:
-			ev, _ := syntax.CastEnumValueDecl(ch)
+			hashNodeTokens(&enumOptHash, od.Node())
+		},
+		OnValue: func(ev syntax.EnumValueDecl) {
 			var vst enumValueStub
 			if nm, ok := ev.NameToken(); ok {
 				vst.Name = nm.Text()
@@ -387,13 +380,13 @@ func extractEnumStub(ed syntax.EnumDecl) enumStub {
 				vst.OptionsDigest = vh.sum32()
 			}
 			st.Values = append(st.Values, vst)
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
+		},
+		OnReserved: func(rd syntax.ReservedDecl) {
 			rrs, rns := extractReservedStubs(rd, true)
 			st.ReservedRanges = append(st.ReservedRanges, rrs...)
 			st.ReservedNames = append(st.ReservedNames, rns...)
-		}
-	}
+		},
+	})
 	if st.HasOptions {
 		st.OptionsDigest = enumOptHash.sum32()
 	}
@@ -441,70 +434,72 @@ func extractGroupMessageStub(gd syntax.GroupDecl, oneofIdx int32, oneofName stri
 
 func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 	var msgOptHash summaryHasher
-	for ch := range bodyNode.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
+	var curOneof oneofStub
+	var curOneofHash summaryHasher
+	WalkMessageMembers(bodyNode, MessageMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			st.HasOptions = true
 			st.DeclOrder = append(st.DeclOrder, declTagOption)
-			hashNodeTokens(&msgOptHash, ch)
-		case cst.KindFieldDecl:
-			st.DeclOrder = append(st.DeclOrder, declTagField)
-			fd, _ := syntax.CastFieldDecl(ch)
-			st.Fields = append(st.Fields, extractFieldStub(fd, -1, "", ""))
-		case cst.KindGroupDecl:
-			st.DeclOrder = append(st.DeclOrder, declTagField)
-			gd, _ := syntax.CastGroupDecl(ch)
-			fst, mst := extractGroupMessageStub(gd, -1, "")
+			hashNodeTokens(&msgOptHash, od.Node())
+		},
+		OnField: func(fd syntax.FieldDecl, oneof *OneofMemberContext) {
+			if oneof == nil {
+				st.DeclOrder = append(st.DeclOrder, declTagField)
+				st.Fields = append(st.Fields, extractFieldStub(fd, -1, "", ""))
+				return
+			}
+			st.Fields = append(st.Fields, extractFieldStub(fd, oneof.Index, curOneof.Name, ""))
+		},
+		OnGroup: func(gd syntax.GroupDecl, oneof *OneofMemberContext) {
+			if oneof == nil {
+				st.DeclOrder = append(st.DeclOrder, declTagField)
+				fst, mst := extractGroupMessageStub(gd, -1, "")
+				st.Fields = append(st.Fields, fst)
+				st.NestedMessages = append(st.NestedMessages, mst)
+				return
+			}
+			fst, mst := extractGroupMessageStub(gd, oneof.Index, curOneof.Name)
+			if fst.Label == syntax.LabelNone {
+				fst.Label = syntax.LabelOptional
+			}
 			st.Fields = append(st.Fields, fst)
 			st.NestedMessages = append(st.NestedMessages, mst)
-		case cst.KindOneofDecl:
+		},
+		EnterOneof: func(od syntax.OneofDecl, _ int32) bool {
 			st.DeclOrder = append(st.DeclOrder, declTagOneof)
-			od, _ := syntax.CastOneofDecl(ch)
-			oneofIdx := int32(len(st.Oneofs))
-			var ost oneofStub
+			curOneof = oneofStub{}
 			if nm, ok := od.NameToken(); ok {
-				ost.Name = nm.Text()
+				curOneof.Name = nm.Text()
 			}
-			var oh summaryHasher
-			for och := range od.Node().ChildNodes() {
-				switch och.Kind() {
-				case cst.KindOptionDecl:
-					ost.HasOptions = true
-					hashNodeTokens(&oh, och)
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					st.Fields = append(st.Fields, extractFieldStub(fd, oneofIdx, ost.Name, ""))
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					fst, mst := extractGroupMessageStub(gd, oneofIdx, ost.Name)
-					if fst.Label == syntax.LabelNone {
-						fst.Label = syntax.LabelOptional
-					}
-					st.Fields = append(st.Fields, fst)
-					st.NestedMessages = append(st.NestedMessages, mst)
-				}
+			curOneofHash = summaryHasher{}
+			return true
+		},
+		OnOneofOption: func(opt syntax.OptionDecl, _ OneofMemberContext) {
+			curOneof.HasOptions = true
+			hashNodeTokens(&curOneofHash, opt.Node())
+		},
+		LeaveOneof: func(_ syntax.OneofDecl, _ int32) {
+			if curOneof.HasOptions {
+				curOneof.OptionsDigest = curOneofHash.sum32()
 			}
-			if ost.HasOptions {
-				ost.OptionsDigest = oh.sum32()
-			}
-			st.Oneofs = append(st.Oneofs, ost)
-		case cst.KindMessageDecl:
+			st.Oneofs = append(st.Oneofs, curOneof)
+		},
+		OnMessage: func(nmd syntax.MessageDecl) {
 			st.DeclOrder = append(st.DeclOrder, declTagMessage)
-			nmd, _ := syntax.CastMessageDecl(ch)
 			st.NestedMessages = append(st.NestedMessages, extractMessageStub(nmd))
-		case cst.KindEnumDecl:
+		},
+		OnEnum: func(ned syntax.EnumDecl) {
 			st.DeclOrder = append(st.DeclOrder, declTagEnum)
-			ned, _ := syntax.CastEnumDecl(ch)
 			st.NestedEnums = append(st.NestedEnums, extractEnumStub(ned))
-		case cst.KindExtendDecl:
+		},
+		OnExtend: func(xd syntax.ExtendDecl) {
 			st.DeclOrder = append(st.DeclOrder, declTagExtend)
-			xd, _ := syntax.CastExtendDecl(ch)
 			exts, groups := extractExtendStubs(xd)
 			st.NestedExtends = append(st.NestedExtends, exts...)
 			st.NestedMessages = append(st.NestedMessages, groups...)
-		case cst.KindExtensionsDecl:
+		},
+		OnExtensions: func(xd syntax.ExtensionsDecl) {
 			st.DeclOrder = append(st.DeclOrder, declTagExtensions)
-			xd, _ := syntax.CastExtensionsDecl(ch)
 			var rangeDigest [32]byte
 			opts, hasOpts := xd.Options()
 			if hasOpts {
@@ -531,14 +526,14 @@ func extractMessageBodyStubs(bodyNode cst.Node, st *messageStub) {
 				}
 				st.ExtensionRanges = append(st.ExtensionRanges, xst)
 			}
-		case cst.KindReservedDecl:
+		},
+		OnReserved: func(rd syntax.ReservedDecl) {
 			st.DeclOrder = append(st.DeclOrder, declTagReserved)
-			rd, _ := syntax.CastReservedDecl(ch)
 			rrs, rns := extractReservedStubs(rd, false)
 			st.ReservedRanges = append(st.ReservedRanges, rrs...)
 			st.ReservedNames = append(st.ReservedNames, rns...)
-		}
-	}
+		},
+	})
 	if st.HasOptions {
 		st.OptionsDigest = msgOptHash.sum32()
 	}
@@ -551,19 +546,17 @@ func extractExtendStubs(xd syntax.ExtendDecl) ([]fieldStub, []messageStub) {
 	}
 	var exts []fieldStub
 	var groups []messageStub
-	for ch := range xd.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
+	WalkExtendMembers(xd, ExtendMemberVisitor{
+		OnField: func(fd syntax.FieldDecl) {
 			exts = append(exts, extractFieldStub(fd, -1, "", extendee))
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
+		},
+		OnGroup: func(gd syntax.GroupDecl) {
 			fst, mst := extractGroupMessageStub(gd, -1, "")
 			fst.Extendee = extendee
 			exts = append(exts, fst)
 			groups = append(groups, mst)
-		}
-	}
+		},
+	})
 	return exts, groups
 }
 
@@ -685,13 +678,12 @@ func extractServiceStub(sd syntax.ServiceDecl) serviceStub {
 		st.Name = nm.Text()
 	}
 	var sh summaryHasher
-	for ch := range sd.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
+	WalkServiceMembers(sd, ServiceMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			st.HasOptions = true
-			hashNodeTokens(&sh, ch)
-		case cst.KindMethodDecl:
-			md, _ := syntax.CastMethodDecl(ch)
+			hashNodeTokens(&sh, od.Node())
+		},
+		OnMethod: func(md syntax.MethodDecl) {
 			var mst methodStub
 			if nm, ok := md.NameToken(); ok {
 				mst.Name = nm.Text()
@@ -717,8 +709,8 @@ func extractServiceStub(sd syntax.ServiceDecl) serviceStub {
 				mst.OptionsDigest = mh.sum32()
 			}
 			st.Methods = append(st.Methods, mst)
-		}
-	}
+		},
+	})
 	if st.HasOptions {
 		st.OptionsDigest = sh.sum32()
 	}

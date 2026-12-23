@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/descriptor"
@@ -462,30 +461,19 @@ func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 		cs.addError(low, headerSpan, CodeEditionUnsupported, "option imports are only allowed in edition 2024 and above.")
 	}
 
-	for pkgDecl := range fv.Packages() {
-		if fdp.Package == nil {
-			if q, ok := pkgDecl.Name(); ok {
-				rawPkg := q.Text()
-				cleanPkg := sanitizePackageText(rawPkg)
-				if cleanPkg != "" {
-					fdp.Package = proto.String(cleanPkg)
-					low.pkg = protoreflect.FullName(cleanPkg)
-					low.pkgSpan = q.Node().Span()
-				}
-				regTarget := rawPkg
-				if lf.Tree.HasProtoErrors() {
-					// On incomplete in-editor `package foo.`, syntax.Parse already
-					// reported the missing segment; register the valid prefix cleanly.
-					regTarget = cleanPkg
-				}
-				if regTarget != "" {
-					if !cs.syms.registerPackage(lf.Path, regTarget, q.Node().Span(), cs.bag) {
-						low.hadError = true
-					}
-				}
-			}
+	ForEachPackage(lf.Tree, func(pv PackageVisit) {
+		if fdp.Package != nil || !pv.HasName {
+			return
 		}
-	}
+		q, _ := pv.Decl.Name()
+		cleanPkg := string(pv.Name)
+		fdp.Package = proto.String(cleanPkg)
+		low.pkg = pv.Name
+		low.pkgSpan = q.Node().Span()
+		if !cs.syms.registerPackage(lf.Path, cleanPkg, low.pkgSpan, cs.bag) {
+			low.hadError = true
+		}
+	})
 
 	fileRelTo := descriptor.ScopeAnchor(low.pkg, "")
 	var fileOptSite *optionSite
@@ -550,16 +538,6 @@ func (cs *compilerState) lowerOneFile(lf *loadedFile) *loweredFile {
 	}
 
 	return low
-}
-
-func sanitizePackageText(raw string) string {
-	var valid []string
-	for _, seg := range strings.Split(raw, ".") {
-		if token.IsIdent(seg) {
-			valid = append(valid, seg)
-		}
-	}
-	return strings.Join(valid, ".")
 }
 
 func (cs *compilerState) checkMessageDepth(low *loweredFile, sp span.Span, depth int) bool {
@@ -633,10 +611,8 @@ func (cs *compilerState) lowerEnum(
 
 	enumAnchor := descriptor.ScopeAnchor(scope, name)
 	var enumOptSite *optionSite
-	for ch := range edView.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
+	WalkEnumMembers(edView, EnumMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			if edp.Options == nil {
 				edp.Options = &descriptorpb.EnumOptions{}
 				enumOptSite = &optionSite{
@@ -647,28 +623,22 @@ func (cs *compilerState) lowerEnum(
 				}
 				low.optionSites = append(low.optionSites, enumOptSite)
 			}
-			if oname, ok := od.Name(); ok && oname.Canonical() == "allow_alias" {
-				if valEl, vOK := od.ValueElement(); vOK {
-					if tok, tOK := valEl.AsToken(); tOK && tok.Kind() == token.KindIdent && tok.Text() == "true" {
-						edp.Options.AllowAlias = proto.Bool(true)
-					}
-				}
+			if isStandardBoolTrueOptionDecl(od, "allow_alias") {
+				edp.Options.AllowAlias = proto.Bool(true)
 			}
 			cs.appendOptionDecl(low, enumOptSite, &edp.Options.UninterpretedOption, od)
-
-		case cst.KindEnumValueDecl:
-			evView, _ := syntax.CastEnumValueDecl(ch)
+		},
+		OnValue: func(evView syntax.EnumValueDecl) {
 			vIdx := int32(len(edp.Value))
 			vPath := append(slices.Clone(srcPath), descriptor.PathEnumValue, vIdx)
 			lev := cs.lowerEnumValue(low, le, evView, scope, vPath)
 			edp.Value = append(edp.Value, lev.proto)
 			le.values = append(le.values, lev)
-
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
+		},
+		OnReserved: func(rd syntax.ReservedDecl) {
 			cs.lowerEnumReserved(low, le, rd)
-		}
-	}
+		},
+	})
 
 	return le
 }
@@ -835,10 +805,15 @@ func (cs *compilerState) lowerMessageBody(
 	var msgOptSite *optionSite
 	var proto3Optionals []proto3OptPending
 
-	for ch := range bodyNode.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
+	var curOneofProto *descriptorpb.OneofDescriptorProto
+	var curOneofPath []int32
+	var curOneofAnchor protoreflect.FullName
+	var curOneofNameSpan span.Span
+	var curOneofOptSite *optionSite
+	var curOneofMembers int
+
+	WalkMessageMembers(bodyNode, MessageMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			if mdp.Options == nil {
 				mdp.Options = &descriptorpb.MessageOptions{}
 				msgOptSite = &optionSite{
@@ -849,66 +824,118 @@ func (cs *compilerState) lowerMessageBody(
 				}
 				low.optionSites = append(low.optionSites, msgOptSite)
 			}
-			if oname, ok := od.Name(); ok {
-				parts := slices.Collect(oname.Parts())
-				if len(parts) == 1 && !parts[0].IsExtension() && parts[0].Text() == "message_set_wire_format" {
-					if valEl, vOK := od.ValueElement(); vOK {
-						if tok, tOK := valEl.AsToken(); tOK && tok.Kind() == token.KindIdent && tok.Text() == "true" {
-							lm.isMessageSetHint = true
-							mdp.Options.MessageSetWireFormat = proto.Bool(true)
-						}
-					}
-				}
+			if isStandardBoolTrueOptionDecl(od, "message_set_wire_format") {
+				lm.isMessageSetHint = true
+				mdp.Options.MessageSetWireFormat = proto.Bool(true)
 			}
 			cs.appendOptionDecl(low, msgOptSite, &mdp.Options.UninterpretedOption, od)
-
-		case cst.KindFieldDecl:
-			fdView, _ := syntax.CastFieldDecl(ch)
+		},
+		OnField: func(fdView syntax.FieldDecl, oneof *OneofMemberContext) {
+			var oneofIdxPtr *int32
+			if oneof != nil {
+				idx := oneof.Index
+				oneofIdxPtr = &idx
+				curOneofMembers++
+			}
 			fIdx := int32(len(mdp.Field))
 			fPath := append(slices.Clone(srcPath), descriptor.PathMessageField, fIdx)
-			lf := cs.lowerRegularOrMapField(low, lm, fdView, nil, fPath, srcPath, depth)
+			lf := cs.lowerRegularOrMapField(low, lm, fdView, oneofIdxPtr, fPath, srcPath, depth)
 			mdp.Field = append(mdp.Field, lf.proto)
 			lm.fields = append(lm.fields, lf)
 			low.allFields = append(low.allFields, lf)
 			if low.ed == edition.Proto3 && lf.hasExplicitOpt && !lf.isMap && !lf.inRealOneof && lf.registeredSym {
 				proto3Optionals = append(proto3Optionals, proto3OptPending{fld: lf})
 			}
-
-		case cst.KindGroupDecl:
-			gdView, _ := syntax.CastGroupDecl(ch)
+		},
+		OnGroup: func(gdView syntax.GroupDecl, oneof *OneofMemberContext) {
+			var oneofIdxPtr *int32
+			if oneof != nil {
+				idx := oneof.Index
+				oneofIdxPtr = &idx
+				curOneofMembers++
+			}
 			fIdx := int32(len(mdp.Field))
 			mIdx := int32(len(mdp.NestedType))
 			fPath := append(slices.Clone(srcPath), descriptor.PathMessageField, fIdx)
 			mPath := append(slices.Clone(srcPath), descriptor.PathMessageNestedType, mIdx)
-			gf, gm := cs.lowerGroup(low, gdView, lm, lm.fullName, nil, false, fPath, mPath, depth+1)
+			gf, gm := cs.lowerGroup(low, gdView, lm, lm.fullName, oneofIdxPtr, false, fPath, mPath, depth+1)
 			mdp.Field = append(mdp.Field, gf.proto)
 			mdp.NestedType = append(mdp.NestedType, gm.proto)
 			lm.fields = append(lm.fields, gf)
 			lm.nestedMsgs = append(lm.nestedMsgs, gm)
 			low.allFields = append(low.allFields, gf)
-
-		case cst.KindOneofDecl:
-			odView, _ := syntax.CastOneofDecl(ch)
-			cs.lowerOneof(low, lm, odView, srcPath, depth)
-
-		case cst.KindMessageDecl:
-			nmdView, _ := syntax.CastMessageDecl(ch)
+		},
+		EnterOneof: func(odView syntax.OneofDecl, oIdx int32) bool {
+			curOneofPath = append(slices.Clone(srcPath), descriptor.PathMessageOneofDecl, oIdx)
+			oName := ""
+			oNameSpan := odView.Node().Span()
+			if nm, ok := odView.NameToken(); ok {
+				oName = nm.Text()
+				oNameSpan = nm.Span()
+			}
+			oFull := descriptor.JoinFullName(lm.fullName, oName)
+			curOneofAnchor = descriptor.ScopeAnchor(lm.fullName, oName)
+			curOneofNameSpan = oNameSpan
+			curOneofOptSite = nil
+			curOneofMembers = 0
+			curOneofProto = &descriptorpb.OneofDescriptorProto{
+				Name: proto.String(oName),
+			}
+			mdp.OneofDecl = append(mdp.OneofDecl, curOneofProto)
+			lm.oneofNameSpans = append(lm.oneofNameSpans, oNameSpan)
+			low.ann.RecordMeta(curOneofPath, descriptor.SourceMeta{
+				Span:     odView.Node().Span(),
+				NameSpan: oNameSpan,
+				Node:     odView.Node(),
+			})
+			if oName != "" {
+				if !cs.syms.register(&Symbol{
+					FullName: oFull,
+					Name:     oName,
+					Parent:   lm.fullName,
+					Kind:     SymbolOneof,
+					File:     low.lf.Path,
+					Span:     odView.Node().Span(),
+					NameSpan: oNameSpan,
+				}, cs.bag) {
+					low.hadError = true
+				}
+			}
+			return true
+		},
+		OnOneofOption: func(od syntax.OptionDecl, _ OneofMemberContext) {
+			if curOneofProto.Options == nil {
+				curOneofProto.Options = &descriptorpb.OneofOptions{}
+				curOneofOptSite = &optionSite{
+					optionsMsg:  curOneofProto.Options,
+					optionsPath: append(slices.Clone(curOneofPath), descriptor.PathOneofOptions),
+					relativeTo:  curOneofAnchor,
+					targetType:  descriptorpb.FieldOptions_TARGET_TYPE_ONEOF,
+				}
+				low.optionSites = append(low.optionSites, curOneofOptSite)
+			}
+			cs.appendOptionDecl(low, curOneofOptSite, &curOneofProto.Options.UninterpretedOption, od)
+		},
+		LeaveOneof: func(_ syntax.OneofDecl, _ int32) {
+			if curOneofMembers == 0 && !low.lf.Tree.HasProtoErrors() {
+				cs.addError(low, curOneofNameSpan, CodeOneofInvalid, "oneof must have at least one field.")
+			}
+		},
+		OnMessage: func(nmdView syntax.MessageDecl) {
 			nIdx := int32(len(mdp.NestedType))
 			nPath := append(slices.Clone(srcPath), descriptor.PathMessageNestedType, nIdx)
 			nm := cs.lowerMessage(low, nmdView, lm, lm.fullName, nPath, depth+1)
 			mdp.NestedType = append(mdp.NestedType, nm.proto)
 			lm.nestedMsgs = append(lm.nestedMsgs, nm)
-
-		case cst.KindEnumDecl:
-			nedView, _ := syntax.CastEnumDecl(ch)
+		},
+		OnEnum: func(nedView syntax.EnumDecl) {
 			eIdx := int32(len(mdp.EnumType))
 			ePath := append(slices.Clone(srcPath), descriptor.PathMessageEnumType, eIdx)
 			ne := cs.lowerEnum(low, nedView, lm, lm.fullName, ePath)
 			mdp.EnumType = append(mdp.EnumType, ne.proto)
 			lm.nestedEnums = append(lm.nestedEnums, ne)
-
-		case cst.KindExtendDecl:
-			xdView, _ := syntax.CastExtendDecl(ch)
+		},
+		OnExtend: func(xdView syntax.ExtendDecl) {
 			cs.lowerExtendBlock(
 				low,
 				xdView,
@@ -920,16 +947,14 @@ func (cs *compilerState) lowerMessageBody(
 				append(slices.Clone(srcPath), descriptor.PathMessageNestedType),
 				depth,
 			)
-
-		case cst.KindExtensionsDecl:
-			xdView, _ := syntax.CastExtensionsDecl(ch)
+		},
+		OnExtensions: func(xdView syntax.ExtensionsDecl) {
 			cs.lowerExtensionsDecl(low, lm, xdView, srcPath, msgAnchor)
-
-		case cst.KindReservedDecl:
-			rdView, _ := syntax.CastReservedDecl(ch)
+		},
+		OnReserved: func(rdView syntax.ReservedDecl) {
 			cs.lowerMessageReserved(low, lm, rdView)
-		}
-	}
+		},
+	})
 
 	lm.realOneofCount = len(mdp.OneofDecl)
 
@@ -988,98 +1013,6 @@ func (cs *compilerState) lowerMessageBody(
 				xr.proto.End = proto.Int32(maxMessageSetExclusive)
 			}
 		}
-	}
-}
-
-func (cs *compilerState) lowerOneof(
-	low *loweredFile,
-	lm *loweredMessage,
-	odView syntax.OneofDecl,
-	msgSrcPath []int32,
-	depth int,
-) {
-	mdp := lm.proto
-	oIdx := int32(len(mdp.OneofDecl))
-	oPath := append(slices.Clone(msgSrcPath), descriptor.PathMessageOneofDecl, oIdx)
-
-	oName := ""
-	oNameSpan := odView.Node().Span()
-	if nm, ok := odView.NameToken(); ok {
-		oName = nm.Text()
-		oNameSpan = nm.Span()
-	}
-	oFull := descriptor.JoinFullName(lm.fullName, oName)
-	oAnchor := descriptor.ScopeAnchor(lm.fullName, oName)
-	odp := &descriptorpb.OneofDescriptorProto{
-		Name: proto.String(oName),
-	}
-	mdp.OneofDecl = append(mdp.OneofDecl, odp)
-	lm.oneofNameSpans = append(lm.oneofNameSpans, oNameSpan)
-	low.ann.RecordMeta(oPath, descriptor.SourceMeta{
-		Span:     odView.Node().Span(),
-		NameSpan: oNameSpan,
-		Node:     odView.Node(),
-	})
-
-	if oName != "" {
-		if !cs.syms.register(&Symbol{
-			FullName: oFull,
-			Name:     oName,
-			Parent:   lm.fullName,
-			Kind:     SymbolOneof,
-			File:     low.lf.Path,
-			Span:     odView.Node().Span(),
-			NameSpan: oNameSpan,
-		}, cs.bag) {
-			low.hadError = true
-		}
-	}
-
-	var oneofOptSite *optionSite
-	memberCount := 0
-	for och := range odView.Node().ChildNodes() {
-		switch och.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(och)
-			if odp.Options == nil {
-				odp.Options = &descriptorpb.OneofOptions{}
-				oneofOptSite = &optionSite{
-					optionsMsg:  odp.Options,
-					optionsPath: append(slices.Clone(oPath), descriptor.PathOneofOptions),
-					relativeTo:  oAnchor,
-					targetType:  descriptorpb.FieldOptions_TARGET_TYPE_ONEOF,
-				}
-				low.optionSites = append(low.optionSites, oneofOptSite)
-			}
-			cs.appendOptionDecl(low, oneofOptSite, &odp.Options.UninterpretedOption, od)
-
-		case cst.KindFieldDecl:
-			fdView, _ := syntax.CastFieldDecl(och)
-			fIdx := int32(len(mdp.Field))
-			fPath := append(slices.Clone(msgSrcPath), descriptor.PathMessageField, fIdx)
-			lf := cs.lowerRegularOrMapField(low, lm, fdView, &oIdx, fPath, msgSrcPath, depth)
-			mdp.Field = append(mdp.Field, lf.proto)
-			lm.fields = append(lm.fields, lf)
-			low.allFields = append(low.allFields, lf)
-			memberCount++
-
-		case cst.KindGroupDecl:
-			gdView, _ := syntax.CastGroupDecl(och)
-			fIdx := int32(len(mdp.Field))
-			mIdx := int32(len(mdp.NestedType))
-			fPath := append(slices.Clone(msgSrcPath), descriptor.PathMessageField, fIdx)
-			mPath := append(slices.Clone(msgSrcPath), descriptor.PathMessageNestedType, mIdx)
-			gf, gm := cs.lowerGroup(low, gdView, lm, lm.fullName, &oIdx, false, fPath, mPath, depth+1)
-			mdp.Field = append(mdp.Field, gf.proto)
-			mdp.NestedType = append(mdp.NestedType, gm.proto)
-			lm.fields = append(lm.fields, gf)
-			lm.nestedMsgs = append(lm.nestedMsgs, gm)
-			low.allFields = append(low.allFields, gf)
-			memberCount++
-		}
-	}
-	if memberCount == 0 && !low.lf.Tree.HasProtoErrors() {
-		cs.addError(low, oNameSpan, CodeOneofInvalid, "oneof must have at least one field.")
 	}
 }
 
@@ -1535,19 +1468,16 @@ func (cs *compilerState) lowerExtendBlock(
 		extendeeSpan = tr.Node().Span()
 	}
 
-	for ch := range xdView.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fdView, _ := syntax.CastFieldDecl(ch)
+	WalkExtendMembers(xdView, ExtendMemberVisitor{
+		OnField: func(fdView syntax.FieldDecl) {
 			eIdx := int32(len(*dstExts))
 			ePath := append(slices.Clone(extBasePath), eIdx)
 			lf := cs.lowerExtensionField(low, fdView, lexicalParentMsg, lexicalScope, extendeeName, extendeeSpan, ePath)
 			*dstExts = append(*dstExts, lf.proto)
 			low.extensions = append(low.extensions, lf)
 			low.allFields = append(low.allFields, lf)
-
-		case cst.KindGroupDecl:
-			gdView, _ := syntax.CastGroupDecl(ch)
+		},
+		OnGroup: func(gdView syntax.GroupDecl) {
 			eIdx := int32(len(*dstExts))
 			mIdx := int32(len(*dstGroupMsgs))
 			ePath := append(slices.Clone(extBasePath), eIdx)
@@ -1564,8 +1494,8 @@ func (cs *compilerState) lowerExtendBlock(
 			}
 			low.extensions = append(low.extensions, gf)
 			low.allFields = append(low.allFields, gf)
-		}
-	}
+		},
+	})
 }
 
 func (cs *compilerState) lowerExtensionField(
@@ -1869,10 +1799,8 @@ func (cs *compilerState) lowerService(
 	}
 
 	var svcOptSite *optionSite
-	for ch := range sdView.Node().ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
+	WalkServiceMembers(sdView, ServiceMemberVisitor{
+		OnOption: func(od syntax.OptionDecl) {
 			if sdp.Options == nil {
 				sdp.Options = &descriptorpb.ServiceOptions{}
 				svcOptSite = &optionSite{
@@ -1884,16 +1812,15 @@ func (cs *compilerState) lowerService(
 				low.optionSites = append(low.optionSites, svcOptSite)
 			}
 			cs.appendOptionDecl(low, svcOptSite, &sdp.Options.UninterpretedOption, od)
-
-		case cst.KindMethodDecl:
-			mdView, _ := syntax.CastMethodDecl(ch)
+		},
+		OnMethod: func(mdView syntax.MethodDecl) {
 			mIdx := int32(len(sdp.Method))
 			mPath := append(slices.Clone(srcPath), descriptor.PathServiceMethod, mIdx)
 			lm := cs.lowerMethod(low, ls, mdView, mPath)
 			sdp.Method = append(sdp.Method, lm.proto)
 			ls.methods = append(ls.methods, lm)
-		}
-	}
+		},
+	})
 	return ls
 }
 

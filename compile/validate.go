@@ -583,7 +583,7 @@ func (cs *compilerState) validateEnumPostOptions(low *loweredFile, le *loweredEn
 			continue
 		}
 		evAfter := maybeRemoveEnumPrefix(prefix, ev.proto.GetName())
-		stripped := enumValueToPascalCase(evAfter)
+		stripped := descriptor.UpperCamelCase(evAfter, true)
 		if prev, dup := byStripped[stripped]; dup {
 			sameValidNumber := prev.hasValidNum && ev.hasValidNum && prev.proto.GetNumber() == ev.proto.GetNumber()
 			if prev.proto.GetName() != ev.proto.GetName() && !sameValidNumber {
@@ -791,32 +791,6 @@ func maybeRemoveEnumPrefix(lowerPrefix string, valName string) string {
 		return valName
 	}
 	return valName[i:]
-}
-
-func enumValueToPascalCase(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	nextUpper := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '_' {
-			nextUpper = true
-			continue
-		}
-		if nextUpper {
-			if c >= 'a' && c <= 'z' {
-				c -= 'a' - 'A'
-			}
-			b.WriteByte(c)
-			nextUpper = false
-		} else {
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
 }
 
 func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredField, hadErrorsBeforePost bool) {

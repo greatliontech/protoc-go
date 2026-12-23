@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
@@ -329,9 +330,7 @@ export message Bad {
 		Descriptors:            prebuiltSet,
 		IncludeStandardImports: true,
 	})
-	if visErr == nil || !strings.Contains(visErr.Error(), "InternalSecret") {
-		t.Fatalf("expected local visibility rejection against prebuilt descriptor, got %v", visErr)
-	}
+	requireCompileErrorDiag(t, visErr, CodeSymbolVisibility, "app/v1/bad_local.proto")
 
 	_, declErr := Compile([]string{"app/v1/bad_ext.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{
@@ -346,9 +345,7 @@ extend vendor.v1.VendorPayload {
 		Descriptors:            prebuiltSet,
 		IncludeStandardImports: true,
 	})
-	if declErr == nil || !strings.Contains(declErr.Error(), "expected to be type") {
-		t.Fatalf("expected extension declaration type rejection against prebuilt descriptor, got %v", declErr)
-	}
+	requireCompileErrorDiag(t, declErr, CodeExtensionDeclInvalid, "app/v1/bad_ext.proto")
 
 	_, oneofCollErr := Compile([]string{"app/v1/bad_oneof_ext.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{
@@ -363,9 +360,7 @@ extend vendor.v1.VendorPayload {
 		Descriptors:            prebuiltSet,
 		IncludeStandardImports: true,
 	})
-	if oneofCollErr == nil || !strings.Contains(oneofCollErr.Error(), "has_item") {
-		t.Fatalf("expected STYLE2026 oneof accessor collision rejection against prebuilt extendee, got %v", oneofCollErr)
-	}
+	requireCompileErrorDiag(t, oneofCollErr, CodeNamingStyle, "app/v1/bad_oneof_ext.proto")
 
 	// 4. `AllowUnstable: false` must reject an `EDITION_UNSTABLE` prebuilt descriptor even on `canReuse == true`.
 	unstableEd := descriptorpb.Edition_EDITION_UNSTABLE
@@ -380,12 +375,11 @@ extend vendor.v1.VendorPayload {
 	if err != nil {
 		t.Fatalf("BuildFileDescriptorSet(unstableSet): %v", err)
 	}
-	if _, uErr := Compile([]string{"unstable/v1/u.proto"}, Options{
+	_, uErr := Compile([]string{"unstable/v1/u.proto"}, Options{
 		Descriptors:   unstableSet,
 		AllowUnstable: false,
-	}); uErr == nil || !strings.Contains(uErr.Error(), "UNSTABLE") {
-		t.Fatalf("expected AllowUnstable=false to reject EDITION_UNSTABLE prebuilt descriptor, got %v", uErr)
-	}
+	})
+	requireCompileErrorDiag(t, uErr, CodeEditionUnsupported, "unstable/v1/u.proto")
 
 	// 5. Duplicate symbol collision in `Partial: true` mode between `.proto` (`export message Dup`) and
 	// prebuilt (`local message Dup`) must not overwrite `cs.msgsByFull` with the unimported prebuilt symbol.
@@ -677,7 +671,6 @@ export message Event {
 func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *testing.T) {
 	t.Parallel()
 
-	// Prebuilt descriptor defining `p.PrebuiltCollide` to test cross-file prebuilt vs unimported .proto collision.
 	ed2024 := descriptorpb.Edition_EDITION_2024
 	expVis := descriptorpb.SymbolVisibility_VISIBILITY_EXPORT
 	prebuiltSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
@@ -702,95 +695,39 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 		t.Fatal(err)
 	}
 
+	depCfg := protogen.DefaultASTConfig()
+	depCfg.Path = "dep/healthy.proto"
+	depCfg.IncludeComments = true
+	depCfg.ForceExportFirstTopMessage = true
+	depGen := protogen.FileASTGen(depCfg)
+
+	draftCfg := protogen.DefaultDraftConfig()
+	draftCfg.AST.IncludeComments = true
+	draftCfg.AST.AllowUninterpretedOptions = true
+	draftSliceGen := rapid.SliceOfN(protogen.SpliceDraftFaults(draftCfg), 1, 2)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		pkgVsSymConflict := rapid.Bool().Draw(rt, "pkgVsSymConflict")
-		synEnumConflict := rapid.Bool().Draw(rt, "synEnumConflict")
-		prebuiltConflict := rapid.Bool().Draw(rt, "prebuiltConflict")
-		collideWKTNamespace := rapid.Bool().Draw(rt, "collideWKTNamespace")
-		unsupportedEditionIdx := rapid.IntRange(0, 4).Draw(rt, "unsupportedEditionIdx")
-		mapVsEnumConflict := rapid.Bool().Draw(rt, "mapVsEnumConflict")
-		explicitMapEntry := rapid.Bool().Draw(rt, "explicitMapEntry")
-		implicitDefault := rapid.Bool().Draw(rt, "implicitDefault")
-		prunedPublicWeak := rapid.Bool().Draw(rt, "prunedPublicWeak")
-		leadingDupMsg := rapid.Bool().Draw(rt, "leadingDupMsg")
-		leadingDupEnum := rapid.Bool().Draw(rt, "leadingDupEnum")
-		leadingDupField := rapid.Bool().Draw(rt, "leadingDupField")
-		leadingDupSvc := rapid.Bool().Draw(rt, "leadingDupSvc")
+		healthyDep := depGen.Draw(rt, "healthy_dep")
+		drafts := draftSliceGen.Draw(rt, "drafts")
+		usePrebuilt := rapid.Bool().Draw(rt, "use_prebuilt")
 
-		files := make(map[string][]byte, 8)
-		var entries []string
-
-		if collideWKTNamespace {
-			files["a_wkt_clash.proto"] = []byte("syntax = \"proto3\";\npackage google;\nmessage protobuf {}\n")
-			files["b_wkt_good.proto"] = []byte("syntax = \"proto3\";\npackage app.wkt;\nimport \"google/protobuf/timestamp.proto\";\nmessage Event { google.protobuf.Timestamp at = 1; }\n")
-			entries = append(entries, "a_wkt_clash.proto", "b_wkt_good.proto")
-			if rapid.Bool().Draw(rt, "directEntryWKT") {
-				entries = append(entries, "google/protobuf/timestamp.proto")
-			}
+		files := map[string][]byte{
+			healthyDep.Path: []byte(healthyDep.Source),
 		}
-		if unsupportedEditionIdx > 0 {
-			badEd := []string{"", "UNSTABLE", "99997_TEST_ONLY", "99998_TEST_ONLY", "2022"}[unsupportedEditionIdx]
-			files["unsup_ed.proto"] = []byte("edition = \"" + badEd + "\";\npackage p.unsup;\n// Doc on UnsupMsg.\nmessage UnsupMsg { int32 id = 1; }\n")
-			entries = append(entries, "unsup_ed.proto")
+		entries := []string{healthyDep.Path}
+		for idx, dr := range drafts {
+			p := fmt.Sprintf("draft_%d.proto", idx)
+			files[p] = []byte(dr.BrokenSource)
+			entries = append(entries, p)
 		}
-		if pkgVsSymConflict {
-			files["pkg_sym_a.proto"] = []byte("edition = \"2024\";\npackage foo;\nexport message bar { int32 id = 1; }\n")
-			files["pkg_sym_c.proto"] = []byte("edition = \"2024\";\npackage foo.bar_0.Baz;\nexport message Leaf { int32 id = 1; }\n")
-			files["pkg_sym_b.proto"] = []byte("edition = \"2024\";\npackage foo.bar;\nimport \"pkg_sym_a.proto\";\nimport \"pkg_sym_c.proto\";\n// Doc for Baz.\nexport message Baz { Baz self = 1; }\n// Doc for KeepAfterClash.\nexport message KeepAfterClash { int32 ok = 1; }\n")
-			entries = append(entries, "pkg_sym_a.proto", "pkg_sym_c.proto", "pkg_sym_b.proto")
-		}
-		if synEnumConflict {
-			files["syn_pkg.proto"] = []byte("edition = \"2024\";\npackage synp.UNKNOWN_E_0;\nexport message NestedPkgMsg {}\n")
-			files["syn_a.proto"] = []byte("edition = \"2024\";\npackage synp;\nimport \"syn_pkg.proto\";\nexport message UNKNOWN_E {}\nexport enum E {}\n")
-			files["syn_b.proto"] = []byte("edition = \"2024\";\npackage synp;\nimport \"syn_a.proto\";\nexport enum E {}\n// Doc for SynSurvivor.\nexport message SynSurvivor { int32 ok = 1; }\n")
-			entries = append(entries, "syn_pkg.proto", "syn_a.proto", "syn_b.proto")
-		}
-		if prebuiltConflict {
+		if usePrebuilt {
 			files["unimp_col.proto"] = []byte("edition = \"2024\";\npackage p;\nexport message PrebuiltCollide { int32 local_id = 1; }\n")
-			files["use_pre.proto"] = []byte("edition = \"2024\";\npackage consumer;\nimport \"pre/collide.proto\";\n// Doc for UsePre.\nexport message UsePre { p.PrebuiltKeep k = 1; int32 bad = -1; }\n")
+			files["use_pre.proto"] = []byte("edition = \"2024\";\npackage consumer;\nimport \"pre/collide.proto\";\nexport message UsePre { p.PrebuiltKeep k = 1; int32 bad = -1; }\n")
 			entries = append(entries, "unimp_col.proto", "use_pre.proto")
 		}
-		if prunedPublicWeak {
-			files["valid_pub.proto"] = []byte("edition = \"2024\";\npackage p.pub;\nexport message PubMsg {}\n")
-			files["valid_weak.proto"] = []byte("syntax = \"proto2\";\npackage p.wk;\nmessage WeakMsg {}\n")
-		}
-
-		var mainBuf strings.Builder
-		mainBuf.WriteString("edition = \"2024\";\npackage p.main;\n")
-		if prunedPublicWeak {
-			mainBuf.WriteString("import public \"missing_pub.proto\";\nimport public \"valid_pub.proto\";\nimport option \"missing_opt.proto\";\n")
-		}
-		if leadingDupEnum {
-			mainBuf.WriteString("export message EnumClash {}\n// Wrong doc on duplicate EnumClash.\nexport enum EnumClash { EC_ZERO = 0; }\n")
-		}
-		mainBuf.WriteString("// Right doc on KeepEnum.\nexport enum KeepEnum {\n  KEEP_ZERO = 0;\n  // Wrong doc on duplicate val.\n  KEEP_ZERO = 1;\n  // Right doc on KEEP_ONE.\n  KEEP_ONE = 2;\n}\n")
-		if leadingDupMsg {
-			mainBuf.WriteString("export enum Dup { DUP_ZERO = 0; }\n// Wrong doc on duplicate Dup message.\nexport message Dup { int32 wrong = 1; }\n")
-		}
-		if explicitMapEntry {
-			mainBuf.WriteString("export message BadMapEntry { option map_entry = true; int32 only_one = 1; }\n")
-		}
-		mainBuf.WriteString("// Right doc on Survivor.\nexport message Survivor {\n")
-		if mapVsEnumConflict {
-			mainBuf.WriteString("  export enum MEntry { M_ZERO = 0; }\n  map<string, int32> m = 1;\n")
-		}
-		if implicitDefault {
-			mainBuf.WriteString("  int32 imp_def = 2 [features.field_presence = IMPLICIT, default = 42];\n")
-		}
-		if leadingDupField {
-			mainBuf.WriteString("  oneof dup_slot { int32 slot_a = 3; }\n  // Wrong doc on duplicate field dup_slot.\n  int32 dup_slot = 4;\n")
-		}
-		mainBuf.WriteString("  // Right doc on right_field.\n  int32 right_field = 5;\n}\n")
-		if leadingDupSvc {
-			mainBuf.WriteString("export message SvcClash {}\n// Wrong doc on duplicate SvcClash.\nservice SvcClash { rpc Ping(Survivor) returns (Survivor); }\n")
-		}
-		mainBuf.WriteString("// Right doc on KeepSvc.\nservice KeepSvc {\n  rpc CallA(Survivor) returns (Survivor);\n  // Wrong doc on duplicate CallA.\n  rpc CallA(Survivor) returns (Survivor);\n  // Right doc on CallB.\n  rpc CallB(Survivor) returns (Survivor);\n}\n")
-
-		files["main.proto"] = []byte(mainBuf.String())
-		entries = append(entries, "main.proto")
 
 		var descOpt *descriptor.Set
-		if prebuiltConflict {
+		if usePrebuilt {
 			descOpt = prebuiltSet
 		}
 		res, cErr := Compile(entries, Options{
@@ -811,9 +748,6 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 				rt.Fatalf("Partial Compile failed to materialize non-nil *descriptor.File for %s (diags=%v)", ep, res.Diagnostics())
 			}
 			rawSrc := files[ep]
-			if len(rawSrc) == 0 {
-				rawSrc, _ = wkt.Resolver().Open(ep)
-			}
 			df := cf.Descriptor()
 			checkSpan := func(d protoreflect.Descriptor, meta descriptor.SourceMeta) {
 				if meta.NameSpan.IsEmpty() {
@@ -822,9 +756,19 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 				if meta.NameSpan.Start < 0 || meta.NameSpan.End > len(rawSrc) || meta.NameSpan.Start >= meta.NameSpan.End {
 					rt.Fatalf("%s (%s): out-of-bounds NameSpan %v (len=%d)", ep, d.FullName(), meta.NameSpan, len(rawSrc))
 				}
+				if meta.Span.Start < 0 || meta.Span.End > len(rawSrc) || meta.Span.Start > meta.NameSpan.Start || meta.Span.End < meta.NameSpan.End {
+					rt.Fatalf("%s (%s): invalid enclosing Span %v for NameSpan %v", ep, d.FullName(), meta.Span, meta.NameSpan)
+				}
 				gotName := string(rawSrc[meta.NameSpan.Start:meta.NameSpan.End])
-				if gotName != string(d.Name()) {
-					rt.Fatalf("%s (%s): shifted SourceMeta NameSpan %v -> %q, want %q", ep, d.FullName(), meta.NameSpan, gotName, d.Name())
+				wantName := string(d.Name())
+				if fld, ok := d.(protoreflect.FieldDescriptor); ok && fld.Kind() == protoreflect.GroupKind {
+					if strings.ToLower(gotName) != wantName {
+						rt.Fatalf("%s (%s): shifted group SourceMeta NameSpan %v -> %q, want case-folded %q", ep, d.FullName(), meta.NameSpan, gotName, wantName)
+					}
+					return
+				}
+				if gotName != wantName {
+					rt.Fatalf("%s (%s): shifted SourceMeta NameSpan %v -> %q, want %q", ep, d.FullName(), meta.NameSpan, gotName, wantName)
 				}
 			}
 			for i := 0; i < df.Enums().Len(); i++ {
@@ -861,6 +805,10 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 			for i := 0; i < df.Messages().Len(); i++ {
 				walkMsg(df.Messages().Get(i).(*descriptor.Message))
 			}
+			for i := 0; i < df.Extensions().Len(); i++ {
+				xd := df.Extensions().Get(i).(*descriptor.Field)
+				checkSpan(xd, xd.Meta())
+			}
 			for i := 0; i < df.Services().Len(); i++ {
 				sd := df.Services().Get(i).(*descriptor.Service)
 				checkSpan(sd, sd.Meta())
@@ -869,72 +817,37 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 					checkSpan(mt, mt.Meta())
 				}
 			}
+
+			for locIdx, loc := range cf.SourceProto().GetSourceCodeInfo().GetLocation() {
+				sp := loc.GetSpan()
+				if len(sp) != 3 && len(sp) != 4 {
+					rt.Fatalf("%s loc[%d] invalid SourceCodeInfo span %v", ep, locIdx, sp)
+				}
+			}
 		}
 
-		mainDF := res.byPath["main.proto"].Descriptor()
-		surv := mainDF.Messages().ByName("Survivor")
-		if surv == nil {
-			rt.Fatalf("Survivor missing from main.proto descriptor")
-		}
-		survLoc := mainDF.SourceLocations().ByDescriptor(surv)
-		if !strings.Contains(survLoc.LeadingComments, "Right doc on Survivor") || strings.Contains(survLoc.LeadingComments, "Wrong doc") {
-			rt.Fatalf("Survivor LeadingComments shifted: %q", survLoc.LeadingComments)
-		}
-		rf := surv.Fields().ByName("right_field")
-		if rf == nil {
-			rt.Fatalf("right_field missing from Survivor")
-		}
-		rfLoc := mainDF.SourceLocations().ByDescriptor(rf)
-		if !strings.Contains(rfLoc.LeadingComments, "Right doc on right_field") || strings.Contains(rfLoc.LeadingComments, "Wrong doc") {
-			rt.Fatalf("right_field LeadingComments shifted: %q", rfLoc.LeadingComments)
-		}
-		keepEnum := mainDF.Enums().ByName("KeepEnum")
-		if keepEnum == nil || !strings.Contains(mainDF.SourceLocations().ByDescriptor(keepEnum).LeadingComments, "Right doc on KeepEnum") {
-			rt.Fatalf("KeepEnum LeadingComments shifted")
-		}
-		keepOne := keepEnum.Values().ByName("KEEP_ONE")
-		if keepOne == nil || !strings.Contains(mainDF.SourceLocations().ByDescriptor(keepOne).LeadingComments, "Right doc on KEEP_ONE") {
-			rt.Fatalf("KEEP_ONE LeadingComments shifted")
-		}
-		keepSvc := mainDF.Services().ByName("KeepSvc")
-		if keepSvc == nil || !strings.Contains(mainDF.SourceLocations().ByDescriptor(keepSvc).LeadingComments, "Right doc on KeepSvc") {
-			rt.Fatalf("KeepSvc LeadingComments shifted")
-		}
-		callB := keepSvc.Methods().ByName("CallB")
-		if callB == nil || !strings.Contains(mainDF.SourceLocations().ByDescriptor(callB).LeadingComments, "Right doc on CallB") {
-			rt.Fatalf("CallB LeadingComments shifted")
-		}
-		if pkgVsSymConflict {
-			pkgBDF := res.byPath["pkg_sym_b.proto"].Descriptor()
-			if pkgBDF.Package() != "foo.bar" {
-				rt.Fatalf("pkg_sym_b.proto Package() = %q, want authored \"foo.bar\"", pkgBDF.Package())
+		for idx, dr := range drafts {
+			p := fmt.Sprintf("draft_%d.proto", idx)
+			cf, _ := res.FileByPath(p)
+			df := cf.Descriptor()
+			for _, cm := range dr.Clean.Messages {
+				if df.Messages().ByName(protoreflect.Name(cm.Name)) == nil {
+					rt.Fatalf("%s lost top-level message %q after draft fault injection:\n%s", p, cm.Name, dr.BrokenSource)
+				}
 			}
-			if d, fErr := res.Set().FindDescriptorByName("foo.bar.KeepAfterClash"); fErr != nil || d == nil {
-				rt.Fatalf("FindDescriptorByName(foo.bar.KeepAfterClash) = (%v, %v), want MessageDescriptor", d, fErr)
+			for _, ce := range dr.Clean.Enums {
+				if df.Enums().ByName(protoreflect.Name(ce.Name)) == nil {
+					rt.Fatalf("%s lost top-level enum %q after draft fault injection:\n%s", p, ce.Name, dr.BrokenSource)
+				}
+			}
+			for _, cs := range dr.Clean.Services {
+				if df.Services().ByName(protoreflect.Name(cs.Name)) == nil {
+					rt.Fatalf("%s lost top-level service %q after draft fault injection:\n%s", p, cs.Name, dr.BrokenSource)
+				}
 			}
 		}
-		if synEnumConflict {
-			d, fErr := res.Set().FindDescriptorByName("synp.UNKNOWN_E")
-			if fErr != nil {
-				rt.Fatalf("FindDescriptorByName(synp.UNKNOWN_E): %v", fErr)
-			}
-			if _, isMsg := d.(protoreflect.MessageDescriptor); !isMsg {
-				rt.Fatalf("synp.UNKNOWN_E resolved to %T, want protoreflect.MessageDescriptor", d)
-			}
-		}
-		if collideWKTNamespace {
-			tsDF, hasTS := res.Set().FileByPath("google/protobuf/timestamp.proto")
-			if !hasTS || tsDF == nil || tsDF.Package() != "google.protobuf" {
-				rt.Fatalf("google/protobuf/timestamp.proto package mutated under colliding user file: %v", tsDF)
-			}
-			goodDF := res.byPath["b_wkt_good.proto"].Descriptor()
-			evMD := goodDF.Messages().ByName("Event")
-			if evMD == nil || evMD.Fields().ByName("at") == nil || evMD.Fields().ByName("at").Message() == nil ||
-				evMD.Fields().ByName("at").Message().FullName() != "google.protobuf.Timestamp" {
-				rt.Fatalf("b_wkt_good.proto Event.at degraded when sibling collided with google.protobuf: %+v", evMD)
-			}
-		}
-		if prebuiltConflict {
+
+		if usePrebuilt {
 			usePreDF := res.byPath["use_pre.proto"].Descriptor()
 			upMD := usePreDF.Messages().ByName("UsePre")
 			if upMD == nil || upMD.Fields().ByName("k") == nil || upMD.Fields().ByName("k").Message() == nil ||
@@ -1165,264 +1078,383 @@ message UseBadMapOpt {
 	}
 }
 
+type partialMemberVariant uint8
+
+const (
+	partialMemberHealthyScalar partialMemberVariant = iota
+	partialMemberHealthyP3Opt
+	partialMemberHealthyMap
+	partialMemberAuthoredEntry
+	partialMemberDupEntryMsg
+	partialMemberDupEntryEnum
+	partialMemberDupEntryField
+	partialMemberDupEntryOneof
+	partialMemberAuthoredUnderscoreOneof
+	partialMemberDupOneofOneof
+	partialMemberDupOneofMsg
+	partialMemberDupOneofEnum
+	partialMemberBaseDupField
+	partialMemberInjectDupOpt
+	partialMemberInjectDupMap
+	partialMemberEmptyJSON
+	partialMemberEmptyReserved
+	partialMemberFaultMapUnclosed
+	partialMemberFaultMapUnnamedEq
+	partialMemberFaultMapInvalidKV
+	partialMemberFaultOptUnclosed
+	partialMemberFaultOptUnnamedEq
+	partialMemberFaultBareScalar
+	partialMemberFaultBareMsgEq
+	partialMemberFaultEmptyOneof
+)
+
+type partialDAGNodePlan struct {
+	isProto2       bool
+	edges          []int
+	hasTaglessEnum bool
+	members        []partialMemberVariant
+}
+
+func partialDAGNodePlanGen() *rapid.Generator[partialDAGNodePlan] {
+	allVariants := []partialMemberVariant{
+		partialMemberHealthyScalar,
+		partialMemberHealthyP3Opt,
+		partialMemberHealthyMap,
+		partialMemberAuthoredEntry,
+		partialMemberDupEntryMsg,
+		partialMemberDupEntryEnum,
+		partialMemberDupEntryField,
+		partialMemberDupEntryOneof,
+		partialMemberAuthoredUnderscoreOneof,
+		partialMemberDupOneofOneof,
+		partialMemberDupOneofMsg,
+		partialMemberDupOneofEnum,
+		partialMemberBaseDupField,
+		partialMemberInjectDupOpt,
+		partialMemberInjectDupMap,
+		partialMemberEmptyJSON,
+		partialMemberEmptyReserved,
+		partialMemberFaultMapUnclosed,
+		partialMemberFaultMapUnnamedEq,
+		partialMemberFaultMapInvalidKV,
+		partialMemberFaultOptUnclosed,
+		partialMemberFaultOptUnnamedEq,
+		partialMemberFaultBareScalar,
+		partialMemberFaultBareMsgEq,
+		partialMemberFaultEmptyOneof,
+	}
+	return rapid.Custom(func(rt *rapid.T) partialDAGNodePlan {
+		return partialDAGNodePlan{
+			isProto2:       rapid.Bool().Draw(rt, "is_proto2"),
+			edges:          rapid.SliceOfN(rapid.IntRange(0, 7), 0, 2).Draw(rt, "edges"),
+			hasTaglessEnum: rapid.Bool().Draw(rt, "tagless_enum"),
+			members:        rapid.SliceOfN(rapid.SampledFrom(allVariants), 2, 10).Draw(rt, "members"),
+		}
+	})
+}
+
 func TestPartialModeTruncationAndSyntheticInvariantsRapid(t *testing.T) {
 	t.Parallel()
 
+	dagGen := rapid.SliceOfN(partialDAGNodePlanGen(), 1, 3)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		isProto2 := rapid.Bool().Draw(rt, "isProto2")
-		hdr := `syntax = "proto3";`
-		scalarFld := "int32"
-		if isProto2 {
-			hdr = `syntax = "proto2";`
-			scalarFld = "optional int32"
-		}
+		nodes := dagGen.Draw(rt, "partial_dag")
 
-		hasAuthoredEntry := rapid.Bool().Draw(rt, "hasAuthoredEntry")
-		dupEntryKind := rapid.IntRange(0, 4).Draw(rt, "dupEntryKind") // 0=none, 1=message, 2=enum, 3=field, 4=oneof
-		dupOneofKind := rapid.IntRange(0, 3).Draw(rt, "dupOneofKind") // 0=none, 1=oneof, 2=message, 3=enum
-		hasAuthoredUnderscoreOneof := rapid.Bool().Draw(rt, "hasAuthoredUnderscoreOneof")
-		hasDupBaseField := rapid.Bool().Draw(rt, "hasDupBaseField")
-		hasEmptyJSONField := rapid.Bool().Draw(rt, "hasEmptyJSONField")
-		hasEmptyReserved := rapid.Bool().Draw(rt, "hasEmptyReserved")
+		files := make(map[string][]byte, len(nodes))
+		entries := make([]string, 0, len(nodes))
+		type builtNodeInfo struct {
+			path     string
+			src      string
+			isProto2 bool
+			lines    []string
+		}
+		infos := make([]builtNodeInfo, 0, len(nodes))
 
-		var items []string
-
-		items = append(items, fmt.Sprintf("  %s healthy = 1;", scalarFld))
-		if !isProto2 && rapid.Bool().Draw(rt, "hasHealthyP3Opt") {
-			items = append(items, "  optional string healthy_opt = 2;")
-		}
-		if rapid.Bool().Draw(rt, "hasHealthyMap") {
-			items = append(items, "  map<string, int32> healthy_map = 3;")
-		}
-		if hasAuthoredEntry {
-			items = append(items, fmt.Sprintf("  message Entry { %s entry_id = 1; }", scalarFld))
-		}
-		switch dupEntryKind {
-		case 1:
-			items = append(items, fmt.Sprintf("  message DupEntry { %s dup_entry_id = 1; }", scalarFld))
-			items = append(items, fmt.Sprintf("  %s DupEntry use_dup_entry = 25;", strings.TrimSuffix(scalarFld, "int32")))
-		case 2:
-			items = append(items, "  enum DupEntry { DUP_ENTRY_ZERO = 0; }")
-			items = append(items, fmt.Sprintf("  %s DupEntry use_dup_entry = 25;", strings.TrimSuffix(scalarFld, "int32")))
-		case 3:
-			items = append(items, fmt.Sprintf("  %s DupEntry = 25;", scalarFld))
-		case 4:
-			items = append(items, "  oneof DupEntry { string dup_entry_branch = 25; }")
-		}
-		if hasAuthoredUnderscoreOneof {
-			items = append(items, "  oneof _ { string under_member = 10; }")
-		}
-		switch dupOneofKind {
-		case 1:
-			items = append(items, "  oneof _dup { string dup_oneof_member = 11; }")
-		case 2:
-			items = append(items, fmt.Sprintf("  message _dup { %s id = 1; }", scalarFld))
-		case 3:
-			items = append(items, "  enum _dup { UNDER_DUP_ZERO = 0; }")
-		}
-		if hasDupBaseField {
-			items = append(items, fmt.Sprintf("  %s dup = 12;", scalarFld))
-		}
-		if hasEmptyJSONField {
-			items = append(items, fmt.Sprintf("  %s blank_json = 13 [json_name = \"\"];", scalarFld))
-		}
-		if hasEmptyReserved {
-			items = append(items, "  reserved \"\";")
-		}
-		if rapid.Bool().Draw(rt, "injectDupProto3Optional") {
-			items = append(items, "  optional int32 dup = 40;")
-		}
-		if rapid.Bool().Draw(rt, "injectDupMap") {
-			items = append(items, "  map<string, int32> dup = 41;")
-		}
-
-		faultCount := rapid.IntRange(1, 3).Draw(rt, "faultCount")
-		for range faultCount {
-			switch rapid.IntRange(0, 7).Draw(rt, "faultFragment") {
-			case 0:
-				// Unnamed incomplete map field (no semicolon, may swallow next ident or hit `}`).
-				items = append(items, "  map<string, int32>")
-			case 1:
-				// Genuinely unnamed map field (`fName == ""`).
-				items = append(items, "  map<string, int32> = 42;")
-			case 2:
-				// Genuinely unnamed map field with invalid key/value types (`fName == ""`).
-				items = append(items, "  map<float, MissingVal>;")
-			case 3:
-				// Unnamed incomplete optional field (no semicolon).
-				items = append(items, "  optional int32")
-			case 4:
-				// Genuinely unnamed optional field (`fName == ""`).
-				items = append(items, "  optional int32 = 43;")
-			case 5:
-				// Genuinely unnamed bare scalar field (`fName == ""`).
-				items = append(items, "  string;")
-			case 6:
-				// Genuinely unnamed bare message-type field (`fName == ""`).
-				items = append(items, "  Healthy = 44;")
-			default:
-				// Genuinely unnamed incomplete oneof (`oName == ""`).
-				items = append(items, "  oneof {}")
+		for idx, nd := range nodes {
+			path := fmt.Sprintf("dirty_%d.proto", idx)
+			pkg := fmt.Sprintf("acme.partial.p%d", idx)
+			hdr := `syntax = "proto3";`
+			scalarFld := "int32"
+			lblPrefix := ""
+			if nd.isProto2 {
+				hdr = `syntax = "proto2";`
+				scalarFld = "optional int32"
+				lblPrefix = "optional "
 			}
+
+			var b strings.Builder
+			b.WriteString(hdr + "\npackage " + pkg + ";\n")
+			var depRefs []string
+			if idx > 0 {
+				seenDep := make(map[int]bool, len(nd.edges))
+				for _, e := range nd.edges {
+					dIdx := e % idx
+					if seenDep[dIdx] {
+						continue
+					}
+					seenDep[dIdx] = true
+					fmt.Fprintf(&b, "import %q;\n", infos[dIdx].path)
+					depRefs = append(depRefs, fmt.Sprintf(".acme.partial.p%d.Healthy", dIdx))
+				}
+			}
+			b.WriteString("message Healthy { " + scalarFld + " v = 1; }\n")
+			if nd.hasTaglessEnum {
+				b.WriteString("enum E {\n  reserved 0;\n  VALID_ONE = 1;\n  TAGLESS = ;\n}\n")
+			} else {
+				b.WriteString("enum E {\n  VALID_ZERO = 0;\n}\n")
+			}
+
+			var lines []string
+			lines = append(lines, fmt.Sprintf("  %s healthy = 1;", scalarFld))
+			for dOrd, depType := range depRefs {
+				lines = append(lines, fmt.Sprintf("  %s%s dep_ref_%d = %d;", lblPrefix, depType, dOrd, 60+dOrd))
+			}
+
+			seenSingleton := make(map[partialMemberVariant]bool, len(nd.members))
+			extraHealthyTag := 70
+			for _, mv := range nd.members {
+				isSingleton := mv <= partialMemberEmptyReserved
+				if isSingleton && mv != partialMemberHealthyScalar {
+					if seenSingleton[mv] {
+						continue
+					}
+					seenSingleton[mv] = true
+				}
+				switch mv {
+				case partialMemberHealthyScalar:
+					lines = append(lines, fmt.Sprintf("  %s healthy_extra_%d = %d;", scalarFld, extraHealthyTag, extraHealthyTag))
+					extraHealthyTag++
+				case partialMemberHealthyP3Opt:
+					if !nd.isProto2 {
+						lines = append(lines, "  optional string healthy_opt = 2;")
+					}
+				case partialMemberHealthyMap:
+					lines = append(lines, "  map<string, int32> healthy_map = 3;")
+				case partialMemberAuthoredEntry:
+					lines = append(lines, fmt.Sprintf("  message Entry { %s entry_id = 1; }", scalarFld))
+				case partialMemberDupEntryMsg:
+					if !seenSingleton[partialMemberDupEntryEnum] && !seenSingleton[partialMemberDupEntryField] && !seenSingleton[partialMemberDupEntryOneof] {
+						lines = append(lines, fmt.Sprintf("  message DupEntry { %s dup_entry_id = 1; }", scalarFld))
+						lines = append(lines, fmt.Sprintf("  %sDupEntry use_dup_entry = 25;", lblPrefix))
+					}
+				case partialMemberDupEntryEnum:
+					if !seenSingleton[partialMemberDupEntryMsg] && !seenSingleton[partialMemberDupEntryField] && !seenSingleton[partialMemberDupEntryOneof] {
+						lines = append(lines, "  enum DupEntry { DUP_ENTRY_ZERO = 0; }")
+						lines = append(lines, fmt.Sprintf("  %sDupEntry use_dup_entry = 25;", lblPrefix))
+					}
+				case partialMemberDupEntryField:
+					if !seenSingleton[partialMemberDupEntryMsg] && !seenSingleton[partialMemberDupEntryEnum] && !seenSingleton[partialMemberDupEntryOneof] {
+						lines = append(lines, fmt.Sprintf("  %s DupEntry = 25;", scalarFld))
+					}
+				case partialMemberDupEntryOneof:
+					if !seenSingleton[partialMemberDupEntryMsg] && !seenSingleton[partialMemberDupEntryEnum] && !seenSingleton[partialMemberDupEntryField] {
+						lines = append(lines, "  oneof DupEntry { string dup_entry_branch = 25; }")
+					}
+				case partialMemberAuthoredUnderscoreOneof:
+					lines = append(lines, "  oneof _ { string under_member = 10; }")
+				case partialMemberDupOneofOneof:
+					if !seenSingleton[partialMemberDupOneofMsg] && !seenSingleton[partialMemberDupOneofEnum] {
+						lines = append(lines, "  oneof _dup { string dup_oneof_member = 11; }")
+					}
+				case partialMemberDupOneofMsg:
+					if !seenSingleton[partialMemberDupOneofOneof] && !seenSingleton[partialMemberDupOneofEnum] {
+						lines = append(lines, fmt.Sprintf("  message _dup { %s id = 1; }", scalarFld))
+					}
+				case partialMemberDupOneofEnum:
+					if !seenSingleton[partialMemberDupOneofOneof] && !seenSingleton[partialMemberDupOneofMsg] {
+						lines = append(lines, "  enum _dup { UNDER_DUP_ZERO = 0; }")
+					}
+				case partialMemberBaseDupField:
+					lines = append(lines, fmt.Sprintf("  %s dup = 12;", scalarFld))
+				case partialMemberInjectDupOpt:
+					lines = append(lines, "  optional int32 dup = 40;")
+				case partialMemberInjectDupMap:
+					lines = append(lines, "  map<string, int32> dup = 41;")
+				case partialMemberEmptyJSON:
+					lines = append(lines, fmt.Sprintf("  %s blank_json = 13 [json_name = \"\"];", scalarFld))
+				case partialMemberEmptyReserved:
+					lines = append(lines, "  reserved \"\";")
+				case partialMemberFaultMapUnclosed:
+					lines = append(lines, "  map<string, int32>")
+				case partialMemberFaultMapUnnamedEq:
+					lines = append(lines, "  map<string, int32> = 42;")
+				case partialMemberFaultMapInvalidKV:
+					lines = append(lines, "  map<float, MissingVal>;")
+				case partialMemberFaultOptUnclosed:
+					lines = append(lines, "  optional int32")
+				case partialMemberFaultOptUnnamedEq:
+					lines = append(lines, "  optional int32 = 43;")
+				case partialMemberFaultBareScalar:
+					lines = append(lines, "  string;")
+				case partialMemberFaultBareMsgEq:
+					lines = append(lines, "  Healthy = 44;")
+				case partialMemberFaultEmptyOneof:
+					lines = append(lines, "  oneof {}")
+				}
+			}
+
+			b.WriteString("message M {\n")
+			for _, ln := range lines {
+				b.WriteString(ln + "\n")
+			}
+			b.WriteString("}\n")
+			src := b.String()
+			files[path] = []byte(src)
+			entries = append(entries, path)
+			infos = append(infos, builtNodeInfo{
+				path:     path,
+				src:      src,
+				isProto2: nd.isProto2,
+				lines:    lines,
+			})
 		}
 
-		// Permute body items so truncated fragments appear both before and after authored declarations.
-		perm := rapid.Permutation(items).Draw(rt, "perm")
-
-		var b strings.Builder
-		b.WriteString(hdr + "\npackage acme.partial;\n")
-		b.WriteString("message Healthy { " + scalarFld + " v = 1; }\n")
-		b.WriteString("enum E {\n  reserved 0;\n  VALID_ONE = 1;\n  TAGLESS = ;\n}\n")
-		b.WriteString("message M {\n")
-		for _, ln := range perm {
-			b.WriteString(ln + "\n")
-		}
-		b.WriteString("}\n")
-		src := b.String()
-
-		res, err := Compile([]string{"dirty.proto"}, Options{
-			Resolver:               source.MustNewMap(map[string][]byte{"dirty.proto": []byte(src)}),
+		res, err := Compile(entries, Options{
+			Resolver:               source.MustNewMap(files),
 			IncludeStandardImports: true,
 			Partial:                true,
 		})
 		if err != nil {
-			rt.Fatalf("Partial Compile returned error: %v\nsource:\n%s", err, src)
-		}
-		cf, ok := res.FileByPath("dirty.proto")
-		if !ok || cf.Descriptor() == nil {
-			rt.Fatalf("missing materialized descriptor for dirty.proto\nsource:\n%s", src)
-		}
-		md := cf.Descriptor().Messages().ByName("M")
-		if md == nil {
-			rt.Fatalf("missing message M in partial descriptor\nsource:\n%s", src)
+			rt.Fatalf("Partial Compile returned error: %v", err)
 		}
 
-		// 1. Verify synthetic vs CST-authored oneof invariants on M.
-		for i := 0; i < md.Oneofs().Len(); i++ {
-			od := md.Oneofs().Get(i)
-			dOd := od.(*descriptor.Oneof)
-			if od.IsSynthetic() {
-				if od.Fields().Len() != 1 || !od.Fields().Get(0).HasOptionalKeyword() {
-					rt.Fatalf("synthetic oneof %q has %d fields, want 1 proto3_optional field\nsource:\n%s",
-						od.Name(), od.Fields().Len(), src)
+		for _, info := range infos {
+			cf, ok := res.FileByPath(info.path)
+			if !ok || cf.Descriptor() == nil {
+				rt.Fatalf("missing materialized descriptor for %s\nsource:\n%s", info.path, info.src)
+			}
+			md := cf.Descriptor().Messages().ByName("M")
+			if md == nil {
+				rt.Fatalf("missing message M in partial descriptor %s\nsource:\n%s", info.path, info.src)
+			}
+
+			// 1. Verify synthetic vs CST-authored oneof invariants on M.
+			for i := 0; i < md.Oneofs().Len(); i++ {
+				od := md.Oneofs().Get(i)
+				dOd := od.(*descriptor.Oneof)
+				if od.IsSynthetic() {
+					if od.Fields().Len() != 1 || !od.Fields().Get(0).HasOptionalKeyword() {
+						rt.Fatalf("synthetic oneof %q has %d fields, want 1 proto3_optional field\nsource:\n%s",
+							od.Name(), od.Fields().Len(), info.src)
+					}
+				} else if dOd.Meta().Node.IsZero() {
+					rt.Fatalf("unauthored non-synthetic oneof %q (fields=%d) with zero CST node leaked into partial descriptor\nsource:\n%s",
+						od.Name(), od.Fields().Len(), info.src)
 				}
-			} else if dOd.Meta().Node.IsZero() {
-				rt.Fatalf("unauthored non-synthetic oneof %q (fields=%d) with zero CST node leaked into partial descriptor\nsource:\n%s",
-					od.Name(), od.Fields().Len(), src)
 			}
-		}
 
-		// 2. Verify MapEntry invariants: every MapEntry nested message on M must be
-		// backed by a surviving map field in M.Fields() (zero orphaned MapEntry messages),
-		// and authored `message Entry` (when not swallowed as a token by an unsemicoloned
-		// fragment directly preceding `message`) is never turned into a synthetic MapEntry.
-		backedMapEntries := make(map[protoreflect.MessageDescriptor]bool)
-		for i := 0; i < md.Fields().Len(); i++ {
-			fd := md.Fields().Get(i)
-			if fd.IsMap() && fd.Message() != nil {
-				backedMapEntries[fd.Message()] = true
+			// 2. Verify MapEntry invariants: every MapEntry nested message on M must be
+			// backed by a surviving map field in M.Fields() (zero orphaned MapEntry messages),
+			// and no synthetic MapEntry is named "Entry".
+			backedMapEntries := make(map[protoreflect.MessageDescriptor]bool)
+			for i := 0; i < md.Fields().Len(); i++ {
+				fd := md.Fields().Get(i)
+				if fd.IsMap() && fd.Message() != nil {
+					backedMapEntries[fd.Message()] = true
+				}
 			}
-		}
-		for i := 0; i < md.Messages().Len(); i++ {
-			nmd := md.Messages().Get(i)
-			if nmd.IsMapEntry() && !backedMapEntries[nmd] {
-				rt.Fatalf("orphaned MapEntry message %q (with no backing map field) leaked into partial descriptor\nsource:\n%s",
-					nmd.Name(), src)
+			for i := 0; i < md.Messages().Len(); i++ {
+				nmd := md.Messages().Get(i)
+				if nmd.IsMapEntry() && !backedMapEntries[nmd] {
+					rt.Fatalf("orphaned MapEntry message %q (with no backing map field) leaked into partial descriptor\nsource:\n%s",
+						nmd.Name(), info.src)
+				}
 			}
-		}
-		if entryMD := md.Messages().ByName("Entry"); entryMD != nil && entryMD.IsMapEntry() {
-			rt.Fatalf("synthetic MapEntry message named \"Entry\" leaked into partial descriptor\nsource:\n%s", src)
-		}
+			if entryMD := md.Messages().ByName("Entry"); entryMD != nil && entryMD.IsMapEntry() {
+				rt.Fatalf("synthetic MapEntry message named \"Entry\" leaked into partial descriptor\nsource:\n%s", info.src)
+			}
 
-		// When `int32 dup = 12;` preceded any duplicate `map<...> dup = 41;` / `optional int32 dup = 40;`
-		// and no unsemicoloned fragment swallowed the authored `DupEntry` / `_dup` declaration,
-		// cross-kind authored `DupEntry` and `_dup` declarations must NOT be dropped by orphaned syntheses.
-		baseDupLine := fmt.Sprintf("  %s dup = 12;", scalarFld)
-		baseDupPos := slices.Index(perm, baseDupLine)
-		mapDupPos := slices.Index(perm, "  map<string, int32> dup = 41;")
-		optDupPos := slices.Index(perm, "  optional int32 dup = 40;")
-		hasUnswallowed := func(declLine string) bool {
-			idx := slices.Index(perm, declLine)
-			if idx < 0 {
-				return false
+			scalarFld := "int32"
+			lblPrefix := ""
+			if info.isProto2 {
+				scalarFld = "optional int32"
+				lblPrefix = "optional "
 			}
-			if idx > 0 && !strings.HasSuffix(perm[idx-1], ";") && !strings.HasSuffix(perm[idx-1], "}") {
-				return false
+			baseDupLine := fmt.Sprintf("  %s dup = 12;", scalarFld)
+			baseDupPos := slices.Index(info.lines, baseDupLine)
+			mapDupPos := slices.Index(info.lines, "  map<string, int32> dup = 41;")
+			optDupPos := slices.Index(info.lines, "  optional int32 dup = 40;")
+			hasUnswallowed := func(declLine string) bool {
+				idx := slices.Index(info.lines, declLine)
+				if idx < 0 {
+					return false
+				}
+				if idx > 0 && !strings.HasSuffix(info.lines[idx-1], ";") && !strings.HasSuffix(info.lines[idx-1], "}") {
+					return false
+				}
+				return true
 			}
-			return true
-		}
-		useDupEntryLine := fmt.Sprintf("  %s DupEntry use_dup_entry = 25;", strings.TrimSuffix(scalarFld, "int32"))
-		useDupEntryNotSwallowed := slices.Index(perm, useDupEntryLine) < 0 || hasUnswallowed(useDupEntryLine)
-		if baseDupPos >= 0 && hasUnswallowed(baseDupLine) && useDupEntryNotSwallowed && (mapDupPos < 0 || baseDupPos < mapDupPos) {
-			switch dupEntryKind {
-			case 1:
+			useDupEntryLine := fmt.Sprintf("  %sDupEntry use_dup_entry = 25;", lblPrefix)
+			useDupEntryNotSwallowed := slices.Index(info.lines, useDupEntryLine) < 0 || hasUnswallowed(useDupEntryLine)
+			if baseDupPos >= 0 && hasUnswallowed(baseDupLine) && useDupEntryNotSwallowed && (mapDupPos < 0 || baseDupPos < mapDupPos) {
 				if hasUnswallowed(fmt.Sprintf("  message DupEntry { %s dup_entry_id = 1; }", scalarFld)) && md.Messages().ByName("DupEntry") == nil {
-					rt.Fatalf("authored message DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", src)
+					rt.Fatalf("authored message DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", info.src)
 				}
-			case 2:
 				if hasUnswallowed("  enum DupEntry { DUP_ENTRY_ZERO = 0; }") {
 					if md.Enums().ByName("DupEntry") == nil {
-						rt.Fatalf("authored enum DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", src)
+						rt.Fatalf("authored enum DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", info.src)
 					}
 					if useFD := md.Fields().ByName("use_dup_entry"); useFD != nil && useFD.Kind() != protoreflect.EnumKind {
-						rt.Fatalf("field use_dup_entry degraded to %v instead of EnumKind\nsource:\n%s", useFD.Kind(), src)
+						rt.Fatalf("field use_dup_entry degraded to %v instead of EnumKind\nsource:\n%s", useFD.Kind(), info.src)
 					}
 				}
-			case 3:
 				if hasUnswallowed(fmt.Sprintf("  %s DupEntry = 25;", scalarFld)) && md.Fields().ByName("DupEntry") == nil {
-					rt.Fatalf("authored field DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", src)
+					rt.Fatalf("authored field DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", info.src)
 				}
-			case 4:
 				if hasUnswallowed("  oneof DupEntry { string dup_entry_branch = 25; }") && md.Oneofs().ByName("DupEntry") == nil {
-					rt.Fatalf("authored oneof DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", src)
+					rt.Fatalf("authored oneof DupEntry dropped due to orphaned duplicate map entry\nsource:\n%s", info.src)
 				}
 			}
-		}
-		if baseDupPos >= 0 && hasUnswallowed(baseDupLine) && (optDupPos < 0 || baseDupPos < optDupPos) {
-			switch dupOneofKind {
-			case 2:
+			if baseDupPos >= 0 && hasUnswallowed(baseDupLine) && (optDupPos < 0 || baseDupPos < optDupPos) {
 				if hasUnswallowed(fmt.Sprintf("  message _dup { %s id = 1; }", scalarFld)) && md.Messages().ByName("_dup") == nil {
-					rt.Fatalf("authored message _dup dropped due to orphaned duplicate proto3_optional oneof\nsource:\n%s", src)
+					rt.Fatalf("authored message _dup dropped due to orphaned duplicate proto3_optional oneof\nsource:\n%s", info.src)
 				}
-			case 3:
 				if hasUnswallowed("  enum _dup { UNDER_DUP_ZERO = 0; }") && md.Enums().ByName("_dup") == nil {
-					rt.Fatalf("authored enum _dup dropped due to orphaned duplicate proto3_optional oneof\nsource:\n%s", src)
+					rt.Fatalf("authored enum _dup dropped due to orphaned duplicate proto3_optional oneof\nsource:\n%s", info.src)
 				}
 			}
-		}
 
-		// 3. Verify zero phantom diagnostics from unnamed fields or tagless enum values.
-		for _, d := range res.Diagnostics() {
-			switch d.Code {
-			case CodeJSONNameConflict:
-				if strings.Contains(d.Message, `field ""`) {
-					rt.Fatalf("spurious CodeJSONNameConflict from unnamed field: %+v\nsource:\n%s", d, src)
-				}
-			case CodeReservedConflict:
-				if strings.Contains(d.Message, `Field ""`) || strings.Contains(d.Message, `reserved number 0`) {
-					rt.Fatalf("spurious CodeReservedConflict on unnamed field or tagless enum: %+v\nsource:\n%s", d, src)
-				}
-			case CodeMapEntryConflict:
-				if strings.Contains(d.Message, "Expanded map entry type Entry ") {
-					rt.Fatalf("spurious CodeMapEntryConflict for unnamed map Entry: %+v\nsource:\n%s", d, src)
-				}
-			case CodeSymbolDuplicate:
-				if strings.Contains(d.Message, `"Entry"`) || strings.Contains(d.Message, `"_"`) {
-					rt.Fatalf("spurious CodeSymbolDuplicate for phantom Entry/_: %+v\nsource:\n%s", d, src)
-				}
-				allUnswallowedContaining := func(tok string) bool {
-					for _, ln := range perm {
-						if strings.Contains(ln, tok) && !hasUnswallowed(ln) {
-							return false
-						}
+			// 3. Verify zero phantom diagnostics from unnamed fields or tagless enum values on this file.
+			allUnswallowedContaining := func(tok string) bool {
+				for _, ln := range info.lines {
+					if strings.Contains(ln, tok) && !hasUnswallowed(ln) {
+						return false
 					}
-					return true
 				}
-				if dupEntryKind > 0 && baseDupPos >= 0 && mapDupPos > baseDupPos && hasUnswallowed(baseDupLine) && allUnswallowedContaining("DupEntry") && strings.Contains(d.Message, `"DupEntry"`) {
-					rt.Fatalf("spurious CodeSymbolDuplicate for orphaned duplicate map DupEntry: %+v\nsource:\n%s", d, src)
+				return true
+			}
+			hasAuthoredDupEntry := slices.ContainsFunc(info.lines, func(ln string) bool { return strings.Contains(ln, "DupEntry") })
+			hasAuthoredTypeUnderDup := slices.Contains(info.lines, fmt.Sprintf("  message _dup { %s id = 1; }", scalarFld)) ||
+				slices.Contains(info.lines, "  enum _dup { UNDER_DUP_ZERO = 0; }")
+
+			for _, d := range res.Diagnostics() {
+				if d.File != info.path {
+					continue
 				}
-				if !isProto2 && dupOneofKind >= 2 && baseDupPos >= 0 && optDupPos > baseDupPos && hasUnswallowed(baseDupLine) && allUnswallowedContaining("_dup") && strings.Contains(d.Message, `"_dup"`) {
-					rt.Fatalf("spurious CodeSymbolDuplicate for orphaned duplicate proto3_optional _dup: %+v\nsource:\n%s", d, src)
+				switch d.Code {
+				case CodeJSONNameConflict:
+					if strings.Contains(d.Message, `field ""`) {
+						rt.Fatalf("spurious CodeJSONNameConflict from unnamed field: %+v\nsource:\n%s", d, info.src)
+					}
+				case CodeReservedConflict:
+					if strings.Contains(d.Message, `Field ""`) || strings.Contains(d.Message, `reserved number 0`) {
+						rt.Fatalf("spurious CodeReservedConflict on unnamed field or tagless enum: %+v\nsource:\n%s", d, info.src)
+					}
+				case CodeMapEntryConflict:
+					if strings.Contains(d.Message, "Expanded map entry type Entry ") {
+						rt.Fatalf("spurious CodeMapEntryConflict for unnamed map Entry: %+v\nsource:\n%s", d, info.src)
+					}
+				case CodeSymbolDuplicate:
+					if strings.Contains(d.Message, `"Entry"`) || strings.Contains(d.Message, `"_"`) {
+						rt.Fatalf("spurious CodeSymbolDuplicate for phantom Entry/_: %+v\nsource:\n%s", d, info.src)
+					}
+					if hasAuthoredDupEntry && baseDupPos >= 0 && mapDupPos > baseDupPos && hasUnswallowed(baseDupLine) && allUnswallowedContaining("DupEntry") && strings.Contains(d.Message, `"DupEntry"`) {
+						rt.Fatalf("spurious CodeSymbolDuplicate for orphaned duplicate map DupEntry: %+v\nsource:\n%s", d, info.src)
+					}
+					if !info.isProto2 && hasAuthoredTypeUnderDup && baseDupPos >= 0 && optDupPos > baseDupPos && hasUnswallowed(baseDupLine) && allUnswallowedContaining("_dup") && strings.Contains(d.Message, `"_dup"`) {
+						rt.Fatalf("spurious CodeSymbolDuplicate for orphaned duplicate proto3_optional _dup: %+v\nsource:\n%s", d, info.src)
+					}
 				}
 			}
 		}
@@ -1678,5 +1710,57 @@ func TestUnsupportedAndMaxEditionFeatureBaselineParity(t *testing.T) {
 	}
 	if em := maxCF.Descriptor().Messages().ByName("ExportedByProto2Clamp").(*descriptor.Message); em.EffectiveVisibility() != descriptorpb.SymbolVisibility_VISIBILITY_EXPORT {
 		t.Fatalf("dep/max.proto ExportedByProto2Clamp EffectiveVisibility = %v, want VISIBILITY_EXPORT", em.EffectiveVisibility())
+	}
+}
+
+func TestPartialPackageRecoveryNamelessDuplicateAndTrailingDot(t *testing.T) {
+	t.Parallel()
+
+	res, err := Compile([]string{"dup_pkg.proto", "trail_pkg.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dup_pkg.proto":   []byte("syntax = \"proto3\";\npackage ;\npackage first.pkg;\npackage second.pkg;\nmessage M { int32 id = 1; }\n"),
+			"trail_pkg.proto": []byte("syntax = \"proto3\";\npackage acme.v1.\nmessage Item { string id = 1; }\n"),
+		}),
+		Partial: true,
+	})
+	if err != nil {
+		t.Fatalf("Partial Compile failed: %v", err)
+	}
+
+	for _, dg := range res.Diagnostics() {
+		if dg.Code == CodePackageInvalid {
+			t.Fatalf("unexpected CodePackageInvalid diagnostic during partial package recovery: %+v", dg)
+		}
+	}
+
+	dupCF, ok := res.FileByPath("dup_pkg.proto")
+	if !ok || dupCF == nil {
+		t.Fatal("missing dup_pkg.proto in Result")
+	}
+	if got := dupCF.SourceProto().GetPackage(); got != "first.pkg" {
+		t.Fatalf("dup_pkg.proto SourceProto().GetPackage() = %q, want %q", got, "first.pkg")
+	}
+	if dupCF.Descriptor() == nil || dupCF.Descriptor().Package() != "first.pkg" {
+		t.Fatalf("dup_pkg.proto Descriptor().Package() = %v, want first.pkg", dupCF.Descriptor())
+	}
+	if sym, ok := res.Symbols().LookupInFile("dup_pkg.proto", "first.pkg.M"); !ok || sym.Kind != SymbolMessage {
+		t.Fatalf("LookupInFile(dup_pkg.proto, first.pkg.M) = (%+v, %v), want SymbolMessage", sym, ok)
+	}
+	if sym, ok := res.Symbols().LookupInFile("dup_pkg.proto", "second.pkg.M"); ok {
+		t.Fatalf("unexpected symbol registered under duplicate second package: %+v", sym)
+	}
+
+	trailCF, ok := res.FileByPath("trail_pkg.proto")
+	if !ok || trailCF == nil {
+		t.Fatal("missing trail_pkg.proto in Result")
+	}
+	if got := trailCF.SourceProto().GetPackage(); got != "acme.v1" {
+		t.Fatalf("trail_pkg.proto SourceProto().GetPackage() = %q, want %q", got, "acme.v1")
+	}
+	if trailCF.Descriptor() == nil || trailCF.Descriptor().Package() != "acme.v1" {
+		t.Fatalf("trail_pkg.proto Descriptor().Package() = %v, want acme.v1", trailCF.Descriptor())
+	}
+	if sym, ok := res.Symbols().LookupInFile("trail_pkg.proto", "acme.v1.Item"); !ok || sym.Kind != SymbolMessage {
+		t.Fatalf("LookupInFile(trail_pkg.proto, acme.v1.Item) = (%+v, %v), want SymbolMessage", sym, ok)
 	}
 }

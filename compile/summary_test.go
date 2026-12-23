@@ -6,7 +6,10 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/internal/protogen"
+	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/syntax"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"pgregory.net/rapid"
 )
 
@@ -98,6 +101,18 @@ service OrderService {
 			`syntax = "proto3"; enum Foo { ZERO = 0; } message Foo {}`,
 			`syntax = "proto3"; message Foo {} enum Foo { ZERO = 0; }`,
 		},
+		{
+			`syntax = "proto2"; message M { oneof pick { group G = 1 { optional int32 a = 1; } } }`,
+			`syntax = "proto2"; message M { oneof pick {} optional group G = 1 { optional int32 a = 1; } }`,
+		},
+		{
+			`syntax = "proto2"; message M { oneof pick { option (o) = 1; int32 a = 1; } }`,
+			`syntax = "proto2"; message M { oneof pick { option (o) = 2; int32 a = 1; } }`,
+		},
+		{
+			`syntax = "proto2"; message M { extensions 10 to 20; } extend M { optional group ExtG = 10 { optional int32 a = 1; } }`,
+			`syntax = "proto2"; message M { extensions 10 to 20; } extend M { optional group ExtG = 11 { optional int32 a = 1; } }`,
+		},
 	}
 	for i, pair := range pairs {
 		sa := ExtractSummary(syntax.Parse([]byte(pair[0]), syntax.Options{File: "cmp.proto"}))
@@ -106,42 +121,145 @@ service OrderService {
 			t.Errorf("pair %d produced colliding FileSummary:\n  A: %s\n  B: %s", i, pair[0], pair[1])
 		}
 	}
+
+	oneofGrpSummary := ExtractSummary(syntax.Parse([]byte(
+		`syntax = "proto2"; message M { oneof pick { option (o) = 1; group G = 1 { optional int32 a = 1; } } }`,
+	), syntax.Options{File: "oneof_grp.proto"}))
+	if len(oneofGrpSummary.messages) != 1 || len(oneofGrpSummary.messages[0].Fields) != 1 || len(oneofGrpSummary.messages[0].Oneofs) != 1 {
+		t.Fatalf("unexpected oneof group summary shape: %+v", oneofGrpSummary)
+	}
+	ogFld := oneofGrpSummary.messages[0].Fields[0]
+	if ogFld.OneofIndex != 0 || ogFld.OneofName != "pick" || ogFld.Label != syntax.LabelOptional {
+		t.Fatalf("oneof group field stub = %+v, want OneofIndex=0 OneofName=pick Label=LabelOptional", ogFld)
+	}
+	if !oneofGrpSummary.messages[0].Oneofs[0].HasOptions {
+		t.Fatalf("oneof stub HasOptions = false, want true")
+	}
+}
+
+func TestExtractSummaryPackageRecoveryParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		src     string
+		wantPkg string
+	}{
+		{
+			name:    "trailing_dot_recovery",
+			src:     "syntax = \"proto3\";\npackage acme.v1.\nmessage Item {}\n",
+			wantPkg: "acme.v1",
+		},
+		{
+			name:    "nameless_first_duplicate_package",
+			src:     "syntax = \"proto3\";\npackage ;\npackage first.pkg;\npackage second.pkg;\nmessage Item {}\n",
+			wantPkg: "first.pkg",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tree := syntax.Parse([]byte(tc.src), syntax.Options{File: "pkg.proto"})
+			summary := ExtractSummary(tree)
+			if summary.Package() != tc.wantPkg {
+				t.Fatalf("ExtractSummary.Package() = %q, want %q", summary.Package(), tc.wantPkg)
+			}
+			if gotEff := string(EffectivePackage(tree)); gotEff != tc.wantPkg {
+				t.Fatalf("EffectivePackage = %q, want %q", gotEff, tc.wantPkg)
+			}
+
+			var walkMsgFull protoreflect.FullName
+			WalkFile(tree, &FileVisitor{
+				EnterMessage: func(mv MessageVisit) bool {
+					walkMsgFull = mv.FullName
+					return false
+				},
+			})
+			wantFull := protoreflect.FullName(tc.wantPkg + ".Item")
+			if walkMsgFull != wantFull {
+				t.Fatalf("WalkFile message FullName = %q, want %q", walkMsgFull, wantFull)
+			}
+
+			res, err := Compile([]string{"pkg.proto"}, Options{
+				Resolver: source.MustNewMap(map[string][]byte{"pkg.proto": []byte(tc.src)}),
+				Partial:  true,
+			})
+			if err != nil {
+				t.Fatalf("Compile(Partial): %v", err)
+			}
+			if gotCompilePkg := string(res.Set().Files()[0].Package()); gotCompilePkg != tc.wantPkg {
+				t.Fatalf("Compile(Partial) Package() = %q, want %q", gotCompilePkg, tc.wantPkg)
+			}
+		})
+	}
+
+	trailingDotSummary := ExtractSummary(syntax.Parse(
+		[]byte("syntax = \"proto3\";\npackage acme.v1.\nmessage Item {}\n"),
+		syntax.Options{File: "incomp.proto"},
+	))
+	cleanSummary := ExtractSummary(syntax.Parse(
+		[]byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Item {}\n"),
+		syntax.Options{File: "incomp.proto"},
+	))
+	if !trailingDotSummary.Equal(cleanSummary) || trailingDotSummary.Fingerprint() != cleanSummary.Fingerprint() {
+		t.Fatalf("trailing-dot package recovery drifted from clean package summary")
+	}
 }
 
 func TestSummaryTriviaInvarianceRapid(t *testing.T) {
 	t.Parallel()
 
+	astCfg := protogen.DefaultASTConfig()
+	astCfg.Path = "x.proto"
+	astCfg.AllowEmptyPackage = true
+	astCfg.AllowStandaloneImports = true
+	astCfg.MaxImports = 3
+	astCfg.AllowUninterpretedOptions = true
+	astCfg.IncludeComments = true
+	fileGen := protogen.FileASTGen(astCfg)
+
+	triviaOpts := protogen.DefaultTriviaOptions()
+	triviaOpts.AllowBOM = true
+	extraCommentGen := rapid.OneOf(rapid.Just(""), protogen.CommentGen())
+
 	rapid.Check(t, func(rt *rapid.T) {
-		pkg := rapid.StringMatching(`[a-z][a-z0-9]{0,5}`).Draw(rt, "pkg")
-		msgName := rapid.StringMatching(`[A-Z][A-Za-z0-9]{0,6}`).Draw(rt, "msg")
-		fldName := rapid.StringMatching(`[a-z][a-z0-9_]{0,6}`).Draw(rt, "fld")
-		fldNum := rapid.Int32Range(1, 1000).Draw(rt, "num")
-		leadSpaces := strings.Repeat(" ", rapid.IntRange(0, 6).Draw(rt, "sp"))
-		extraBlank := strings.Repeat("\n", rapid.IntRange(1, 4).Draw(rt, "nl"))
-		comment := rapid.StringMatching(`[a-zA-Z0-9 _-]{0,20}`).Draw(rt, "cmt")
-
-		cleanSrc := fmt.Sprintf(
-			"syntax = \"proto3\";\npackage %s;\nmessage %s {\n  int32 %s = %d;\n}\n",
-			pkg, msgName, fldName, fldNum,
-		)
-		noisySrc := fmt.Sprintf(
-			"// %s\n%ssyntax = 'proto3';%s/* %s */ package %s ;%smessage   %s  {%s  // c\n  int32   %s = %d ;%s}\n",
-			comment, leadSpaces, extraBlank, comment, pkg, extraBlank, msgName, extraBlank, fldName, fldNum, extraBlank,
-		)
-
-		s1 := ExtractSummary(syntax.Parse([]byte(cleanSrc), syntax.Options{File: "x.proto"}))
-		s2 := ExtractSummary(syntax.Parse([]byte(noisySrc), syntax.Options{File: "x.proto"}))
-		if !s1.Equal(s2) || s1.Fingerprint() != s2.Fingerprint() {
-			rt.Fatalf("trivia-only perturbation changed FileSummary:\nclean=%x\nnoisy=%x", s1.Fingerprint(), s2.Fingerprint())
+		gf := fileGen.Draw(rt, "file")
+		perturbed := protogen.PerturbTrivia(rt, gf.Source, triviaOpts)
+		extraComment := extraCommentGen.Draw(rt, "extra_comment")
+		if extraComment != "" {
+			if body, hasBOM := strings.CutPrefix(perturbed, "\xEF\xBB\xBF"); hasBOM {
+				perturbed = "\xEF\xBB\xBF" + extraComment + "\n" + body
+			} else {
+				perturbed = extraComment + "\n" + perturbed
+			}
 		}
 
-		diffSrc := fmt.Sprintf(
-			"syntax = \"proto3\";\npackage %s;\nmessage %s {\n  int32 %s = %d;\n}\n",
-			pkg, msgName, fldName, fldNum+1,
-		)
-		s3 := ExtractSummary(syntax.Parse([]byte(diffSrc), syntax.Options{File: "x.proto"}))
-		if s1.Fingerprint() == s3.Fingerprint() {
-			rt.Fatalf("structural field-number change produced identical Fingerprint()")
+		s1 := ExtractSummary(syntax.Parse([]byte(gf.Source), syntax.Options{File: gf.Path}))
+		s2 := ExtractSummary(syntax.Parse([]byte(perturbed), syntax.Options{File: gf.Path}))
+		if !s1.Equal(s2) || s1.Fingerprint() != s2.Fingerprint() {
+			rt.Fatalf("trivia-only perturbation changed FileSummary:\nclean=%x\nnoisy=%x\nsource:\n%s\nperturbed:\n%s",
+				s1.Fingerprint(), s2.Fingerprint(), gf.Source, perturbed)
+		}
+		if wantEd := edition.FromProto(gf.Syntax.DescriptorEdition()); s1.Edition() != wantEd {
+			rt.Fatalf("FileSummary.Edition() = %v, want %v", s1.Edition(), wantEd)
+		}
+		if string(s1.Package()) != gf.Package || len(s1.Imports()) != len(gf.Imports) {
+			rt.Fatalf("FileSummary header mismatch: pkg=%q (want %q), imports=%d (want %d)",
+				s1.Package(), gf.Package, len(s1.Imports()), len(gf.Imports))
+		}
+
+		f0 := gf.Messages[0].Fields[0]
+		oldDecl := fmt.Sprintf(" %s = %d", f0.Name, f0.Number)
+		newDecl := fmt.Sprintf(" %s = %d", f0.Name, f0.Number+500000)
+		diffSrc := strings.Replace(gf.Source, oldDecl, newDecl, 1)
+		if diffSrc == gf.Source {
+			rt.Fatalf("failed to mutate field declaration %q in:\n%s", oldDecl, gf.Source)
+		}
+		s3 := ExtractSummary(syntax.Parse([]byte(diffSrc), syntax.Options{File: gf.Path}))
+		if s1.Equal(s3) || s1.Fingerprint() == s3.Fingerprint() {
+			rt.Fatalf("structural field-number change produced colliding FileSummary:\n%s", diffSrc)
 		}
 	})
 }

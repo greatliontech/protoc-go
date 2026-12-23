@@ -23,36 +23,47 @@ type schemaExtResolver struct {
 	low *loweredFile
 }
 
-func (r schemaExtResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+func (r schemaExtResolver) resolveExtension(
+	lookupInCS func(*compilerState) protoreflect.ExtensionDescriptor,
+	fallbackWKT func() (protoreflect.ExtensionType, error),
+) (protoreflect.ExtensionType, error) {
 	if r.cs != nil {
-		if r.low != nil {
-			if xd := r.cs.lookupExtensionDescriptorInClosure(r.low, field); xd != nil {
-				if xt := r.cs.extTypesByFull[field]; xt != nil && xt.TypeDescriptor() == xd {
-					return xt, nil
-				}
-				return descriptor.NewExtensionType(xd), nil
+		if xd := lookupInCS(r.cs); xd != nil {
+			if xt := r.cs.extTypesByFull[xd.FullName()]; xt != nil && descriptor.SameExtensionDescriptor(xt.TypeDescriptor(), xd) {
+				return xt, nil
 			}
-		} else if xt := r.cs.lookupExtensionType(field); xt != nil {
-			return xt, nil
+			return descriptor.NewExtensionType(xd), nil
+		}
+		if r.low != nil && r.low.lf != nil {
+			return nil, protoregistry.NotFound
 		}
 	}
-	return wkt.Types().FindExtensionByName(field)
+	return fallbackWKT()
+}
+
+func (r schemaExtResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	return r.resolveExtension(
+		func(cs *compilerState) protoreflect.ExtensionDescriptor {
+			return cs.lookupExtensionDescriptorInClosure(r.low, field)
+		},
+		func() (protoreflect.ExtensionType, error) {
+			return wkt.Types().FindExtensionByName(field)
+		},
+	)
 }
 
 func (r schemaExtResolver) FindExtensionByNumber(
 	message protoreflect.FullName,
 	field protoreflect.FieldNumber,
 ) (protoreflect.ExtensionType, error) {
-	if r.cs != nil {
-		if xd := r.cs.lookupExtensionByNumberInClosure(r.low, message, field); xd != nil &&
-			xd.ContainingMessage() != nil && xd.ContainingMessage().FullName() == message {
-			if xt := r.cs.extTypesByFull[xd.FullName()]; xt != nil && xt.TypeDescriptor() == xd {
-				return xt, nil
-			}
-			return descriptor.NewExtensionType(xd), nil
-		}
-	}
-	return wkt.Types().FindExtensionByNumber(message, field)
+	return r.resolveExtension(
+		func(cs *compilerState) protoreflect.ExtensionDescriptor {
+			return cs.lookupExtensionByNumberInClosure(r.low, message, field)
+		},
+		func() (protoreflect.ExtensionType, error) {
+			return wkt.Types().FindExtensionByNumber(message, field)
+		},
+	)
 }
 
 func (cs *compilerState) extResolverForFile(low *loweredFile) protoregistry.ExtensionTypeResolver {
@@ -376,24 +387,43 @@ func (cs *compilerState) isWKTShadowedInClosure(low *loweredFile, wktPath string
 	return false
 }
 
-func (cs *compilerState) lookupExtensionDescriptorInClosure(low *loweredFile, fn protoreflect.FullName) protoreflect.ExtensionDescriptor {
+func (cs *compilerState) lookupExtensionInClosure(
+	low *loweredFile,
+	findInFile func(protoreflect.FileDescriptor) protoreflect.ExtensionDescriptor,
+	findWKT func() (protoreflect.ExtensionType, error),
+	fallback func() protoreflect.ExtensionDescriptor,
+) protoreflect.ExtensionDescriptor {
 	if low != nil && low.lf != nil {
 		for _, p := range cs.visibleClosurePaths(low, true) {
 			if fd := cs.closureFileDescriptor(p, nil); fd != nil {
-				if xd := descriptor.FindExtensionInFile(fd, fn); xd != nil {
+				if xd := findInFile(fd); xd != nil {
 					return xd
 				}
 			}
 		}
-		if xt, err := wkt.Types().FindExtensionByName(fn); err == nil && xt != nil {
-			xd := xt.TypeDescriptor()
-			if xd != nil && (xd.ParentFile() == nil || !cs.isWKTShadowedInClosure(low, xd.ParentFile().Path())) {
+		if xt, err := findWKT(); err == nil {
+			if xd := xt.TypeDescriptor(); !cs.isWKTShadowedInClosure(low, xd.ParentFile().Path()) {
 				return xd
 			}
 		}
 		return nil
 	}
-	return cs.lookupExtensionDescriptor(fn)
+	return fallback()
+}
+
+func (cs *compilerState) lookupExtensionDescriptorInClosure(low *loweredFile, fn protoreflect.FullName) protoreflect.ExtensionDescriptor {
+	return cs.lookupExtensionInClosure(
+		low,
+		func(fd protoreflect.FileDescriptor) protoreflect.ExtensionDescriptor {
+			return descriptor.FindExtensionInFile(fd, fn)
+		},
+		func() (protoreflect.ExtensionType, error) {
+			return wkt.Types().FindExtensionByName(fn)
+		},
+		func() protoreflect.ExtensionDescriptor {
+			return cs.lookupExtensionDescriptor(fn)
+		},
+	)
 }
 
 func (cs *compilerState) lookupExtensionByNumberInClosure(
@@ -401,26 +431,18 @@ func (cs *compilerState) lookupExtensionByNumberInClosure(
 	message protoreflect.FullName,
 	num protoreflect.FieldNumber,
 ) protoreflect.ExtensionDescriptor {
-	if low != nil && low.lf != nil {
-		for _, p := range cs.visibleClosurePaths(low, true) {
-			if fd := cs.closureFileDescriptor(p, nil); fd != nil {
-				if xd := descriptor.FindExtensionByNumberInFile(fd, message, num); xd != nil {
-					return xd
-				}
-			}
-		}
-		if xt, err := wkt.Types().FindExtensionByNumber(message, num); err == nil && xt != nil {
-			xd := xt.TypeDescriptor()
-			if xd != nil && (xd.ParentFile() == nil || !cs.isWKTShadowedInClosure(low, xd.ParentFile().Path())) {
-				return xd
-			}
-		}
-		return nil
-	}
-	if byNum := cs.extsDescByMsgNum[message]; byNum != nil {
-		return byNum[num]
-	}
-	return nil
+	return cs.lookupExtensionInClosure(
+		low,
+		func(fd protoreflect.FileDescriptor) protoreflect.ExtensionDescriptor {
+			return descriptor.FindExtensionByNumberInFile(fd, message, num)
+		},
+		func() (protoreflect.ExtensionType, error) {
+			return wkt.Types().FindExtensionByNumber(message, num)
+		},
+		func() protoreflect.ExtensionDescriptor {
+			return cs.extsDescByMsgNum[message][num]
+		},
+	)
 }
 
 func (cs *compilerState) lookupEnumDescriptorInFile(file string, fn protoreflect.FullName) protoreflect.EnumDescriptor {
@@ -554,8 +576,8 @@ func (cs *compilerState) processFilePhase2(low *loweredFile) {
 		if err := cs.schemaProtoReg.RegisterFile(finalDF); err == nil {
 			low.builtExact = exact
 		}
+		cs.registerFileCustomFeatureExtensions(low)
 	}
-	cs.registerFileCustomFeatureExtensions(low)
 
 	// 7. Run post-option semantic, visibility, lifecycle, target, limit, style,
 	// debug_redact, and unused-import validations (note: unused imports inspect

@@ -83,7 +83,7 @@ export message AppMsg {
 	}
 
 	// StrictUnusedImports upgrades unused-import warning to hard error!
-	if _, strictErr := Compile([]string{"main.proto"}, Options{
+	_, strictErr := Compile([]string{"main.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{
 			"dep.proto":    depWithDeprecated,
 			"reexp.proto":  reexport,
@@ -92,11 +92,14 @@ export message AppMsg {
 		}),
 		IncludeStandardImports: true,
 		StrictUnusedImports:    true,
-	}); strictErr == nil || !strings.Contains(strictErr.Error(), "Import unused.proto is unused.") {
-		t.Fatalf("StrictUnusedImports = %v, want unused import error", strictErr)
+	})
+	strictMatched := requireCompileErrorDiag(t, strictErr, CodeImportUnused, "main.proto")
+	if !strings.Contains(string(mainDirect[strictMatched[0].Span.Start:strictMatched[0].Span.End]), "unused.proto") {
+		t.Fatalf("CodeImportUnused span = %v (%q), want unused.proto import",
+			strictMatched[0].Span, mainDirect[strictMatched[0].Span.Start:strictMatched[0].Span.End])
 	}
 
-	// 2. PROTO_LIMITS2026 (> 1500 fields rejected by default in Edition 2026;
+	// 2. PROTO_LIMITS2026 (> 1500 fields rejected by default in Edition 2026,
 	// local message opt-out via LEGACY_NO_EXPLICIT_LIMITS succeeds!).
 	var bigFields strings.Builder
 	bigFields.WriteString("edition = \"2026\";\npackage lim;\nexport message TooManyFields {\n")
@@ -104,11 +107,10 @@ export message AppMsg {
 		fmt.Fprintf(&bigFields, "  int32 f%d = %d;\n", i, i)
 	}
 	bigFields.WriteString("}\n")
-	if _, limErr := Compile([]string{"big.proto"}, Options{
+	_, limErr := Compile([]string{"big.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{"big.proto": []byte(bigFields.String())}),
-	}); limErr == nil || !strings.Contains(limErr.Error(), "should not contain more than 1500 fields") {
-		t.Fatalf("expected > 1500 fields PROTO_LIMITS2026 error, got %v", limErr)
-	}
+	})
+	requireCompileErrorDiag(t, limErr, CodeProtoLimits, "big.proto")
 
 	optOutSrc := strings.Replace(
 		bigFields.String(),
@@ -128,16 +130,18 @@ func TestValidateErrorsExhaustiveMatrix(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name    string
-		files   map[string][]byte
-		wantSub string
+		name         string
+		files        map[string][]byte
+		wantCode     diag.Code
+		wantSpanText string
 	}{
 		{
 			name: "messageset_cannot_have_regular_fields",
 			files: map[string][]byte{
 				"a.proto": []byte(`syntax = "proto2"; message MS { option message_set_wire_format = true; optional int32 x = 1; }`),
 			},
-			wantSub: "MessageSets cannot have fields, only extensions.",
+			wantCode:     CodeMessageSetInvalid,
+			wantSpanText: "x",
 		},
 		{
 			name: "messageset_extension_cannot_be_delimited",
@@ -148,7 +152,8 @@ message MS { option message_set_wire_format = true; extensions 4 to max; }
 message Item { int32 x = 1; }
 extend MS { Item ext = 10 [features.message_encoding = DELIMITED]; }`),
 			},
-			wantSub: "Extensions of MessageSets must be optional messages.",
+			wantCode:     CodeMessageSetInvalid,
+			wantSpanText: "Item",
 		},
 		{
 			name: "declaration_unverified_conflict",
@@ -161,7 +166,7 @@ message M {
   ];
 }`),
 			},
-			wantSub: "Cannot mark the extension range as UNVERIFIED when it has extension(s) declared.",
+			wantCode: CodeExtensionDeclInvalid,
 		},
 		{
 			name: "declaration_type_mismatch_distinguishes_scalar_vs_message_named_int32",
@@ -174,28 +179,39 @@ message M {
 }
 extend M { optional int32 ext = 10; }`),
 			},
-			wantSub: `expected to be type ".int32", not "int32"`,
+			wantCode: CodeExtensionDeclInvalid,
 		},
 		{
 			name: "json_name_default_collision_error_in_proto3",
 			files: map[string][]byte{
 				"a.proto": []byte(`syntax = "proto3"; message M { int32 foo_bar = 1; int32 fooBar = 2; }`),
 			},
-			wantSub: `conflicts with the default JSON name of field "foo_bar"`,
+			wantCode:     CodeJSONNameConflict,
+			wantSpanText: "fooBar",
 		},
 		{
 			name: "json_name_custom_vs_custom_always_error_even_in_proto2",
 			files: map[string][]byte{
 				"a.proto": []byte(`syntax = "proto2"; message M { optional int32 a = 1 [json_name = "same"]; optional int32 b = 2 [json_name = "same"]; }`),
 			},
-			wantSub: `The custom JSON name of field "b" ("same") conflicts with the custom JSON name of field "a".`,
+			wantCode:     CodeJSONNameConflict,
+			wantSpanText: "b",
 		},
 		{
 			name: "enum_stripped_prefix_collision",
 			files: map[string][]byte{
 				"a.proto": []byte(`syntax = "proto3"; enum MyEnum { MY_ENUM_ZERO = 0; MY_ENUM_FOO = 1; FOO = 2; }`),
 			},
-			wantSub: `Enum name FOO has the same name as MY_ENUM_FOO if you ignore case and strip out the enum name prefix`,
+			wantCode:     CodeEnumPrefixConflict,
+			wantSpanText: "FOO",
+		},
+		{
+			name: "enum_stripped_prefix_mixed_case_collision",
+			files: map[string][]byte{
+				"a.proto": []byte(`syntax = "proto3"; enum MyEnum { MY_ENUM_ZERO = 0; MY_ENUM_FOO_BAR = 1; Foo_Bar = 2; }`),
+			},
+			wantCode:     CodeEnumPrefixConflict,
+			wantSpanText: "Foo_Bar",
 		},
 		{
 			name: "enum_custom_json_integer_mismatch",
@@ -204,7 +220,8 @@ extend M { optional int32 ext = 10; }`),
 import "google/protobuf/json_enumvalue_options.proto";
 export enum Code { CODE_ZERO = 0; CODE_ONE = 1 [(pb.enumvalue.json).string = "99"]; }`),
 			},
-			wantSub: `Custom JSON string "99" parses as integer 99, which does not match the enum value's number 1.`,
+			wantCode:     CodeEnumJSONConflict,
+			wantSpanText: "CODE_ONE",
 		},
 		{
 			name: "implicit_presence_cannot_specify_default_in_editions",
@@ -213,7 +230,7 @@ export enum Code { CODE_ZERO = 0; CODE_ONE = 1 [(pb.enumvalue.json).string = "99
 option features.field_presence = IMPLICIT;
 export message M { int32 x = 1 [default = 5]; }`),
 			},
-			wantSub: "Implicit presence fields can't specify defaults.",
+			wantCode: CodeDefaultInvalid,
 		},
 		{
 			name: "implicit_presence_closed_enum_rejected",
@@ -222,7 +239,8 @@ export message M { int32 x = 1 [default = 5]; }`),
 export enum Closed { option features.enum_type = CLOSED; C_ONE = 1; }
 export message M { Closed c = 1 [features.field_presence = IMPLICIT]; }`),
 			},
-			wantSub: "Implicit presence enum fields must always be open.",
+			wantCode:     CodeEnumClosedImplicit,
+			wantSpanText: "Closed",
 		},
 		{
 			name: "target_type_field_presence_forbidden_on_message",
@@ -230,7 +248,7 @@ export message M { Closed c = 1 [features.field_presence = IMPLICIT]; }`),
 				"a.proto": []byte(`edition = "2024"; package p;
 export message M { option features.field_presence = IMPLICIT; int32 x = 1; }`),
 			},
-			wantSub: "Option google.protobuf.FeatureSet.field_presence cannot be set on an entity of type `message`.",
+			wantCode: CodeOptionTarget,
 		},
 		{
 			name: "strict_nested_export_enum_without_reserved_1_to_max_rejected",
@@ -241,7 +259,8 @@ local message BadNs {
   reserved 1 to 100;
 }`),
 			},
-			wantSub: "is a nested enum and cannot be marked `export` with STRICT default_symbol_visibility",
+			wantCode:     CodeStrictVisibility,
+			wantSpanText: "Code",
 		},
 		{
 			name: "style2024_digit_after_underscore_rejected",
@@ -249,7 +268,8 @@ local message BadNs {
 				"a.proto": []byte(`edition = "2024"; package p;
 export message M { int32 bad_1 = 1; }`),
 			},
-			wantSub: "Field name bad_1 contains style violating underscores",
+			wantCode:     CodeNamingStyle,
+			wantSpanText: "bad_1",
 		},
 		{
 			name: "style2026_descriptor_field_name_rejected",
@@ -257,7 +277,8 @@ export message M { int32 bad_1 = 1; }`),
 				"a.proto": []byte(`edition = "2026"; package p;
 export message M { string descriptor = 1; }`),
 			},
-			wantSub: "Field name descriptor should not be named descriptor.",
+			wantCode:     CodeNamingStyle,
+			wantSpanText: "descriptor",
 		},
 		{
 			name: "style2026_suffix_value_collision_with_oneof_rejected",
@@ -268,7 +289,8 @@ export message M {
   int32 item_value = 2;
 }`),
 			},
-			wantSub: "Field name item_value should not end with _value if a field named item exists.",
+			wantCode:     CodeNamingStyle,
+			wantSpanText: "item_value",
 		},
 		{
 			name: "lite_runtime_import_from_non_lite_rejected",
@@ -276,14 +298,15 @@ export message M {
 				"lite.proto": []byte(`syntax = "proto3"; package l; option optimize_for = LITE_RUNTIME; message L { int32 x = 1; }`),
 				"a.proto":    []byte(`syntax = "proto3"; package a; import "lite.proto"; message A { l.L x = 1; }`),
 			},
-			wantSub: "Files that do not use optimize_for = LITE_RUNTIME cannot import files that use optimize_for = LITE_RUNTIME.",
+			wantCode: CodeLiteImport,
 		},
 		{
 			name: "ctype_forbidden_in_edition_2024",
 			files: map[string][]byte{
 				"a.proto": []byte(`edition = "2024"; package p; export message M { string s = 1 [ctype = CORD]; }`),
 			},
-			wantSub: "ctype option is not allowed under edition 2024 and beyond.",
+			wantCode:     CodeFeatureInvalid,
+			wantSpanText: "s",
 		},
 		{
 			name: "delimited_suboption_feature_support_lifetime_rejected",
@@ -305,7 +328,7 @@ export message M {
   option (opt.sub_opt).future_flag = "early";
 }`),
 			},
-			wantSub: "opt.SubOpt.future_flag wasn't introduced until edition 2026",
+			wantCode: CodeFeatureLifecycle,
 		},
 		{
 			name: "proto2_group_suboption_feature_support_lifetime_rejected",
@@ -325,7 +348,7 @@ export message M {
   option (opt.subopt).future_flag = "early";
 }`),
 			},
-			wantSub: "opt.SubOpt.future_flag wasn't introduced until edition 2026",
+			wantCode: CodeFeatureLifecycle,
 		},
 		{
 			name: "map_enum_suboption_feature_support_lifetime_rejected",
@@ -352,14 +375,15 @@ export message M {
   };
 }`),
 			},
-			wantSub: "opt.MODE_FUTURE wasn't introduced until edition 2026 and can't be used in edition 2024",
+			wantCode: CodeFeatureLifecycle,
 		},
 		{
 			name: "jstype_on_non_64bit_field_rejected",
 			files: map[string][]byte{
 				"a.proto": []byte(`syntax = "proto3"; package p; message M { int32 bad = 1 [jstype = JS_STRING]; }`),
 			},
-			wantSub: "jstype is only allowed on int64, uint64, sint64, fixed64 or sfixed64 fields.",
+			wantCode:     CodeOptionType,
+			wantSpanText: "int32",
 		},
 		{
 			name: "enum_custom_json_whitespace_padded_integer_mismatch",
@@ -372,7 +396,8 @@ export enum Code {
   CODE_ONE = 1 [(pb.enumvalue.json).string = " 99 "];
 }`),
 			},
-			wantSub: `Custom JSON string " 99 " parses as integer 99, which does not match the enum value's number 1.`,
+			wantCode:     CodeEnumJSONConflict,
+			wantSpanText: "CODE_ONE",
 		},
 		{
 			name: "enum_custom_json_empty_submessage_collision",
@@ -385,7 +410,8 @@ export enum Code {
   CODE_ONE = 1 [(pb.enumvalue.json) = {}];
 }`),
 			},
-			wantSub: `Custom JSON string "" conflicts with custom JSON string of "CODE_ZERO".`,
+			wantCode:     CodeEnumJSONConflict,
+			wantSpanText: "CODE_ONE",
 		},
 	}
 
@@ -396,34 +422,56 @@ export enum Code {
 				Resolver:               source.MustNewMap(tc.files),
 				IncludeStandardImports: true,
 			})
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
-			}
-			if !strings.Contains(err.Error(), tc.wantSub) {
-				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			matched := requireCompileErrorDiag(t, err, tc.wantCode, "a.proto")
+			if tc.wantSpanText != "" {
+				dg := matched[0]
+				src := string(tc.files["a.proto"])
+				if got := src[dg.Span.Start:dg.Span.End]; got != tc.wantSpanText {
+					t.Fatalf("diagnostic span text = %q (%v), want %q", got, dg.Span, tc.wantSpanText)
+				}
 			}
 		})
 	}
 
 	// Verify STYLE2026 reports BOTH lower_snake_case AND accessor-collision errors on `has_bad_1`!
-	_, styleBothErr := Compile([]string{"both.proto"}, Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"both.proto": []byte(`edition = "2026";
+	bothSrc := `edition = "2026";
 package p;
 export message M {
   int32 bad_1 = 1;
   bool has_bad_1 = 2;
-}`),
+}`
+	_, styleBothErr := Compile([]string{"both.proto"}, Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"both.proto": []byte(bothSrc),
 		}),
 		IncludeStandardImports: true,
 	})
-	if styleBothErr == nil ||
-		!strings.Contains(styleBothErr.Error(), "Field name has_bad_1 contains style violating underscores") ||
-		!strings.Contains(styleBothErr.Error(), "Field name has_bad_1 should not begin with has_ if a field named bad_1 exists.") {
-		t.Fatalf("expected BOTH STYLE2024 and STYLE2026 diagnostics on has_bad_1, got: %v", styleBothErr)
+	styleMatched := requireCompileErrorDiag(t, styleBothErr, CodeNamingStyle, "both.proto")
+	var bad1Count, hasBad1Count, hasBad1WithLabel int
+	for _, dg := range styleMatched {
+		switch bothSrc[dg.Span.Start:dg.Span.End] {
+		case "bad_1":
+			bad1Count++
+		case "has_bad_1":
+			hasBad1Count++
+			if len(dg.Labels) > 0 {
+				hasBad1WithLabel++
+			}
+		}
+	}
+	if bad1Count != 1 || hasBad1Count != 2 || hasBad1WithLabel != 1 {
+		t.Fatalf("expected 1 bad_1 and 2 has_bad_1 (1 with sibling label) CodeNamingStyle diagnostics, got bad1=%d hasBad1=%d labeled=%d (%+v)",
+			bad1Count, hasBad1Count, hasBad1WithLabel, styleMatched)
 	}
 
 	// Verify aggregate subfield enum resolution does NOT suppress unused-import error under StrictUnusedImports!
+	unusedMainSrc := `edition = "2024";
+package app;
+import "enum_def.proto";
+import "opt.proto";
+export message M {
+  option (opt.my_opt) = { tier: TIER_GOLD };
+}`
 	_, unusedEnumErr := Compile([]string{"main.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{
 			"enum_def.proto": []byte(`edition = "2024";
@@ -442,19 +490,14 @@ export message MyOpt {
 extend google.protobuf.MessageOptions {
   MyOpt my_opt = 50000;
 }`),
-			"main.proto": []byte(`edition = "2024";
-package app;
-import "enum_def.proto";
-import "opt.proto";
-export message M {
-  option (opt.my_opt) = { tier: TIER_GOLD };
-}`),
+			"main.proto": []byte(unusedMainSrc),
 		}),
 		IncludeStandardImports: true,
 		StrictUnusedImports:    true,
 	})
-	if unusedEnumErr == nil || !strings.Contains(unusedEnumErr.Error(), "Import enum_def.proto is unused.") {
-		t.Fatalf("expected unused-import error on enum_def.proto, got: %v", unusedEnumErr)
+	unusedMatched := requireCompileErrorDiag(t, unusedEnumErr, CodeImportUnused, "main.proto")
+	if !strings.Contains(unusedMainSrc[unusedMatched[0].Span.Start:unusedMatched[0].Span.End], "enum_def.proto") {
+		t.Fatalf("CodeImportUnused span = %q, want enum_def.proto", unusedMainSrc[unusedMatched[0].Span.Start:unusedMatched[0].Span.End])
 	}
 
 	// Verify OptionTargetType (`targets`) is enforced ONLY on direct entry files
@@ -515,42 +558,160 @@ export message Bad_Msg {
 	}
 }
 
+type styleFaultKind uint8
+
+const (
+	styleFaultNone styleFaultKind = iota
+	styleFaultAccessorPrefix
+	styleFaultValueSuffix
+	styleFaultDescriptorName
+	styleFaultCasing2024
+)
+
+type styleFaultPlan struct {
+	kind       styleFaultKind
+	prefix     string
+	targetSlot int
+	casingBad  string
+}
+
 func TestValidateStyle2024And2026Rapid(t *testing.T) {
 	t.Parallel()
 
+	wordGen := rapid.SampledFrom([]string{"alpha", "beta", "gamma", "item", "node", "user", "route", "token"})
+	wordsSliceGen := rapid.SliceOfN(wordGen, 1, 3)
+
+	faultGen := rapid.OneOf(
+		rapid.Just(styleFaultPlan{kind: styleFaultNone}),
+		rapid.Custom(func(rt *rapid.T) styleFaultPlan {
+			return styleFaultPlan{
+				kind:       styleFaultAccessorPrefix,
+				prefix:     rapid.SampledFrom([]string{"has_", "get_", "set_", "clear_"}).Draw(rt, "acc_prefix"),
+				targetSlot: rapid.IntRange(0, 7).Draw(rt, "target_slot"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) styleFaultPlan {
+			return styleFaultPlan{
+				kind:       styleFaultValueSuffix,
+				targetSlot: rapid.IntRange(0, 7).Draw(rt, "val_target_slot"),
+			}
+		}),
+		rapid.Just(styleFaultPlan{kind: styleFaultDescriptorName}),
+		rapid.Custom(func(rt *rapid.T) styleFaultPlan {
+			return styleFaultPlan{
+				kind:      styleFaultCasing2024,
+				casingBad: rapid.SampledFrom([]string{"bad_1", "camelField", "_leading", "trailing_"}).Draw(rt, "bad_name"),
+			}
+		}),
+	)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		nWords := rapid.IntRange(1, 3).Draw(rt, "n_words")
-		var snakeWords, titleWords, upperWords []string
-		for i := range nWords {
-			w := rapid.SampledFrom([]string{"alpha", "beta", "item", "node", "user"}).Draw(rt, fmt.Sprintf("w_%d", i))
-			snakeWords = append(snakeWords, w)
-			titleWords = append(titleWords, strings.ToUpper(w[:1])+w[1:])
-			upperWords = append(upperWords, strings.ToUpper(w))
-		}
-		fieldName := strings.Join(snakeWords, "_")
-		msgName := strings.Join(titleWords, "")
-		enumValName := strings.Join(upperWords, "_")
-		addAccessorCollision := rapid.Bool().Draw(rt, "collision")
+		msgWords := wordsSliceGen.Draw(rt, "msg_words")
+		enumValLists := rapid.SliceOfN(wordsSliceGen, 1, 3).Draw(rt, "enum_vals")
+		fieldWordLists := rapid.SliceOfN(wordsSliceGen, 1, 4).Draw(rt, "fields")
+		oneofWordLists := rapid.SliceOfN(wordsSliceGen, 0, 2).Draw(rt, "oneofs")
+		fault := faultGen.Draw(rt, "fault")
 
-		extraField := ""
-		if addAccessorCollision {
-			pref := rapid.SampledFrom([]string{"has_", "get_", "set_", "clear_"}).Draw(rt, "pref")
-			extraField = fmt.Sprintf("  bool %s%s = 2;\n", pref, fieldName)
+		var titleParts []string
+		for _, w := range msgWords {
+			titleParts = append(titleParts, strings.ToUpper(w[:1])+w[1:])
+		}
+		msgName := strings.Join(titleParts, "")
+
+		seenEnumVals := make(map[string]bool, len(enumValLists))
+		var enumLines []string
+		for idx, wl := range enumValLists {
+			var up []string
+			for _, w := range wl {
+				up = append(up, strings.ToUpper(w))
+			}
+			base := "KIND_" + strings.Join(up, "_")
+			evName := base
+			for sfx := 'A'; seenEnumVals[evName]; sfx++ {
+				evName = fmt.Sprintf("%s_%c", base, sfx)
+			}
+			seenEnumVals[evName] = true
+			enumLines = append(enumLines, fmt.Sprintf("  %s = %d;", evName, idx))
 		}
 
-		src := fmt.Sprintf("edition = \"2026\";\npackage acme.v1;\nexport enum Kind {\n  %s = 0;\n}\nexport message %s {\n  string %s = 1;\n%s}\n",
-			enumValName, msgName, fieldName, extraField)
+		seenMembers := make(map[string]bool, len(fieldWordLists)+len(oneofWordLists)+2)
+		makeUniqueMember := func(prefix string, wl []string) string {
+			base := prefix + strings.Join(wl, "_")
+			cand := base
+			for sfx := 'a'; seenMembers[cand]; sfx++ {
+				cand = fmt.Sprintf("%s_%c", base, sfx)
+			}
+			seenMembers[cand] = true
+			return cand
+		}
+
+		var siblingTargets []string
+		var bodyLines []string
+		tag := 1
+		for _, wl := range fieldWordLists {
+			fn := makeUniqueMember("fld_", wl)
+			siblingTargets = append(siblingTargets, fn)
+			bodyLines = append(bodyLines, fmt.Sprintf("  string %s = %d;", fn, tag))
+			tag++
+		}
+		for _, wl := range oneofWordLists {
+			on := makeUniqueMember("pick_", wl)
+			siblingTargets = append(siblingTargets, on)
+			bn := makeUniqueMember("branch_", wl)
+			bodyLines = append(bodyLines, fmt.Sprintf("  oneof %s {\n    int32 %s = %d;\n  }", on, bn, tag))
+			tag++
+		}
+
+		var wantSpanText string
+		var wantSiblingLabel bool
+		switch fault.kind {
+		case styleFaultAccessorPrefix:
+			target := siblingTargets[fault.targetSlot%len(siblingTargets)]
+			wantSpanText = fault.prefix + target
+			wantSiblingLabel = true
+			bodyLines = append(bodyLines, fmt.Sprintf("  bool %s = %d;", wantSpanText, tag))
+		case styleFaultValueSuffix:
+			target := siblingTargets[fault.targetSlot%len(siblingTargets)]
+			wantSpanText = target + "_value"
+			wantSiblingLabel = true
+			bodyLines = append(bodyLines, fmt.Sprintf("  int32 %s = %d;", wantSpanText, tag))
+		case styleFaultDescriptorName:
+			wantSpanText = "descriptor"
+			bodyLines = append(bodyLines, fmt.Sprintf("  string %s = %d;", wantSpanText, tag))
+		case styleFaultCasing2024:
+			wantSpanText = fault.casingBad
+			bodyLines = append(bodyLines, fmt.Sprintf("  int32 %s = %d;", wantSpanText, tag))
+		}
+
+		src := fmt.Sprintf(
+			"edition = \"2026\";\npackage acme.v1;\nexport enum Kind {\n%s\n}\nexport message %s {\n%s\n}\n",
+			strings.Join(enumLines, "\n"),
+			msgName,
+			strings.Join(bodyLines, "\n"),
+		)
 
 		_, err := Compile([]string{"s.proto"}, Options{
 			Resolver:               source.MustNewMap(map[string][]byte{"s.proto": []byte(src)}),
 			IncludeStandardImports: true,
 		})
-		if addAccessorCollision {
-			if err == nil || !strings.Contains(err.Error(), "collisions in generated code") {
-				rt.Fatalf("expected STYLE2026 collision error for %s, got: %v", src, err)
+		if fault.kind == styleFaultNone {
+			if err != nil {
+				rt.Fatalf("unexpected STYLE2026 error on valid identifiers:\n%s\nerr: %v", src, err)
 			}
-		} else if err != nil {
-			rt.Fatalf("unexpected STYLE2026 error on valid identifiers:\n%s\nerr: %v", src, err)
+			return
+		}
+		matched := requireCompileErrorDiag(rt, err, CodeNamingStyle, "s.proto")
+		found := false
+		for _, dg := range matched {
+			if src[dg.Span.Start:dg.Span.End] == wantSpanText {
+				found = true
+				if wantSiblingLabel && len(dg.Labels) == 0 {
+					rt.Fatalf("expected conflicting sibling label on %+v\n%s", dg, src)
+				}
+			}
+		}
+		if !found {
+			rt.Fatalf("missing CodeNamingStyle at %q in %+v\n%s", wantSpanText, matched, src)
 		}
 	})
 }

@@ -11,11 +11,15 @@ import (
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"pgregory.net/rapid"
 )
 
@@ -259,112 +263,122 @@ extend google.protobuf.MessageOptions {
 `
 
 	cases := []struct {
-		name    string
-		mainSrc string
-		wantSub string
+		name         string
+		mainSrc      string
+		wantCode     diag.Code
+		wantSpanText string
 	}{
 		{
 			name: "duplicate_scalar_option",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).i32 = 1; option (opt.h).i32 = 2; }`,
-			wantSub: `Option "(opt.h).i32" was already set.`,
+			wantCode: CodeOptionDuplicate,
 		},
 		{
 			name: "dotted_then_aggregate_conflict",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).leaf.x = 1; option (opt.h).leaf = { y: 2 }; }`,
-			wantSub: `Option "(opt.h).leaf" was already set.`,
+			wantCode: CodeOptionDuplicate,
 		},
 		{
 			name: "aggregate_then_same_dotted_leaf_conflict",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).leaf = { x: 1 }; option (opt.h).leaf.x = 2; }`,
-			wantSub: `Option "(opt.h).leaf.x" was already set.`,
+			wantCode: CodeOptionDuplicate,
 		},
 		{
 			name: "drill_through_atomic_option",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).i32.sub = 1; }`,
-			wantSub: `is an atomic type, not a message`,
+			wantCode: CodeOptionType,
 		},
 		{
 			name: "drill_through_repeated_message_option",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).rep_leaf.x = 1; }`,
-			wantSub: `is a repeated message. Repeated message options must be initialized using an aggregate value.`,
+			wantCode: CodeOptionType,
 		},
 		{
 			name: "negative_zero_rejected_for_uint32",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).u32 = -0; }`,
-			wantSub: `Value must be integer, from 0 to`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "-0",
 		},
 		{
 			name: "negative_zero_rejected_for_uint64",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).u64 = -0; }`,
-			wantSub: `Value must be integer, from 0 to`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "-0",
 		},
 		{
 			name: "int32_overflow",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).i32 = 3000000000; }`,
-			wantSub: `Value out of range`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "3000000000",
 		},
 		{
 			name: "bool_numeric_rejected_outside_aggregate",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).flag = 1; }`,
-			wantSub: `Value must be identifier for boolean option`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "1",
 		},
 		{
 			name: "bool_wrong_ident_rejected",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).flag = True; }`,
-			wantSub: `Value must be "true" or "false" for boolean option`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "True",
 		},
 		{
 			name: "float_uppercase_Infinity_rejected_outside_aggregate",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).flt = Infinity; }`,
-			wantSub: `Value must be number for float option`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "Infinity",
 		},
 		{
 			name: "enum_sibling_value_hint",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).color = SHADE_DARK; }`,
-			wantSub: `This appears to be a value from a sibling type.`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "SHADE_DARK",
 		},
 		{
 			name: "message_option_non_aggregate_value",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.h).leaf = 123; }`,
-			wantSub: `is a message. To set the entire message`,
+			wantCode:     CodeOptionType,
+			wantSpanText: "123",
 		},
 		{
 			name: "unknown_option_error",
 			mainSrc: `syntax = "proto3"; package main; import "opt.proto";
 message M { option (opt.does_not_exist) = 1; }`,
-			wantSub: `Option "(opt.does_not_exist)" unknown.`,
+			wantCode:     CodeOptionUnknown,
+			wantSpanText: "(opt.does_not_exist)",
 		},
 		{
 			name: "proto3_explicit_features_forbidden",
 			mainSrc: `syntax = "proto3"; package main;
 message M { string s = 1 [features.utf8_validation = NONE]; }`,
-			wantSub: `Features are only valid under editions.`,
+			wantCode: CodeFeatureInvalid,
 		},
 		{
 			name: "proto3_file_explicit_features_forbidden",
 			mainSrc: `syntax = "proto3"; package main;
 option features.utf8_validation = NONE;
 message M { string s = 1; }`,
-			wantSub: `Features are only valid under editions.`,
+			wantCode: CodeFeatureInvalid,
 		},
 		{
 			name: "proto2_message_explicit_features_forbidden",
 			mainSrc: `syntax = "proto2"; package main;
 message M { option features.message_encoding = DELIMITED; optional int32 x = 1; }`,
-			wantSub: `Features are only valid under editions.`,
+			wantCode: CodeFeatureInvalid,
 		},
 		{
 			name: "parenthesized_uninterpreted_option_reserved_rejected",
@@ -374,13 +388,13 @@ extend google.protobuf.MessageOptions {
   optional int32 uninterpreted_option = 50099;
 }
 message M { option (uninterpreted_option) = 1; }`,
-			wantSub: `Option must not use reserved name "uninterpreted_option".`,
+			wantCode: CodeOptionReservedName,
 		},
 		{
 			name: "editions_unknown_core_feature_enum_rejected",
 			mainSrc: `edition = "2024"; package main;
 option features.field_presence = FIELD_PRESENCE_UNKNOWN;`,
-			wantSub: "Feature field `field_presence` must resolve to a known value, found FIELD_PRESENCE_UNKNOWN",
+			wantCode: CodeFeatureInvalid,
 		},
 	}
 
@@ -394,11 +408,12 @@ option features.field_presence = FIELD_PRESENCE_UNKNOWN;`,
 				}),
 				IncludeStandardImports: true,
 			})
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
-			}
-			if !strings.Contains(err.Error(), tc.wantSub) {
-				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			matched := requireCompileErrorDiag(t, err, tc.wantCode, "main.proto")
+			if tc.wantSpanText != "" {
+				dg := matched[0]
+				if got := tc.mainSrc[dg.Span.Start:dg.Span.End]; got != tc.wantSpanText {
+					t.Fatalf("diagnostic span text = %q (%v), want %q", got, dg.Span, tc.wantSpanText)
+				}
 			}
 		})
 	}
@@ -431,63 +446,171 @@ export message Incomplete {
 	}
 }
 
+type disjointSubfieldValue struct {
+	protoType string
+	isLeafMsg bool
+	litA      string
+	litB      string
+	orderKeyA int
+	orderKeyB int
+}
+
+type disjointSubfieldPlan struct {
+	stem string
+	val  disjointSubfieldValue
+}
+
+func disjointSubfieldPlanGen() *rapid.Generator[disjointSubfieldPlan] {
+	valGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) disjointSubfieldValue {
+			return disjointSubfieldValue{
+				protoType: "int32",
+				litA:      fmt.Sprintf("%d", rapid.Int32Range(-500, 500).Draw(rt, "i32")),
+				orderKeyA: rapid.IntRange(-32, 32).Draw(rt, "ord_i32"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) disjointSubfieldValue {
+			return disjointSubfieldValue{
+				protoType: "string",
+				litA:      fmt.Sprintf("%q", rapid.SampledFrom([]string{"alpha", "beta", "gamma", ""}).Draw(rt, "str")),
+				orderKeyA: rapid.IntRange(-32, 32).Draw(rt, "ord_str"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) disjointSubfieldValue {
+			return disjointSubfieldValue{
+				protoType: "bool",
+				litA:      fmt.Sprintf("%v", rapid.Bool().Draw(rt, "bool")),
+				orderKeyA: rapid.IntRange(-32, 32).Draw(rt, "ord_bool"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) disjointSubfieldValue {
+			return disjointSubfieldValue{
+				protoType: "uint32",
+				litA:      fmt.Sprintf("%d", rapid.Uint32Range(0, 1000).Draw(rt, "u32")),
+				orderKeyA: rapid.IntRange(-32, 32).Draw(rt, "ord_u32"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) disjointSubfieldValue {
+			return disjointSubfieldValue{
+				protoType: "LeafBox",
+				isLeafMsg: true,
+				litA:      fmt.Sprintf("%d", rapid.Int32Range(-100, 100).Draw(rt, "leaf_x")),
+				litB:      fmt.Sprintf("%q", rapid.SampledFrom([]string{"v1", "v2", "v3"}).Draw(rt, "leaf_y")),
+				orderKeyA: rapid.IntRange(-32, 32).Draw(rt, "ord_lx"),
+				orderKeyB: rapid.IntRange(-32, 32).Draw(rt, "ord_ly"),
+			}
+		}),
+	)
+	return rapid.Custom(func(rt *rapid.T) disjointSubfieldPlan {
+		return disjointSubfieldPlan{
+			stem: protogen.IdentGen("sf").Draw(rt, "stem"),
+			val:  valGen.Draw(rt, "val"),
+		}
+	})
+}
+
 func TestDisjointSubfieldOptionOrderInvarianceRapid(t *testing.T) {
 	t.Parallel()
 
-	optSchema := []byte(`syntax = "proto3";
-package p;
-import "google/protobuf/descriptor.proto";
-message Quad {
-  int32 a = 1;
-  string b = 2;
-  bool c = 3;
-  uint32 d = 4;
-}
-extend google.protobuf.MessageOptions {
-  Quad q = 50000;
-}
-`)
+	subfieldsGen := rapid.SliceOfN(disjointSubfieldPlanGen(), 2, 7)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		aVal := rapid.IntRange(-500, 500).Draw(rt, "a")
-		bVal := rapid.SampledFrom([]string{"alpha", "beta", "gamma"}).Draw(rt, "b")
-		cVal := rapid.Bool().Draw(rt, "c")
-		dVal := rapid.Uint32Range(0, 1000).Draw(rt, "d")
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		pkg := protogen.QualifiedNameGen().Draw(rt, "pkg")
+		plans := subfieldsGen.Draw(rt, "subfields")
 
-		lines := []string{
-			fmt.Sprintf("  option (p.q).a = %d;", aVal),
-			fmt.Sprintf("  option (p.q).b = %q;", bVal),
-			fmt.Sprintf("  option (p.q).c = %v;", cVal),
-			fmt.Sprintf("  option (p.q).d = %d;", dVal),
+		visKw := ""
+		if level.SupportsVisibility() {
+			visKw = "export "
 		}
-		perm := rapid.Permutation(lines).Draw(rt, "perm")
+		fldPrefix := ""
+		if level == protogen.Proto2 {
+			fldPrefix = "optional "
+		}
+
+		type orderedStmt struct {
+			text     string
+			orderKey int
+			origIdx  int
+		}
+
+		var schemaFields []string
+		var canonStmts []string
+		var sortable []orderedStmt
+		for idx, pl := range plans {
+			// Alphabetic ordinal prefix (`a`..`z`) avoids STYLE2024 underscore-before-digit violations.
+			fName := fmt.Sprintf("slot_%c_%s", 'a'+idx, pl.stem)
+			schemaFields = append(schemaFields, fmt.Sprintf("  %s%s %s = %d;", fldPrefix, pl.val.protoType, fName, idx+1))
+			if pl.val.isLeafMsg {
+				s1 := fmt.Sprintf("  option (.%s.custom_holder).%s.val_x = %s;", pkg, fName, pl.val.litA)
+				s2 := fmt.Sprintf("  option (.%s.custom_holder).%s.val_y = %s;", pkg, fName, pl.val.litB)
+				sortable = append(sortable,
+					orderedStmt{text: s1, orderKey: pl.val.orderKeyA, origIdx: len(canonStmts)},
+					orderedStmt{text: s2, orderKey: pl.val.orderKeyB, origIdx: len(canonStmts) + 1},
+				)
+				canonStmts = append(canonStmts, s1, s2)
+			} else {
+				s1 := fmt.Sprintf("  option (.%s.custom_holder).%s = %s;", pkg, fName, pl.val.litA)
+				sortable = append(sortable, orderedStmt{text: s1, orderKey: pl.val.orderKeyA, origIdx: len(canonStmts)})
+				canonStmts = append(canonStmts, s1)
+			}
+		}
+
+		slices.SortFunc(sortable, func(a, b orderedStmt) int {
+			if a.orderKey != b.orderKey {
+				return a.orderKey - b.orderKey
+			}
+			// Reverse tie-break ensures even at shrunk orderKey == 0 the order differs from canonStmts.
+			return b.origIdx - a.origIdx
+		})
+		permStmts := make([]string, len(sortable))
+		for i, st := range sortable {
+			permStmts[i] = st.text
+		}
+
+		optSchema := []byte(fmt.Sprintf(
+			"%s\npackage %s;\nimport \"google/protobuf/descriptor.proto\";\n%smessage LeafBox {\n  %sint32 val_x = 1;\n  %sstring val_y = 2;\n}\n%smessage DynamicOpt {\n%s\n}\nextend google.protobuf.MessageOptions {\n  %sDynamicOpt custom_holder = 50000;\n}\n",
+			level.HeaderLine(),
+			pkg,
+			visKw,
+			fldPrefix,
+			fldPrefix,
+			visKw,
+			strings.Join(schemaFields, "\n"),
+			fldPrefix,
+		))
 
 		buildSrc := func(stmts []string) []byte {
-			return []byte("syntax = \"proto3\";\npackage main;\nimport \"opt.proto\";\nmessage M {\n" +
-				strings.Join(stmts, "\n") + "\n}\n")
+			return []byte(fmt.Sprintf(
+				"%s\npackage app.v1;\nimport \"opt.proto\";\n%smessage Target {\n%s\n  %sint32 payload = 1;\n}\n",
+				level.HeaderLine(),
+				visKw,
+				strings.Join(stmts, "\n"),
+				fldPrefix,
+			))
 		}
 
 		r1, err := Compile([]string{"main.proto"}, Options{
 			Resolver: source.MustNewMap(map[string][]byte{
 				"opt.proto":  optSchema,
-				"main.proto": buildSrc(lines),
+				"main.proto": buildSrc(canonStmts),
 			}),
 			IncludeStandardImports: true,
 			IncludeImports:         false,
 		})
 		if err != nil {
-			rt.Fatalf("canonical order compile failed: %v", err)
+			rt.Fatalf("canonical order compile failed: %v\nopt:\n%s\nmain:\n%s", err, optSchema, buildSrc(canonStmts))
 		}
 		r2, err := Compile([]string{"main.proto"}, Options{
 			Resolver: source.MustNewMap(map[string][]byte{
 				"opt.proto":  optSchema,
-				"main.proto": buildSrc(perm),
+				"main.proto": buildSrc(permStmts),
 			}),
 			IncludeStandardImports: true,
 			IncludeImports:         false,
 		})
 		if err != nil {
-			rt.Fatalf("permuted order compile failed: %v", err)
+			rt.Fatalf("permuted order compile failed: %v\nmain:\n%s", err, buildSrc(permStmts))
 		}
 
 		m1 := hydrateWithTypes(rt, r1, r1.Set().Types())
@@ -834,58 +957,456 @@ message M {
 	}
 }
 
+func TestOptionNameParenthesizationAndContainerFaults(t *testing.T) {
+	t.Parallel()
+
+	itemOptDep := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message Item {
+  export message Nested { int32 z = 1; }
+  string s = 1;
+  extend google.protobuf.MessageOptions {
+    Item rel_ext = 50088;
+  }
+}
+`)
+
+	cases := []struct {
+		name       string
+		src        string
+		extraFiles map[string][]byte
+		wantCode   diag.Code
+	}{
+		{
+			name: "wrong_container_parenthesized_regular_field_at_message_options_root",
+			src: `syntax = "proto3";
+package acme;
+message Other { int32 bar = 1; }
+message Use { option (Other.bar) = 1; }
+`,
+			wantCode: CodeOptionType,
+		},
+		{
+			name: "enclosing_message_field_referenced_as_option_inside_nested_message",
+			src: `syntax = "proto3";
+package acme;
+message Outer {
+  string tag = 1;
+  message Inner { option (tag) = "hi"; }
+}
+`,
+			wantCode: CodeOptionType,
+		},
+		{
+			name: "wrong_container_parenthesized_regular_field_on_custom_option_submessage",
+			src: `syntax = "proto3";
+package acme;
+import "google/protobuf/descriptor.proto";
+message Sub { int32 a = 1; }
+message Wrong { int32 b = 1; }
+extend google.protobuf.MessageOptions { Sub cfg = 50001; }
+message Use { option (cfg).(Wrong.b) = 1; }
+`,
+			wantCode: CodeOptionType,
+		},
+		{
+			name: "same_file_file_options_extension_under_features",
+			src: `edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FileOptions { int32 not_a_feature = 50009; }
+option features.(not_a_feature) = 1;
+`,
+			wantCode: CodeOptionType,
+		},
+		{
+			name: "wrong_container_regular_field_under_features",
+			src: `edition = "2023";
+package acme;
+message Wrong { int32 f = 1; }
+option features.(Wrong.f) = 1;
+`,
+			wantCode: CodeOptionType,
+		},
+		{
+			name: "same_file_featureset_extension_under_pass1_features",
+			src: `edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+message MyFeat {
+  bool flag = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2024 },
+    edition_defaults = { edition: EDITION_LEGACY, value: "false" }
+  ];
+}
+extend google.protobuf.FeatureSet { MyFeat mf = 9991; }
+option features.(acme.mf).flag = true;
+`,
+			wantCode: CodeFeatureSameFile,
+		},
+		{
+			name: "duplicate_parenthesized_java_package",
+			src: `edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.java_package) = "com.a";
+option (google.protobuf.FileOptions.java_package) = "com.b";
+`,
+			wantCode: CodeOptionDuplicate,
+		},
+		{
+			name: "duplicate_parenthesized_features_field_presence",
+			src: `edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).field_presence = IMPLICIT;
+option (google.protobuf.FileOptions.features).field_presence = EXPLICIT;
+`,
+			wantCode: CodeOptionDuplicate,
+		},
+		{
+			name: "duplicate_parenthesized_field_deprecated",
+			src: `edition = "2023";
+package acme;
+import "google/protobuf/descriptor.proto";
+message M { int32 x = 1 [(google.protobuf.FieldOptions.deprecated) = false, (google.protobuf.FieldOptions.deprecated) = true]; }
+`,
+			wantCode: CodeOptionDuplicate,
+		},
+		{
+			name: "unparenthesized_reserved_uninterpreted_option",
+			src: `syntax = "proto3";
+package acme;
+option uninterpreted_option = {};
+`,
+			wantCode: CodeOptionReservedName,
+		},
+		{
+			name: "pass2_featureset_lifetime_violation_in_proto3",
+			src: `syntax = "proto3";
+package acme;
+import "google/protobuf/descriptor.proto";
+option (google.protobuf.FileOptions.features).field_presence = IMPLICIT;
+`,
+			wantCode: CodeFeatureLifecycle,
+		},
+		{
+			name: "option_only_message_container_rejected_as_runtime_type",
+			src: `edition = "2024";
+package acme;
+import option "item_opt.proto";
+export message Use {
+  Item.Nested leaked = 1;
+}
+`,
+			extraFiles: map[string][]byte{"item_opt.proto": itemOptDep},
+			wantCode:   CodeSymbolNotImported,
+		},
+		{
+			name: "option_only_message_container_rejected_as_unprefixed_aggregate",
+			src: `edition = "2024";
+package acme;
+import option "item_opt.proto";
+export message Use {
+  option (Item.rel_ext).s = "no";
+}
+`,
+			extraFiles: map[string][]byte{"item_opt.proto": itemOptDep},
+			wantCode:   CodeOptionUnknown,
+		},
+	}
+
+	for _, nonExt := range []string{"acme", "acme.Msg", "acme.En", "acme.EN_ZERO", "acme.Svc"} {
+		cases = append(cases, struct {
+			name       string
+			src        string
+			extraFiles map[string][]byte
+			wantCode   diag.Code
+		}{
+			name: "non_extension_symbol_in_parens_" + strings.ReplaceAll(nonExt, ".", "_"),
+			src: fmt.Sprintf(`syntax = "proto3";
+package acme;
+message Msg { int32 x = 1; }
+enum En { EN_ZERO = 0; }
+service Svc { rpc Call(Msg) returns (Msg); }
+option (%s) = 1;
+`, nonExt),
+			wantCode: CodeOptionUnknown,
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string][]byte{"fault.proto": []byte(tc.src)}
+			for k, v := range tc.extraFiles {
+				files[k] = v
+			}
+			_, err := Compile([]string{"fault.proto"}, Options{
+				Resolver:               source.MustNewMap(files),
+				IncludeStandardImports: true,
+			})
+			var compErr *Error
+			if !errors.As(err, &compErr) {
+				t.Fatalf("expected *compile.Error (%v), got %v", tc.wantCode, err)
+			}
+			requireCompileErrorDiag(t, err, tc.wantCode, "fault.proto")
+			if tc.wantCode == CodeOptionType {
+				for _, dg := range compErr.Diagnostics() {
+					if dg.Code == CodeFeatureSameFile {
+						t.Fatalf("emitted spurious CodeFeatureSameFile before container check: %+v", compErr.Diagnostics())
+					}
+				}
+			}
+		})
+	}
+}
+
+type optionParenLeafSpec struct {
+	stem      string
+	val       int32
+	pSubMode  int
+	pLeafMode int
+}
+
+type optionParenValidPlan struct {
+	level        protogen.SyntaxLevel
+	pkg          string
+	leaves       []optionParenLeafSpec
+	pJava        int
+	pAllowAlias  int
+	pMsgDep      int
+	pFldDep      int
+	pFeat        int
+	pMapFeat     int
+	pRelExtLead  int
+	pRelSubLead  int
+	useRelOptDep bool
+}
+
+type optionParenFaultPlan struct {
+	files    map[string][]byte
+	wantCode diag.Code
+}
+
+type optionParenCase struct {
+	isFault bool
+	valid   optionParenValidPlan
+	fault   optionParenFaultPlan
+}
+
+func formatOptionNamePart(pkg, container, field string, mode int) string {
+	switch mode {
+	case 1:
+		return fmt.Sprintf("(%s.%s.%s)", pkg, container, field)
+	case 2:
+		return fmt.Sprintf("(.%s.%s.%s)", pkg, container, field)
+	case 3:
+		return fmt.Sprintf("(%s.%s)", container, field)
+	default:
+		return field
+	}
+}
+
+func nonSelfShadowingPkgGen() *rapid.Generator[string] {
+	segGen := rapid.SampledFrom([]string{"acme", "core", "api", "service", "model", "v1", "v2"})
+	return rapid.Custom(func(rt *rapid.T) string {
+		segs := rapid.SliceOfNDistinct(segGen, 1, 3, rapid.ID[string]).Draw(rt, "pkg_segs")
+		return strings.Join(segs, ".")
+	})
+}
+
+func validOptionParenCaseGen() *rapid.Generator[optionParenCase] {
+	mode02 := rapid.SampledFrom([]int{0, 1, 2})
+	mode03 := rapid.SampledFrom([]int{0, 1, 2, 3})
+	mode12 := rapid.SampledFrom([]int{1, 2})
+	pkgGen := nonSelfShadowingPkgGen()
+
+	leafGen := rapid.Custom(func(rt *rapid.T) optionParenLeafSpec {
+		return optionParenLeafSpec{
+			stem:      protogen.IdentGen("lf").Draw(rt, "leaf_stem"),
+			val:       rapid.Int32Range(-200, 200).Draw(rt, "leaf_val"),
+			pSubMode:  mode03.Draw(rt, "p_sub"),
+			pLeafMode: mode03.Draw(rt, "p_leaf"),
+		}
+	})
+
+	return rapid.Custom(func(rt *rapid.T) optionParenCase {
+		return optionParenCase{
+			valid: optionParenValidPlan{
+				level:        protogen.SyntaxLevelGen().Draw(rt, "syntax"),
+				pkg:          pkgGen.Draw(rt, "pkg"),
+				leaves:       rapid.SliceOfN(leafGen, 1, 4).Draw(rt, "leaves"),
+				pJava:        mode02.Draw(rt, "pJava"),
+				pAllowAlias:  mode02.Draw(rt, "pAllowAlias"),
+				pMsgDep:      mode02.Draw(rt, "pMsgDep"),
+				pFldDep:      mode02.Draw(rt, "pFldDep"),
+				pFeat:        mode02.Draw(rt, "pFeat"),
+				pMapFeat:     mode02.Draw(rt, "pMapFeat"),
+				pRelExtLead:  mode12.Draw(rt, "pRelExtLead"),
+				pRelSubLead:  mode12.Draw(rt, "pRelSubLead"),
+				useRelOptDep: rapid.Bool().Draw(rt, "useRelOptDep"),
+			},
+		}
+	})
+}
+
+func faultyOptionParenCaseGen() *rapid.Generator[optionParenCase] {
+	pkgGen := nonSelfShadowingPkgGen()
+
+	wrongContainerGen := rapid.Custom(func(rt *rapid.T) optionParenCase {
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		pkg := pkgGen.Draw(rt, "pkg")
+		fld := protogen.IdentGen("bar").Draw(rt, "fld")
+		vis := ""
+		if level.SupportsVisibility() {
+			vis = "export "
+		}
+		lbl := ""
+		if level == protogen.Proto2 {
+			lbl = "optional "
+		}
+		src := fmt.Sprintf(
+			"%s\npackage %s;\nimport \"google/protobuf/descriptor.proto\";\n%smessage Sub {\n  %sint32 ok = 1;\n}\n%smessage Wrong {\n  %sint32 %s = 1;\n}\nextend google.protobuf.MessageOptions {\n  %sSub cfg = 50001;\n}\n%smessage Use {\n  option (%s.cfg).(%s.Wrong.%s) = 1;\n}\n",
+			level.HeaderLine(), pkg, vis, lbl, vis, lbl, fld, lbl, vis, pkg, pkg, fld,
+		)
+		return optionParenCase{
+			isFault: true,
+			fault: optionParenFaultPlan{
+				files:    map[string][]byte{"fault.proto": []byte(src)},
+				wantCode: CodeOptionType,
+			},
+		}
+	})
+
+	dupSubfieldGen := rapid.Custom(func(rt *rapid.T) optionParenCase {
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		pkg := pkgGen.Draw(rt, "pkg")
+		subfields := rapid.SliceOfN(protogen.IdentGen("dup"), 1, 3).Draw(rt, "dup_subfields")
+		pMode1 := rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "p1")
+		pMode2 := rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "p2")
+		vis := ""
+		if level.SupportsVisibility() {
+			vis = "export "
+		}
+		lbl := ""
+		if level == protogen.Proto2 {
+			lbl = "optional "
+		}
+		var decls []string
+		for idx, sf := range subfields {
+			decls = append(decls, fmt.Sprintf("  %sint32 slot_%c_%s = %d;", lbl, 'a'+idx, sf, idx+1))
+		}
+		targetName := fmt.Sprintf("slot_a_%s", subfields[0])
+		opt1 := formatOptionNamePart(pkg, "Holder", targetName, pMode1)
+		opt2 := formatOptionNamePart(pkg, "Holder", targetName, pMode2)
+		src := fmt.Sprintf(
+			"%s\npackage %s;\nimport \"google/protobuf/descriptor.proto\";\n%smessage Holder {\n%s\n}\nextend google.protobuf.MessageOptions {\n  %sHolder cfg = 50002;\n}\n%smessage Use {\n  option (%s.cfg).%s = 1;\n  option (%s.cfg).%s = 2;\n}\n",
+			level.HeaderLine(), pkg, vis, strings.Join(decls, "\n"), lbl, vis, pkg, opt1, pkg, opt2,
+		)
+		return optionParenCase{
+			isFault: true,
+			fault: optionParenFaultPlan{
+				files:    map[string][]byte{"fault.proto": []byte(src)},
+				wantCode: CodeOptionDuplicate,
+			},
+		}
+	})
+
+	nonExtSymbolGen := rapid.Custom(func(rt *rapid.T) optionParenCase {
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		pkg := pkgGen.Draw(rt, "pkg")
+		which := rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "non_ext_kind")
+		vis := ""
+		if level.SupportsVisibility() {
+			vis = "export "
+		}
+		lbl := ""
+		if level == protogen.Proto2 {
+			lbl = "optional "
+		}
+		targets := []string{pkg, pkg + ".MsgAlpha", pkg + ".KindAlpha", pkg + ".KIND_ALPHA_ZERO"}
+		src := fmt.Sprintf(
+			"%s\npackage %s;\n%smessage MsgAlpha {\n  %sint32 id = 1;\n}\n%senum KindAlpha {\n  KIND_ALPHA_ZERO = 0;\n}\noption (%s) = 1;\n",
+			level.HeaderLine(), pkg, vis, lbl, vis, targets[which],
+		)
+		return optionParenCase{
+			isFault: true,
+			fault: optionParenFaultPlan{
+				files:    map[string][]byte{"fault.proto": []byte(src)},
+				wantCode: CodeOptionUnknown,
+			},
+		}
+	})
+
+	optDepLeakGen := rapid.Custom(func(rt *rapid.T) optionParenCase {
+		edLevel := rapid.SampledFrom([]protogen.SyntaxLevel{protogen.Edition2024, protogen.Edition2026}).Draw(rt, "ed24_plus")
+		pkg := pkgGen.Draw(rt, "pkg")
+		fld := protogen.IdentGen("sec").Draw(rt, "fld")
+		leakType := rapid.Bool().Draw(rt, "leak_type")
+		depSrc := fmt.Sprintf(
+			"%s\npackage %s;\nimport \"google/protobuf/descriptor.proto\";\nexport message OptOnly {\n  string %s = 1;\n  extend google.protobuf.MessageOptions {\n    OptOnly rel_ext = 50088;\n  }\n}\n",
+			edLevel.HeaderLine(), pkg, fld,
+		)
+		var appSrc string
+		wantCode := CodeOptionUnknown
+		if leakType {
+			appSrc = fmt.Sprintf("%s\npackage %s;\nimport option \"item_opt.proto\";\nexport message Use {\n  OptOnly leaked = 1;\n}\n", edLevel.HeaderLine(), pkg)
+			wantCode = CodeSymbolNotImported
+		} else {
+			appSrc = fmt.Sprintf("%s\npackage %s;\nimport option \"item_opt.proto\";\nexport message Use {\n  option (OptOnly.rel_ext).%s = \"no\";\n}\n", edLevel.HeaderLine(), pkg, fld)
+		}
+		return optionParenCase{
+			isFault: true,
+			fault: optionParenFaultPlan{
+				files: map[string][]byte{
+					"item_opt.proto": []byte(depSrc),
+					"fault.proto":    []byte(appSrc),
+				},
+				wantCode: wantCode,
+			},
+		}
+	})
+
+	return rapid.OneOf(wrongContainerGen, dupSubfieldGen, nonExtSymbolGen, optDepLeakGen)
+}
+
 func TestOptionNameParenthesizationAndContainerDifferentialRapid(t *testing.T) {
 	t.Parallel()
 
-	formatPart := func(pkg, container, field string, mode int) string {
-		switch mode {
-		case 1:
-			return fmt.Sprintf("(%s.%s.%s)", pkg, container, field)
-		case 2:
-			return fmt.Sprintf("(.%s.%s.%s)", pkg, container, field)
-		case 3:
-			return fmt.Sprintf("(%s.%s)", container, field)
-		default:
-			return field
-		}
-	}
+	caseGen := rapid.OneOf(validOptionParenCaseGen(), faultyOptionParenCaseGen())
 
 	rapid.Check(t, func(rt *rapid.T) {
-		isFault := rapid.Bool().Draw(rt, "isFault")
-		edIdx := rapid.IntRange(0, 3).Draw(rt, "edIdx")
-		headers := []string{
-			`syntax = "proto2";`,
-			`syntax = "proto3";`,
-			`edition = "2023";`,
-			`edition = "2024";`,
+		tc := caseGen.Draw(rt, "case")
+		if tc.isFault {
+			_, err := Compile([]string{"fault.proto"}, Options{
+				Resolver:               source.MustNewMap(tc.fault.files),
+				IncludeStandardImports: true,
+			})
+			requireCompileErrorDiag(rt, err, tc.fault.wantCode, "fault.proto")
+			return
 		}
-		hdr := headers[edIdx]
+
+		vp := tc.valid
+		level := vp.level
+		pkg := vp.pkg
+		visKw := ""
+		if level.SupportsVisibility() {
+			visKw = "export "
+		}
 		optLabel := ""
-		if edIdx == 0 {
+		if level == protogen.Proto2 {
 			optLabel = "optional "
 		}
+		useRelOptDep := vp.useRelOptDep && level.SupportsOptionImport()
 
-		if !isFault {
-			// Positive differential equivalence: compare canonical unparenthesized regular
-			// option fields against randomly parenthesized `(FullIdent)` / `(.FullIdent)` /
-			// `(RelIdent)` regular option fields across FileOptions, FeatureSet, EnumOptions,
-			// MessageOptions, FieldOptions, and nested custom-extension submessages.
-			pJava := rapid.IntRange(0, 2).Draw(rt, "pJava")
-			pAllowAlias := rapid.IntRange(0, 2).Draw(rt, "pAllowAlias")
-			pMsgDep := rapid.IntRange(0, 2).Draw(rt, "pMsgDep")
-			pFldDep := rapid.IntRange(0, 2).Draw(rt, "pFldDep")
-			pSubMsg := rapid.IntRange(0, 3).Draw(rt, "pSubMsg")
-			pLeaf := rapid.IntRange(0, 3).Draw(rt, "pLeaf")
-			pFeat := rapid.IntRange(0, 2).Draw(rt, "pFeat")
-			pMapFeat := rapid.IntRange(0, 2).Draw(rt, "pMapFeat")
-			pRelExtLeadDot := rapid.IntRange(1, 2).Draw(rt, "pRelExtLeadDot")
-			pRelSubLeadDot := rapid.IntRange(1, 2).Draw(rt, "pRelSubLeadDot")
-			useRelOptDep := edIdx == 3 && rapid.Bool().Draw(rt, "useRelOptDep")
-
-			optDepFiles := map[string][]byte{}
-			if useRelOptDep {
-				optDepFiles["item_opt.proto"] = []byte(`edition = "2024";
-package acme;
+		optDepFiles := map[string][]byte{}
+		if useRelOptDep {
+			optDepFiles["item_opt.proto"] = []byte(fmt.Sprintf(`%s
+package %s;
 import "google/protobuf/descriptor.proto";
 export message RelWrap {
   extensions 100 to 200;
@@ -902,305 +1423,125 @@ export message RelHolder {
     RelHolder rel_agg = 101;
   }
 }
-`)
-			}
-
-			buildApp := func(canonical bool) []byte {
-				m := func(v int) int {
-					if canonical {
-						return 0
-					}
-					return v
-				}
-				var b strings.Builder
-				b.WriteString(hdr + "\npackage acme;\n")
-				b.WriteString("import \"google/protobuf/descriptor.proto\";\n")
-				if useRelOptDep {
-					b.WriteString("import option \"item_opt.proto\";\n")
-				}
-				b.WriteString("message Leaf {\n  " + optLabel + "int32 val = 1;\n}\n")
-				b.WriteString("message Sub {\n  " + optLabel + "Leaf inner = 1;\n  " + optLabel + "string tag = 2;\n}\n")
-				b.WriteString("extend google.protobuf.MessageOptions {\n  " + optLabel + "Sub cfg = 50001;\n}\n")
-				b.WriteString(fmt.Sprintf("option %s = \"com.acme.gen\";\n",
-					formatPart("google.protobuf", "FileOptions", "java_package", m(pJava))))
-				if edIdx >= 2 {
-					b.WriteString(fmt.Sprintf("option features.%s = IMPLICIT;\n",
-						formatPart("google.protobuf", "FeatureSet", "field_presence", m(pFeat))))
-				}
-				if edIdx == 0 {
-					b.WriteString("message WireSet {\n")
-					b.WriteString("  option message_set_wire_format = true;\n")
-					b.WriteString("  extensions 4 to max;\n}\n")
-					b.WriteString("extend WireSet {\n  optional Sub ws_ext = 1000000000;\n}\n")
-				}
-				b.WriteString("enum Status {\n")
-				b.WriteString(fmt.Sprintf("  option %s = true;\n",
-					formatPart("google.protobuf", "EnumOptions", "allow_alias", m(pAllowAlias))))
-				b.WriteString("  STATUS_ZERO = 0;\n  STATUS_ALIAS = 0;\n}\n")
-				b.WriteString("message Item {\n")
-				b.WriteString(fmt.Sprintf("  option %s = true;\n",
-					formatPart("google.protobuf", "MessageOptions", "deprecated", m(pMsgDep))))
-				b.WriteString(fmt.Sprintf("  option (acme.cfg).%s.%s = 42;\n",
-					formatPart("acme", "Sub", "inner", m(pSubMsg)),
-					formatPart("acme", "Leaf", "val", m(pLeaf))))
-				if useRelOptDep {
-					if canonical {
-						b.WriteString("  option (acme.RelHolder.rel_ext).s = \"ok\";\n")
-						b.WriteString("  option (acme.RelWrap.wrap_ext) = { [acme.RelHolder.rel_agg]: { s: \"agg\" } };\n")
-					} else {
-						b.WriteString(fmt.Sprintf("  option %s.%s = \"ok\";\n",
-							formatPart("acme", "RelHolder", "rel_ext", pRelExtLeadDot),
-							formatPart("acme", "RelHolder", "s", pRelSubLeadDot)))
-						b.WriteString(fmt.Sprintf("  option %s = { [acme.RelHolder.rel_agg]: { s: \"agg\" } };\n",
-							formatPart("acme", "RelWrap", "wrap_ext", pRelExtLeadDot)))
-					}
-				}
-				b.WriteString(fmt.Sprintf("  %sint32 id = 1 [%s = true];\n",
-					optLabel, formatPart("google.protobuf", "FieldOptions", "deprecated", m(pFldDep))))
-				if edIdx >= 2 {
-					b.WriteString(fmt.Sprintf("  map<string, string> kv = 2 [features.%s = NONE];\n",
-						formatPart("google.protobuf", "FeatureSet", "utf8_validation", m(pMapFeat))))
-				}
-				b.WriteString("}\n")
-				return []byte(b.String())
-			}
-
-			makeMap := func(appBytes []byte) map[string][]byte {
-				m := map[string][]byte{"app.proto": appBytes}
-				for k, v := range optDepFiles {
-					m[k] = v
-				}
-				return m
-			}
-
-			canonRes, err := Compile([]string{"app.proto"}, Options{
-				Resolver:               source.MustNewMap(makeMap(buildApp(true))),
-				IncludeStandardImports: true,
-			})
-			if err != nil {
-				rt.Fatalf("canonical Compile failed: %v", err)
-			}
-			parenSrc := buildApp(false)
-			parenRes, err := Compile([]string{"app.proto"}, Options{
-				Resolver:               source.MustNewMap(makeMap(parenSrc)),
-				IncludeStandardImports: true,
-			})
-			if err != nil {
-				rt.Fatalf("parenthesized regular-field Compile failed: %v\nsource:\n%s", err, parenSrc)
-			}
-			gotFDP := parenRes.DirectFiles()[0].SourceProto()
-			wantFDP := canonRes.DirectFiles()[0].SourceProto()
-			gotFDP.SourceCodeInfo = nil
-			wantFDP.SourceCodeInfo = nil
-			if !proto.Equal(gotFDP, wantFDP) {
-				rt.Fatalf("FileDescriptorProto mismatch:\ngot:  %v\nwant: %v\nsource:\n%s", gotFDP, wantFDP, parenSrc)
-			}
-			gotDF := parenRes.DirectFiles()[0].Descriptor()
-			wantDF := canonRes.DirectFiles()[0].Descriptor()
-			if !proto.Equal(gotDF.ResolvedFeatures(), wantDF.ResolvedFeatures()) {
-				rt.Fatalf("ResolvedFeatures mismatch:\ngot:  %v\nwant: %v", gotDF.ResolvedFeatures(), wantDF.ResolvedFeatures())
-			}
-			if edIdx >= 2 {
-				gotKV := gotDF.Messages().ByName("Item").Fields().ByName("kv")
-				wantKV := wantDF.Messages().ByName("Item").Fields().ByName("kv")
-				for _, partName := range []protoreflect.Name{"key", "value"} {
-					gf := gotKV.Message().Fields().ByName(partName).(*descriptor.Field).ResolvedFeatures()
-					wf := wantKV.Message().Fields().ByName(partName).(*descriptor.Field).ResolvedFeatures()
-					if !proto.Equal(gf, wf) {
-						rt.Fatalf("MapEntry.%s ResolvedFeatures mismatch:\ngot:  %v\nwant: %v", partName, gf, wf)
-					}
-				}
-			}
-			return
+`, level.HeaderLine(), pkg))
 		}
 
-		// Paired negative controls: wrong-container fields/extensions, same-file features
-		// (dotted, parenthesized-root, and aggregate), cross-pass duplicates, reserved
-		// uninterpreted_option, and non-field/non-extension symbols in (...).
-		faultKind := rapid.IntRange(0, 10).Draw(rt, "faultKind")
-		var src string
-		var wantCode diag.Code
-		switch faultKind {
-		case 0:
-			// Wrong-container parenthesized regular field at MessageOptions root.
-			src = `syntax = "proto3";
-package acme;
-message Other { int32 bar = 1; }
-message Use { option (Other.bar) = 1; }
-`
-			wantCode = CodeOptionType
-		case 1:
-			// Enclosing message field referenced as option inside nested message.
-			src = `syntax = "proto3";
-package acme;
-message Outer {
-  string tag = 1;
-  message Inner { option (tag) = "hi"; }
-}
-`
-			wantCode = CodeOptionType
-		case 2:
-			// Wrong-container parenthesized regular field on custom option submessage.
-			src = `syntax = "proto3";
-package acme;
-import "google/protobuf/descriptor.proto";
-message Sub { int32 a = 1; }
-message Wrong { int32 b = 1; }
-extend google.protobuf.MessageOptions { Sub cfg = 50001; }
-message Use { option (cfg).(Wrong.b) = 1; }
-`
-			wantCode = CodeOptionType
-		case 3:
-			// Same-file extension of FileOptions (NOT FeatureSet) used under `features.(...)`:
-			// must report CodeOptionType, NOT CodeFeatureSameFile.
-			src = `edition = "2023";
-package acme;
-import "google/protobuf/descriptor.proto";
-extend google.protobuf.FileOptions { int32 not_a_feature = 50009; }
-option features.(not_a_feature) = 1;
-`
-			wantCode = CodeOptionType
-		case 4:
-			// Wrong-container regular field under `features.(...)`: must report CodeOptionType,
-			// NOT CodeFeatureSameFile.
-			src = `edition = "2023";
-package acme;
-message Wrong { int32 f = 1; }
-option features.(Wrong.f) = 1;
-`
-			wantCode = CodeOptionType
-		case 5:
-			// Genuine same-file FeatureSet extension under Pass-1 unparenthesized `features.(...)`.
-			src = `edition = "2024";
-package acme;
-import "google/protobuf/descriptor.proto";
-message MyFeat {
-  bool flag = 1 [
-    retention = RETENTION_RUNTIME,
-    targets = TARGET_TYPE_FILE,
-    feature_support = { edition_introduced: EDITION_2024 },
-    edition_defaults = { edition: EDITION_LEGACY, value: "false" }
-  ];
-}
-extend google.protobuf.FeatureSet { MyFeat mf = 9991; }
-option features.(acme.mf).flag = true;
-`
-			wantCode = CodeFeatureSameFile
-		case 6:
-			// Intra-pass duplicate singular option (both Pass 1 or both Pass 2).
-			dupSpell := rapid.SampledFrom([]string{
-				"option (google.protobuf.FileOptions.java_package) = \"com.a\";\noption (google.protobuf.FileOptions.java_package) = \"com.b\";",
-				"option (google.protobuf.FileOptions.features).field_presence = IMPLICIT;\noption (google.protobuf.FileOptions.features).field_presence = EXPLICIT;",
-				"message M { int32 x = 1 [(google.protobuf.FieldOptions.deprecated) = false, (google.protobuf.FieldOptions.deprecated) = true]; }",
-			}).Draw(rt, "dupSpell")
-			src = fmt.Sprintf(`edition = "2023";
-package acme;
-import "google/protobuf/descriptor.proto";
-%s
-`, dupSpell)
-			wantCode = CodeOptionDuplicate
-		case 7:
-			// Unparenthesized reserved `uninterpreted_option` or Pass-2 FeatureSet lifetime violation.
-			if rapid.Bool().Draw(rt, "reservedOrLifetime") {
-				src = `syntax = "proto3";
-package acme;
-option uninterpreted_option = {};
-`
-				wantCode = CodeOptionReservedName
-			} else {
-				src = `syntax = "proto3";
-package acme;
-import "google/protobuf/descriptor.proto";
-option (google.protobuf.FileOptions.features).field_presence = IMPLICIT;
-`
-				wantCode = CodeFeatureLifecycle
+		buildApp := func(canonical bool) []byte {
+			m := func(v int) int {
+				if canonical {
+					return 0
+				}
+				return v
 			}
-		case 8, 9:
-			// Option-only message container is never visible as an unprefixed first-segment aggregate
-			// or runtime type reference.
-			extraFiles := map[string][]byte{
-				"item_opt.proto": []byte(`edition = "2024";
-package acme;
-import "google/protobuf/descriptor.proto";
-export message Item {
-  export message Nested { int32 z = 1; }
-  string s = 1;
-  extend google.protobuf.MessageOptions {
-    Item rel_ext = 50088;
-  }
-}
-`),
+			var b strings.Builder
+			b.WriteString(level.HeaderLine() + "\npackage " + pkg + ";\n")
+			b.WriteString("import \"google/protobuf/descriptor.proto\";\n")
+			if useRelOptDep {
+				b.WriteString("import option \"item_opt.proto\";\n")
 			}
-			if faultKind == 8 {
-				src = `edition = "2024";
-package acme;
-import option "item_opt.proto";
-export message Use {
-  Item.Nested leaked = 1;
-}
-`
-				wantCode = CodeSymbolNotImported
-			} else {
-				src = `edition = "2024";
-package acme;
-import option "item_opt.proto";
-export message Use {
-  option (Item.rel_ext).s = "no";
-}
-`
-				wantCode = CodeOptionUnknown
+			b.WriteString(visKw + "message Leaf {\n  " + optLabel + "int32 val = 1;\n}\n")
+			b.WriteString(visKw + "message Sub {\n")
+			for idx, lf := range vp.leaves {
+				fmt.Fprintf(&b, "  %sLeaf slot_%c_%s = %d;\n", optLabel, 'a'+idx, lf.stem, idx+1)
 			}
-			extraFiles["fault.proto"] = []byte(src)
-			_, err := Compile([]string{"fault.proto"}, Options{
-				Resolver:               source.MustNewMap(extraFiles),
-				IncludeStandardImports: true,
-			})
-			var compErr *Error
-			if !errors.As(err, &compErr) {
-				rt.Fatalf("faultKind=%d expected *compile.Error (%v), got %v", faultKind, wantCode, err)
+			b.WriteString("}\n")
+			b.WriteString("extend google.protobuf.MessageOptions {\n  " + optLabel + "Sub cfg = 50001;\n}\n")
+			b.WriteString(fmt.Sprintf("option %s = \"com.acme.gen\";\n",
+				formatOptionNamePart("google.protobuf", "FileOptions", "java_package", m(vp.pJava))))
+			if level.IsEditions() {
+				b.WriteString(fmt.Sprintf("option features.%s = IMPLICIT;\n",
+					formatOptionNamePart("google.protobuf", "FeatureSet", "field_presence", m(vp.pFeat))))
 			}
-			hasWant := false
-			for _, d := range compErr.Diagnostics() {
-				if d.Severity == diag.SeverityError && d.Code == wantCode {
-					hasWant = true
+			if level == protogen.Proto2 {
+				b.WriteString("message WireSet {\n")
+				b.WriteString("  option message_set_wire_format = true;\n")
+				b.WriteString("  extensions 4 to max;\n}\n")
+				b.WriteString("extend WireSet {\n  optional Sub ws_ext = 1000000000;\n}\n")
+			}
+			b.WriteString(visKw + "enum Status {\n")
+			b.WriteString(fmt.Sprintf("  option %s = true;\n",
+				formatOptionNamePart("google.protobuf", "EnumOptions", "allow_alias", m(vp.pAllowAlias))))
+			b.WriteString("  STATUS_ZERO = 0;\n  STATUS_ALIAS = 0;\n}\n")
+			b.WriteString(visKw + "message Item {\n")
+			b.WriteString(fmt.Sprintf("  option %s = true;\n",
+				formatOptionNamePart("google.protobuf", "MessageOptions", "deprecated", m(vp.pMsgDep))))
+			for idx, lf := range vp.leaves {
+				slotName := fmt.Sprintf("slot_%c_%s", 'a'+idx, lf.stem)
+				b.WriteString(fmt.Sprintf("  option (%s.cfg).%s.%s = %d;\n",
+					pkg,
+					formatOptionNamePart(pkg, "Sub", slotName, m(lf.pSubMode)),
+					formatOptionNamePart(pkg, "Leaf", "val", m(lf.pLeafMode)),
+					lf.val,
+				))
+			}
+			if useRelOptDep {
+				if canonical {
+					fmt.Fprintf(&b, "  option (%s.RelHolder.rel_ext).s = \"ok\";\n", pkg)
+					fmt.Fprintf(&b, "  option (%s.RelWrap.wrap_ext) = { [%s.RelHolder.rel_agg]: { s: \"agg\" } };\n", pkg, pkg)
+				} else {
+					b.WriteString(fmt.Sprintf("  option %s.%s = \"ok\";\n",
+						formatOptionNamePart(pkg, "RelHolder", "rel_ext", vp.pRelExtLead),
+						formatOptionNamePart(pkg, "RelHolder", "s", vp.pRelSubLead)))
+					b.WriteString(fmt.Sprintf("  option %s = { [%s.RelHolder.rel_agg]: { s: \"agg\" } };\n",
+						formatOptionNamePart(pkg, "RelWrap", "wrap_ext", vp.pRelExtLead), pkg))
 				}
 			}
-			if !hasWant {
-				rt.Fatalf("faultKind=%d diagnostics = %v, want %v", faultKind, compErr.Diagnostics(), wantCode)
+			b.WriteString(fmt.Sprintf("  %sint32 id = 1 [%s = true];\n",
+				optLabel, formatOptionNamePart("google.protobuf", "FieldOptions", "deprecated", m(vp.pFldDep))))
+			if level.IsEditions() {
+				b.WriteString(fmt.Sprintf("  map<string, string> kv = 2 [features.%s = NONE];\n",
+					formatOptionNamePart("google.protobuf", "FeatureSet", "utf8_validation", m(vp.pMapFeat))))
 			}
-			return
-		default:
-			// Non-field/non-extension symbols (package, message, enum, enum value, service) in `(...)`.
-			nonExt := rapid.SampledFrom([]string{"acme", "acme.Msg", "acme.En", "acme.EN_ZERO", "acme.Svc"}).Draw(rt, "nonExt")
-			src = fmt.Sprintf(`syntax = "proto3";
-package acme;
-message Msg { int32 x = 1; }
-enum En { EN_ZERO = 0; }
-service Svc { rpc Call(Msg) returns (Msg); }
-option (%s) = 1;
-`, nonExt)
-			wantCode = CodeOptionUnknown
+			b.WriteString("}\n")
+			return []byte(b.String())
 		}
 
-		_, err := Compile([]string{"fault.proto"}, Options{
-			Resolver:               source.MustNewMap(map[string][]byte{"fault.proto": []byte(src)}),
+		makeMap := func(appBytes []byte) map[string][]byte {
+			m := map[string][]byte{"app.proto": appBytes}
+			for k, v := range optDepFiles {
+				m[k] = v
+			}
+			return m
+		}
+
+		canonSrc := buildApp(true)
+		canonRes, err := Compile([]string{"app.proto"}, Options{
+			Resolver:               source.MustNewMap(makeMap(canonSrc)),
 			IncludeStandardImports: true,
 		})
-		var compErr *Error
-		if !errors.As(err, &compErr) {
-			rt.Fatalf("faultKind=%d expected *compile.Error (%v), got %v\nsource:\n%s", faultKind, wantCode, err, src)
+		if err != nil {
+			rt.Fatalf("canonical Compile failed: %v\nsource:\n%s", err, canonSrc)
 		}
-		hasWant := false
-		for _, d := range compErr.Diagnostics() {
-			if d.Severity == diag.SeverityError && d.Code == wantCode {
-				hasWant = true
-			}
-			if wantCode == CodeOptionType && d.Code == CodeFeatureSameFile {
-				rt.Fatalf("faultKind=%d emitted spurious CodeFeatureSameFile before container check: %v", faultKind, compErr.Diagnostics())
-			}
+		parenSrc := buildApp(false)
+		parenRes, err := Compile([]string{"app.proto"}, Options{
+			Resolver:               source.MustNewMap(makeMap(parenSrc)),
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			rt.Fatalf("parenthesized regular-field Compile failed: %v\nsource:\n%s", err, parenSrc)
 		}
-		if !hasWant {
-			rt.Fatalf("faultKind=%d diagnostics = %v, want error code %v\nsource:\n%s", faultKind, compErr.Diagnostics(), wantCode, src)
+		gotFDP := parenRes.DirectFiles()[0].SourceProto()
+		wantFDP := canonRes.DirectFiles()[0].SourceProto()
+		gotFDP.SourceCodeInfo = nil
+		wantFDP.SourceCodeInfo = nil
+		if !proto.Equal(gotFDP, wantFDP) {
+			rt.Fatalf("FileDescriptorProto mismatch:\ngot:  %v\nwant: %v\nsource:\n%s", gotFDP, wantFDP, parenSrc)
+		}
+		gotDF := parenRes.DirectFiles()[0].Descriptor()
+		wantDF := canonRes.DirectFiles()[0].Descriptor()
+		if !proto.Equal(gotDF.ResolvedFeatures(), wantDF.ResolvedFeatures()) {
+			rt.Fatalf("ResolvedFeatures mismatch:\ngot:  %v\nwant: %v", gotDF.ResolvedFeatures(), wantDF.ResolvedFeatures())
+		}
+		if level.IsEditions() {
+			gotKV := gotDF.Messages().ByName("Item").Fields().ByName("kv")
+			wantKV := wantDF.Messages().ByName("Item").Fields().ByName("kv")
+			for _, partName := range []protoreflect.Name{"key", "value"} {
+				gf := gotKV.Message().Fields().ByName(partName).(*descriptor.Field).ResolvedFeatures()
+				wf := wantKV.Message().Fields().ByName(partName).(*descriptor.Field).ResolvedFeatures()
+				if !proto.Equal(gf, wf) {
+					rt.Fatalf("MapEntry.%s ResolvedFeatures mismatch:\ngot:  %v\nwant: %v", partName, gf, wf)
+				}
+			}
 		}
 	})
 }
@@ -1583,4 +1924,259 @@ export message Item {
 			t.Fatalf("expected non-shadowing import-option container compile to succeed, got %v", err)
 		}
 	})
+}
+
+func TestSchemaExtResolverWKTShadowingAndNilFileFallback(t *testing.T) {
+	t.Parallel()
+
+	resolver := source.MustNewMap(map[string][]byte{
+		// Shadow google/protobuf/go_features.proto with a non-canonical schema omitting pb.go (tag 1002).
+		"google/protobuf/go_features.proto": []byte(`edition = "2023";
+package pb;
+message CustomGoShadow {
+  int32 custom_flag = 1;
+}
+`),
+		"shadowed_app.proto": []byte(`edition = "2023";
+package app;
+import "google/protobuf/go_features.proto";
+message ShadowedUser {
+  pb.CustomGoShadow shadow = 1;
+}
+`),
+		"unshadowed_app.proto": []byte(`edition = "2023";
+package app;
+import "google/protobuf/cpp_features.proto";
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string custom_label = 50077;
+}
+message UnshadowedUser {
+  option (app.custom_label) = "hello";
+  int32 id = 1;
+}
+`),
+	})
+
+	entries := []string{"shadowed_app.proto", "unshadowed_app.proto"}
+	closure, loadDiags := loadClosure(entries, resolver, closureOptions{
+		IncludeStandardImports: true,
+	})
+	cs := newCompilerState(closure, lowerConfig{
+		includeStd: true,
+	}, loadDiags)
+	cs.lowerAndLinkAll()
+	cs.evaluateOptionsAndValidateAll()
+	for _, dg := range cs.bag.Sorted() {
+		if dg.Severity == diag.SeverityError {
+			t.Fatalf("unexpected compile diagnostic: %v", dg)
+		}
+	}
+
+	shadowedLow := cs.filesByPath["shadowed_app.proto"]
+	unshadowedLow := cs.filesByPath["unshadowed_app.proto"]
+	if shadowedLow == nil || unshadowedLow == nil {
+		t.Fatalf("missing lowered files: shadowed=%v unshadowed=%v", shadowedLow, unshadowedLow)
+	}
+
+	// Verify WKT-shadowing predicate across shadowed, canonical-imported, unimported, nil, and empty-path inputs.
+	if !cs.isWKTShadowedInClosure(shadowedLow, "google/protobuf/go_features.proto") {
+		t.Fatal("expected go_features.proto to be detected as shadowed in shadowed_app.proto closure")
+	}
+	if cs.isWKTShadowedInClosure(shadowedLow, "google/protobuf/cpp_features.proto") {
+		t.Fatal("did not expect cpp_features.proto to be shadowed in shadowed_app.proto closure")
+	}
+	if cs.isWKTShadowedInClosure(unshadowedLow, "google/protobuf/go_features.proto") {
+		t.Fatal("did not expect go_features.proto to be shadowed in unshadowed_app.proto closure")
+	}
+	if cs.isWKTShadowedInClosure(unshadowedLow, "google/protobuf/cpp_features.proto") {
+		t.Fatal("canonical cpp_features.proto import must not be reported as shadowed")
+	}
+	if cs.isWKTShadowedInClosure(nil, "google/protobuf/go_features.proto") ||
+		cs.isWKTShadowedInClosure(&loweredFile{}, "google/protobuf/go_features.proto") ||
+		cs.isWKTShadowedInClosure(shadowedLow, "") {
+		t.Fatal("nil loweredFile or empty wktPath must not report WKT shadowing")
+	}
+
+	canonGoXT, err := wkt.Types().FindExtensionByName("pb.go")
+	if err != nil {
+		t.Fatalf("wkt.Types().FindExtensionByName(pb.go): %v", err)
+	}
+	goExtNum := canonGoXT.TypeDescriptor().Number()
+
+	// Build a FeatureSet carrying raw unknown wire bytes for canonical pb.go (tag 1002).
+	var goSubWire []byte
+	goSubWire = protowire.AppendTag(goSubWire, 1, protowire.VarintType)
+	goSubWire = protowire.AppendVarint(goSubWire, 1)
+	var goFSWire []byte
+	goFSWire = protowire.AppendTag(goFSWire, goExtNum, protowire.BytesType)
+	goFSWire = protowire.AppendBytes(goFSWire, goSubWire)
+	rawGoFS := &descriptorpb.FeatureSet{}
+	if err := (proto.UnmarshalOptions{Resolver: (*protoregistry.Types)(nil)}).Unmarshal(goFSWire, rawGoFS); err != nil {
+		t.Fatalf("Unmarshal rawGoFS: %v", err)
+	}
+
+	// 1. Shadowed closure must NOT fall through to wkt.Types() for pb.go by name, number, or option hydration.
+	shadowedRes := cs.extResolverForFile(shadowedLow)
+	if xt, err := shadowedRes.FindExtensionByName("pb.go"); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+		t.Fatalf("shadowed FindExtensionByName(pb.go) = (%v, %v), want (nil, NotFound)", xt, err)
+	}
+	if xt, err := shadowedRes.FindExtensionByNumber("google.protobuf.FeatureSet", goExtNum); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+		t.Fatalf("shadowed FindExtensionByNumber(FeatureSet, %d) = (%v, %v), want (nil, NotFound)", goExtNum, xt, err)
+	}
+	// Non-shadowed canonical WKT extension (pb.cpp = 1000) remains resolvable for shadowedLow.
+	if xt, err := shadowedRes.FindExtensionByName("pb.cpp"); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.cpp" {
+		t.Fatalf("shadowed FindExtensionByName(pb.cpp) = (%v, %v), want pb.cpp", xt, err)
+	}
+	if xt, err := shadowedRes.FindExtensionByNumber("google.protobuf.FeatureSet", 1000); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.cpp" {
+		t.Fatalf("shadowed FindExtensionByNumber(FeatureSet, 1000) = (%v, %v), want pb.cpp", xt, err)
+	}
+	// Non-existent extension on shadowedLow returns NotFound immediately.
+	if xt, err := shadowedRes.FindExtensionByName("app.no_such_ext"); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+		t.Fatalf("shadowed FindExtensionByName(unknown) = (%v, %v), want (nil, NotFound)", xt, err)
+	}
+	if xt, err := shadowedRes.FindExtensionByNumber("google.protobuf.FeatureSet", 59999); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+		t.Fatalf("shadowed FindExtensionByNumber(unknown) = (%v, %v), want (nil, NotFound)", xt, err)
+	}
+
+	shadowedDyn, ok := cs.hydrateOptionsToDynamicForFile(shadowedLow, rawGoFS)
+	if !ok {
+		t.Fatal("hydrateOptionsToDynamicForFile(shadowedLow, rawGoFS) returned ok=false")
+	}
+	if shadowedDyn.Has(canonGoXT.TypeDescriptor()) || len(shadowedDyn.GetUnknown()) == 0 {
+		t.Fatalf("shadowed option hydration leaked canonical pb.go extension: has=%v unknown=%x",
+			shadowedDyn.Has(canonGoXT.TypeDescriptor()), shadowedDyn.GetUnknown())
+	}
+
+	// Paired control: unshadowed closure resolves pb.go by name, number, and option hydration.
+	unshadowedRes := cs.extResolverForFile(unshadowedLow)
+	if xt, err := unshadowedRes.FindExtensionByName("pb.go"); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.go" {
+		t.Fatalf("unshadowed FindExtensionByName(pb.go) = (%v, %v), want pb.go", xt, err)
+	}
+	if xt, err := unshadowedRes.FindExtensionByNumber("google.protobuf.FeatureSet", goExtNum); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.go" {
+		t.Fatalf("unshadowed FindExtensionByNumber(FeatureSet, %d) = (%v, %v), want pb.go", goExtNum, xt, err)
+	}
+	unshadowedDyn, ok := cs.hydrateOptionsToDynamicForFile(unshadowedLow, rawGoFS)
+	if !ok {
+		t.Fatal("hydrateOptionsToDynamicForFile(unshadowedLow, rawGoFS) returned ok=false")
+	}
+	if !unshadowedDyn.Has(canonGoXT.TypeDescriptor()) || len(unshadowedDyn.GetUnknown()) != 0 {
+		t.Fatalf("unshadowed option hydration failed to decode pb.go: has=%v unknown=%x",
+			unshadowedDyn.Has(canonGoXT.TypeDescriptor()), unshadowedDyn.GetUnknown())
+	}
+
+	// 2. extResolverForFile(nil) resolves schema extensions via lookupExtensionDescriptorInClosure's
+	// and lookupExtensionByNumberInClosure's low == nil fallback closures, and falls back to wkt.Types().
+	nilFileRes := cs.extResolverForFile(nil)
+	xtByName, err := nilFileRes.FindExtensionByName("app.custom_label")
+	if err != nil || xtByName == nil || xtByName.TypeDescriptor().FullName() != "app.custom_label" || xtByName.TypeDescriptor().Number() != 50077 {
+		t.Fatalf("nil-file FindExtensionByName(app.custom_label) = (%v, %v)", xtByName, err)
+	}
+	xtByNum, err := nilFileRes.FindExtensionByNumber("google.protobuf.MessageOptions", 50077)
+	if err != nil || xtByNum == nil || xtByNum.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("nil-file FindExtensionByNumber(MessageOptions, 50077) = (%v, %v)", xtByNum, err)
+	}
+
+	// Hydrating MessageOptions with low == nil (via hydrateOptionsToDynamic) resolves the schema extension.
+	msgOpts := unshadowedLow.fdp.GetMessageType()[0].GetOptions()
+	nilHydrated, ok := cs.hydrateOptionsToDynamic(msgOpts)
+	if !ok || nilHydrated.Get(xtByName.TypeDescriptor()).String() != "hello" {
+		t.Fatalf("hydrateOptionsToDynamic(msgOpts) = (ok=%v, val=%v), want \"hello\"", ok, nilHydrated)
+	}
+
+	// Seed extTypesByFull with dynamicpb.NewExtensionType(xd) (distinct concrete ExtensionType
+	// from descriptor.NewExtensionType) and verify exact pointer/interface identity got == seededXT
+	// across FindExtensionByName and FindExtensionByNumber for both r.low != nil and r.low == nil.
+	customLabelXD := cs.lookupExtensionDescriptorInClosure(unshadowedLow, "app.custom_label")
+	if customLabelXD == nil {
+		t.Fatal("missing app.custom_label ExtensionDescriptor in unshadowedLow closure")
+	}
+	seededXT := dynamicpb.NewExtensionType(customLabelXD)
+	cs.extTypesByFull["app.custom_label"] = seededXT
+	for _, resolverCase := range []struct {
+		name string
+		res  protoregistry.ExtensionTypeResolver
+	}{
+		{name: "with_file", res: unshadowedRes},
+		{name: "nil_file", res: nilFileRes},
+	} {
+		gotByName, err := resolverCase.res.FindExtensionByName("app.custom_label")
+		if err != nil || gotByName != seededXT {
+			t.Fatalf("%s FindExtensionByName(seededXT) = (%#v, %v), want exact seededXT %#v", resolverCase.name, gotByName, err, seededXT)
+		}
+		gotByNum, err := resolverCase.res.FindExtensionByNumber("google.protobuf.MessageOptions", 50077)
+		if err != nil || gotByNum != seededXT {
+			t.Fatalf("%s FindExtensionByNumber(seededXT) = (%#v, %v), want exact seededXT %#v", resolverCase.name, gotByNum, err, seededXT)
+		}
+	}
+
+	// Paired mismatched-descriptor negative control and cache-eviction fallback.
+	cs.extTypesByFull["app.custom_label"] = canonGoXT
+	if xt, err := unshadowedRes.FindExtensionByName("app.custom_label"); err != nil || xt == nil || xt == canonGoXT || xt.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("unshadowed FindExtensionByName with colliding cache entry = (%v, %v)", xt, err)
+	}
+	if xt, err := unshadowedRes.FindExtensionByNumber("google.protobuf.MessageOptions", 50077); err != nil || xt == nil || xt == canonGoXT || xt.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("unshadowed FindExtensionByNumber with colliding cache entry = (%v, %v)", xt, err)
+	}
+	if xt, err := nilFileRes.FindExtensionByNumber("google.protobuf.MessageOptions", 50077); err != nil || xt == nil || xt == canonGoXT || xt.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("nil-file FindExtensionByNumber with colliding cache entry = (%v, %v)", xt, err)
+	}
+	delete(cs.extTypesByFull, "app.custom_label")
+	if xt, err := nilFileRes.FindExtensionByName("app.custom_label"); err != nil || xt == nil || xt == seededXT || xt.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("nil-file FindExtensionByName after cache eviction = (%v, %v)", xt, err)
+	}
+	delete(cs.extTypesByFull, "app.custom_label")
+	if xt, err := nilFileRes.FindExtensionByNumber("google.protobuf.MessageOptions", 50077); err != nil || xt == nil || xt == seededXT || xt.TypeDescriptor().FullName() != "app.custom_label" {
+		t.Fatalf("nil-file FindExtensionByNumber after cache eviction = (%v, %v)", xt, err)
+	}
+
+	// Verify wkt.Types() fallback when r.low == nil, r.low.lf == nil, or r.cs == nil.
+	for _, fallbackRes := range []protoregistry.ExtensionTypeResolver{
+		nilFileRes,
+		cs.extResolverForFile(&loweredFile{}),
+		schemaExtResolver{},
+	} {
+		if xt, err := fallbackRes.FindExtensionByName("pb.go"); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.go" {
+			t.Fatalf("fallback FindExtensionByName(pb.go) = (%v, %v)", xt, err)
+		}
+		if xt, err := fallbackRes.FindExtensionByNumber("google.protobuf.FeatureSet", goExtNum); err != nil || xt == nil || xt.TypeDescriptor().FullName() != "pb.go" {
+			t.Fatalf("fallback FindExtensionByNumber(FeatureSet, %d) = (%v, %v)", goExtNum, xt, err)
+		}
+		if xt, err := fallbackRes.FindExtensionByName("no.such.ext"); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+			t.Fatalf("fallback FindExtensionByName(unknown) = (%v, %v), want NotFound", xt, err)
+		}
+		if xt, err := fallbackRes.FindExtensionByNumber("google.protobuf.FeatureSet", 59999); !errors.Is(err, protoregistry.NotFound) || xt != nil {
+			t.Fatalf("fallback FindExtensionByNumber(unknown) = (%v, %v), want NotFound", xt, err)
+		}
+	}
+}
+
+func TestCompileExcessiveMessageNestingDoesNotPanicWhenDescriptorBuildReturnsNil(t *testing.T) {
+	t.Parallel()
+
+	var b strings.Builder
+	b.WriteString("syntax = \"proto3\";\npackage acme;\n")
+	const depth = 135
+	for range depth {
+		b.WriteString("message M { ")
+	}
+	b.WriteString("int32 x = 1;")
+	for range depth {
+		b.WriteString(" }")
+	}
+	b.WriteByte('\n')
+
+	resMap := source.MustNewMap(map[string][]byte{"deep.proto": []byte(b.String())})
+	for _, partial := range []bool{false, true} {
+		res, err := Compile([]string{"deep.proto"}, Options{
+			Resolver: resMap,
+			Partial:  partial,
+		})
+		if !partial && err == nil {
+			t.Fatal("Compile(deep.proto, Partial=false) unexpectedly succeeded")
+		}
+		if partial && (err != nil || res == nil) {
+			t.Fatalf("Compile(deep.proto, Partial=true) = (%v, %v), want partial Result without panic", res, err)
+		}
+	}
 }
