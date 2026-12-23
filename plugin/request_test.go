@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -429,73 +430,176 @@ service Api {
 	}
 }
 
+type paramEntryPlan struct {
+	key      string
+	val      string
+	hasValue bool
+	emptyPad bool
+}
+
 func TestParseParametersAndTopologicalOrderInvarianceRapid(t *testing.T) {
 	t.Parallel()
 
+	paramPlanGen := rapid.Custom(func(rt *rapid.T) paramEntryPlan {
+		return paramEntryPlan{
+			key:      rapid.SampledFrom([]string{"paths", "module", "opt", "flag"}).Draw(rt, "key"),
+			val:      rapid.SampledFrom([]string{"", "a", "b=c", "source_relative"}).Draw(rt, "val"),
+			hasValue: rapid.Bool().Draw(rt, "has_val"),
+			emptyPad: rapid.Bool().Draw(rt, "empty_pad"),
+		}
+	})
+
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 4
+	dagCfg.MaxImportsPerFile = 3
+	dagCfg.AllowOptionImports = true
+	dagCfg.IncludeComments = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(0, 6).Draw(rt, "n_params")
+		plans := rapid.SliceOfN(paramPlanGen, 0, 6).Draw(rt, "params")
+		dag := dagGen.Draw(rt, "dag")
+		reverseTargets := rapid.Bool().Draw(rt, "reverse_targets")
+		targetLimit := rapid.IntRange(1, 4).Draw(rt, "target_limit")
+		includeSourceInfo := rapid.Bool().Draw(rt, "include_source_info")
+
 		var parts []string
-		wantLast := make(map[string]string)
-		for i := range n {
-			k := rapid.SampledFrom([]string{"paths", "module", "opt", "flag"}).Draw(rt, "k")
-			hasVal := rapid.Bool().Draw(rt, "has_val")
-			if hasVal {
-				v := rapid.SampledFrom([]string{"a", "b=c", ""}).Draw(rt, "v")
-				parts = append(parts, k+"="+v)
-				wantLast[k] = v
+		wantEntries := make([]Parameter, 0, len(plans))
+		wantLast := make(map[string]string, len(plans))
+		wantAllVals := make(map[string][]string, len(plans))
+		for _, p := range plans {
+			if p.hasValue {
+				parts = append(parts, p.key+"="+p.val)
+				wantEntries = append(wantEntries, Parameter{Key: p.key, Value: p.val, HasValue: true})
+				wantLast[p.key] = p.val
+				wantAllVals[p.key] = append(wantAllVals[p.key], p.val)
 			} else {
-				parts = append(parts, k)
-				wantLast[k] = ""
+				parts = append(parts, p.key)
+				wantEntries = append(wantEntries, Parameter{Key: p.key})
+				wantLast[p.key] = ""
+				wantAllVals[p.key] = append(wantAllVals[p.key], "")
 			}
-			_ = i
+			if p.emptyPad {
+				parts = append(parts, "")
+			}
 		}
 		raw := strings.Join(parts, ",")
 		parsed := ParseParameters(raw)
 		if parsed.Raw() != raw {
 			rt.Fatalf("Raw() = %q, want %q", parsed.Raw(), raw)
 		}
+		if !slices.Equal(parsed.All(), wantEntries) {
+			rt.Fatalf("All() = %+v, want %+v", parsed.All(), wantEntries)
+		}
 		for k, want := range wantLast {
 			got, ok := parsed.Get(k)
 			if !ok || got != want || !parsed.Has(k) {
 				rt.Fatalf("Get(%q) = (%q, %v), want (%q, true)", k, got, ok, want)
 			}
+			if !slices.Equal(parsed.Values(k), wantAllVals[k]) {
+				rt.Fatalf("Values(%q) = %v, want %v", k, parsed.Values(k), wantAllVals[k])
+			}
 		}
 
-		// Multi-entry topological ordering property: regardless of whether
-		// FilesToGenerate is ["a.proto", "b.proto"] or ["b.proto", "a.proto"],
-		// every dependency in proto_file MUST appear before its importer!
-		reverseTargets := rapid.Bool().Draw(rt, "reverse_targets")
-		targets := []string{"a.proto", "b.proto"}
-		if reverseTargets {
-			targets = []string{"b.proto", "a.proto"}
-		}
-		cRes, err := compile.Compile([]string{"a.proto", "b.proto"}, compile.Options{
-			Resolver: source.MustNewMap(map[string][]byte{
-				"a.proto": []byte("edition = \"2026\";\npackage p;\nexport message A { int32 x = 1; }\n"),
-				"b.proto": []byte("edition = \"2026\";\npackage p;\nimport \"a.proto\";\nexport message B { A a = 1; }\n"),
-			}),
+		cRes, err := compile.Compile(dag.EntryPaths, compile.Options{
+			Resolver:               source.MustNewMap(dag.SourceMap()),
 			IncludeStandardImports: true,
 			IncludeImports:         true,
+			IncludeSourceInfo:      true,
 			RetainSourceOptions:    true,
 		})
 		if err != nil {
 			rt.Fatalf("Compile: %v", err)
 		}
-		req, err := BuildRequest(cRes, RequestOptions{FilesToGenerate: targets})
+
+		targets := slices.Clone(dag.EntryPaths)
+		if reverseTargets {
+			slices.Reverse(targets)
+		}
+		targets = targets[:min(targetLimit, len(targets))]
+
+		reqOpts := RequestOptions{
+			FilesToGenerate:   targets,
+			Parameter:         raw,
+			IncludeSourceInfo: includeSourceInfo,
+		}
+		reqFromCompile, err := BuildRequest(cRes, reqOpts)
 		if err != nil {
 			rt.Fatalf("BuildRequest: %v", err)
 		}
-		if !slices.Equal(req.GetFileToGenerate(), targets) {
-			rt.Fatalf("file_to_generate = %v, want exact caller order %v", req.GetFileToGenerate(), targets)
+		reqFromSet, err := BuildRequestFromSet(cRes.Set(), reqOpts)
+		if err != nil {
+			rt.Fatalf("BuildRequestFromSet: %v", err)
 		}
-		seen := make(map[string]bool)
-		for _, fdp := range req.GetProtoFile() {
+		if !proto.Equal(reqFromCompile, reqFromSet) {
+			rt.Fatalf("BuildRequest diverged from BuildRequestFromSet")
+		}
+		if !slices.Equal(reqFromCompile.GetFileToGenerate(), targets) {
+			rt.Fatalf("file_to_generate = %v, want exact caller order %v", reqFromCompile.GetFileToGenerate(), targets)
+		}
+
+		seen := make(map[string]bool, len(reqFromCompile.GetProtoFile()))
+		targetSet := make(map[string]bool, len(targets))
+		for _, tPath := range targets {
+			targetSet[tPath] = true
+		}
+		var wantSourceOrder []string
+		for _, fdp := range reqFromCompile.GetProtoFile() {
 			for _, dep := range fdp.GetDependency() {
 				if !seen[dep] {
-					rt.Fatalf("dependency %q appeared after importer %q in %v", dep, fdp.GetName(), req.GetProtoFile())
+					rt.Fatalf("dependency %q appeared after importer %q", dep, fdp.GetName())
 				}
 			}
+			for _, odep := range fdp.GetOptionDependency() {
+				if !seen[odep] {
+					rt.Fatalf("option_dependency %q appeared after importer %q", odep, fdp.GetName())
+				}
+			}
+			if !includeSourceInfo && fdp.GetSourceCodeInfo() != nil {
+				rt.Fatalf("proto_file %q retained SourceCodeInfo when IncludeSourceInfo=false", fdp.GetName())
+			}
+			if targetSet[fdp.GetName()] {
+				wantSourceOrder = append(wantSourceOrder, fdp.GetName())
+			}
 			seen[fdp.GetName()] = true
+		}
+
+		var gotSourceOrder []string
+		for _, sfdp := range reqFromCompile.GetSourceFileDescriptors() {
+			if !includeSourceInfo && sfdp.GetSourceCodeInfo() != nil {
+				rt.Fatalf("source_file_descriptors %q retained SourceCodeInfo when IncludeSourceInfo=false", sfdp.GetName())
+			}
+			gotSourceOrder = append(gotSourceOrder, sfdp.GetName())
+		}
+		if !slices.Equal(gotSourceOrder, wantSourceOrder) {
+			rt.Fatalf("source_file_descriptors order = %v, want %v", gotSourceOrder, wantSourceOrder)
+		}
+
+		wireBytes, err := proto.Marshal(reqFromCompile)
+		if err != nil {
+			rt.Fatalf("proto.Marshal: %v", err)
+		}
+		decodedReq := &pluginpb.CodeGeneratorRequest{}
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(wireBytes, decodedReq); err != nil {
+			rt.Fatalf("proto.Unmarshal: %v", err)
+		}
+		hydrated, err := NewRequest(decodedReq, DefaultHydrateOptions())
+		if err != nil {
+			rt.Fatalf("NewRequest: %v", err)
+		}
+		if hydrated.Parameters().Raw() != raw {
+			rt.Fatalf("hydrated Parameters.Raw() = %q, want %q", hydrated.Parameters().Raw(), raw)
+		}
+		srcFiles := hydrated.FilesToGenerate()
+		rtFiles := hydrated.RuntimeFilesToGenerate()
+		if len(srcFiles) != len(targets) || len(rtFiles) != len(targets) {
+			rt.Fatalf("hydrated target count = (%d, %d), want %d", len(srcFiles), len(rtFiles), len(targets))
+		}
+		for i, wantPath := range targets {
+			if srcFiles[i].Path() != wantPath || rtFiles[i].Path() != wantPath {
+				rt.Fatalf("hydrated target[%d] = (%q, %q), want %q", i, srcFiles[i].Path(), rtFiles[i].Path(), wantPath)
+			}
 		}
 	})
 }

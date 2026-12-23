@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
@@ -53,7 +52,8 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 			Err:    ErrInvalidRequest,
 		}
 	}
-	if res.HasErrors() || res.Set() == nil {
+	set := res.Set()
+	if res.HasErrors() || set == nil {
 		return nil, &Error{
 			Reason: "cannot project CodeGeneratorRequest from compile.Result with compilation errors",
 			Err:    ErrInvalidRequest,
@@ -63,90 +63,15 @@ func BuildRequest(res *compile.Result, opts RequestOptions) (*pluginpb.CodeGener
 	if len(rawTargets) == 0 {
 		rawTargets = res.Entries()
 	}
-	if len(rawTargets) == 0 {
-		return nil, &Error{
-			Reason: "FilesToGenerate must not be empty",
-			Err:    ErrInvalidRequest,
+	return buildRequest(set, rawTargets, opts, "target file not present in compile.Result", func(fd protoreflect.FileDescriptor, isTarget bool) (src, rt *descriptorpb.FileDescriptorProto) {
+		cf, _ := res.FileByPath(fd.Path())
+		src = cf.SourceProto()
+		descriptor.HydrateOptions(src, set.Types())
+		if isTarget {
+			rt = cf.RuntimeProto()
 		}
-	}
-	targets := make([]string, 0, len(rawTargets))
-	targetSet := make(map[string]bool, len(rawTargets))
-	for _, t := range rawTargets {
-		if err := source.ValidatePath(t); err != nil {
-			return nil, &Error{
-				File:   t,
-				Reason: err.Error(),
-				Err:    ErrInvalidRequest,
-			}
-		}
-		if _, ok := res.FileByPath(t); !ok {
-			return nil, &Error{
-				File:   t,
-				Reason: "target file not present in compile.Result",
-				Err:    ErrInvalidRequest,
-			}
-		}
-		if targetSet[t] {
-			continue
-		}
-		targetSet[t] = true
-		targets = append(targets, t)
-	}
-
-	req := &pluginpb.CodeGeneratorRequest{
-		FileToGenerate: targets,
-	}
-	if opts.Parameter != "" {
-		req.Parameter = proto.String(opts.Parameter)
-	}
-	if opts.CompilerVersion != nil {
-		req.CompilerVersion = proto.Clone(opts.CompilerVersion).(*pluginpb.Version)
-	}
-
-	seen := make(map[string]bool, len(res.Files())+4)
-	var visit func(path string)
-	visit = func(path string) {
-		if path == "" || seen[path] {
-			return
-		}
-		cf, ok := res.FileByPath(path)
-		if !ok || cf == nil {
-			return
-		}
-		seen[path] = true
-		srcProto := cf.SourceProto()
-		if srcProto == nil {
-			return
-		}
-		descriptor.HydrateOptions(srcProto, res.Set().Types())
-		for _, dep := range srcProto.GetDependency() {
-			visit(dep)
-		}
-		for _, odep := range srcProto.GetOptionDependency() {
-			visit(odep)
-		}
-		if !opts.IncludeSourceInfo {
-			srcProto.SourceCodeInfo = nil
-		}
-		if targetSet[path] {
-			rtProto := cf.RuntimeProto()
-			if rtProto == nil {
-				return
-			}
-			if !opts.IncludeSourceInfo {
-				rtProto.SourceCodeInfo = nil
-			}
-			req.SourceFileDescriptors = append(req.SourceFileDescriptors, srcProto)
-			req.ProtoFile = append(req.ProtoFile, rtProto)
-		} else {
-			req.ProtoFile = append(req.ProtoFile, srcProto)
-		}
-	}
-
-	for _, t := range targets {
-		visit(t)
-	}
-	return req, nil
+		return src, rt
+	})
 }
 
 // BuildRequestFromSet projects an arbitrary *descriptor.Set (such as one loaded
@@ -159,28 +84,47 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 			Err:    ErrInvalidRequest,
 		}
 	}
-	if len(opts.FilesToGenerate) == 0 {
+	return buildRequest(set, opts.FilesToGenerate, opts, "target file not present in descriptor.Set", func(fd protoreflect.FileDescriptor, isTarget bool) (src, rt *descriptorpb.FileDescriptorProto) {
+		src = descriptor.ToFileDescriptorProto(fd)
+		if isTarget {
+			rt = descriptor.StripSourceRetention(src, set.Types())
+		}
+		return src, rt
+	})
+}
+
+func buildRequest(
+	set *descriptor.Set,
+	rawTargets []string,
+	opts RequestOptions,
+	missingTargetReason string,
+	projectFile func(fd protoreflect.FileDescriptor, isTarget bool) (src, rt *descriptorpb.FileDescriptorProto),
+) (*pluginpb.CodeGeneratorRequest, error) {
+	if len(rawTargets) == 0 {
 		return nil, &Error{
 			Reason: "FilesToGenerate must not be empty",
 			Err:    ErrInvalidRequest,
 		}
 	}
 
-	targets := make([]string, 0, len(opts.FilesToGenerate))
-	targetSet := make(map[string]bool, len(opts.FilesToGenerate))
-	for _, t := range opts.FilesToGenerate {
+	targets := make([]string, 0, len(rawTargets))
+	targetSet := make(map[string]bool, len(rawTargets))
+	entryDescs := make([]protoreflect.FileDescriptor, 0, len(rawTargets))
+	for _, t := range rawTargets {
 		if err := source.ValidatePath(t); err != nil {
 			return nil, &Error{
-				File:   t,
-				Reason: err.Error(),
-				Err:    ErrInvalidRequest,
+				File:  t,
+				Err:   ErrInvalidRequest,
+				Cause: err,
 			}
 		}
-		if _, err := set.FindFileByPath(t); err != nil {
+		fd, err := set.FindFileByPath(t)
+		if err != nil {
 			return nil, &Error{
 				File:   t,
-				Reason: "target file not present in descriptor.Set",
+				Reason: missingTargetReason,
 				Err:    ErrInvalidRequest,
+				Cause:  err,
 			}
 		}
 		if targetSet[t] {
@@ -188,10 +132,18 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 		}
 		targetSet[t] = true
 		targets = append(targets, t)
+		entryDescs = append(entryDescs, fd)
 	}
 
+	closure := descriptor.TopologicalClosure(entryDescs, func(path string) (protoreflect.FileDescriptor, bool) {
+		fd, err := set.FindFileByPath(path)
+		return fd, err == nil && fd != nil
+	})
+
 	req := &pluginpb.CodeGeneratorRequest{
-		FileToGenerate: targets,
+		FileToGenerate:        targets,
+		ProtoFile:             make([]*descriptorpb.FileDescriptorProto, 0, len(closure)),
+		SourceFileDescriptors: make([]*descriptorpb.FileDescriptorProto, 0, len(targets)),
 	}
 	if opts.Parameter != "" {
 		req.Parameter = proto.String(opts.Parameter)
@@ -200,55 +152,20 @@ func BuildRequestFromSet(set *descriptor.Set, opts RequestOptions) (*pluginpb.Co
 		req.CompilerVersion = proto.Clone(opts.CompilerVersion).(*pluginpb.Version)
 	}
 
-	seen := make(map[string]bool, len(set.Files())+4)
-	var visit func(fd protoreflect.FileDescriptor) error
-	visit = func(fd protoreflect.FileDescriptor) error {
-		if fd == nil || fd.IsPlaceholder() || seen[fd.Path()] {
-			return nil
-		}
-		seen[fd.Path()] = true
-		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
-			if err := visit(imps.Get(i).FileDescriptor); err != nil {
-				return err
-			}
-		}
-		for i, oimps := 0, descriptor.OptionImports(fd); i < oimps.Len(); i++ {
-			odep := oimps.Get(i).FileDescriptor
-			if odep != nil && odep.IsPlaceholder() {
-				if resolved, err := set.FindFileByPath(odep.Path()); err == nil {
-					odep = resolved
-				}
-			}
-			if err := visit(odep); err != nil {
-				return err
-			}
-		}
-
-		srcProto := descriptor.ToFileDescriptorProto(fd)
+	for _, fd := range closure {
+		isTarget := targetSet[fd.Path()]
+		srcProto, rtProto := projectFile(fd, isTarget)
 		if !opts.IncludeSourceInfo {
 			srcProto.SourceCodeInfo = nil
+			if rtProto != nil {
+				rtProto.SourceCodeInfo = nil
+			}
 		}
-		if targetSet[fd.Path()] {
+		if isTarget {
 			req.SourceFileDescriptors = append(req.SourceFileDescriptors, srcProto)
-			rtProto := descriptor.StripSourceRetention(srcProto, set.Types())
 			req.ProtoFile = append(req.ProtoFile, rtProto)
 		} else {
 			req.ProtoFile = append(req.ProtoFile, srcProto)
-		}
-		return nil
-	}
-
-	for _, t := range targets {
-		fd, err := set.FindFileByPath(t)
-		if err != nil {
-			return nil, &Error{
-				File:   t,
-				Reason: err.Error(),
-				Err:    ErrInvalidRequest,
-			}
-		}
-		if err := visit(fd); err != nil {
-			return nil, err
 		}
 	}
 	return req, nil
@@ -388,8 +305,9 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		if err := source.ValidatePath(name); err != nil {
 			return nil, &Error{
 				File:   name,
-				Reason: fmt.Sprintf("invalid proto_file name: %v", err),
+				Reason: "invalid proto_file name",
 				Err:    ErrInvalidRequest,
+				Cause:  err,
 			}
 		}
 		if _, dup := protoByName[name]; dup {
@@ -408,8 +326,9 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		if err := source.ValidatePath(name); err != nil {
 			return nil, &Error{
 				File:   name,
-				Reason: fmt.Sprintf("invalid source_file_descriptors name: %v", err),
+				Reason: "invalid source_file_descriptors name",
 				Err:    ErrInvalidRequest,
+				Cause:  err,
 			}
 		}
 		if _, exists := protoByName[name]; !exists {
@@ -435,8 +354,9 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		if err := source.ValidatePath(target); err != nil {
 			return nil, &Error{
 				File:   target,
-				Reason: fmt.Sprintf("invalid file_to_generate path: %v", err),
+				Reason: "invalid file_to_generate path",
 				Err:    ErrInvalidRequest,
+				Cause:  err,
 			}
 		}
 		if _, ok := protoByName[target]; !ok {
@@ -464,8 +384,8 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 	}, baseBuildOpts)
 	if err != nil {
 		return nil, &Error{
-			Reason: err.Error(),
-			Err:    ErrInvalidRequest,
+			Err:   ErrInvalidRequest,
+			Cause: err,
 		}
 	}
 
@@ -484,8 +404,8 @@ func NewRequest(raw *pluginpb.CodeGeneratorRequest, opts HydrateOptions) (*Reque
 		}, baseBuildOpts)
 		if err != nil {
 			return nil, &Error{
-				Reason: err.Error(),
-				Err:    ErrInvalidRequest,
+				Err:   ErrInvalidRequest,
+				Cause: err,
 			}
 		}
 	}

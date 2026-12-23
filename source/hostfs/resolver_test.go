@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"pgregory.net/rapid"
 )
@@ -173,8 +175,21 @@ func TestPrecedenceMappingsShadowingTraversalAndSymlinks(t *testing.T) {
 		escapeLink := filepath.Join(rootA, "escaped.proto")
 		mustWrite(filepath.Join(rootB, "escaped.proto"), "syntax = \"proto3\"; // shadowed behind fail-closed rootA\n")
 		if symErr := os.Symlink(filepath.Join(outsideDir, "secret.proto"), escapeLink); symErr == nil {
-			if _, err := r.Open("escaped.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-				t.Fatalf("default confined Resolver must fail closed on escaping symlink without ErrNotFound, got %v", err)
+			var pathErr *os.PathError
+			if _, err := r.Open("escaped.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("Open(escaped.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveDiskPath("escaped.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveDiskPath(escaped.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveVirtualPath(filepath.Join(rootA, "escaped.proto")); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveVirtualPath(rootA/escaped.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveVirtualPath(filepath.Join(rootB, "escaped.proto")); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveVirtualPath(rootB/escaped.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
 			}
 			// DiscoverProtoFiles must NOT leak rootB/escaped.proto when rootA/escaped.proto fails closed!
 			discAfterSym, dErr := r.DiscoverProtoFiles()
@@ -195,15 +210,58 @@ func TestPrecedenceMappingsShadowingTraversalAndSymlinks(t *testing.T) {
 			}
 		}
 
-		// Symlinked `sym/../shared.proto` pointing outside must also be rejected in ResolveVirtualPath!
+		// Symlinked directory escaping root (`sym_out -> outsideDir/deep`) and symlinked `sym_out/../shared.proto` traversal!
 		outsideSub := filepath.Join(outsideDir, "deep")
 		mustWrite(filepath.Join(outsideDir, "shared.proto"), "outside shared\n")
-		_ = os.MkdirAll(outsideSub, 0o755)
+		mustWrite(filepath.Join(outsideSub, "outside_dir.proto"), "syntax = \"proto3\"; // outside dir symlink\n")
+		mustWrite(filepath.Join(rootB, "sym_out", "outside_dir.proto"), "syntax = \"proto3\"; // shadowed behind fail-closed dir symlink\n")
 		if symErr := os.Symlink(outsideSub, filepath.Join(rootA, "sym_out")); symErr == nil {
 			tricky := rootA + string(filepath.Separator) + "sym_out" + string(filepath.Separator) + ".." + string(filepath.Separator) + "shared.proto"
 			if _, err := permissiveBoth.ResolveVirtualPath(tricky); !errors.Is(err, ErrUnmapped) {
 				t.Fatalf("expected ErrUnmapped on symlinked .. traversal, got %v", err)
 			}
+			var pathErr *os.PathError
+			if _, err := r.Open("sym_out/outside_dir.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("Open(sym_out/outside_dir.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveDiskPath("sym_out/outside_dir.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveDiskPath(sym_out/outside_dir.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveVirtualPath(filepath.Join(rootA, "sym_out", "outside_dir.proto")); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveVirtualPath(rootA/sym_out/outside_dir.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+			pathErr = nil
+			if _, err := r.ResolveVirtualPath(filepath.Join(rootB, "sym_out", "outside_dir.proto")); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &pathErr) {
+				t.Fatalf("ResolveVirtualPath(rootB/sym_out/outside_dir.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+			}
+
+			// Verify DiscoverProtoFiles helpers (`probePrepared`, `readDirEntries`, and `walkMappingDir`
+			// on an escaping directory symlink) wrap *os.Root escape refusals in ErrExternalSymlink!
+			pms, pErr := r.prepareMappings()
+			if pErr != nil {
+				t.Fatalf("prepareMappings: %v", pErr)
+			}
+			pathErr = nil
+			if _, prErr := r.probePrepared(pms[0], "sym_out/outside_dir.proto"); !errors.Is(prErr, ErrExternalSymlink) || !errors.As(prErr, &pathErr) {
+				closePreparedMappings(pms)
+				t.Fatalf("probePrepared(sym_out/outside_dir.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", prErr)
+			}
+			pathErr = nil
+			if _, rdErr := readDirEntries(pms[0].root, "sym_out", filepath.Join(rootA, "sym_out")); !errors.Is(rdErr, ErrExternalSymlink) || !errors.As(rdErr, &pathErr) {
+				closePreparedMappings(pms)
+				t.Fatalf("readDirEntries(sym_out) = %v, want ErrExternalSymlink wrapping *os.PathError", rdErr)
+			}
+			pathErr = nil
+			if wErr := r.walkMappingDir(
+				0, pms[0].mapping, pms[0].root, "sym_out", filepath.Join(rootA, "sym_out"),
+				[]os.FileInfo{pms[0].info}, 1, true, &walkBudget{}, func(int, string) {},
+			); !errors.Is(wErr, ErrExternalSymlink) || !errors.As(wErr, &pathErr) {
+				closePreparedMappings(pms)
+				t.Fatalf("walkMappingDir(sym_out) = %v, want ErrExternalSymlink wrapping *os.PathError", wErr)
+			}
+			closePreparedMappings(pms)
 		}
 
 		// Broken in-root symlink in rootA (`broken.proto -> missing.proto`) falls through to rootB (`broken.proto`)!
@@ -223,6 +281,9 @@ func TestPrecedenceMappingsShadowingTraversalAndSymlinks(t *testing.T) {
 		}
 		if !slices.Contains(discWithDirSym, "broken.proto") {
 			t.Fatalf("DiscoverProtoFiles failed to fall through broken in-root symlink to rootB/broken.proto: %v", discWithDirSym)
+		}
+		if slices.Contains(discWithDirSym, "sym_out/outside_dir.proto") {
+			t.Fatalf("DiscoverProtoFiles leaked shadowed or external sym_out/outside_dir.proto: %v", discWithDirSym)
 		}
 	}
 
@@ -247,83 +308,184 @@ func TestPrecedenceMappingsShadowingTraversalAndSymlinks(t *testing.T) {
 	}
 }
 
+type hostfsRelFilePlan struct {
+	relPath string
+	tag     string
+}
+
+type hostfsLayerPlan struct {
+	isExactFile   bool
+	virtualPrefix string
+	exactPath     string
+	exactTag      string
+	files         []hostfsRelFilePlan
+}
+
 func TestMultiRootPrecedenceAndRoundTripRapid(t *testing.T) {
 	t.Parallel()
 
 	baseTmp := t.TempDir()
 	iter := 0
 
+	segGen := protogen.IdentGen("")
+	vpathGen := rapid.Custom(func(rt *rapid.T) string {
+		segs := rapid.SliceOfN(segGen, 1, 3).Draw(rt, "vp_segs")
+		return strings.Join(segs, "/") + ".proto"
+	})
+	relFileGen := rapid.Custom(func(rt *rapid.T) hostfsRelFilePlan {
+		return hostfsRelFilePlan{
+			relPath: vpathGen.Draw(rt, "rel_path"),
+			tag:     segGen.Draw(rt, "tag"),
+		}
+	})
+	dirLayerGen := rapid.Custom(func(rt *rapid.T) hostfsLayerPlan {
+		prefixSegs := rapid.SliceOfN(segGen, 0, 2).Draw(rt, "prefix_segs")
+		return hostfsLayerPlan{
+			virtualPrefix: strings.Join(prefixSegs, "/"),
+			files:         rapid.SliceOfN(relFileGen, 0, 4).Draw(rt, "dir_files"),
+		}
+	})
+	exactLayerGen := rapid.Custom(func(rt *rapid.T) hostfsLayerPlan {
+		return hostfsLayerPlan{
+			isExactFile: true,
+			exactPath:   vpathGen.Draw(rt, "exact_path"),
+			exactTag:    segGen.Draw(rt, "exact_tag"),
+		}
+	})
+	layerGen := rapid.OneOf(dirLayerGen, exactLayerGen)
+
+	type diskEntry struct {
+		layerIdx int
+		diskPath string
+		content  []byte
+	}
+
 	rapid.Check(t, func(rt *rapid.T) {
+		layers := rapid.SliceOfN(layerGen, 1, 4).Draw(rt, "layers")
+		queries := rapid.SliceOfN(vpathGen, 1, 4).Draw(rt, "queries")
+
 		iter++
 		caseDir := filepath.Join(baseTmp, fmt.Sprintf("case_%d", iter))
-		r1 := filepath.Join(caseDir, "r1")
-		r2 := filepath.Join(caseDir, "r2")
-		if err := os.MkdirAll(r1, 0o755); err != nil {
-			rt.Fatalf("MkdirAll(r1): %v", err)
-		}
-		if err := os.MkdirAll(r2, 0o755); err != nil {
-			rt.Fatalf("MkdirAll(r2): %v", err)
+		if err := os.MkdirAll(caseDir, 0o755); err != nil {
+			rt.Fatalf("MkdirAll(caseDir): %v", err)
 		}
 
-		names := []string{"a.proto", "pkg/b.proto", "pkg/v1/c.proto"}
-		wantContent := make(map[string][]byte)
-		wantWinnerRoot := make(map[string]string)
+		mappings := make([]Mapping, 0, len(layers))
+		entriesByVP := make(map[string][]diskEntry)
 
-		for _, vp := range names {
-			in1 := rapid.Bool().Draw(rt, "in1_"+vp)
-			in2 := rapid.Bool().Draw(rt, "in2_"+vp)
-			if in1 {
-				b1 := []byte("r1:" + vp)
-				full1 := filepath.Join(r1, filepath.FromSlash(vp))
-				_ = os.MkdirAll(filepath.Dir(full1), 0o755)
-				_ = os.WriteFile(full1, b1, 0o644)
-				wantContent[vp] = b1
-				wantWinnerRoot[vp] = r1
-			}
-			if in2 {
-				b2 := []byte("r2:" + vp)
-				full2 := filepath.Join(r2, filepath.FromSlash(vp))
-				_ = os.MkdirAll(filepath.Dir(full2), 0o755)
-				_ = os.WriteFile(full2, b2, 0o644)
-				if !in1 {
-					wantContent[vp] = b2
-					wantWinnerRoot[vp] = r2
+		for idx, layer := range layers {
+			if layer.isExactFile {
+				diskFile := filepath.Join(caseDir, fmt.Sprintf("exact_%d.proto", idx))
+				body := fmt.Appendf(nil, "layer=%d vp=%s tag=%s\n", idx, layer.exactPath, layer.exactTag)
+				if err := os.WriteFile(diskFile, body, 0o644); err != nil {
+					rt.Fatalf("WriteFile(exact): %v", err)
 				}
-			}
-		}
-
-		res, err := New(r1, r2)
-		if err != nil {
-			rt.Fatalf("New(r1, r2): %v", err)
-		}
-
-		for _, vp := range names {
-			want, exists := wantContent[vp]
-			got, openErr := res.Open(vp)
-			if !exists {
-				if !errors.Is(openErr, source.ErrNotFound) {
-					rt.Fatalf("Open(%q) = %v, want ErrNotFound", vp, openErr)
+				m, err := ParseFlag(layer.exactPath + "=" + diskFile)
+				if err != nil {
+					rt.Fatalf("ParseFlag(exact): %v", err)
 				}
+				mappings = append(mappings, m)
+				entriesByVP[layer.exactPath] = append(entriesByVP[layer.exactPath], diskEntry{
+					layerIdx: idx,
+					diskPath: diskFile,
+					content:  body,
+				})
 				continue
 			}
-			if openErr != nil || !bytes.Equal(got, want) {
-				rt.Fatalf("Open(%q) = (%q, %v), want %q", vp, got, openErr, want)
+
+			diskDir := filepath.Join(caseDir, fmt.Sprintf("dir_%d", idx))
+			if err := os.MkdirAll(diskDir, 0o755); err != nil {
+				rt.Fatalf("MkdirAll(diskDir): %v", err)
+			}
+			flagSpec := diskDir
+			if layer.virtualPrefix != "" {
+				flagSpec = layer.virtualPrefix + "=" + diskDir
+			}
+			m, err := ParseFlag(flagSpec)
+			if err != nil {
+				rt.Fatalf("ParseFlag(%q): %v", flagSpec, err)
+			}
+			mappings = append(mappings, m)
+
+			seenInLayer := make(map[string]bool, len(layer.files))
+			for _, f := range layer.files {
+				if seenInLayer[f.relPath] {
+					continue
+				}
+				seenInLayer[f.relPath] = true
+				vp := joinVirtualPrefix(layer.virtualPrefix, f.relPath)
+				fullDisk := filepath.Join(diskDir, filepath.FromSlash(f.relPath))
+				if err := os.MkdirAll(filepath.Dir(fullDisk), 0o755); err != nil {
+					rt.Fatalf("MkdirAll(parent): %v", err)
+				}
+				body := fmt.Appendf(nil, "layer=%d vp=%s tag=%s\n", idx, vp, f.tag)
+				if err := os.WriteFile(fullDisk, body, 0o644); err != nil {
+					rt.Fatalf("WriteFile(%q): %v", fullDisk, err)
+				}
+				entriesByVP[vp] = append(entriesByVP[vp], diskEntry{
+					layerIdx: idx,
+					diskPath: fullDisk,
+					content:  body,
+				})
+			}
+		}
+
+		res, err := NewMappings(DefaultOptions(), mappings...)
+		if err != nil {
+			rt.Fatalf("NewMappings: %v", err)
+		}
+
+		wantDiscovered := make([]string, 0, len(entriesByVP))
+		for vp := range entriesByVP {
+			wantDiscovered = append(wantDiscovered, vp)
+		}
+		slices.Sort(wantDiscovered)
+
+		gotDiscovered, err := res.DiscoverProtoFiles()
+		if err != nil {
+			rt.Fatalf("DiscoverProtoFiles: %v", err)
+		}
+		if !slices.Equal(gotDiscovered, wantDiscovered) {
+			rt.Fatalf("DiscoverProtoFiles = %v, want %v", gotDiscovered, wantDiscovered)
+		}
+
+		for _, vp := range wantDiscovered {
+			candidates := entriesByVP[vp]
+			winner := candidates[0]
+
+			got, openErr := res.Open(vp)
+			if openErr != nil || !bytes.Equal(got, winner.content) {
+				rt.Fatalf("Open(%q) = (%q, %v), want %q", vp, got, openErr, winner.content)
 			}
 			diskWinner, dErr := res.ResolveDiskPath(vp)
-			if dErr != nil {
-				rt.Fatalf("ResolveDiskPath(%q): %v", vp, dErr)
+			if dErr != nil || diskWinner != winner.diskPath {
+				rt.Fatalf("ResolveDiskPath(%q) = (%q, %v), want %q", vp, diskWinner, dErr, winner.diskPath)
 			}
 			roundVP, vErr := res.ResolveVirtualPath(diskWinner)
 			if vErr != nil || roundVP != vp {
 				rt.Fatalf("ResolveVirtualPath(%q) = (%q, %v), want %q", diskWinner, roundVP, vErr, vp)
 			}
-			if wantWinnerRoot[vp] == r1 {
-				shadowCandidate := filepath.Join(r2, filepath.FromSlash(vp))
-				if _, statErr := os.Stat(shadowCandidate); statErr == nil {
-					if _, sErr := res.ResolveVirtualPath(shadowCandidate); !errors.Is(sErr, ErrShadowed) {
-						rt.Fatalf("expected ErrShadowed for %q, got %v", shadowCandidate, sErr)
-					}
+			for _, shadowed := range candidates[1:] {
+				_, sErr := res.ResolveVirtualPath(shadowed.diskPath)
+				var se *ShadowedError
+				if !errors.Is(sErr, ErrShadowed) || !errors.As(sErr, &se) {
+					rt.Fatalf("ResolveVirtualPath(%q) = %v, want *ShadowedError", shadowed.diskPath, sErr)
 				}
+				if se.VirtualPath != vp || se.ShadowingDiskPath != winner.diskPath {
+					rt.Fatalf("ShadowedError = %+v, want vp=%q shadowing=%q", se, vp, winner.diskPath)
+				}
+			}
+		}
+
+		for _, q := range queries {
+			if _, ok := entriesByVP[q]; ok {
+				continue
+			}
+			if _, openErr := res.Open(q); !errors.Is(openErr, source.ErrNotFound) {
+				rt.Fatalf("Open(missing %q) = %v, want source.ErrNotFound", q, openErr)
+			}
+			if _, dErr := res.ResolveDiskPath(q); !errors.Is(dErr, source.ErrNotFound) {
+				rt.Fatalf("ResolveDiskPath(missing %q) = %v, want source.ErrNotFound", q, dErr)
 			}
 		}
 	})
@@ -397,19 +559,71 @@ func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
 		symlinkFile := filepath.Join(tmp, "link_schema.proto")
 		mustSymlinkOrSkipOnWindows(t, realFile, symlinkFile)
 
-		// Symlink on exact-file mapping must fail closed by default and succeed when AllowExternalSymlinks is true.
+		// Symlink on exact-file mapping must fail closed by default with ErrExternalSymlink
+		// and succeed when AllowExternalSymlinks is true.
 		resStrictLink, err := NewMappings(DefaultOptions(), Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
 		if err != nil {
 			t.Fatalf("NewMappings(strict link): %v", err)
 		}
-		if _, err := resStrictLink.Open("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-			t.Fatalf("expected symlink rejection error on Open, got %v", err)
+		if _, err := resStrictLink.Open("virtual/link.proto"); !errors.Is(err, ErrExternalSymlink) {
+			t.Fatalf("Open(strict exact symlink) = %v, want ErrExternalSymlink", err)
 		}
-		if _, err := resStrictLink.ResolveDiskPath("virtual/link.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-			t.Fatalf("expected symlink rejection error on ResolveDiskPath, got %v", err)
+		if _, err := resStrictLink.ResolveDiskPath("virtual/link.proto"); !errors.Is(err, ErrExternalSymlink) {
+			t.Fatalf("ResolveDiskPath(strict exact symlink) = %v, want ErrExternalSymlink", err)
+		}
+		if _, err := resStrictLink.ResolveVirtualPath(symlinkFile); !errors.Is(err, ErrExternalSymlink) {
+			t.Fatalf("ResolveVirtualPath(strict exact symlink) = %v, want ErrExternalSymlink", err)
 		}
 		if strictDisc, err := resStrictLink.DiscoverProtoFiles(); err != nil || len(strictDisc) != 0 {
 			t.Fatalf("DiscoverProtoFiles(strict link) = (%v, %v), want ([], nil)", strictDisc, err)
+		}
+		strictPMs, err := resStrictLink.prepareMappings()
+		if err != nil {
+			t.Fatalf("prepareMappings(strict link): %v", err)
+		}
+		defer closePreparedMappings(strictPMs)
+		if _, pErr := resStrictLink.probePrepared(strictPMs[0], "virtual/link.proto"); !errors.Is(pErr, ErrExternalSymlink) {
+			t.Fatalf("probePrepared(strict exact symlink) = %v, want ErrExternalSymlink", pErr)
+		}
+
+		// Lower-precedence regular file behind a fail-closed exact-file symlink mapping must NOT leak in DiscoverProtoFiles.
+		fallbackExactDir := filepath.Join(tmp, "fallback_exact_dir")
+		if err := os.MkdirAll(filepath.Join(fallbackExactDir, "virtual"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fallbackExactDir, "virtual", "link.proto"), wantBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resStrictWithFallback, err := NewMappings(
+			DefaultOptions(),
+			Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile},
+			Mapping{DiskPath: fallbackExactDir},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disc, err := resStrictWithFallback.DiscoverProtoFiles(); err != nil || len(disc) != 0 {
+			t.Fatalf("DiscoverProtoFiles(strict exact symlink shadowing fallback) = (%v, %v), want ([], nil)", disc, err)
+		}
+
+		// Mid-open file identity mismatch fails closed with ErrExternalSymlink.
+		otherFile := filepath.Join(tmp, "other_schema.proto")
+		if err := os.WriteFile(otherFile, []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		infoReal, err := os.Stat(realFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infoOther, err := os.Stat(otherFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkConfinedFileIdentity(realFile, infoReal, infoReal); err != nil {
+			t.Fatalf("checkConfinedFileIdentity(same file) = %v, want nil", err)
+		}
+		if err := checkConfinedFileIdentity(realFile, infoReal, infoOther); !errors.Is(err, ErrExternalSymlink) {
+			t.Fatalf("checkConfinedFileIdentity(swapped file) = %v, want ErrExternalSymlink", err)
 		}
 
 		resAllowLink, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{VirtualPrefix: "virtual/link.proto", DiskPath: symlinkFile})
@@ -462,12 +676,51 @@ func TestExactSingleFileMappingsAndSymlinkConfinement(t *testing.T) {
 		if gotGood, err := resPrefixedDirLink.Open("vendor/good.proto"); err != nil || !bytes.Equal(gotGood, wantBytes) {
 			t.Fatalf("Open(vendor/good.proto) = (%q, %v), want %q", gotGood, err, wantBytes)
 		}
-		if _, err := resPrefixedDirLink.Open("vendor/escape.proto"); err == nil || errors.Is(err, source.ErrNotFound) {
-			t.Fatalf("Open(vendor/escape.proto) = %v, want fail-closed confinement error without fallback", err)
+		var vendorPathErr *os.PathError
+		if _, err := resPrefixedDirLink.Open("vendor/escape.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &vendorPathErr) {
+			t.Fatalf("Open(vendor/escape.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+		}
+		vendorPathErr = nil
+		if _, err := resPrefixedDirLink.ResolveDiskPath("vendor/escape.proto"); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &vendorPathErr) {
+			t.Fatalf("ResolveDiskPath(vendor/escape.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
+		}
+		vendorPathErr = nil
+		if _, err := resPrefixedDirLink.ResolveVirtualPath(filepath.Join(symlinkVendorDir, "escape.proto")); !errors.Is(err, ErrExternalSymlink) || !errors.As(err, &vendorPathErr) {
+			t.Fatalf("ResolveVirtualPath(vendor/escape.proto) = %v, want ErrExternalSymlink wrapping *os.PathError", err)
 		}
 		prefixedDisc, err := resPrefixedDirLink.DiscoverProtoFiles()
 		if err != nil || !slices.Equal(prefixedDisc, []string{"fallback_only.proto", "vendor/good.proto"}) {
 			t.Fatalf("DiscoverProtoFiles(prefixed symlink dir) = (%v, %v), want [fallback_only.proto vendor/good.proto]", prefixedDisc, err)
+		}
+
+		// Direct boundary checks on wrapRootEscapeError (nil root, nil err, non-escape err, closed root, escape err).
+		openRoot, err := os.OpenRoot(realVendorDir)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer openRoot.Close()
+		if got := wrapRootEscapeError(openRoot, nil); got != nil {
+			t.Fatalf("wrapRootEscapeError(openRoot, nil) = %v, want nil", got)
+		}
+		if got := wrapRootEscapeError(nil, os.ErrPermission); !errors.Is(got, os.ErrPermission) || errors.Is(got, ErrExternalSymlink) {
+			t.Fatalf("wrapRootEscapeError(nil, ErrPermission) = %v, want untouched ErrPermission", got)
+		}
+		if got := wrapRootEscapeError(openRoot, os.ErrPermission); !errors.Is(got, os.ErrPermission) || errors.Is(got, ErrExternalSymlink) {
+			t.Fatalf("wrapRootEscapeError(openRoot, ErrPermission) = %v, want untouched ErrPermission", got)
+		}
+		_, rawEscErr := openRoot.Stat("..")
+		var wrappedPathErr *os.PathError
+		if got := wrapRootEscapeError(openRoot, rawEscErr); !errors.Is(got, ErrExternalSymlink) || !errors.As(got, &wrappedPathErr) {
+			t.Fatalf("wrapRootEscapeError(openRoot, rawEscErr) = %v, want ErrExternalSymlink wrapping *os.PathError", got)
+		}
+		closedRoot, err := os.OpenRoot(realVendorDir)
+		if err != nil {
+			t.Fatalf("os.OpenRoot(closedRoot): %v", err)
+		}
+		_ = closedRoot.Close()
+		_, closedErr := closedRoot.Open(".")
+		if got := wrapRootEscapeError(closedRoot, closedErr); !errors.Is(got, os.ErrClosed) || errors.Is(got, ErrExternalSymlink) {
+			t.Fatalf("wrapRootEscapeError(closedRoot, closedErr) = %v, want untouched os.ErrClosed", got)
 		}
 	})
 }
@@ -496,8 +749,97 @@ func TestDiscoverProtoFilesBoundsSymlinkDAGAndRejectsNonRegularFiles(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := res.DiscoverProtoFiles(); err == nil {
-			t.Fatal("expected DiscoverProtoFiles to abort exponential symlink DAG with traversal limit error")
+		if _, err := res.DiscoverProtoFiles(); !errors.Is(err, ErrSymlinkLimit) {
+			t.Fatalf("DiscoverProtoFiles(exponential symlink DAG) = %v, want ErrSymlinkLimit", err)
+		}
+
+		leafDir := filepath.Join(tmp, fmt.Sprintf("d%02d", levels))
+		leafDirInfo, err := os.Stat(leafDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var atLimit []string
+		if err := res.walkMappingDir(
+			0, Mapping{DiskPath: tmp}, nil, "", leafDir,
+			[]os.FileInfo{leafDirInfo}, 1, true, &walkBudget{symlinkDirVisits: maxSymlinkDirVisits - 1},
+			func(_ int, vp string) { atLimit = append(atLimit, vp) },
+		); err != nil || !slices.Equal(atLimit, []string{"leaf.proto"}) {
+			t.Fatalf("walkMappingDir at maxSymlinkDirVisits = (%v, %v), want ([leaf.proto], nil)", atLimit, err)
+		}
+		if err := res.walkMappingDir(
+			0, Mapping{DiskPath: tmp}, nil, "", leafDir,
+			[]os.FileInfo{leafDirInfo}, 1, true, &walkBudget{symlinkDirVisits: maxSymlinkDirVisits},
+			func(int, string) {},
+		); !errors.Is(err, ErrSymlinkLimit) {
+			t.Fatalf("walkMappingDir above maxSymlinkDirVisits = %v, want ErrSymlinkLimit", err)
+		}
+	})
+
+	t.Run("symlink_depth_bounded", func(t *testing.T) {
+		tmp := t.TempDir()
+		hop0 := filepath.Join(tmp, "hop_00")
+		hop1 := filepath.Join(tmp, "hop_01")
+		for _, dir := range []string{hop0, hop1} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(hop1, "leaf.proto"), []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlinkOrSkipOnWindows(t, filepath.Join("..", "hop_01"), filepath.Join(hop0, "next"))
+
+		res, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{DiskPath: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hop0Info, err := os.Stat(hop0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Exact boundary: symlinkDepth == maxSymlinkDirDepth-1 admits the final hop,
+		// whereas symlinkDepth == maxSymlinkDirDepth rejects it with ErrSymlinkLimit.
+		var visited []string
+		if err := res.walkMappingDir(
+			0, Mapping{DiskPath: tmp}, nil, "hop_00", hop0,
+			[]os.FileInfo{hop0Info}, maxSymlinkDirDepth-1, true, &walkBudget{},
+			func(_ int, vp string) { visited = append(visited, vp) },
+		); err != nil || !slices.Equal(visited, []string{"hop_00/next/leaf.proto"}) {
+			t.Fatalf("walkMappingDir at maxSymlinkDirDepth-1 = (%v, %v), want ([hop_00/next/leaf.proto], nil)", visited, err)
+		}
+		if err := res.walkMappingDir(
+			0, Mapping{DiskPath: tmp}, nil, "hop_00", hop0,
+			[]os.FileInfo{hop0Info}, maxSymlinkDirDepth, true, &walkBudget{},
+			func(int, string) {},
+		); !errors.Is(err, ErrSymlinkLimit) {
+			t.Fatalf("walkMappingDir at maxSymlinkDirDepth = %v, want ErrSymlinkLimit", err)
+		}
+
+		if runtime.GOOS == "linux" {
+			// Linux MAXSYMLINKS (40) exceeds maxSymlinkDirDepth (32), allowing an
+			// end-to-end 33-hop chain through DiscoverProtoFiles without ELOOP.
+			chainTmp := t.TempDir()
+			const chainDepth = maxSymlinkDirDepth + 1
+			for i := 0; i <= chainDepth; i++ {
+				if err := os.MkdirAll(filepath.Join(chainTmp, fmt.Sprintf("hop_%02d", i)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(chainTmp, fmt.Sprintf("hop_%02d", chainDepth), "leaf.proto"), []byte("syntax = \"proto3\";\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for i := range chainDepth {
+				parent := filepath.Join(chainTmp, fmt.Sprintf("hop_%02d", i))
+				target := filepath.Join("..", fmt.Sprintf("hop_%02d", i+1))
+				mustSymlinkOrSkipOnWindows(t, target, filepath.Join(parent, "next"))
+			}
+			chainRes, err := NewMappings(Options{AllowExternalSymlinks: true}, Mapping{DiskPath: chainTmp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := chainRes.DiscoverProtoFiles(); !errors.Is(err, ErrSymlinkLimit) {
+				t.Fatalf("DiscoverProtoFiles(deep symlink chain) = %v, want ErrSymlinkLimit", err)
+			}
 		}
 	})
 

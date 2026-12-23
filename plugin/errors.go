@@ -46,9 +46,11 @@ type Error struct {
 	InsertionPoint string
 	Reason         string
 	Err            error
+	Cause          error
 }
 
-// Error formats e with any non-empty plugin, file, and insertion-point context.
+// Error formats e with any non-empty plugin, file, insertion-point, reason, and
+// underlying cause context.
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
@@ -57,8 +59,15 @@ func (e *Error) Error() string {
 	if e.Plugin != "" {
 		prefix = e.Plugin
 	}
-	reason := e.Reason
-	if reason == "" && e.Err != nil {
+	var reason string
+	switch {
+	case e.Reason != "" && e.Cause != nil:
+		reason = e.Reason + ": " + e.Cause.Error()
+	case e.Reason != "":
+		reason = e.Reason
+	case e.Cause != nil:
+		reason = e.Cause.Error()
+	case e.Err != nil:
 		reason = e.Err.Error()
 	}
 	if e.File != "" && e.InsertionPoint != "" {
@@ -79,10 +88,20 @@ func (e *Error) Error() string {
 	return prefix
 }
 
-// Unwrap returns the underlying sentinel or wrapped error.
-func (e *Error) Unwrap() error {
+// Unwrap returns the non-nil domain sentinel and underlying cause so errors.Is
+// and errors.As traverse both chains.
+func (e *Error) Unwrap() []error {
 	if e == nil {
 		return nil
 	}
-	return e.Err
+	switch {
+	case e.Err != nil && e.Cause != nil:
+		return []error{e.Err, e.Cause}
+	case e.Err != nil:
+		return []error{e.Err}
+	case e.Cause != nil:
+		return []error{e.Cause}
+	default:
+		return nil
+	}
 }

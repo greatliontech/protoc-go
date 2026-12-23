@@ -283,9 +283,9 @@ func (r *Response) NewGeneratedFile(name string) (*GeneratedFile, error) {
 	}
 	if err := validateOutputPath(name); err != nil {
 		return nil, &Error{
-			File:   name,
-			Reason: err.Error(),
-			Err:    ErrInvalidResponse,
+			File:  name,
+			Err:   ErrInvalidResponse,
+			Cause: err,
 		}
 	}
 	gf := &GeneratedFile{name: name}
@@ -303,8 +303,8 @@ func (r *Response) NewInsertion(name, insertionPoint string) (*GeneratedFile, er
 		return nil, &Error{
 			File:           name,
 			InsertionPoint: insertionPoint,
-			Reason:         err.Error(),
 			Err:            ErrInvalidResponse,
+			Cause:          err,
 		}
 	}
 	if insertionPoint == "" {
@@ -329,22 +329,41 @@ func (r *Response) EmitMetadataSidecar(gf *GeneratedFile) (*GeneratedFile, error
 	if gf == nil {
 		return nil, &Error{Reason: "nil GeneratedFile", Err: ErrInvalidResponse}
 	}
-	sidecar, err := r.NewGeneratedFile(gf.Name() + ".pb.meta")
+	sidecarName := gf.Name() + ".pb.meta"
+	formatted, err := encodeMetadataSidecar(
+		sidecarName,
+		&descriptorpb.GeneratedCodeInfo{Annotation: gf.Annotations()},
+		prototext.MarshalOptions{
+			Multiline: true,
+			Resolver:  new(protoregistry.Types),
+		}.Marshal,
+	)
 	if err != nil {
 		return nil, err
 	}
-	gci := &descriptorpb.GeneratedCodeInfo{
-		Annotation: gf.Annotations(),
-	}
-	formatted, mErr := prototext.MarshalOptions{
-		Multiline: true,
-		Resolver:  new(protoregistry.Types),
-	}.Marshal(gci)
-	if mErr != nil {
-		return nil, mErr
+	sidecar, err := r.NewGeneratedFile(sidecarName)
+	if err != nil {
+		return nil, err
 	}
 	_, _ = sidecar.Write(formatted)
 	return sidecar, nil
+}
+
+func encodeMetadataSidecar(
+	sidecarName string,
+	gci *descriptorpb.GeneratedCodeInfo,
+	marshal func(proto.Message) ([]byte, error),
+) ([]byte, error) {
+	formatted, err := marshal(gci)
+	if err != nil {
+		return nil, &Error{
+			File:   sidecarName,
+			Reason: "marshaling GeneratedCodeInfo sidecar",
+			Err:    ErrInvalidResponse,
+			Cause:  err,
+		}
+	}
+	return formatted, nil
 }
 
 // SetError records a semantic generator error message to be returned via
@@ -500,7 +519,12 @@ func Run(
 	}
 	inBytes, err := io.ReadAll(r)
 	if err != nil {
-		return fmt.Errorf("reading CodeGeneratorRequest: %w", err)
+		return &Error{
+			Plugin: opts.PluginName,
+			Reason: "reading CodeGeneratorRequest",
+			Err:    ErrInvalidRequest,
+			Cause:  err,
+		}
 	}
 	rawReq := &pluginpb.CodeGeneratorRequest{}
 	unmarshalOpts := proto.UnmarshalOptions{
@@ -509,20 +533,47 @@ func Run(
 	if err := unmarshalOpts.Unmarshal(inBytes, rawReq); err != nil {
 		return &Error{
 			Plugin: opts.PluginName,
-			Reason: fmt.Sprintf("unmarshaling CodeGeneratorRequest: %v", err),
+			Reason: "unmarshaling CodeGeneratorRequest",
 			Err:    ErrInvalidRequest,
+			Cause:  err,
 		}
 	}
 	rawResp, err := Execute(ctx, rawReq, opts, handler)
 	if err != nil {
 		return err
 	}
-	outBytes, err := proto.MarshalOptions{Deterministic: true}.Marshal(rawResp)
+	return writeEncodedResponse(
+		opts.PluginName,
+		w,
+		rawResp,
+		proto.MarshalOptions{Deterministic: true}.Marshal,
+	)
+}
+
+func writeEncodedResponse(
+	pluginName string,
+	w io.Writer,
+	rawResp *pluginpb.CodeGeneratorResponse,
+	marshal func(proto.Message) ([]byte, error),
+) error {
+	outBytes, err := marshal(rawResp)
 	if err != nil {
-		return fmt.Errorf("marshaling CodeGeneratorResponse: %w", err)
+		return &Error{
+			Plugin: pluginName,
+			Reason: "marshaling CodeGeneratorResponse",
+			Err:    ErrInvalidResponse,
+			Cause:  err,
+		}
 	}
-	_, err = w.Write(outBytes)
-	return err
+	if _, err := w.Write(outBytes); err != nil {
+		return &Error{
+			Plugin: pluginName,
+			Reason: "writing CodeGeneratorResponse",
+			Err:    ErrInvalidResponse,
+			Cause:  err,
+		}
+	}
+	return nil
 }
 
 // OutputFile holds a materialized generated file after chunk assembly and
@@ -690,8 +741,9 @@ func UnmarshalResponse(wire []byte) (*pluginpb.CodeGeneratorResponse, error) {
 	}
 	if err := unmarshalOpts.Unmarshal(wire, resp); err != nil {
 		return nil, &Error{
-			Reason: fmt.Sprintf("unmarshaling CodeGeneratorResponse: %v", err),
+			Reason: "unmarshaling CodeGeneratorResponse",
 			Err:    ErrInvalidResponse,
+			Cause:  err,
 		}
 	}
 	return resp, nil
@@ -914,8 +966,9 @@ func ApplyResponse(
 					Plugin:         pluginName,
 					File:           name,
 					InsertionPoint: insPoint,
-					Reason:         fmt.Sprintf("invalid output file name: %v", err),
+					Reason:         "invalid output file name",
 					Err:            ErrInvalidResponse,
+					Cause:          err,
 				}
 			}
 			info, err := cloneGCI(name, insPoint, f.GetGeneratedCodeInfo())
@@ -936,8 +989,9 @@ func ApplyResponse(
 				return nil, &Error{
 					Plugin: pluginName,
 					File:   name,
-					Reason: fmt.Sprintf("invalid output file name: %v", err),
+					Reason: "invalid output file name",
 					Err:    ErrInvalidResponse,
+					Cause:  err,
 				}
 			}
 			info, err := cloneGCI(name, "", f.GetGeneratedCodeInfo())

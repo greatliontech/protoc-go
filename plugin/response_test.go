@@ -13,6 +13,7 @@ import (
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -297,11 +298,14 @@ extend google.protobuf.MessageOptions {
 	}
 	// Bare error response (`SupportedFeatures == 0`, no edition bounds, even with partial `File` chunks)
 	// against an Edition 2026 target MUST surface `ErrGeneratorFailure` without being masked by `ErrUnsupportedFeature`!
-	if _, err := ApplyResponse("gen-bare-err", hydratedReq.FilesToGenerate(), nil, &pluginpb.CodeGeneratorResponse{
+	_, bareErr := ApplyResponse("gen-bare-err", hydratedReq.FilesToGenerate(), nil, &pluginpb.CodeGeneratorResponse{
 		Error: proto.String("invalid option foo=bar"),
 		File:  []*pluginpb.CodeGeneratorResponse_File{{Content: proto.String("partial")}},
-	}); !errors.Is(err, ErrGeneratorFailure) || !strings.Contains(err.Error(), "invalid option foo=bar") {
-		t.Fatalf("expected bare error response on editions target to report ErrGeneratorFailure with plugin message, got %v", err)
+	})
+	var barePlugErr *Error
+	if !errors.Is(bareErr, ErrGeneratorFailure) || !errors.As(bareErr, &barePlugErr) ||
+		barePlugErr.Plugin != "gen-bare-err" || barePlugErr.Reason != "invalid option foo=bar" {
+		t.Fatalf("expected bare error response on editions target to report ErrGeneratorFailure with structured Plugin/Reason, got %v", bareErr)
 	}
 	// When `resp.Error == nil`, `ApplyResponse` MUST enforce `CheckCapabilities` ahead of chunk/insertion
 	// processing and preserve `contSet` unmutated!
@@ -404,7 +408,7 @@ extend google.protobuf.MessageOptions {
 		t.Fatalf("expected plain.rs.pb.meta sidecar to be created when insertion supplies GeneratedCodeInfo")
 	}
 	decodedCreatedMeta := &descriptorpb.GeneratedCodeInfo{}
-	if err := proto.Unmarshal(createdMetaFile.Bytes(), decodedCreatedMeta); err != nil {
+	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(createdMetaFile.Bytes(), decodedCreatedMeta); err != nil {
 		t.Fatalf("Unmarshal(plain.rs.pb.meta): %v", err)
 	}
 	plainOut, _ := afterCreatedMeta.File("plain.rs")
@@ -526,12 +530,25 @@ extend google.protobuf.MessageOptions {
 	// Verify binary wire `.pb.meta` sidecar stayed valid binary wire and matches mGCI!
 	mMetaFile, _ := afterWireIns.File("m.rs.pb.meta")
 	decodedWireMeta := &descriptorpb.GeneratedCodeInfo{}
-	if err := proto.Unmarshal(mMetaFile.Bytes(), decodedWireMeta); err != nil {
+	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(mMetaFile.Bytes(), decodedWireMeta); err != nil {
 		t.Fatalf("binary wire .pb.meta failed wire Unmarshal: %v", err)
 	}
 	if !proto.Equal(decodedWireMeta, mGCI) {
 		t.Fatalf("binary wire .pb.meta mismatch: got %v, want %v", decodedWireMeta, mGCI)
 	}
+}
+
+type insertionPointPlan struct {
+	indentSpaces int
+	inlineMarker bool
+}
+
+type insertionChunkPlan struct {
+	pointSlot       int
+	headToken       string
+	extraTokens     []string
+	splitStream     bool
+	trailingNewline bool
 }
 
 func TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid(t *testing.T) {
@@ -549,74 +566,179 @@ func TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid(t *te
 	mf, _ := compRes.Set().FileByPath("m.proto")
 	msg := mf.Messages().ByName("M")
 
+	tokGen := protogen.IdentGen("tok")
+	pointPlanGen := rapid.Custom(func(rt *rapid.T) insertionPointPlan {
+		return insertionPointPlan{
+			indentSpaces: rapid.IntRange(0, 6).Draw(rt, "indent"),
+			inlineMarker: rapid.Bool().Draw(rt, "inline_marker"),
+		}
+	})
+	chunkPlanGen := rapid.Custom(func(rt *rapid.T) insertionChunkPlan {
+		return insertionChunkPlan{
+			pointSlot:       rapid.IntRange(0, 11).Draw(rt, "point_slot"),
+			headToken:       tokGen.Draw(rt, "head_tok"),
+			extraTokens:     rapid.SliceOfN(tokGen, 0, 2).Draw(rt, "extra_toks"),
+			splitStream:     rapid.Bool().Draw(rt, "split_stream"),
+			trailingNewline: rapid.Bool().Draw(rt, "trailing_nl"),
+		}
+	})
+
 	rapid.Check(t, func(rt *rapid.T) {
-		indentSpaces := rapid.IntRange(0, 6).Draw(rt, "indent")
-		indent := strings.Repeat(" ", indentSpaces)
-		nInserts := rapid.IntRange(1, 4).Draw(rt, "n_inserts")
+		points := rapid.SliceOfN(pointPlanGen, 1, 3).Draw(rt, "points")
+		chunks := rapid.SliceOfN(chunkPlanGen, 1, 5).Draw(rt, "chunks")
 
 		baseResp := NewResponse(DefaultCapabilities())
 		gf, _ := baseResp.NewGeneratedFile("out.txt")
-		gf.P("header")
-		gf.P(indent, "// ", InsertionPointMarker("body"))
-		tailStart := gf.Len()
-		gf.P("footer_token")
-		gf.Annotate(msg, span.Span{Start: tailStart, End: tailStart + len("footer_token")})
+		headAnchor := "header_anchor"
+		gf.P(headAnchor)
+		gf.Annotate(msg, span.Span{Start: 0, End: len(headAnchor)})
+
+		var baseAnns []string
+		baseAnns = append(baseAnns, headAnchor)
+
+		pointNames := make([]string, len(points))
+		pointIndents := make([]string, len(points))
+		for i, pt := range points {
+			ptName := fmt.Sprintf("pt_%d", i)
+			pointNames[i] = ptName
+			if pt.inlineMarker {
+				pointIndents[i] = ""
+				gf.P(strings.Repeat(" ", pt.indentSpaces), "anchor(); /* ", InsertionPointMarker(ptName), " */")
+			} else {
+				ind := strings.Repeat(" ", pt.indentSpaces)
+				pointIndents[i] = ind
+				gf.P(ind, "// ", InsertionPointMarker(ptName))
+			}
+			midTok := fmt.Sprintf("between_%d", i)
+			midStart := gf.Len()
+			gf.P(midTok)
+			gf.Annotate(msg, span.Span{Start: midStart, End: midStart + len(midTok)})
+			baseAnns = append(baseAnns, midTok)
+		}
+		if _, err := baseResp.EmitMetadataSidecar(gf); err != nil {
+			rt.Fatalf("EmitMetadataSidecar: %v", err)
+		}
 		builtBase, _ := baseResp.Build()
 
-		outSet, err := ApplyResponse("base", []*descriptor.File{mf}, nil, builtBase)
+		curSet, err := ApplyResponse("base", []*descriptor.File{mf}, nil, builtBase)
 		if err != nil {
 			rt.Fatalf("ApplyResponse(base): %v", err)
 		}
 
-		insResp := NewResponse(DefaultCapabilities())
-		var expectedSlices []string
-		for i := range nInserts {
-			ins, _ := insResp.NewInsertion("out.txt", "body")
-			multiline := rapid.Bool().Draw(rt, "multiline")
-			if multiline {
-				fnStart := ins.Len()
-				head := fmt.Sprintf("fn item_%d() {\n", i)
-				body := fmt.Sprintf("  val_%d\n}", i)
-				ins.WriteString(head)
-				ins.WriteString(body)
-				fnEnd := ins.Len()
-				ins.WriteString("\n")
-				ins.Annotate(msg, span.Span{Start: fnStart, End: fnEnd})
-				expectedSlices = append(expectedSlices, head+indent+fmt.Sprintf("  val_%d\n", i)+indent+"}")
+		insProto := &pluginpb.CodeGeneratorResponse{
+			SupportedFeatures: proto.Uint64(DefaultCapabilities().SupportedFeatures),
+		}
+		insertedByPoint := make([][]string, len(points))
+		orderedMarkersByPoint := make([][]string, len(points))
 
-				tok := fmt.Sprintf("after_%d", i)
-				tStart := ins.Len() + len("tail ")
-				ins.P("tail ", tok)
-				ins.Annotate(msg, span.Span{Start: tStart, End: tStart + len(tok)})
-				expectedSlices = append(expectedSlices, tok)
+		for cIdx, ch := range chunks {
+			pIdx := ch.pointSlot % len(points)
+			effIndent := pointIndents[pIdx]
+			insBuilder := NewResponse(DefaultCapabilities())
+			insGF, err := insBuilder.NewInsertion("out.txt", pointNames[pIdx])
+			if err != nil {
+				rt.Fatalf("NewInsertion: %v", err)
+			}
+
+			uniqueTag := fmt.Sprintf("%s_c%d", ch.headToken, cIdx)
+			orderedMarkersByPoint[pIdx] = append(orderedMarkersByPoint[pIdx], uniqueTag)
+
+			if len(ch.extraTokens) == 0 {
+				const prefix = "item "
+				insGF.WriteString(prefix + uniqueTag)
+				if ch.trailingNewline {
+					insGF.WriteString("\n")
+				}
+				insGF.Annotate(msg, span.Span{Start: len(prefix), End: len(prefix) + len(uniqueTag)})
+				insertedByPoint[pIdx] = append(insertedByPoint[pIdx], uniqueTag)
 			} else {
-				tok := fmt.Sprintf("item_%d", i)
-				ins.P("prefix ", tok)
-				ins.Annotate(msg, span.Span{Start: len("prefix "), End: len("prefix ") + len(tok)})
-				expectedSlices = append(expectedSlices, tok)
+				blockStart := insGF.Len()
+				line0 := "fn " + uniqueTag + "() {\n"
+				line1 := "  " + ch.extraTokens[0]
+				insGF.WriteString(line0)
+				insGF.WriteString(line1)
+				blockEnd := insGF.Len()
+				insGF.WriteString("\n")
+				insGF.Annotate(msg, span.Span{Start: blockStart, End: blockEnd})
+				insertedByPoint[pIdx] = append(insertedByPoint[pIdx], line0+effIndent+line1)
+
+				for eIdx, extra := range ch.extraTokens[1:] {
+					tailTok := fmt.Sprintf("%s_%d_%d", extra, cIdx, eIdx)
+					tStart := insGF.Len() + len("  let ")
+					insGF.WriteString("  let " + tailTok + "\n")
+					insGF.Annotate(msg, span.Span{Start: tStart, End: tStart + len(tailTok)})
+					insertedByPoint[pIdx] = append(insertedByPoint[pIdx], tailTok)
+				}
+				insGF.WriteString("}")
+				if ch.trailingNewline {
+					insGF.WriteString("\n")
+				}
+			}
+
+			singleBuilt, _ := insBuilder.Build()
+			fileChunk := singleBuilt.File[0]
+			if ch.splitStream && len(fileChunk.GetContent()) > 1 {
+				rawText := fileChunk.GetContent()
+				mid := len(rawText) / 2
+				first := proto.Clone(fileChunk).(*pluginpb.CodeGeneratorResponse_File)
+				first.Content = proto.String(rawText[:mid])
+				cont := &pluginpb.CodeGeneratorResponse_File{
+					Content: proto.String(rawText[mid:]),
+				}
+				insProto.File = append(insProto.File, first, cont)
+			} else {
+				insProto.File = append(insProto.File, fileChunk)
 			}
 		}
-		builtIns, _ := insResp.Build()
 
-		finalSet, err := ApplyResponse("ins", []*descriptor.File{mf}, outSet, builtIns)
+		finalSet, err := ApplyResponse("ins", []*descriptor.File{mf}, curSet, insProto)
 		if err != nil {
 			rt.Fatalf("ApplyResponse(ins): %v", err)
 		}
 		finalFile, _ := finalSet.File("out.txt")
 		text := finalFile.String()
 		gci := finalFile.GeneratedCodeInfo()
-		if len(gci.GetAnnotation()) != len(expectedSlices)+1 {
-			rt.Fatalf("annotations len = %d, want %d", len(gci.GetAnnotation()), len(expectedSlices)+1)
+
+		// Verify response-order preservation within every insertion point.
+		for pIdx, seq := range orderedMarkersByPoint {
+			prevPos := -1
+			for _, marker := range seq {
+				pos := strings.Index(text, marker)
+				if pos <= prevPos {
+					rt.Fatalf("point %d marker %q appeared at %d (prev %d) in:\n%s", pIdx, marker, pos, prevPos, text)
+				}
+				prevPos = pos
+			}
 		}
-		for i, want := range expectedSlices {
+
+		// Expected merged annotation order: headAnchor, then for each point i its
+		// spliced insertion annotations in response order followed by between_i.
+		var wantSlices []string
+		wantSlices = append(wantSlices, baseAnns[0])
+		for pIdx := range points {
+			wantSlices = append(wantSlices, insertedByPoint[pIdx]...)
+			wantSlices = append(wantSlices, baseAnns[pIdx+1])
+		}
+		if len(gci.GetAnnotation()) != len(wantSlices) {
+			rt.Fatalf("annotations len = %d, want %d", len(gci.GetAnnotation()), len(wantSlices))
+		}
+		for i, want := range wantSlices {
 			ann := gci.Annotation[i]
 			if got := text[ann.GetBegin():ann.GetEnd()]; got != want {
 				rt.Fatalf("annotation[%d] sliced %q, want %q in:\n%s", i, got, want, text)
 			}
 		}
-		footerAnn := gci.Annotation[len(expectedSlices)]
-		if got := text[footerAnn.GetBegin():footerAnn.GetEnd()]; got != "footer_token" {
-			rt.Fatalf("shifted footer annotation sliced %q, want \"footer_token\" in:\n%s", got, text)
+
+		metaFile, ok := finalSet.File("out.txt.pb.meta")
+		if !ok {
+			rt.Fatalf("missing out.txt.pb.meta sidecar")
+		}
+		parsedMeta := &descriptorpb.GeneratedCodeInfo{}
+		if err := (prototext.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(metaFile.Bytes(), parsedMeta); err != nil {
+			rt.Fatalf("Unmarshal(out.txt.pb.meta): %v", err)
+		}
+		if !proto.Equal(parsedMeta, gci) {
+			rt.Fatalf("sidecar GeneratedCodeInfo diverged from in-memory GeneratedCodeInfo")
 		}
 	})
 }

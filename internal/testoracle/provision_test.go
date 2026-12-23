@@ -108,8 +108,9 @@ func TestProvisionSourceReusePinReportingAndRefusalCases(t *testing.T) {
 
 	// Empty repoRoot must report custom pin (not DefaultPin) in RefusedError!
 	_, emptyErr := ProvisionSource(t.Context(), "", ProvisionOptions{Pin: pin})
-	if !errors.Is(emptyErr, ErrRefused) || !strings.Contains(emptyErr.Error(), "v99.0") {
-		t.Fatalf("empty repoRoot error = %v, want ErrRefused naming v99.0", emptyErr)
+	var refErr *RefusedError
+	if !errors.Is(emptyErr, ErrRefused) || !errors.As(emptyErr, &refErr) || refErr.Pin != pin.Summary() {
+		t.Fatalf("empty repoRoot error = %v, want *RefusedError with Pin %q", emptyErr, pin.Summary())
 	}
 
 	workRoot := t.TempDir()
@@ -191,8 +192,10 @@ func TestProvisionProtocManifestIntegrityAcrossAllInstalledProtos(t *testing.T) 
 		CMakeArgs:       []string{"-DCMAKE_BUILD_TYPE=Release"},
 	}
 
-	if _, emptyErr := ProvisionProtoc(t.Context(), "", ProvisionOptions{Pin: pin}); !errors.Is(emptyErr, ErrRefused) || !strings.Contains(emptyErr.Error(), "v99.1") {
-		t.Fatalf("empty repoRoot ProvisionProtoc error = %v, want ErrRefused naming v99.1", emptyErr)
+	_, emptyErr := ProvisionProtoc(t.Context(), "", ProvisionOptions{Pin: pin})
+	var refErr *RefusedError
+	if !errors.Is(emptyErr, ErrRefused) || !errors.As(emptyErr, &refErr) || refErr.Pin != pin.Summary() {
+		t.Fatalf("empty repoRoot ProvisionProtoc error = %v, want *RefusedError with Pin %q", emptyErr, pin.Summary())
 	}
 
 	stubDir := t.TempDir()

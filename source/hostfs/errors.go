@@ -17,6 +17,15 @@ const (
 	// ErrShadowed indicates that a host disk path maps to a virtual path that is
 	// shadowed by an existing file in an earlier higher-precedence mapping.
 	ErrShadowed sentinelError = "hostfs: disk path shadowed by earlier mapping"
+
+	// ErrExternalSymlink indicates that a symbolic link resolved outside its
+	// confined include root, was rejected when AllowExternalSymlinks is false,
+	// or changed concurrently during a confined file open.
+	ErrExternalSymlink sentinelError = "hostfs: external symlink rejected"
+
+	// ErrSymlinkLimit indicates that directory discovery exceeded the
+	// per-mapping symbolic-link visit budget or nested depth limit.
+	ErrSymlinkLimit sentinelError = "hostfs: symlink traversal limit exceeded"
 )
 
 // ShadowedError reports that DiskPath maps to VirtualPath under a configured

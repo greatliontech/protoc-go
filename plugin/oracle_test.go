@@ -314,8 +314,9 @@ export message Beta {
 	}
 
 	if !proto.Equal(gotNormalized, wantReq) {
+		fmtText := prototext.MarshalOptions{Multiline: true, Resolver: new(protoregistry.Types)}
 		t.Fatalf("CodeGeneratorRequest mismatch against reference compiler:\ngot:\n%s\nwant:\n%s",
-			prototext.Format(gotNormalized), prototext.Format(wantReq))
+			fmtText.Format(gotNormalized), fmtText.Format(wantReq))
 	}
 }
 
@@ -396,20 +397,21 @@ export message Order {
 	}
 
 	wantMeta := &descriptorpb.GeneratedCodeInfo{}
-	if err := prototext.Unmarshal(oracleOuts["gen/model.txt.pb.meta"], wantMeta); err != nil {
-		t.Fatalf("prototext.Unmarshal(oracle .pb.meta): %v", err)
+	if err := (prototext.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(oracleOuts["gen/model.txt.pb.meta"], wantMeta); err != nil {
+		t.Fatalf("Unmarshal(oracle .pb.meta): %v", err)
 	}
 	if !proto.Equal(gotModel.GeneratedCodeInfo(), wantMeta) {
+		fmtText := prototext.MarshalOptions{Multiline: true, Resolver: new(protoregistry.Types)}
 		t.Fatalf("GeneratedCodeInfo shift mismatch against reference compiler:\ngot:\n%s\nwant:\n%s",
-			prototext.Format(gotModel.GeneratedCodeInfo()), prototext.Format(wantMeta))
+			fmtText.Format(gotModel.GeneratedCodeInfo()), fmtText.Format(wantMeta))
 	}
 	gotMetaSidecar, ok := out2.File("gen/model.txt.pb.meta")
 	if !ok {
 		t.Fatalf("missing gen/model.txt.pb.meta sidecar")
 	}
 	parsedGotSidecar := &descriptorpb.GeneratedCodeInfo{}
-	if err := prototext.Unmarshal(gotMetaSidecar.Bytes(), parsedGotSidecar); err != nil {
-		t.Fatalf("prototext.Unmarshal(got sidecar): %v", err)
+	if err := (prototext.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(gotMetaSidecar.Bytes(), parsedGotSidecar); err != nil {
+		t.Fatalf("Unmarshal(got sidecar): %v", err)
 	}
 	if !proto.Equal(parsedGotSidecar, wantMeta) {
 		t.Fatalf(".pb.meta sidecar GeneratedCodeInfo mismatch against reference compiler")
@@ -459,8 +461,9 @@ export message Order {
 		t.Fatalf("Unmarshal(got wire .pb.meta): %v", err)
 	}
 	if !proto.Equal(gotWireMeta, wantWireMeta) {
+		fmtText := prototext.MarshalOptions{Multiline: true, Resolver: new(protoregistry.Types)}
 		t.Fatalf("created binary wire .pb.meta mismatch against reference compiler:\ngot:\n%s\nwant:\n%s",
-			prototext.Format(gotWireMeta), prototext.Format(wantWireMeta))
+			fmtText.Format(gotWireMeta), fmtText.Format(wantWireMeta))
 	}
 
 	// 2. Capability gate rejection parity (`no_editions`, `max_2024`, and `no_p3opt`)!

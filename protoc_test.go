@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/format"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/proto"
@@ -154,58 +154,88 @@ export message Event {
 func TestRootFacadeEquivalenceRapid(t *testing.T) {
 	t.Parallel()
 
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 4
+	dagCfg.MaxImportsPerFile = 3
+	dagCfg.AllowOptionImports = true
+	dagCfg.IncludeComments = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		ed := rapid.SampledFrom([]string{`syntax = "proto2";`, `syntax = "proto3";`, `edition = "2024";`, `edition = "2026";`}).Draw(rt, "header")
-		fieldNo := rapid.IntRange(1, 500).Draw(rt, "field_no")
-		msgVis := ""
-		fieldLabel := ""
-		switch ed {
-		case `syntax = "proto2";`:
-			fieldLabel = "optional "
-		case `edition = "2026";`:
-			msgVis = "export "
-		}
-		src := []byte(fmt.Sprintf("%s\npackage p;\n%smessage Item {\n  %sstring name = %d;\n}\n", ed, msgVis, fieldLabel, fieldNo))
+		dag := dagGen.Draw(rt, "dag")
+		includeSourceInfo := rapid.Bool().Draw(rt, "include_source_info")
+		retainSourceOpts := rapid.Bool().Draw(rt, "retain_source_opts")
 
-		// Lossless Parse preservation.
-		tree := Parse(src, DefaultParseOptions())
-		if !bytes.Equal(tree.Green().Bytes(), src) {
-			rt.Fatalf("Parse failed verbatim preservation")
+		formattedMap := make(map[string][]byte, len(dag.Files))
+		for _, gf := range dag.Files {
+			raw := []byte(gf.Source)
+
+			// Lossless Parse preservation.
+			tree := Parse(raw, ParseOptions{
+				File:                    gf.Path,
+				RequireSyntaxIdentifier: true,
+			})
+			if len(tree.Diagnostics()) != 0 {
+				rt.Fatalf("Parse(%s) diagnostics: %v", gf.Path, tree.Diagnostics())
+			}
+			if !bytes.Equal(tree.Green().Bytes(), raw) {
+				rt.Fatalf("Parse(%s) failed verbatim preservation", gf.Path)
+			}
+
+			// Idempotent Format preservation.
+			f1, err := Format(raw)
+			if err != nil {
+				rt.Fatalf("Format(%s): %v", gf.Path, err)
+			}
+			f2, err := Format(f1)
+			if err != nil || !bytes.Equal(f1, f2) {
+				rt.Fatalf("Format(%s) non-idempotent: err=%v", gf.Path, err)
+			}
+			formattedMap[gf.Path] = f1
 		}
 
-		// Idempotent Format preservation.
-		f1, err := Format(src)
-		if err != nil {
-			rt.Fatalf("Format: %v", err)
-		}
-		f2, err := Format(f1)
-		if err != nil || !bytes.Equal(f1, f2) {
-			rt.Fatalf("Format non-idempotent: err=%v", err)
-		}
-
-		// Root Compile matches subpackage compile.Compile bit-for-bit.
-		resMap := source.MustNewMap(map[string][]byte{"item.proto": f1})
+		resMap := source.MustNewMap(formattedMap)
 		rootOpts := DefaultCompileOptions()
 		rootOpts.Resolver = resMap
-		rootOpts.IncludeSourceInfo = true
-		rootOpts.RetainSourceOptions = true
+		rootOpts.IncludeSourceInfo = includeSourceInfo
+		rootOpts.RetainSourceOptions = retainSourceOpts
 
-		gotRoot, err := Compile(t.Context(), []string{"item.proto"}, rootOpts)
-		if err != nil {
-			rt.Fatalf("protoc.Compile: %v", err)
+		gotRoot, err := Compile(t.Context(), dag.EntryPaths, rootOpts)
+		if err != nil || gotRoot.HasErrors() {
+			rt.Fatalf("protoc.Compile: (%v, %v)", gotRoot, err)
 		}
-		gotSub, err := compile.Compile([]string{"item.proto"}, compile.Options{
+		gotSub, err := compile.Compile(dag.EntryPaths, compile.Options{
 			Resolver:               resMap,
 			IncludeStandardImports: true,
 			IncludeImports:         true,
-			IncludeSourceInfo:      true,
-			RetainSourceOptions:    true,
+			IncludeSourceInfo:      includeSourceInfo,
+			RetainSourceOptions:    retainSourceOpts,
 		})
-		if err != nil {
-			rt.Fatalf("compile.Compile: %v", err)
+		if err != nil || gotSub.HasErrors() {
+			rt.Fatalf("compile.Compile: (%v, %v)", gotSub, err)
 		}
 		if !proto.Equal(gotRoot.DescriptorSet(), gotSub.DescriptorSet()) {
 			rt.Fatalf("root Compile diverged from compile.Compile")
+		}
+
+		wsOpts := DefaultWorkspaceOptions()
+		wsOpts.Resolver = resMap
+		wsOpts.Files = dag.EntryPaths
+		ws, err := NewWorkspace(wsOpts)
+		if err != nil {
+			rt.Fatalf("NewWorkspace: %v", err)
+		}
+		wsCompOpts := workspace.DefaultCompileOptions()
+		wsCompOpts.IncludeImports = true
+		wsCompOpts.IncludeSourceInfo = includeSourceInfo
+		wsCompOpts.RetainSourceOptions = retainSourceOpts
+		gotWS, err := ws.Snapshot().Compile(dag.EntryPaths, wsCompOpts)
+		if err != nil || gotWS.HasErrors() {
+			rt.Fatalf("ws.Snapshot().Compile: (%v, %v)", gotWS, err)
+		}
+		if !proto.Equal(gotWS.DescriptorSet(), gotRoot.DescriptorSet()) {
+			rt.Fatalf("NewWorkspace.Snapshot().Compile diverged from protoc.Compile")
 		}
 	})
 }

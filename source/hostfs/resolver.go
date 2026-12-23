@@ -249,28 +249,37 @@ type preparedMapping struct {
 	root         *os.Root
 }
 
-// DiscoverProtoFiles walks r's configured mappings in precedence order and
-// returns a sorted, deduplicated slice of all visible canonical `.proto`
-// virtual paths resolvable through r.
-func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
-	if r == nil {
-		return nil, nil
-	}
-
-	pms := make([]preparedMapping, len(r.mappings))
-	defer func() {
-		for _, pm := range pms {
-			if pm.root != nil {
-				_ = pm.root.Close()
-			}
+func closePreparedMappings(pms []preparedMapping) {
+	for _, pm := range pms {
+		if pm.root != nil {
+			_ = pm.root.Close()
 		}
-	}()
+	}
+}
 
+func errExactSymlinkRejected(diskPath string) error {
+	return fmt.Errorf("%w: symlink %q rejected when AllowExternalSymlinks is false", ErrExternalSymlink, diskPath)
+}
+
+func wrapRootEscapeError(root *os.Root, err error) error {
+	if err == nil || root == nil {
+		return err
+	}
+	_, probeErr := root.Stat("..")
+	escapeErr := errors.Unwrap(probeErr)
+	if escapeErr != nil && !errors.Is(escapeErr, fs.ErrClosed) && errors.Is(err, escapeErr) {
+		return fmt.Errorf("%w: %w", ErrExternalSymlink, err)
+	}
+	return err
+}
+
+func (r *Resolver) prepareMappings() ([]preparedMapping, error) {
+	pms := make([]preparedMapping, len(r.mappings))
 	for i, m := range r.mappings {
 		pm := preparedMapping{mapping: m}
 		if !r.opts.AllowExternalSymlinks && m.VirtualPrefix != "" {
 			if linfo, lErr := os.Lstat(m.DiskPath); lErr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
-				pm.exactLinkErr = fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", m.DiskPath)
+				pm.exactLinkErr = errExactSymlinkRejected(m.DiskPath)
 			}
 		}
 		info, err := os.Stat(m.DiskPath)
@@ -280,6 +289,7 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 				pms[i] = pm
 				continue
 			}
+			closePreparedMappings(pms[:i])
 			return nil, err
 		}
 		pm.info = info
@@ -291,12 +301,29 @@ func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
 					pms[i] = pm
 					continue
 				}
+				closePreparedMappings(pms[:i])
 				return nil, rErr
 			}
 			pm.root = openedRoot
 		}
 		pms[i] = pm
 	}
+	return pms, nil
+}
+
+// DiscoverProtoFiles walks r's configured mappings in precedence order and
+// returns a sorted, deduplicated slice of all visible canonical `.proto`
+// virtual paths resolvable through r.
+func (r *Resolver) DiscoverProtoFiles() ([]string, error) {
+	if r == nil {
+		return nil, nil
+	}
+
+	pms, err := r.prepareMappings()
+	if err != nil {
+		return nil, err
+	}
+	defer closePreparedMappings(pms)
 
 	seen := make(map[string]bool, 32)
 	out := make([]string, 0, 32)
@@ -379,7 +406,7 @@ func (r *Resolver) probePrepared(pm preparedMapping, virtualPath string) (bool, 
 			if errors.Is(sErr, fs.ErrNotExist) || isNonDirRootAncestor(pm.root, localRel) {
 				return false, nil
 			}
-			return false, sErr
+			return false, wrapRootEscapeError(pm.root, sErr)
 		}
 		return info.Mode().IsRegular(), nil
 	}
@@ -408,7 +435,7 @@ func readDirEntries(root *os.Root, relSlashPrefix, diskDir string) ([]fs.DirEntr
 	}
 	f, err := root.Open(localRel)
 	if err != nil {
-		return nil, err
+		return nil, wrapRootEscapeError(root, err)
 	}
 	entries, readErr := f.ReadDir(-1)
 	_ = f.Close()
@@ -436,7 +463,7 @@ func (r *Resolver) walkMappingDir(
 	if underSymlink {
 		budget.symlinkDirVisits++
 		if budget.symlinkDirVisits > maxSymlinkDirVisits {
-			return fmt.Errorf("hostfs: symlink directory traversal limit (%d) exceeded under %q", maxSymlinkDirVisits, m.DiskPath)
+			return fmt.Errorf("%w: symlink directory traversal limit (%d) exceeded under %q", ErrSymlinkLimit, maxSymlinkDirVisits, m.DiskPath)
 		}
 	}
 	entries, err := readDirEntries(root, relSlashPrefix, diskDir)
@@ -503,7 +530,7 @@ func (r *Resolver) walkMappingDir(
 				targetInfo, statErr = os.Stat(childDisk)
 			}
 			if statErr != nil {
-				// Escaping or broken symlink cannot supply a file from this mapping;
+				// Escaping or broken symlink cannot supply a file from this mapping, and
 				// any lower-precedence candidate with the same virtual path will probe
 				// pms[srcIdx] first via probePrepared and fail closed if escaping.
 				continue
@@ -513,7 +540,7 @@ func (r *Resolver) walkMappingDir(
 					continue
 				}
 				if symlinkDepth+1 > maxSymlinkDirDepth {
-					return fmt.Errorf("hostfs: symlink directory depth limit (%d) exceeded under %q", maxSymlinkDirDepth, m.DiskPath)
+					return fmt.Errorf("%w: symlink directory depth limit (%d) exceeded under %q", ErrSymlinkLimit, maxSymlinkDirDepth, m.DiskPath)
 				}
 				if err := r.walkMappingDir(srcIdx, m, root, childRelSlash, childDisk, append(activeDirs, targetInfo), symlinkDepth+1, true, budget, consider); err != nil {
 					return err
@@ -593,7 +620,7 @@ func (r *Resolver) openMappingFile(m Mapping, virtualPath string) (*os.File, boo
 			if errors.Is(preErr, fs.ErrNotExist) || isNonDirRootAncestor(root, localRel) {
 				return nil, false, nil
 			}
-			return nil, false, fmt.Errorf("hostfs: stat %q in %q: %w", virtualPath, m.DiskPath, preErr)
+			return nil, false, fmt.Errorf("hostfs: stat %q in %q: %w", virtualPath, m.DiskPath, wrapRootEscapeError(root, preErr))
 		}
 		if !preInfo.Mode().IsRegular() {
 			return nil, false, nil
@@ -604,7 +631,7 @@ func (r *Resolver) openMappingFile(m Mapping, virtualPath string) (*os.File, boo
 			if errors.Is(openErr, fs.ErrNotExist) || isNonDirRootAncestor(root, localRel) {
 				return nil, false, nil
 			}
-			return nil, false, fmt.Errorf("hostfs: open %q in %q: %w", virtualPath, m.DiskPath, openErr)
+			return nil, false, fmt.Errorf("hostfs: open %q in %q: %w", virtualPath, m.DiskPath, wrapRootEscapeError(root, openErr))
 		}
 
 		info, infoErr := f.Stat()
@@ -661,7 +688,7 @@ func (r *Resolver) openExactMappingFile(diskFile string) (*os.File, bool, error)
 			return nil, false, fmt.Errorf("hostfs: lstat %q: %w", diskFile, lErr)
 		}
 		if linfo.Mode()&fs.ModeSymlink != 0 {
-			return nil, false, fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", diskFile)
+			return nil, false, errExactSymlinkRejected(diskFile)
 		}
 		if !linfo.Mode().IsRegular() {
 			return nil, false, nil
@@ -680,7 +707,7 @@ func (r *Resolver) openExactMappingFile(diskFile string) (*os.File, bool, error)
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, false, nil
 			}
-			return nil, false, fmt.Errorf("hostfs: open %q: %w", diskFile, err)
+			return nil, false, fmt.Errorf("hostfs: open %q: %w", diskFile, wrapRootEscapeError(parentRoot, err))
 		}
 		info, err := f.Stat()
 		if err != nil {
@@ -691,9 +718,9 @@ func (r *Resolver) openExactMappingFile(diskFile string) (*os.File, bool, error)
 			_ = f.Close()
 			return nil, false, nil
 		}
-		if !os.SameFile(linfo, info) {
+		if err := checkConfinedFileIdentity(diskFile, linfo, info); err != nil {
 			_ = f.Close()
-			return nil, false, fmt.Errorf("hostfs: %q changed concurrently during confined open", diskFile)
+			return nil, false, err
 		}
 		return f, true, nil
 	}
@@ -729,6 +756,13 @@ func (r *Resolver) openExactMappingFile(diskFile string) (*os.File, bool, error)
 	return f, true, nil
 }
 
+func checkConfinedFileIdentity(diskFile string, before, after os.FileInfo) error {
+	if !os.SameFile(before, after) {
+		return fmt.Errorf("%w: %q changed concurrently during confined open", ErrExternalSymlink, diskFile)
+	}
+	return nil
+}
+
 func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os.FileInfo, bool, error) {
 	relSlash, exact, matched := matchVirtualPrefix(virtualPath, m.VirtualPrefix)
 	if !matched {
@@ -744,7 +778,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 				return "", nil, false, err
 			}
 			if linfo.Mode()&fs.ModeSymlink != 0 {
-				return "", nil, false, fmt.Errorf("hostfs: symlink %q rejected when AllowExternalSymlinks is false", m.DiskPath)
+				return "", nil, false, errExactSymlinkRejected(m.DiskPath)
 			}
 			if !linfo.Mode().IsRegular() {
 				return "", nil, false, nil
@@ -795,7 +829,7 @@ func (r *Resolver) probeDiskCandidate(m Mapping, virtualPath string) (string, os
 			if errors.Is(sErr, fs.ErrNotExist) || isNonDirRootAncestor(root, localRel) {
 				return "", nil, false, nil
 			}
-			return "", nil, false, sErr
+			return "", nil, false, wrapRootEscapeError(root, sErr)
 		}
 		if !info.Mode().IsRegular() {
 			return "", nil, false, nil
