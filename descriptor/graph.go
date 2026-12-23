@@ -3,6 +3,7 @@ package descriptor
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -57,13 +58,14 @@ type (
 // Set holds an immutable, topologically ordered graph of materialized *File
 // descriptors together with isolated protoregistry.Files and *Types registries.
 type Set struct {
-	files        []*File
-	byPath       map[string]*File
-	allDescFiles []protoreflect.FileDescriptor
-	allByPath    map[string]protoreflect.FileDescriptor
-	protoReg     *protoregistry.Files
-	extraByName  map[protoreflect.FullName]protoreflect.Descriptor
-	types        *Types
+	files         []*File
+	byPath        map[string]*File
+	allDescFiles  []protoreflect.FileDescriptor
+	protoRegFiles []protoreflect.FileDescriptor
+	allByPath     map[string]protoreflect.FileDescriptor
+	protoReg      *protoregistry.Files
+	extraByName   map[protoreflect.FullName]protoreflect.Descriptor
+	types         *Types
 }
 
 // Files returns a fresh slice of the materialized *File descriptors in
@@ -102,7 +104,7 @@ func (s *Set) ProtoRegistry() *protoregistry.Files {
 	if s == nil {
 		return reg
 	}
-	for _, fd := range s.allDescFiles {
+	for _, fd := range s.protoRegFiles {
 		_ = reg.RegisterFile(fd)
 	}
 	return reg
@@ -139,13 +141,13 @@ func (s *Set) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Des
 	if s == nil {
 		return nil, protoregistry.NotFound
 	}
+	if d, ok := s.extraByName[name]; ok && d != nil {
+		return d, nil
+	}
 	if s.protoReg != nil {
 		if d, err := s.protoReg.FindDescriptorByName(name); err == nil {
 			return d, nil
 		}
-	}
-	if d, ok := s.extraByName[name]; ok && d != nil {
-		return d, nil
 	}
 	return nil, protoregistry.NotFound
 }
@@ -175,35 +177,120 @@ type File struct {
 	extResolver            protoregistry.ExtensionTypeResolver
 }
 
-func (f *File) ParentFile() protoreflect.FileDescriptor       { return f }
-func (f *File) Parent() protoreflect.Descriptor               { return nil }
-func (f *File) Index() int                                    { return 0 }
-func (f *File) Syntax() protoreflect.Syntax                   { return f.syntax }
-func (f *File) Name() protoreflect.Name                       { return f.pkg.Name() }
-func (f *File) FullName() protoreflect.FullName               { return f.pkg }
-func (f *File) IsPlaceholder() bool                           { return f.isPlaceholder }
-func (f *File) Options() protoreflect.ProtoMessage            { return cloneOptions(f.opts) }
-func (f *File) Path() string                                  { return f.path }
-func (f *File) Package() protoreflect.FullName                { return f.pkg }
-func (f *File) Imports() protoreflect.FileImports             { return &f.imports }
-func (f *File) Enums() protoreflect.EnumDescriptors           { return &f.enums }
-func (f *File) Messages() protoreflect.MessageDescriptors     { return &f.messages }
-func (f *File) Extensions() protoreflect.ExtensionDescriptors { return &f.extensions }
-func (f *File) Services() protoreflect.ServiceDescriptors     { return &f.services }
-func (f *File) SourceLocations() protoreflect.SourceLocations { return &f.locations }
-func (f *File) ProtoType(protoreflect.FileDescriptor)         {}
-func (f *File) String() string                                { return fmt.Sprintf("FileDescriptor(%s)", f.path) }
+func (f *File) ParentFile() protoreflect.FileDescriptor {
+	if f == nil {
+		return nil
+	}
+	return f
+}
+func (f *File) Parent() protoreflect.Descriptor { return nil }
+func (f *File) Index() int                      { return 0 }
+func (f *File) Syntax() protoreflect.Syntax {
+	if f == nil {
+		return 0
+	}
+	return f.syntax
+}
+func (f *File) Name() protoreflect.Name {
+	if f == nil {
+		return ""
+	}
+	return f.pkg.Name()
+}
+func (f *File) FullName() protoreflect.FullName {
+	if f == nil {
+		return ""
+	}
+	return f.pkg
+}
+func (f *File) IsPlaceholder() bool {
+	if f == nil {
+		return false
+	}
+	return f.isPlaceholder
+}
+func (f *File) Options() protoreflect.ProtoMessage {
+	if f == nil {
+		return (*descriptorpb.FileOptions)(nil)
+	}
+	return cloneOptions(f.opts)
+}
+func (f *File) Path() string {
+	if f == nil {
+		return ""
+	}
+	return f.path
+}
+func (f *File) Package() protoreflect.FullName {
+	if f == nil {
+		return ""
+	}
+	return f.pkg
+}
+func (f *File) Imports() protoreflect.FileImports {
+	if f == nil {
+		return &fileImports{}
+	}
+	return &f.imports
+}
+func (f *File) Enums() protoreflect.EnumDescriptors {
+	if f == nil {
+		return &enumDescriptors{}
+	}
+	return &f.enums
+}
+func (f *File) Messages() protoreflect.MessageDescriptors {
+	if f == nil {
+		return &messageDescriptors{}
+	}
+	return &f.messages
+}
+func (f *File) Extensions() protoreflect.ExtensionDescriptors {
+	if f == nil {
+		return &extensionDescriptors{}
+	}
+	return &f.extensions
+}
+func (f *File) Services() protoreflect.ServiceDescriptors {
+	if f == nil {
+		return &serviceDescriptors{}
+	}
+	return &f.services
+}
+func (f *File) SourceLocations() protoreflect.SourceLocations {
+	if f == nil {
+		return &sourceLocations{}
+	}
+	return &f.locations
+}
+func (f *File) ProtoType(protoreflect.FileDescriptor) {}
+func (f *File) String() string                        { return fmt.Sprintf("FileDescriptor(%s)", f.Path()) }
 
 // Edition returns the wire int32 value of the file's effective Edition,
 // satisfying google.golang.org/protobuf's duck-typed FileDescriptor contract.
-func (f *File) Edition() int32 { return int32(f.ed) }
+func (f *File) Edition() int32 {
+	if f == nil {
+		return 0
+	}
+	return int32(f.ed)
+}
 
 // EditionValue returns the typed edition.Edition of f.
-func (f *File) EditionValue() edition.Edition { return f.ed }
+func (f *File) EditionValue() edition.Edition {
+	if f == nil {
+		return edition.Unknown
+	}
+	return f.ed
+}
 
 // OptionImports returns the list of Edition 2024+ `import option` dependencies,
 // satisfying google.golang.org/protobuf's duck-typed FileDescriptor contract.
-func (f *File) OptionImports() protoreflect.FileImports { return &f.optionImports }
+func (f *File) OptionImports() protoreflect.FileImports {
+	if f == nil {
+		return &fileImports{}
+	}
+	return &f.optionImports
+}
 
 // ResolvedFeatures returns a defensive copy of the effective merged FeatureSet for f.
 func (f *File) ResolvedFeatures() *descriptorpb.FeatureSet {
@@ -214,11 +301,16 @@ func (f *File) ResolvedFeatures() *descriptorpb.FeatureSet {
 }
 
 // Meta returns the CST span metadata recorded for f (zero value when built from .binpb).
-func (f *File) Meta() SourceMeta { return f.meta }
+func (f *File) Meta() SourceMeta {
+	if f == nil {
+		return SourceMeta{}
+	}
+	return f.meta
+}
 
 // ReferencedSymbols returns a copy of the fully qualified symbols referenced by f.
 func (f *File) ReferencedSymbols() []protoreflect.FullName {
-	if len(f.referencedSymbols) == 0 {
+	if f == nil || len(f.referencedSymbols) == 0 {
 		return nil
 	}
 	return slices.Clone(f.referencedSymbols)
@@ -247,6 +339,9 @@ func (f *File) ToSourceProto() *descriptorpb.FileDescriptorProto {
 // ToRuntimeProto serializes f into a runtime-retention FileDescriptorProto with
 // all RETENTION_SOURCE options and their SourceCodeInfo paths stripped.
 func (f *File) ToRuntimeProto() *descriptorpb.FileDescriptorProto {
+	if f == nil {
+		return nil
+	}
 	return StripSourceRetention(ToFileDescriptorProto(f), f.extResolver)
 }
 
@@ -742,20 +837,93 @@ func (m *Method) ResolvedFeatures() *descriptorpb.FeatureSet {
 // Meta returns the CST span metadata recorded for m.
 func (m *Method) Meta() SourceMeta { return m.meta }
 
+func unwrapFileDescriptor(fd protoreflect.FileDescriptor) protoreflect.FileDescriptor {
+	for fi, ok := fd.(protoreflect.FileImport); ok; fi, ok = fd.(protoreflect.FileImport) {
+		fd = fi.FileDescriptor
+	}
+	if f, ok := fd.(*File); ok && f == nil {
+		return nil
+	}
+	return fd
+}
+
+func unwrapResolvedFileDescriptor(fd protoreflect.FileDescriptor, wantPath string) protoreflect.FileDescriptor {
+	if wantPath == "" {
+		return nil
+	}
+	fd = unwrapFileDescriptor(fd)
+	if fd == nil || fd.IsPlaceholder() || fd.Path() != wantPath {
+		return nil
+	}
+	return fd
+}
+
+func isComparableValue(rv reflect.Value) bool {
+	if !rv.IsValid() {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Interface:
+		return isComparableValue(rv.Elem())
+	case reflect.Struct:
+		for i := range rv.NumField() {
+			if !isComparableValue(rv.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		if !rv.Type().Comparable() {
+			return false
+		}
+		for i := range rv.Len() {
+			if !isComparableValue(rv.Index(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return rv.Type().Comparable()
+	}
+}
+
+func sameFileDescriptor(a, b protoreflect.FileDescriptor) bool {
+	a = unwrapFileDescriptor(a)
+	b = unwrapFileDescriptor(b)
+	if !isComparableValue(reflect.ValueOf(a)) {
+		return false
+	}
+	return a == b
+}
+
+func unwrapExtensionDescriptor(xd protoreflect.ExtensionDescriptor) protoreflect.ExtensionDescriptor {
+	for etd, ok := xd.(protoreflect.ExtensionTypeDescriptor); ok; etd, ok = xd.(protoreflect.ExtensionTypeDescriptor) {
+		xd = etd.Descriptor()
+	}
+	if f, ok := xd.(*Field); ok && f == nil {
+		return nil
+	}
+	return xd
+}
+
+// SameExtensionDescriptor reports whether a and b identify the same underlying
+// ExtensionDescriptor after unwrapping any ExtensionTypeDescriptor layers and
+// normalizing nil *Field pointers, returning false without panicking on
+// uncomparable implementations.
+func SameExtensionDescriptor(a, b protoreflect.ExtensionDescriptor) bool {
+	a = unwrapExtensionDescriptor(a)
+	b = unwrapExtensionDescriptor(b)
+	if !isComparableValue(reflect.ValueOf(a)) {
+		return false
+	}
+	return a == b
+}
+
 // OptionImports returns the Edition 2024+ `import option` FileImports declared
 // on fd (supporting both *File and external duck-typed FileDescriptors), or an
 // empty FileImports list when fd is nil or declares none.
 func OptionImports(fd protoreflect.FileDescriptor) protoreflect.FileImports {
-	if fd == nil {
-		return &fileImports{}
-	}
-	if fi, ok := fd.(protoreflect.FileImport); ok {
-		fd = fi.FileDescriptor
-	}
-	if f, ok := fd.(*File); ok && f != nil {
-		return &f.optionImports
-	}
-	if hasOpt, ok := fd.(interface {
+	if hasOpt, ok := unwrapFileDescriptor(fd).(interface {
 		OptionImports() protoreflect.FileImports
 	}); ok {
 		if imps := hasOpt.OptionImports(); imps != nil {
@@ -765,9 +933,60 @@ func OptionImports(fd protoreflect.FileDescriptor) protoreflect.FileImports {
 	return &fileImports{}
 }
 
+type closureDFS struct {
+	publicOnly bool
+	postOrder  bool
+	lookup     func(path string) (protoreflect.FileDescriptor, bool)
+	seen       map[string]bool
+	out        []protoreflect.FileDescriptor
+}
+
+func (c *closureDFS) visit(fd protoreflect.FileDescriptor) {
+	fd = unwrapFileDescriptor(fd)
+	if fd == nil {
+		return
+	}
+	p := fd.Path()
+	if p == "" {
+		return
+	}
+	if c.seen[p] {
+		return
+	}
+	if c.lookup != nil {
+		if resolved, ok := c.lookup(p); ok {
+			if target := unwrapResolvedFileDescriptor(resolved, p); target != nil {
+				fd = target
+			}
+		}
+	}
+	if fd.IsPlaceholder() {
+		return
+	}
+	c.seen[p] = true
+	if !c.postOrder {
+		c.out = append(c.out, fd)
+	}
+	for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+		imp := imps.Get(i)
+		if c.publicOnly && !imp.IsPublic {
+			continue
+		}
+		c.visit(imp.FileDescriptor)
+	}
+	if !c.publicOnly {
+		for i, oimps := 0, OptionImports(fd); i < oimps.Len(); i++ {
+			c.visit(oimps.Get(i).FileDescriptor)
+		}
+	}
+	if c.postOrder {
+		c.out = append(c.out, fd)
+	}
+}
+
 // TopologicalClosure traverses entries in deterministic post-order across both
-// regular Imports() and Edition 2024+ OptionImports(), resolving placeholder
-// imports via lookup when non-nil and returning each non-placeholder
+// regular Imports() and Edition 2024+ OptionImports(), resolving overridden or
+// placeholder paths via lookup when non-nil and returning each non-placeholder
 // FileDescriptor once with dependencies strictly preceding importers.
 func TopologicalClosure(
 	entries []protoreflect.FileDescriptor,
@@ -776,46 +995,16 @@ func TopologicalClosure(
 	if len(entries) == 0 {
 		return nil
 	}
-	seen := make(map[string]bool, len(entries)*2)
-	out := make([]protoreflect.FileDescriptor, 0, len(entries)*2)
-	var visit func(fd protoreflect.FileDescriptor)
-	visit = func(fd protoreflect.FileDescriptor) {
-		if fd == nil {
-			return
-		}
-		if fi, ok := fd.(protoreflect.FileImport); ok {
-			fd = fi.FileDescriptor
-			if fd == nil {
-				return
-			}
-		}
-		if fd.IsPlaceholder() {
-			if lookup == nil {
-				return
-			}
-			resolved, ok := lookup(fd.Path())
-			if !ok || resolved == nil || resolved.IsPlaceholder() {
-				return
-			}
-			fd = resolved
-		}
-		p := fd.Path()
-		if p == "" || seen[p] {
-			return
-		}
-		seen[p] = true
-		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
-			visit(imps.Get(i).FileDescriptor)
-		}
-		for i, oimps := 0, OptionImports(fd); i < oimps.Len(); i++ {
-			visit(oimps.Get(i).FileDescriptor)
-		}
-		out = append(out, fd)
+	dfs := closureDFS{
+		postOrder: true,
+		lookup:    lookup,
+		seen:      make(map[string]bool, len(entries)*2),
+		out:       make([]protoreflect.FileDescriptor, 0, len(entries)*2),
 	}
 	for _, entry := range entries {
-		visit(entry)
+		dfs.visit(entry)
 	}
-	return out
+	return dfs.out
 }
 
 // EditionOf returns the effective edition.Edition of elem's enclosing file
@@ -824,11 +1013,11 @@ func EditionOf(elem protoreflect.Descriptor) edition.Edition {
 	if elem == nil {
 		return edition.Unknown
 	}
-	pf := elem.ParentFile()
+	pf := unwrapFileDescriptor(elem.ParentFile())
 	if pf == nil {
 		return edition.Unknown
 	}
-	if f, ok := pf.(*File); ok && f != nil {
+	if f, ok := pf.(*File); ok {
 		return f.EditionValue()
 	}
 	switch pf.Syntax() {
@@ -844,6 +1033,53 @@ func EditionOf(elem protoreflect.Descriptor) edition.Edition {
 	return edition.Unknown
 }
 
+func authoredFeaturesOf(d protoreflect.Descriptor) *descriptorpb.FeatureSet {
+	if d == nil {
+		return nil
+	}
+	opts := d.Options()
+	if opts == nil {
+		return nil
+	}
+	if hasFeat, ok := opts.(interface {
+		GetFeatures() *descriptorpb.FeatureSet
+	}); ok {
+		return hasFeat.GetFeatures()
+	}
+	om := opts.ProtoReflect()
+	if ff := om.Descriptor().Fields().ByName("features"); ff != nil && om.Has(ff) {
+		if fs, ok := om.Get(ff).Message().Interface().(*descriptorpb.FeatureSet); ok {
+			return fs
+		}
+	}
+	return nil
+}
+
+func fieldFeatureSynthesisProto(fld protoreflect.FieldDescriptor) *descriptorpb.FieldDescriptorProto {
+	fopts, _ := fld.Options().(*descriptorpb.FieldOptions)
+	return &descriptorpb.FieldDescriptorProto{
+		Label:   descriptorpb.FieldDescriptorProto_Label(fld.Cardinality()).Enum(),
+		Type:    descriptorpb.FieldDescriptorProto_Type(fld.Kind()).Enum(),
+		Options: fopts,
+	}
+}
+
+func wrapDescriptorCause(elem protoreflect.Descriptor, sentinel, cause error) error {
+	var filePath, fullName string
+	if elem != nil {
+		fullName = string(elem.FullName())
+		if pf := unwrapFileDescriptor(elem.ParentFile()); pf != nil {
+			filePath = pf.Path()
+		}
+	}
+	return &Error{
+		File:     filePath,
+		FullName: fullName,
+		Err:      sentinel,
+		Cause:    cause,
+	}
+}
+
 // ResolveStandardFeatureSet returns a fresh *descriptorpb.FeatureSet populated
 // with all standard google.protobuf.FeatureSet fields resolved for elem, along
 // with elem's effective file edition.
@@ -856,73 +1092,46 @@ func ResolveStandardFeatureSet(elem protoreflect.Descriptor) (*descriptorpb.Feat
 			return rf, ed, nil
 		}
 	}
-	fs := &descriptorpb.FeatureSet{}
-	res, resErr := edition.NewDefaultResolver(ed)
-	if resErr == nil && res != nil {
-		fs = res.Baseline()
+	if ed == edition.Unknown {
+		return &descriptorpb.FeatureSet{}, ed, nil
 	}
-	stdMsg := fs.ProtoReflect()
-	fields := stdMsg.Descriptor().Fields()
-	isEditions := elem != nil && elem.ParentFile() != nil && elem.ParentFile().Syntax() == protoreflect.Editions
-	for i := range fields.Len() {
-		f := fields.Get(i)
-		resolved := false
-		if isEditions {
-			for cur := elem; cur != nil; cur = edition.FeatureParent(cur) {
-				opts := cur.Options()
-				if opts == nil {
-					continue
-				}
-				om := opts.ProtoReflect()
-				featField := om.Descriptor().Fields().ByName("features")
-				if featField == nil || !om.Has(featField) {
-					continue
-				}
-				fm := om.Get(featField).Message()
-				if fm.Has(f) {
-					stdMsg.Set(f, fm.Get(f))
-					resolved = true
-					break
+	res, err := edition.NewDefaultResolver(ed)
+	if err != nil {
+		return nil, ed, wrapDescriptorCause(elem, ErrInvalidDescriptor, err)
+	}
+	fs := res.Baseline()
+	pf := unwrapFileDescriptor(elem.ParentFile())
+	if pf != nil && pf.Syntax() == protoreflect.Editions {
+		var chain []protoreflect.Descriptor
+		for cur := elem; cur != nil; cur = edition.FeatureParent(cur) {
+			chain = append(chain, cur)
+		}
+		for i := len(chain) - 1; i >= 0; i-- {
+			cur := chain[i]
+			layer := authoredFeaturesOf(cur)
+			if i == 0 {
+				if fld, isField := cur.(protoreflect.FieldDescriptor); isField {
+					layer = edition.SynthesizeFieldFeatures(ed, fieldFeatureSynthesisProto(fld), layer)
 				}
 			}
-		}
-		if resolved || stdMsg.Has(f) {
-			continue
-		}
-		val, hasDef, err := edition.ResolveFieldEditionDefault(f, ed)
-		if err != nil {
-			return nil, ed, err
-		}
-		if hasDef {
-			stdMsg.Set(f, val)
-		}
-	}
-	if isEditions {
-		for cur := elem; cur != nil; cur = edition.FeatureParent(cur) {
-			hasFeat, ok := cur.Options().(interface {
-				GetFeatures() *descriptorpb.FeatureSet
-			})
-			if !ok {
+			if layer == nil {
 				continue
 			}
-			if lim, hasLim := edition.GetEnforceProtoLimits(hasFeat.GetFeatures()); hasLim {
-				edition.SetEnforceProtoLimits(fs, lim)
-				break
+			merged, mergeErr := res.Merge(fs, layer)
+			if mergeErr != nil {
+				return nil, ed, wrapDescriptorCause(cur, ErrInvalidDescriptor, mergeErr)
 			}
+			fs = merged
 		}
-	} else if fld, isField := elem.(protoreflect.FieldDescriptor); isField && ed < edition.Edition2023 {
-		if fld.Cardinality() == protoreflect.Required {
-			fs.FieldPresence = descriptorpb.FeatureSet_LEGACY_REQUIRED.Enum()
-		}
-		if fld.Kind() == protoreflect.GroupKind {
-			fs.MessageEncoding = descriptorpb.FeatureSet_DELIMITED.Enum()
-		}
-		if fopts, ok := fld.Options().(*descriptorpb.FieldOptions); ok && fopts != nil && fopts.Packed != nil {
-			if fopts.GetPacked() {
-				fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_PACKED.Enum()
-			} else if ed == edition.Proto3 {
-				fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_EXPANDED.Enum()
+		return fs, ed, nil
+	}
+	if fld, isField := elem.(protoreflect.FieldDescriptor); isField {
+		if layer := edition.SynthesizeFieldFeatures(ed, fieldFeatureSynthesisProto(fld), nil); layer != nil {
+			merged, mergeErr := res.Merge(fs, layer)
+			if mergeErr != nil {
+				return nil, ed, wrapDescriptorCause(fld, ErrInvalidDescriptor, mergeErr)
 			}
+			fs = merged
 		}
 	}
 	return fs, ed, nil
@@ -1037,6 +1246,7 @@ func ParseStandardAnyTypeURL(rawURL string) (domain string, typeName protoreflec
 // in fd in deterministic pre-order (bounded by maxDescriptorMessageDepth),
 // stopping early when yield returns false.
 func ForEachMessageInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.MessageDescriptor) bool) {
+	fd = unwrapFileDescriptor(fd)
 	if fd == nil || fd.IsPlaceholder() {
 		return
 	}
@@ -1068,6 +1278,7 @@ func ForEachMessageInFile(fd protoreflect.FileDescriptor, yield func(protoreflec
 // fd in deterministic pre-order (bounded by maxDescriptorMessageDepth), stopping
 // early when yield returns false.
 func ForEachEnumInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.EnumDescriptor) bool) {
+	fd = unwrapFileDescriptor(fd)
 	if fd == nil || fd.IsPlaceholder() {
 		return
 	}
@@ -1092,6 +1303,7 @@ func ForEachEnumInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.E
 // fd in deterministic pre-order (bounded by maxDescriptorMessageDepth), stopping
 // early when yield returns false.
 func ForEachExtensionInFile(fd protoreflect.FileDescriptor, yield func(protoreflect.ExtensionDescriptor) bool) {
+	fd = unwrapFileDescriptor(fd)
 	if fd == nil || fd.IsPlaceholder() {
 		return
 	}
@@ -1180,6 +1392,75 @@ func FindEnumInFile(fd protoreflect.FileDescriptor, target protoreflect.FullName
 	return found
 }
 
+func walkFileDeclarations(fd protoreflect.FileDescriptor, visit func(protoreflect.Descriptor)) {
+	fd = unwrapFileDescriptor(fd)
+	if fd == nil || fd.IsPlaceholder() || visit == nil {
+		return
+	}
+	walkEnum := func(ed protoreflect.EnumDescriptor) {
+		if ed == nil {
+			return
+		}
+		visit(ed)
+		for i, vals := 0, ed.Values(); i < vals.Len(); i++ {
+			if ev := vals.Get(i); ev != nil {
+				visit(ev)
+			}
+		}
+	}
+	var walkMsg func(md protoreflect.MessageDescriptor, depth int)
+	walkMsg = func(md protoreflect.MessageDescriptor, depth int) {
+		if md == nil || depth > maxDescriptorMessageDepth {
+			return
+		}
+		visit(md)
+		for i, flds := 0, md.Fields(); i < flds.Len(); i++ {
+			if fld := flds.Get(i); fld != nil {
+				visit(fld)
+			}
+		}
+		for i, oneofs := 0, md.Oneofs(); i < oneofs.Len(); i++ {
+			if oo := oneofs.Get(i); oo != nil {
+				visit(oo)
+			}
+		}
+		for i, exts := 0, md.Extensions(); i < exts.Len(); i++ {
+			if xd := exts.Get(i); xd != nil {
+				visit(xd)
+			}
+		}
+		for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
+			walkEnum(enums.Get(i))
+		}
+		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
+			walkMsg(nested.Get(i), depth+1)
+		}
+	}
+	for i, enums := 0, fd.Enums(); i < enums.Len(); i++ {
+		walkEnum(enums.Get(i))
+	}
+	for i, msgs := 0, fd.Messages(); i < msgs.Len(); i++ {
+		walkMsg(msgs.Get(i), 0)
+	}
+	for i, exts := 0, fd.Extensions(); i < exts.Len(); i++ {
+		if xd := exts.Get(i); xd != nil {
+			visit(xd)
+		}
+	}
+	for i, svcs := 0, fd.Services(); i < svcs.Len(); i++ {
+		sd := svcs.Get(i)
+		if sd == nil {
+			continue
+		}
+		visit(sd)
+		for j, meths := 0, sd.Methods(); j < meths.Len(); j++ {
+			if meth := meths.Get(j); meth != nil {
+				visit(meth)
+			}
+		}
+	}
+}
+
 // ResolveDescriptorsInFiles returns all descriptors (enums, enum values, messages,
 // fields, oneofs, extensions, services, and methods) across files whose FullName()
 // equals fn, preserving file and declaration order (including cross-enum sibling
@@ -1189,100 +1470,28 @@ func ResolveDescriptorsInFiles(files []protoreflect.FileDescriptor, fn protorefl
 		return nil
 	}
 	var out []protoreflect.Descriptor
-	checkEnum := func(ed protoreflect.EnumDescriptor) {
-		if ed.FullName() == fn {
-			out = append(out, ed)
-		}
-		vals := ed.Values()
-		for i := range vals.Len() {
-			ev := vals.Get(i)
-			if ev.FullName() == fn {
-				out = append(out, ev)
-			}
-		}
-	}
-	var checkMsg func(md protoreflect.MessageDescriptor, depth int)
-	checkMsg = func(md protoreflect.MessageDescriptor, depth int) {
-		if md == nil || depth > maxDescriptorMessageDepth {
-			return
-		}
-		if md.FullName() == fn {
-			out = append(out, md)
-		}
-		flds := md.Fields()
-		for i := range flds.Len() {
-			if flds.Get(i).FullName() == fn {
-				out = append(out, flds.Get(i))
-			}
-		}
-		oneofs := md.Oneofs()
-		for i := range oneofs.Len() {
-			if oneofs.Get(i).FullName() == fn {
-				out = append(out, oneofs.Get(i))
-			}
-		}
-		exts := md.Extensions()
-		for i := range exts.Len() {
-			if exts.Get(i).FullName() == fn {
-				out = append(out, exts.Get(i))
-			}
-		}
-		enums := md.Enums()
-		for i := range enums.Len() {
-			checkEnum(enums.Get(i))
-		}
-		nested := md.Messages()
-		for i := range nested.Len() {
-			checkMsg(nested.Get(i), depth+1)
-		}
-	}
-	for _, fd := range files {
-		if fd == nil {
+	for _, rawFD := range files {
+		fd := unwrapFileDescriptor(rawFD)
+		if fd == nil || fd.IsPlaceholder() {
 			continue
 		}
 		pkg := fd.Package()
 		if pkg != "" && fn != pkg && !strings.HasPrefix(string(fn), string(pkg)+".") {
 			continue
 		}
-		enums := fd.Enums()
-		for i := range enums.Len() {
-			checkEnum(enums.Get(i))
-		}
-		msgs := fd.Messages()
-		for i := range msgs.Len() {
-			checkMsg(msgs.Get(i), 0)
-		}
-		exts := fd.Extensions()
-		for i := range exts.Len() {
-			if exts.Get(i).FullName() == fn {
-				out = append(out, exts.Get(i))
+		walkFileDeclarations(fd, func(d protoreflect.Descriptor) {
+			if d.FullName() == fn {
+				out = append(out, d)
 			}
-		}
-		svcs := fd.Services()
-		for i := range svcs.Len() {
-			sd := svcs.Get(i)
-			if sd.FullName() == fn {
-				out = append(out, sd)
-			}
-			meths := sd.Methods()
-			for j := range meths.Len() {
-				if meths.Get(j).FullName() == fn {
-					out = append(out, meths.Get(j))
-				}
-			}
-		}
+		})
 	}
 	return out
 }
 
-// MapEntryName derives the synthesized Protocol Buffers MapEntry message name
-// (`UpperCamelCase(fieldName) + "Entry"`) for a map field named fieldName.
-func MapEntryName(fieldName string) string {
-	var b strings.Builder
-	b.Grow(len(fieldName) + 5)
+func appendUpperCamelCase(b *strings.Builder, s string, lowerInterior bool) {
 	capNext := true
-	for i := 0; i < len(fieldName); i++ {
-		c := fieldName[i]
+	for i := range len(s) {
+		c := s[i]
 		if c == '_' {
 			capNext = true
 			continue
@@ -1294,9 +1503,31 @@ func MapEntryName(fieldName string) string {
 			b.WriteByte(c)
 			capNext = false
 		} else {
+			if lowerInterior && c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
 			b.WriteByte(c)
 		}
 	}
+}
+
+// UpperCamelCase converts an underscore-delimited ASCII identifier to
+// UpperCamelCase, capitalizing the first byte after the start or any '_'
+// separator and lowercasing interior ASCII uppercase bytes when lowerInterior
+// is true.
+func UpperCamelCase(s string, lowerInterior bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	appendUpperCamelCase(&b, s, lowerInterior)
+	return b.String()
+}
+
+// MapEntryName derives the synthesized Protocol Buffers MapEntry message name
+// (`UpperCamelCase(fieldName, false) + "Entry"`) for a map field named fieldName.
+func MapEntryName(fieldName string) string {
+	var b strings.Builder
+	b.Grow(len(fieldName) + len("Entry"))
+	appendUpperCamelCase(&b, fieldName, false)
 	b.WriteString("Entry")
 	return b.String()
 }

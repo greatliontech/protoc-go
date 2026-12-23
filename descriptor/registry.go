@@ -69,12 +69,11 @@ func NewTypes(files ...protoreflect.FileDescriptor) (*Types, error) {
 		msgSetExtByPair:     make(map[[2]protoreflect.FullName]protoreflect.ExtensionType),
 		extsByMessageNumber: make(map[protoreflect.FullName]map[protoreflect.FieldNumber]protoreflect.ExtensionType),
 	}
-	seenFiles := make(map[string]bool, len(files))
-	for _, f := range files {
-		if f == nil || f.IsPlaceholder() || seenFiles[f.Path()] {
+	for _, rawF := range files {
+		f := unwrapFileDescriptor(rawF)
+		if f == nil || f.IsPlaceholder() {
 			continue
 		}
-		seenFiles[f.Path()] = true
 		if err := t.registerFile(f); err != nil {
 			return nil, err
 		}
@@ -136,7 +135,7 @@ func (t *Types) registerMessageTreeDepth(md protoreflect.MessageDescriptor, dept
 func (t *Types) registerExtension(xd protoreflect.ExtensionDescriptor) protoreflect.ExtensionType {
 	var xt protoreflect.ExtensionType
 	if existing, ok := t.extsByName[xd.FullName()]; ok {
-		if existing.TypeDescriptor() == xd {
+		if SameExtensionDescriptor(existing.TypeDescriptor(), xd) {
 			return existing
 		}
 		xt = NewExtensionType(xd)
@@ -602,7 +601,11 @@ func marshalMessageSet(in protoiface.MarshalInput) (protoiface.MarshalOutput, er
 
 	for _, e := range entries {
 		if e.fd.Kind() != protoreflect.MessageKind || e.fd.IsList() || e.fd.IsMap() {
-			return protoiface.MarshalOutput{Buf: b}, fmt.Errorf("descriptor: MessageSet extension %s must be a singular message", e.fd.FullName())
+			return protoiface.MarshalOutput{Buf: b}, &Error{
+				FullName: string(e.fd.FullName()),
+				Reason:   "MessageSet extension must be a singular message",
+				Err:      ErrMessageSetWire,
+			}
 		}
 		payload, err := marshalOpts.Marshal(e.v.Message().Interface())
 		if err != nil {
@@ -615,12 +618,20 @@ func marshalMessageSet(in protoiface.MarshalInput) (protoiface.MarshalOutput, er
 	for len(unknown) > 0 {
 		num, typ, n := protowire.ConsumeTag(unknown)
 		if n < 0 || typ != protowire.BytesType {
-			return protoiface.MarshalOutput{Buf: b}, errors.New("descriptor: invalid unknown field bytes in MessageSet")
+			return protoiface.MarshalOutput{Buf: b}, &Error{
+				FullName: string(m.Descriptor().FullName()),
+				Reason:   "invalid unknown field bytes in MessageSet",
+				Err:      ErrMessageSetWire,
+			}
 		}
 		unknown = unknown[n:]
 		payload, vn := protowire.ConsumeBytes(unknown)
 		if vn < 0 {
-			return protoiface.MarshalOutput{Buf: b}, errors.New("descriptor: truncated unknown field bytes in MessageSet")
+			return protoiface.MarshalOutput{Buf: b}, &Error{
+				FullName: string(m.Descriptor().FullName()),
+				Reason:   "truncated unknown field bytes in MessageSet",
+				Err:      ErrMessageSetWire,
+			}
 		}
 		unknown = unknown[vn:]
 		b = appendMessageSetItem(b, num, payload)
@@ -641,7 +652,15 @@ func appendMessageSetItem(b []byte, typeID protowire.Number, payload []byte) []b
 
 func unmarshalMessageSet(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutput, error) {
 	if in.Depth <= 0 {
-		return protoiface.UnmarshalOutput{}, errors.New("descriptor: exceeded maximum recursion depth in MessageSet")
+		var fullName string
+		if in.Message != nil && in.Message.Descriptor() != nil {
+			fullName = string(in.Message.Descriptor().FullName())
+		}
+		return protoiface.UnmarshalOutput{}, &Error{
+			FullName: fullName,
+			Reason:   "exceeded maximum recursion depth in MessageSet",
+			Err:      ErrMessageSetWire,
+		}
 	}
 	m := in.Message
 	md := m.Descriptor()
@@ -688,7 +707,12 @@ func unmarshalMessageSet(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutp
 		if md.ExtensionRanges().Has(typeID) {
 			found, findErr := res.FindExtensionByNumber(md.FullName(), typeID)
 			if findErr != nil && !errors.Is(findErr, protoregistry.NotFound) {
-				return protoiface.UnmarshalOutput{}, fmt.Errorf("%s: resolving MessageSet extension %d: %w", md.FullName(), typeID, findErr)
+				return protoiface.UnmarshalOutput{}, &Error{
+					FullName: string(md.FullName()),
+					Reason:   fmt.Sprintf("resolving MessageSet extension %d", typeID),
+					Err:      ErrMessageSetWire,
+					Cause:    findErr,
+				}
 			}
 			xt = found
 		}
@@ -705,11 +729,19 @@ func unmarshalMessageSet(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutp
 		// Guard against in.Depth == 1 before calling childOpts.Unmarshal, because
 		// proto.UnmarshalOptions treats RecursionLimit == 0 as "reset to 10,000".
 		if in.Depth <= 1 {
-			return protoiface.UnmarshalOutput{}, errors.New("descriptor: exceeded maximum recursion depth in MessageSet")
+			return protoiface.UnmarshalOutput{}, &Error{
+				FullName: string(md.FullName()),
+				Reason:   "exceeded maximum recursion depth in MessageSet",
+				Err:      ErrMessageSetWire,
+			}
 		}
 		xd := xt.TypeDescriptor()
 		if xd.Kind() != protoreflect.MessageKind || xd.IsList() || xd.IsMap() {
-			return protoiface.UnmarshalOutput{}, fmt.Errorf("descriptor: MessageSet extension %s must be a singular message", xd.FullName())
+			return protoiface.UnmarshalOutput{}, &Error{
+				FullName: string(xd.FullName()),
+				Reason:   "MessageSet extension must be a singular message",
+				Err:      ErrMessageSetWire,
+			}
 		}
 		targetMsg := m.Mutable(xd).Message()
 		if err := childOpts.Unmarshal(payload, targetMsg.Interface()); err != nil {
@@ -739,7 +771,10 @@ func consumeMessageSetItemGroup(b []byte) (typeID protowire.Number, payload []by
 			}
 			b = b[vn:]
 			if v < 1 || v > math.MaxInt32 {
-				return 0, nil, 0, errors.New("descriptor: invalid type_id in MessageSet item")
+				return 0, nil, 0, &Error{
+					Reason: "invalid type_id in MessageSet item",
+					Err:    ErrMessageSetWire,
+				}
 			}
 			typeID = protowire.Number(v)
 		case num == msFieldMessage && wtyp == protowire.BytesType:

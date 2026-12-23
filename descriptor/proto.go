@@ -17,12 +17,9 @@ import (
 // public_dependency, option_dependency, edition, visibility, proto3_optional,
 // Edition field label/type restoration, default_value, json_name, and SourceCodeInfo.
 func ToFileDescriptorProto(file protoreflect.FileDescriptor) *descriptorpb.FileDescriptorProto {
-	if file == nil {
+	desc := unwrapFileDescriptor(file)
+	if desc == nil {
 		return nil
-	}
-	desc := file
-	if fi, ok := file.(protoreflect.FileImport); ok {
-		desc = fi.FileDescriptor
 	}
 
 	fConcrete, isOurFile := desc.(*File)

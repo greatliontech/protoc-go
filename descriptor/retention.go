@@ -56,10 +56,10 @@ func StripSourceRetention(
 	return cloned
 }
 
-// HydrateOptions resolves unknown extension fields inside fdp's *Options
-// submessages (and nested FeatureSets) in place against resolver backed by
-// built-in language FeatureSet extensions, performing zero allocations on
-// options messages without unknown extension bytes.
+// HydrateOptions resolves unknown or stale pre-hydrated extension fields inside
+// fdp's *Options submessages (and nested FeatureSets) in place against resolver
+// backed by built-in language FeatureSet extensions, performing zero allocations
+// when no unknown or mismatched extension descriptors are present.
 func HydrateOptions(
 	fdp *descriptorpb.FileDescriptorProto,
 	resolver protoregistry.ExtensionTypeResolver,
@@ -170,7 +170,7 @@ func UnmarshalResilient(
 }
 
 func hydrateMessageInPlace(m proto.Message, resolver protoregistry.ExtensionTypeResolver, scanner *unknownExtScanner) {
-	if m == nil || !scanner.has(m.ProtoReflect()) {
+	if m == nil || !scanner.has(m.ProtoReflect(), resolver) {
 		return
 	}
 	wire, err := proto.MarshalOptions{AllowPartial: true, Deterministic: true}.Marshal(m)
@@ -845,12 +845,14 @@ type combinedExtensionResolver struct {
 
 func (c combinedExtensionResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
 	if c.primary != nil {
-		if xt, err := c.primary.FindExtensionByName(field); err == nil {
+		if xt, err := c.primary.FindExtensionByName(field); err == nil && xt != nil {
 			return xt, nil
 		}
 	}
 	if c.fallback != nil {
-		return c.fallback.FindExtensionByName(field)
+		if xt, err := c.fallback.FindExtensionByName(field); err == nil && xt != nil {
+			return xt, nil
+		}
 	}
 	return nil, protoregistry.NotFound
 }
@@ -860,12 +862,14 @@ func (c combinedExtensionResolver) FindExtensionByNumber(
 	field protoreflect.FieldNumber,
 ) (protoreflect.ExtensionType, error) {
 	if c.primary != nil {
-		if xt, err := c.primary.FindExtensionByNumber(message, field); err == nil {
+		if xt, err := c.primary.FindExtensionByNumber(message, field); err == nil && xt != nil {
 			return xt, nil
 		}
 	}
 	if c.fallback != nil {
-		return c.fallback.FindExtensionByNumber(message, field)
+		if xt, err := c.fallback.FindExtensionByNumber(message, field); err == nil && xt != nil {
+			return xt, nil
+		}
 	}
 	return nil, protoregistry.NotFound
 }

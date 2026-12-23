@@ -1,16 +1,20 @@
 package descriptor
 
 import (
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/span"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"pgregory.net/rapid"
 )
 
 func TestCanonicalPointerIdentityAndDuckTypedMethods(t *testing.T) {
@@ -592,4 +596,722 @@ func TestOptionsDefensiveCloningClosureFeatureSetAndScopedName(t *testing.T) {
 			t.Fatalf("MatchStandardOptionField(!isExtension) unexpectedly accepted non-ident %q", nonIdent)
 		}
 	}
+}
+
+func TestUpperCamelCaseAndMapEntryName(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in            string
+		wantPreserved string
+		wantLowered   string
+	}{
+		{in: "", wantPreserved: "", wantLowered: ""},
+		{in: "___", wantPreserved: "", wantLowered: ""},
+		{in: "foo_bar", wantPreserved: "FooBar", wantLowered: "FooBar"},
+		{in: "_foo__bar_", wantPreserved: "FooBar", wantLowered: "FooBar"},
+		{in: "fooBar_BAZ", wantPreserved: "FooBarBAZ", wantLowered: "FoobarBaz"},
+		{in: "HTTP_server_v2", wantPreserved: "HTTPServerV2", wantLowered: "HttpServerV2"},
+		{in: "user_2fa_code", wantPreserved: "User2faCode", wantLowered: "User2faCode"},
+		{in: "v2_API_Key", wantPreserved: "V2APIKey", wantLowered: "V2ApiKey"},
+		{in: "café_bar", wantPreserved: "CaféBar", wantLowered: "CaféBar"},
+	}
+	for _, tc := range cases {
+		if got := UpperCamelCase(tc.in, false); got != tc.wantPreserved {
+			t.Fatalf("UpperCamelCase(%q, false) = %q, want %q", tc.in, got, tc.wantPreserved)
+		}
+		if got := UpperCamelCase(tc.in, true); got != tc.wantLowered {
+			t.Fatalf("UpperCamelCase(%q, true) = %q, want %q", tc.in, got, tc.wantLowered)
+		}
+		if gotMap := MapEntryName(tc.in); gotMap != tc.wantPreserved+"Entry" {
+			t.Fatalf("MapEntryName(%q) = %q, want %q", tc.in, gotMap, tc.wantPreserved+"Entry")
+		}
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		s := rapid.String().Draw(rt, "s")
+		preserved := UpperCamelCase(s, false)
+		lowered := UpperCamelCase(s, true)
+		if strings.ContainsRune(preserved, '_') || strings.ContainsRune(lowered, '_') {
+			rt.Fatalf("UpperCamelCase(%q) retained underscore: preserved=%q lowered=%q", s, preserved, lowered)
+		}
+		if !strings.EqualFold(preserved, lowered) {
+			rt.Fatalf("UpperCamelCase(%q) case-fold mismatch: preserved=%q lowered=%q", s, preserved, lowered)
+		}
+		if gotMap := MapEntryName(s); gotMap != preserved+"Entry" {
+			rt.Fatalf("MapEntryName(%q) = %q, want %q", s, gotMap, preserved+"Entry")
+		}
+		if again := UpperCamelCase(preserved, false); again != preserved {
+			rt.Fatalf("UpperCamelCase(%q, false) not idempotent: %q", preserved, again)
+		}
+		if againLowered := UpperCamelCase(lowered, false); againLowered != lowered {
+			rt.Fatalf("UpperCamelCase(%q, false) altered lowered output: %q", lowered, againLowered)
+		}
+	})
+}
+
+type zeroLenNonComparableArrayFD struct {
+	protoreflect.FileDescriptor
+	_ [0]struct{ _ []int }
+}
+
+type zeroLenNonComparableArrayExt struct {
+	protoreflect.ExtensionDescriptor
+	_ [0]struct{ _ []int }
+}
+
+type wrappedExtTypeDesc struct {
+	protoreflect.ExtensionDescriptor
+}
+
+func (w *wrappedExtTypeDesc) Type() protoreflect.ExtensionType { return nil }
+func (w *wrappedExtTypeDesc) Descriptor() protoreflect.ExtensionDescriptor {
+	return w.ExtensionDescriptor
+}
+
+type placeholderWithDeclsFD struct {
+	protoreflect.FileDescriptor
+}
+
+func (p placeholderWithDeclsFD) IsPlaceholder() bool { return true }
+
+type unknownSyntaxFD struct {
+	protoreflect.FileDescriptor
+}
+
+func (u unknownSyntaxFD) Syntax() protoreflect.Syntax             { return protoreflect.Syntax(99) }
+func (u unknownSyntaxFD) ParentFile() protoreflect.FileDescriptor { return u }
+
+func TestNilFileReceiverAndUnwrapHelpers(t *testing.T) {
+	t.Parallel()
+
+	var nilFile *File
+	if nilFile.ParentFile() != nil ||
+		nilFile.Parent() != nil ||
+		nilFile.Index() != 0 ||
+		nilFile.Syntax() != 0 ||
+		nilFile.Name() != "" ||
+		nilFile.FullName() != "" ||
+		nilFile.IsPlaceholder() ||
+		nilFile.Options() == nil ||
+		nilFile.Path() != "" ||
+		nilFile.Package() != "" ||
+		nilFile.Imports().Len() != 0 ||
+		nilFile.OptionImports().Len() != 0 ||
+		nilFile.Enums().Len() != 0 ||
+		nilFile.Messages().Len() != 0 ||
+		nilFile.Extensions().Len() != 0 ||
+		nilFile.Services().Len() != 0 ||
+		nilFile.SourceLocations().Len() != 0 ||
+		nilFile.Edition() != int32(descriptorpb.Edition_EDITION_UNKNOWN) ||
+		nilFile.EditionValue() != edition.Unknown ||
+		nilFile.ResolvedFeatures() != nil ||
+		nilFile.ToSourceProto() != nil ||
+		nilFile.ToRuntimeProto() != nil ||
+		(nilFile.Meta() != SourceMeta{}) ||
+		nilFile.ReferencedSymbols() != nil ||
+		nilFile.Pass2OnlyFeaturesPaths() != nil ||
+		nilFile.String() != "FileDescriptor()" {
+		t.Fatal("nil *File receiver returned unexpected value")
+	}
+
+	realFile, err := BuildFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/real.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("proto2"),
+		EnumType: []*descriptorpb.EnumDescriptorProto{{
+			Name:  proto.String("TopEnum"),
+			Value: []*descriptorpb.EnumValueDescriptorProto{{Name: proto.String("TOP_ZERO"), Number: proto.Int32(0)}},
+		}},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name:           proto.String("Outer"),
+			ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(100), End: proto.Int32(200)}},
+			NestedType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("Inner"),
+				EnumType: []*descriptorpb.EnumDescriptorProto{{
+					Name:  proto.String("InnerEnum"),
+					Value: []*descriptorpb.EnumValueDescriptorProto{{Name: proto.String("INNER_ZERO"), Number: proto.Int32(0)}},
+				}},
+				Extension: []*descriptorpb.FieldDescriptorProto{{
+					Name:     proto.String("inner_ext"),
+					Number:   proto.Int32(101),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+					Extendee: proto.String(".acme.Outer"),
+				}},
+			}},
+		}},
+		Extension: []*descriptorpb.FieldDescriptorProto{{
+			Name:     proto.String("top_ext"),
+			Number:   proto.Int32(100),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			Extendee: proto.String(".acme.Outer"),
+		}},
+		Service: []*descriptorpb.ServiceDescriptorProto{{
+			Name: proto.String("Api"),
+			Method: []*descriptorpb.MethodDescriptorProto{{
+				Name:       proto.String("Ping"),
+				InputType:  proto.String(".acme.Outer"),
+				OutputType: proto.String(".acme.Outer"),
+			}},
+		}},
+	}, nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatalf("BuildFile(real.proto) error: %v", err)
+	}
+
+	otherFile, err := BuildFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/other.proto"),
+		Package: proto.String("acme"),
+		Syntax:  proto.String("proto2"),
+	}, nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatalf("BuildFile(other.proto) error: %v", err)
+	}
+
+	// unwrapFileDescriptor and unwrapResolvedFileDescriptor coverage.
+	if unwrapFileDescriptor(nil) != nil ||
+		unwrapFileDescriptor(nilFile) != nil ||
+		unwrapFileDescriptor(protoreflect.FileImport{FileDescriptor: protoreflect.FileImport{FileDescriptor: nilFile}}) != nil {
+		t.Fatal("unwrapFileDescriptor failed to collapse nil / typed-nil")
+	}
+	nestedImp := protoreflect.FileImport{FileDescriptor: protoreflect.FileImport{FileDescriptor: realFile}}
+	if unwrapFileDescriptor(nestedImp) != realFile {
+		t.Fatal("unwrapFileDescriptor failed to unwrap nested FileImport")
+	}
+	if unwrapResolvedFileDescriptor(nestedImp, "") != nil ||
+		unwrapResolvedFileDescriptor(nilFile, "acme/real.proto") != nil ||
+		unwrapResolvedFileDescriptor(&File{path: "acme/real.proto", isPlaceholder: true}, "acme/real.proto") != nil ||
+		unwrapResolvedFileDescriptor(nestedImp, "acme/wrong.proto") != nil ||
+		unwrapResolvedFileDescriptor(nestedImp, "acme/real.proto") != realFile {
+		t.Fatal("unwrapResolvedFileDescriptor mismatch")
+	}
+
+	// isComparableValue and sameFileDescriptor coverage (including Go's [0]struct{ _ []int } and [1]any{[]int{1}} edge cases).
+	if !isComparableValue(reflect.Value{}) ||
+		!isComparableValue(reflect.ValueOf(realFile)) ||
+		!isComparableValue(reflect.ValueOf([2]int{1, 2})) ||
+		!isComparableValue(reflect.ValueOf([1]any{42})) ||
+		isComparableValue(reflect.ValueOf([]int{1})) ||
+		isComparableValue(reflect.ValueOf([1][]int{{1}})) ||
+		isComparableValue(reflect.ValueOf([1]any{[]int{1}})) ||
+		isComparableValue(reflect.ValueOf([0]struct{ _ []int }{})) ||
+		isComparableValue(reflect.ValueOf(zeroLenNonComparableArrayFD{FileDescriptor: realFile})) {
+		t.Fatal("isComparableValue classification mismatch")
+	}
+	var ifaceVal any = zeroLenNonComparableArrayFD{FileDescriptor: realFile}
+	if isComparableValue(reflect.ValueOf(&ifaceVal).Elem()) {
+		t.Fatal("isComparableValue(interface holding [0]struct{ _ []int }) = true, want false")
+	}
+	if !sameFileDescriptor(realFile, nestedImp) ||
+		sameFileDescriptor(realFile, otherFile) ||
+		sameFileDescriptor(zeroLenNonComparableArrayFD{FileDescriptor: realFile}, zeroLenNonComparableArrayFD{FileDescriptor: realFile}) {
+		t.Fatal("sameFileDescriptor mismatch")
+	}
+
+	// SameExtensionDescriptor and (*Types).registerExtension fast-path coverage.
+	topExt := realFile.Extensions().ByName("top_ext")
+	innerExt := realFile.Messages().ByName("Outer").Messages().ByName("Inner").Extensions().ByName("inner_ext")
+	var nilField *Field
+	if !SameExtensionDescriptor(nil, nilField) ||
+		!SameExtensionDescriptor(nilField, nil) ||
+		!SameExtensionDescriptor(&wrappedExtTypeDesc{ExtensionDescriptor: nilField}, nil) ||
+		SameExtensionDescriptor(topExt, nil) ||
+		SameExtensionDescriptor(topExt, nilField) ||
+		SameExtensionDescriptor(topExt, innerExt) ||
+		!SameExtensionDescriptor(topExt, &wrappedExtTypeDesc{ExtensionDescriptor: &wrappedExtTypeDesc{ExtensionDescriptor: topExt}}) ||
+		SameExtensionDescriptor(zeroLenNonComparableArrayExt{ExtensionDescriptor: topExt}, zeroLenNonComparableArrayExt{ExtensionDescriptor: topExt}) {
+		t.Fatal("SameExtensionDescriptor mismatch")
+	}
+	types, err := NewTypes(realFile, realFile)
+	if err != nil {
+		t.Fatalf("NewTypes duplicate file registration error: %v", err)
+	}
+	if xt, findErr := types.FindExtensionByNumber("acme.Outer", 101); findErr != nil || !SameExtensionDescriptor(xt.TypeDescriptor(), innerExt) {
+		t.Fatalf("FindExtensionByNumber(acme.Outer, 101) = (%v, %v)", xt, findErr)
+	}
+
+	// Graph walkers and lookup helpers on nil, wrapped FileImport, and placeholder descriptors.
+	if OptionImports(nil).Len() != 0 || OptionImports(nilFile).Len() != 0 || ToFileDescriptorProto(nil) != nil || ToFileDescriptorProto(nilFile) != nil {
+		t.Fatal("nil OptionImports or ToFileDescriptorProto returned non-empty")
+	}
+	if ToFileDescriptorProto(nestedImp).GetName() != "acme/real.proto" {
+		t.Fatal("ToFileDescriptorProto failed to unwrap FileImport")
+	}
+	if FindMessageInFile(nilFile, "acme.Outer") != nil || FindEnumInFile(nilFile, "acme.TopEnum") != nil {
+		t.Fatal("Find*InFile on nil *File returned non-nil")
+	}
+	if FindMessageInFile(nestedImp, "acme.Outer.Inner") == nil ||
+		FindEnumInFile(nestedImp, "acme.Outer.Inner.InnerEnum") == nil ||
+		FindMessageInFile(nestedImp, "acme.Missing") != nil ||
+		FindEnumInFile(nestedImp, "acme.MissingEnum") != nil {
+		t.Fatal("Find*InFile on wrapped FileImport mismatch")
+	}
+
+	var msgCount, enumCount, extCount int
+	ForEachMessageInFile(nilFile, func(protoreflect.MessageDescriptor) bool { msgCount++; return true })
+	ForEachEnumInFile(nilFile, func(protoreflect.EnumDescriptor) bool { enumCount++; return true })
+	ForEachExtensionInFile(nilFile, func(protoreflect.ExtensionDescriptor) bool { extCount++; return true })
+	if msgCount != 0 || enumCount != 0 || extCount != 0 {
+		t.Fatal("ForEach*InFile visited nil *File")
+	}
+	ForEachMessageInFile(nestedImp, func(protoreflect.MessageDescriptor) bool { msgCount++; return false })
+	ForEachEnumInFile(nestedImp, func(protoreflect.EnumDescriptor) bool { enumCount++; return false })
+	ForEachExtensionInFile(nestedImp, func(protoreflect.ExtensionDescriptor) bool { extCount++; return false })
+	if msgCount != 1 || enumCount != 1 || extCount != 1 {
+		t.Fatalf("ForEach*InFile early-stop counts = (%d, %d, %d), want (1, 1, 1)", msgCount, enumCount, extCount)
+	}
+
+	// ResolveDescriptorsInFiles skips nil and placeholder files (even if carrying declarations)
+	// and preserves file and declaration order across partial-set duplicate full names.
+	secondReal, err := BuildFile(realFile.ToSourceProto(), nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateFiles := []protoreflect.FileDescriptor{
+		nil,
+		nilFile,
+		placeholderWithDeclsFD{FileDescriptor: realFile},
+		otherFile,
+		nestedImp,
+		secondReal,
+	}
+	if ResolveDescriptorsInFiles(candidateFiles, "") != nil || ResolveDescriptorsInFiles(nil, "acme.Outer") != nil {
+		t.Fatal("ResolveDescriptorsInFiles empty input returned non-nil")
+	}
+	for _, wantName := range []protoreflect.FullName{
+		"acme.TopEnum",
+		"acme.TOP_ZERO",
+		"acme.Outer",
+		"acme.Outer.Inner",
+		"acme.Outer.Inner.InnerEnum",
+		"acme.Outer.Inner.INNER_ZERO",
+		"acme.Outer.Inner.inner_ext",
+		"acme.top_ext",
+		"acme.Api",
+		"acme.Api.Ping",
+	} {
+		matches := ResolveDescriptorsInFiles(candidateFiles, wantName)
+		if len(matches) != 2 || matches[0].ParentFile() != realFile || matches[1].ParentFile() != secondReal {
+			t.Fatalf("ResolveDescriptorsInFiles(%q) = %v, want [realFile, secondReal]", wantName, matches)
+		}
+	}
+
+	// EditionOf and ResolveStandardFeatureSet on nil and unknown-syntax descriptors.
+	if EditionOf(nil) != edition.Unknown || EditionOf(nilFile) != edition.Unknown || EditionOf(unknownSyntaxFD{FileDescriptor: otherFile}) != edition.Unknown {
+		t.Fatal("EditionOf unknown cases failed")
+	}
+	fsUnknown, edUnknown, err := ResolveStandardFeatureSet(unknownSyntaxFD{FileDescriptor: otherFile})
+	if err != nil || edUnknown != edition.Unknown || fsUnknown == nil {
+		t.Fatalf("ResolveStandardFeatureSet(unknown syntax) = (%v, %v, %v)", fsUnknown, edUnknown, err)
+	}
+}
+
+func TestVisibleImportedFilesAndTopologicalClosurePolicies(t *testing.T) {
+	t.Parallel()
+
+	if TopologicalClosure(nil, nil) != nil || VisibleImportedFiles(nil, nil) != nil {
+		t.Fatal("expected nil on empty inputs")
+	}
+
+	// Build a graph exercising private vs public vs option_dependency visibility:
+	// top -> (priv_mid -public-> pub_behind_direct, -private-> priv_two -public-> pub_behind_priv_hop),
+	//        (pub_mid -public-> pub_leaf, -private-> priv_behind_pub, -option-> opt_behind_pub),
+	//        (opt_direct -public-> pub_behind_opt)
+	fds := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{Name: proto.String("pub_behind_direct.proto")},
+			{Name: proto.String("pub_behind_priv_hop.proto")},
+			{
+				Name:             proto.String("priv_two.proto"),
+				Dependency:       []string{"pub_behind_priv_hop.proto"},
+				PublicDependency: []int32{0},
+			},
+			{
+				Name:             proto.String("priv_mid.proto"),
+				Dependency:       []string{"pub_behind_direct.proto", "priv_two.proto"},
+				PublicDependency: []int32{0},
+			},
+			{Name: proto.String("pub_leaf.proto")},
+			{Name: proto.String("priv_behind_pub.proto")},
+			{
+				Name:    proto.String("opt_behind_pub.proto"),
+				Syntax:  proto.String("editions"),
+				Edition: descriptorpb.Edition_EDITION_2024.Enum(),
+			},
+			{
+				Name:             proto.String("pub_mid.proto"),
+				Syntax:           proto.String("editions"),
+				Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency:       []string{"pub_leaf.proto", "priv_behind_pub.proto"},
+				PublicDependency: []int32{0},
+				OptionDependency: []string{"opt_behind_pub.proto"},
+			},
+			{Name: proto.String("pub_behind_opt.proto")},
+			{
+				Name:             proto.String("opt_direct.proto"),
+				Syntax:           proto.String("editions"),
+				Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency:       []string{"pub_behind_opt.proto"},
+				PublicDependency: []int32{0},
+			},
+			{
+				Name:             proto.String("top.proto"),
+				Syntax:           proto.String("editions"),
+				Edition:          descriptorpb.Edition_EDITION_2024.Enum(),
+				Dependency:       []string{"priv_mid.proto", "pub_mid.proto"},
+				OptionDependency: []string{"opt_direct.proto", "missing_opt.proto"},
+			},
+		},
+	}
+	set, err := BuildFileDescriptorSet(fds, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet: %v", err)
+	}
+	topFile, _ := set.FileByPath("top.proto")
+
+	var regImps []protoreflect.FileImport
+	for i, imps := 0, topFile.Imports(); i < imps.Len(); i++ {
+		regImps = append(regImps, imps.Get(i))
+	}
+	var optImps []protoreflect.FileImport
+	for i, oimps := 0, topFile.OptionImports(); i < oimps.Len(); i++ {
+		optImps = append(optImps, oimps.Get(i))
+	}
+	// Add blank-path, nil, and duplicate imports plus placeholder lookup edge cases.
+	regImps = append(regImps,
+		protoreflect.FileImport{},
+		protoreflect.FileImport{FileDescriptor: &File{path: ""}},
+		protoreflect.FileImport{FileDescriptor: &File{path: "wrong_path.proto", isPlaceholder: true}},
+		protoreflect.FileImport{FileDescriptor: &File{path: "still_placeholder.proto", isPlaceholder: true}},
+		regImps[0],
+	)
+	badLookup := func(path string) (protoreflect.FileDescriptor, bool) {
+		switch path {
+		case "wrong_path.proto":
+			f, _ := set.FileByPath("pub_leaf.proto")
+			return f, true
+		case "still_placeholder.proto":
+			return &File{path: "still_placeholder.proto", isPlaceholder: true}, true
+		default:
+			return nil, false
+		}
+	}
+
+	vis := visibleImportedFiles(regImps, optImps, badLookup)
+	visPublicAPI := VisibleImportedFiles(regImps, optImps)
+	if !slices.Equal(vis, visPublicAPI) {
+		t.Fatalf("visibleImportedFiles(%v) != VisibleImportedFiles(%v)", vis, visPublicAPI)
+	}
+	var visPaths []string
+	for _, fd := range vis {
+		visPaths = append(visPaths, fd.Path())
+	}
+	// Direct imports (priv_mid, pub_mid, opt_direct) and their public regular transitive imports
+	// (pub_behind_direct, pub_leaf, pub_behind_opt) are visible, whereas priv_two,
+	// pub_behind_priv_hop, priv_behind_pub, opt_behind_pub, and rejected placeholders are NOT visible.
+	wantVis := []string{
+		"priv_mid.proto",
+		"pub_behind_direct.proto",
+		"pub_mid.proto",
+		"pub_leaf.proto",
+		"opt_direct.proto",
+		"pub_behind_opt.proto",
+	}
+	if !slices.Equal(visPaths, wantVis) {
+		t.Fatalf("VisibleImportedFiles = %v, want %v", visPaths, wantVis)
+	}
+
+	// TopologicalClosure with placeholder entry resolved via lookup, non-placeholder
+	// override precedence, and ok=false rejection even when lookup returns non-nil.
+	pubLeafOverride, err := BuildFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("pub_leaf.proto"),
+		Package: proto.String("override"),
+	}, nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignoredPubBehindDirect, err := BuildFile(&descriptorpb.FileDescriptorProto{
+		Name:    proto.String("pub_behind_direct.proto"),
+		Package: proto.String("ignored_false"),
+	}, nil, DefaultBuildOptions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrideLookup := func(path string) (protoreflect.FileDescriptor, bool) {
+		switch path {
+		case "wrong_path.proto":
+			return topFile, true
+		case "pub_leaf.proto":
+			return pubLeafOverride, true
+		case "pub_behind_direct.proto":
+			return ignoredPubBehindDirect, false
+		default:
+			return set.FileByPath(path)
+		}
+	}
+	closure := TopologicalClosure([]protoreflect.FileDescriptor{
+		nil,
+		&File{path: ""},
+		&File{path: "wrong_path.proto", isPlaceholder: true},
+		&File{path: "top.proto", isPlaceholder: true},
+	}, overrideLookup)
+	if len(closure) != len(fds.File) || closure[len(closure)-1] != topFile {
+		t.Fatalf("TopologicalClosure len = %d (last=%v), want %d ending with top.proto", len(closure), closure[len(closure)-1], len(fds.File))
+	}
+	origPubBehindDirect, _ := set.FileByPath("pub_behind_direct.proto")
+	if !slices.Contains(closure, protoreflect.FileDescriptor(pubLeafOverride)) ||
+		!slices.Contains(closure, protoreflect.FileDescriptor(origPubBehindDirect)) ||
+		slices.Contains(closure, protoreflect.FileDescriptor(ignoredPubBehindDirect)) {
+		t.Fatalf("TopologicalClosure lookup override / ok=false policy mismatch: %v", closure)
+	}
+	visOverridden := visibleImportedFiles(regImps, optImps, overrideLookup)
+	if !slices.Contains(visOverridden, protoreflect.FileDescriptor(pubLeafOverride)) ||
+		!slices.Contains(visOverridden, protoreflect.FileDescriptor(origPubBehindDirect)) ||
+		slices.Contains(visOverridden, protoreflect.FileDescriptor(ignoredPubBehindDirect)) {
+		t.Fatalf("visibleImportedFiles lookup override / ok=false policy mismatch: %v", visOverridden)
+	}
+
+	cycA := &File{path: "cyc_a.proto"}
+	cycB := &File{path: "cyc_b.proto"}
+	cycA.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: cycB, IsPublic: true}}}
+	cycB.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: cycA, IsPublic: true}}}
+	if gotCyc := TopologicalClosure([]protoreflect.FileDescriptor{cycA}, nil); len(gotCyc) != 2 {
+		t.Fatalf("TopologicalClosure on 2-cycle returned %d files, want 2", len(gotCyc))
+	}
+	if gotVisCyc := VisibleImportedFiles([]protoreflect.FileImport{{FileDescriptor: cycA, IsPublic: true}}, nil); len(gotVisCyc) != 2 {
+		t.Fatalf("VisibleImportedFiles on public 2-cycle returned %d files, want 2", len(gotVisCyc))
+	}
+}
+
+func materializeRawMultigraphDescriptors(g *protogen.GeneratedMultigraph) map[string]*File {
+	files := make(map[string]*File, len(g.Nodes))
+	for _, nd := range g.Nodes {
+		files[nd.Path] = &File{
+			path:   nd.Path,
+			pkg:    protoreflect.FullName(nd.Package),
+			syntax: protoreflect.Proto3,
+		}
+	}
+	for _, nd := range g.Nodes {
+		f := files[nd.Path]
+		fdp := nd.Proto
+		pubSet := make(map[int]bool, len(fdp.PublicDependency))
+		for _, idx := range fdp.PublicDependency {
+			pubSet[int(idx)] = true
+		}
+		weakSet := make(map[int]bool, len(fdp.WeakDependency))
+		for _, idx := range fdp.WeakDependency {
+			weakSet[int(idx)] = true
+		}
+		regItems := make([]protoreflect.FileImport, len(fdp.Dependency))
+		for i, depPath := range fdp.Dependency {
+			var target protoreflect.FileDescriptor
+			if depFile, ok := files[depPath]; ok {
+				target = depFile
+			} else {
+				target = &File{path: depPath, isPlaceholder: true}
+			}
+			regItems[i] = protoreflect.FileImport{
+				FileDescriptor: target,
+				IsPublic:       pubSet[i],
+				IsWeak:         weakSet[i],
+			}
+		}
+		f.imports = fileImports{items: regItems}
+
+		optItems := make([]protoreflect.FileImport, len(fdp.OptionDependency))
+		for i, optPath := range fdp.OptionDependency {
+			var target protoreflect.FileDescriptor
+			if optFile, ok := files[optPath]; ok {
+				target = optFile
+			} else {
+				target = &File{path: optPath, isPlaceholder: true}
+			}
+			optItems[i] = protoreflect.FileImport{FileDescriptor: target}
+		}
+		f.optionImports = fileImports{items: optItems}
+	}
+	return files
+}
+
+func TestMultigraphTopologicalClosureAndVisibilityOracleRapid(t *testing.T) {
+	t.Parallel()
+
+	t.Run("acyclic_postorder_and_visibility", func(t *testing.T) {
+		t.Parallel()
+		acyclicGen := protogen.MultigraphGen(protogen.MultigraphConfig{
+			MinNodes:           1,
+			MaxNodes:           7,
+			MaxEdges:           14,
+			AllowCycles:        false,
+			AllowParallelEdges: true,
+			AllowPublic:        true,
+			AllowWeak:          true,
+			AllowOption:        true,
+		})
+		entriesGen := rapid.SliceOfN(rapid.IntRange(0, 31), 0, 6)
+
+		rapid.Check(t, func(rt *rapid.T) {
+			g := acyclicGen.Draw(rt, "graph")
+			entryRanks := entriesGen.Draw(rt, "entries")
+			oracle := protogen.ComputeMultigraphOracle(g)
+
+			set, err := BuildFileDescriptorSet(g.FileDescriptorSet(false), DefaultBuildOptions())
+			if err != nil {
+				rt.Fatalf("BuildFileDescriptorSet on acyclic multigraph failed: %v", err)
+			}
+
+			n := len(g.Nodes)
+			entryPaths := make([]string, 0, len(entryRanks))
+			directEntries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
+			placeholderEntries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
+			for _, r := range entryRanks {
+				p := g.Nodes[r%n].Path
+				entryPaths = append(entryPaths, p)
+				f, ok := set.FileByPath(p)
+				if !ok {
+					rt.Fatalf("missing file %q in set", p)
+				}
+				directEntries = append(directEntries, f)
+				placeholderEntries = append(placeholderEntries, protoreflect.FileImport{
+					FileDescriptor: &File{path: p, isPlaceholder: true},
+				})
+			}
+
+			gotDirect := TopologicalClosure(directEntries, nil)
+			directPaths := make([]string, len(gotDirect))
+			for i, fd := range gotDirect {
+				directPaths[i] = fd.Path()
+			}
+			if err := oracle.ValidatePostOrder(entryPaths, directPaths); err != nil {
+				rt.Fatalf("TopologicalClosure(direct) post-order violation: %v", err)
+			}
+
+			gotViaLookup := TopologicalClosure(placeholderEntries, func(path string) (protoreflect.FileDescriptor, bool) {
+				return set.FileByPath(path)
+			})
+			lookupPaths := make([]string, len(gotViaLookup))
+			for i, fd := range gotViaLookup {
+				lookupPaths[i] = fd.Path()
+			}
+			if !slices.Equal(lookupPaths, directPaths) {
+				rt.Fatalf("TopologicalClosure(placeholder lookup) = %v, want %v", lookupPaths, directPaths)
+			}
+
+			for _, nd := range g.Nodes {
+				f, _ := set.FileByPath(nd.Path)
+				regImps := make([]protoreflect.FileImport, 0, f.Imports().Len())
+				for i := 0; i < f.Imports().Len(); i++ {
+					regImps = append(regImps, f.Imports().Get(i))
+				}
+				optImps := make([]protoreflect.FileImport, 0, f.OptionImports().Len())
+				for i := 0; i < f.OptionImports().Len(); i++ {
+					optImps = append(optImps, f.OptionImports().Get(i))
+				}
+				vis := VisibleImportedFiles(regImps, optImps)
+				gotVis := make([]string, len(vis))
+				seenVis := make(map[string]bool, len(vis))
+				for i, vfd := range vis {
+					if seenVis[vfd.Path()] {
+						rt.Fatalf("%s: duplicate path %q in VisibleImportedFiles", nd.Path, vfd.Path())
+					}
+					seenVis[vfd.Path()] = true
+					gotVis[i] = vfd.Path()
+				}
+				slices.Sort(gotVis)
+				wantVis := oracle.VisibleImports(nd.Path)
+				if !slices.Equal(gotVis, wantVis) {
+					rt.Fatalf("%s: VisibleImportedFiles = %v, want %v", nd.Path, gotVis, wantVis)
+				}
+			}
+		})
+	})
+
+	t.Run("cyclic_and_unresolved_termination", func(t *testing.T) {
+		t.Parallel()
+		cyclicGen := protogen.MultigraphGen(protogen.MultigraphConfig{
+			MinNodes:           1,
+			MaxNodes:           7,
+			MaxEdges:           14,
+			AllowCycles:        true,
+			AllowParallelEdges: true,
+			AllowPublic:        true,
+			AllowWeak:          true,
+			AllowOption:        true,
+			AllowUnresolved:    true,
+			MaxUnresolved:      3,
+		})
+		entriesGen := rapid.SliceOfN(rapid.IntRange(0, 31), 1, 6)
+
+		rapid.Check(t, func(rt *rapid.T) {
+			g := cyclicGen.Draw(rt, "graph")
+			entryRanks := entriesGen.Draw(rt, "entries")
+			oracle := protogen.ComputeMultigraphOracle(g)
+			files := materializeRawMultigraphDescriptors(g)
+
+			n := len(g.Nodes)
+			entryPaths := make([]string, 0, len(entryRanks))
+			entries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
+			for _, r := range entryRanks {
+				p := g.Nodes[r%n].Path
+				entryPaths = append(entryPaths, p)
+				entries = append(entries, files[p])
+			}
+
+			closure := TopologicalClosure(entries, nil)
+			seen := make(map[string]bool, len(closure))
+			gotClosure := make([]string, len(closure))
+			for i, fd := range closure {
+				if fd.IsPlaceholder() {
+					rt.Fatalf("TopologicalClosure emitted placeholder %q", fd.Path())
+				}
+				if seen[fd.Path()] {
+					rt.Fatalf("TopologicalClosure emitted duplicate %q", fd.Path())
+				}
+				seen[fd.Path()] = true
+				gotClosure[i] = fd.Path()
+			}
+			if !oracle.HasCycle {
+				if err := oracle.ValidatePostOrder(entryPaths, gotClosure); err != nil {
+					rt.Fatalf("acyclic instance post-order violation: %v", err)
+				}
+			} else {
+				slices.Sort(gotClosure)
+				wantReach := oracle.ReachableClosure(entryPaths)
+				if !slices.Equal(gotClosure, wantReach) {
+					rt.Fatalf("cyclic TopologicalClosure set = %v, want %v", gotClosure, wantReach)
+				}
+			}
+
+			for _, nd := range g.Nodes {
+				f := files[nd.Path]
+				regImps := make([]protoreflect.FileImport, 0, f.Imports().Len())
+				for i := 0; i < f.Imports().Len(); i++ {
+					regImps = append(regImps, f.Imports().Get(i))
+				}
+				optImps := make([]protoreflect.FileImport, 0, f.OptionImports().Len())
+				for i := 0; i < f.OptionImports().Len(); i++ {
+					optImps = append(optImps, f.OptionImports().Get(i))
+				}
+				vis := VisibleImportedFiles(regImps, optImps)
+				seenVis := make(map[string]bool, len(vis))
+				gotVis := make([]string, len(vis))
+				for i, vfd := range vis {
+					if vfd.IsPlaceholder() {
+						rt.Fatalf("%s: VisibleImportedFiles emitted placeholder %q", nd.Path, vfd.Path())
+					}
+					if seenVis[vfd.Path()] {
+						rt.Fatalf("%s: VisibleImportedFiles emitted duplicate %q", nd.Path, vfd.Path())
+					}
+					seenVis[vfd.Path()] = true
+					gotVis[i] = vfd.Path()
+				}
+				slices.Sort(gotVis)
+				wantVis := oracle.VisibleImports(nd.Path)
+				if !slices.Equal(gotVis, wantVis) {
+					rt.Fatalf("%s: VisibleImportedFiles = %v, want %v", nd.Path, gotVis, wantVis)
+				}
+			}
+		})
+	})
 }

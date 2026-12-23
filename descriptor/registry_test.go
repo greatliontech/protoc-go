@@ -2,6 +2,8 @@ package descriptor
 
 import (
 	"bytes"
+	"errors"
+	"strconv"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -138,7 +140,7 @@ func TestMessageSetRegistryTypeNameResolutionAndNestedCodecs(t *testing.T) {
 	pa2 := elemBus.Mutable(extA2.TypeDescriptor()).Message()
 	pa2.Set(pa2.Descriptor().Fields().ByName("text"), protoreflect.ValueOfString("in-list"))
 
-	// Deterministic marshal + clone + unmarshal WITH AND WITHOUT DiscardUnknown — zero build tags!
+	// Deterministic marshal + clone + unmarshal WITH AND WITHOUT DiscardUnknown, with zero build tags!
 	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(env.Interface())
 	if err != nil {
 		t.Fatalf("Marshal(Envelope with nested MessageSet) error: %v", err)
@@ -222,29 +224,177 @@ func TestMessageSetRegistryTypeNameResolutionAndNestedCodecs(t *testing.T) {
 func TestMessageSetWireRoundTripRapid(t *testing.T) {
 	t.Parallel()
 
-	set := buildMessageSetFixture(t)
+	slotTags := []int32{
+		4,
+		15,
+		128,
+		1000,
+		1 << 20,
+		(1 << 20) + 777,
+		536870911,
+		2147483646,
+	}
+	msgTypes := []*descriptorpb.DescriptorProto{{
+		Name:    proto.String("BusMessageSet"),
+		Options: &descriptorpb.MessageOptions{MessageSetWireFormat: proto.Bool(true)},
+		ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{
+			{Start: proto.Int32(4), End: proto.Int32(2147483647)},
+		},
+	}}
+	var topExts []*descriptorpb.FieldDescriptorProto
+	for i, tag := range slotTags {
+		msgName := "Item" + strconv.Itoa(i)
+		m := &descriptorpb.DescriptorProto{
+			Name: proto.String(msgName),
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:   proto.String("text"),
+					Number: proto.Int32(1),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				},
+				{
+					Name:   proto.String("num"),
+					Number: proto.Int32(2),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+				},
+			},
+		}
+		extProto := &descriptorpb.FieldDescriptorProto{
+			Number:   proto.Int32(tag),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+			TypeName: proto.String(".acme." + msgName),
+			Extendee: proto.String(".acme.BusMessageSet"),
+		}
+		if i%2 == 0 {
+			extProto.Name = proto.String("message_set_extension")
+			m.Extension = []*descriptorpb.FieldDescriptorProto{extProto}
+		} else {
+			extProto.Name = proto.String("top_ext_" + strconv.Itoa(i))
+			topExts = append(topExts, extProto)
+		}
+		msgTypes = append(msgTypes, m)
+	}
+
+	set, err := BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:        proto.String("acme/rapid_mset.proto"),
+			Package:     proto.String("acme"),
+			Syntax:      proto.String("proto2"),
+			MessageType: msgTypes,
+			Extension:   topExts,
+		}},
+	}, DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("BuildFileDescriptorSet(rapid_mset) error: %v", err)
+	}
 	types := set.Types()
-	busMT, _ := types.FindMessageByName("acme.BusMessageSet")
-	extA, _ := types.FindExtensionByName("acme.PayloadA")
-	highExt, _ := types.FindExtensionByName("acme.HighTagPayload")
+	busMT, err := types.FindMessageByName("acme.BusMessageSet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	knownXTs := make([]protoreflect.ExtensionType, len(slotTags))
+	for i, tag := range slotTags {
+		xt, findErr := types.FindExtensionByNumber("acme.BusMessageSet", protoreflect.FieldNumber(tag))
+		if findErr != nil {
+			t.Fatalf("FindExtensionByNumber(%d) error: %v", tag, findErr)
+		}
+		knownXTs[i] = xt
+	}
+
+	type knownItemPlan struct {
+		slotIdx      int
+		text         string
+		num          int64
+		reverseOrder bool
+		splitPayload bool
+	}
+	type unknownItemPlan struct {
+		typeID       int32
+		val          uint64
+		reverseOrder bool
+	}
+
+	knownItemGen := rapid.Custom(func(rt *rapid.T) knownItemPlan {
+		return knownItemPlan{
+			slotIdx:      rapid.IntRange(0, len(slotTags)-1).Draw(rt, "slot"),
+			text:         rapid.String().Draw(rt, "text"),
+			num:          rapid.Int64().Draw(rt, "num"),
+			reverseOrder: rapid.Bool().Draw(rt, "reverse"),
+			splitPayload: rapid.Bool().Draw(rt, "split"),
+		}
+	})
+	unknownTagGen := rapid.OneOf(
+		rapid.Int32Range(2000, 4095),
+		rapid.Int32Range((1<<20)+1000, 2147483645),
+	)
+	unknownItemGen := rapid.Custom(func(rt *rapid.T) unknownItemPlan {
+		return unknownItemPlan{
+			typeID:       unknownTagGen.Draw(rt, "unk_id"),
+			val:          rapid.Uint64().Draw(rt, "unk_val"),
+			reverseOrder: rapid.Bool().Draw(rt, "unk_reverse"),
+		}
+	})
+
+	knownSliceGen := rapid.SliceOfNDistinct(knownItemGen, 0, len(slotTags), func(p knownItemPlan) int {
+		return p.slotIdx
+	})
+	unknownSliceGen := rapid.SliceOfNDistinct(unknownItemGen, 0, 4, func(p unknownItemPlan) int32 {
+		return p.typeID
+	})
+
+	appendCustomItem := func(dst []byte, typeID int32, chunks [][]byte, reverseOrder bool) []byte {
+		dst = protowire.AppendTag(dst, msFieldItem, protowire.StartGroupType)
+		if !reverseOrder {
+			dst = protowire.AppendTag(dst, msFieldTypeID, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, uint64(typeID))
+		}
+		for _, ch := range chunks {
+			dst = protowire.AppendTag(dst, msFieldMessage, protowire.BytesType)
+			dst = protowire.AppendBytes(dst, ch)
+		}
+		if reverseOrder {
+			dst = protowire.AppendTag(dst, msFieldTypeID, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, uint64(typeID))
+		}
+		dst = protowire.AppendTag(dst, msFieldItem, protowire.EndGroupType)
+		return dst
+	}
 
 	rapid.Check(t, func(rt *rapid.T) {
+		knownPlans := knownSliceGen.Draw(rt, "known")
+		unknownPlans := unknownSliceGen.Draw(rt, "unknown")
+
 		m := busMT.New()
-		hasA := rapid.Bool().Draw(rt, "hasA")
-		var wantText string
-		if hasA {
-			wantText = rapid.String().Draw(rt, "text")
-			sub := m.Mutable(extA.TypeDescriptor()).Message()
-			sub.Set(sub.Descriptor().Fields().ByName("text"), protoreflect.ValueOfString(wantText))
+		var customWire []byte
+		for _, kp := range knownPlans {
+			xt := knownXTs[kp.slotIdx]
+			xd := xt.TypeDescriptor()
+			sub := m.Mutable(xd).Message()
+			textFD := sub.Descriptor().Fields().ByName("text")
+			numFD := sub.Descriptor().Fields().ByName("num")
+			sub.Set(textFD, protoreflect.ValueOfString(kp.text))
+			sub.Set(numFD, protoreflect.ValueOfInt64(kp.num))
+
+			chunk1 := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), kp.text)
+			chunk2 := protowire.AppendVarint(protowire.AppendTag(nil, 2, protowire.VarintType), uint64(kp.num))
+			var chunks [][]byte
+			if kp.splitPayload {
+				chunks = [][]byte{chunk1, chunk2}
+			} else {
+				merged := append(append([]byte(nil), chunk1...), chunk2...)
+				chunks = [][]byte{merged}
+			}
+			customWire = appendCustomItem(customWire, slotTags[kp.slotIdx], chunks, kp.reverseOrder)
 		}
-		hasHigh := rapid.Bool().Draw(rt, "hasHigh")
-		var wantCode int32
-		if hasHigh {
-			wantCode = rapid.Int32().Draw(rt, "code")
-			sub := m.Mutable(highExt.TypeDescriptor()).Message()
-			sub.Set(sub.Descriptor().Fields().ByName("code"), protoreflect.ValueOfInt32(wantCode))
+		for _, up := range unknownPlans {
+			unkPayload := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), up.val)
+			customWire = appendCustomItem(customWire, up.typeID, [][]byte{unkPayload}, up.reverseOrder)
 		}
 
+		// 1. Deterministic programmatic Marshal / Size / Unmarshal round-trip.
 		w1, err := proto.MarshalOptions{Deterministic: true}.Marshal(m.Interface())
 		if err != nil {
 			rt.Fatalf("Marshal error: %v", err)
@@ -262,6 +412,56 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 		}
 		if !bytes.Equal(w1, w2) {
 			rt.Fatalf("deterministic MessageSet wire mismatch:\nw1=%x\nw2=%x", w1, w2)
+		}
+
+		// 2. Adversarial wire decoding (out-of-order message/type_id, split payload chunks, and unknown extensions).
+		mKeepUnk := busMT.New()
+		if err := (proto.UnmarshalOptions{Resolver: types, DiscardUnknown: false}).Unmarshal(customWire, mKeepUnk.Interface()); err != nil {
+			rt.Fatalf("Unmarshal(customWire, DiscardUnknown=false) error: %v", err)
+		}
+		for _, kp := range knownPlans {
+			xd := knownXTs[kp.slotIdx].TypeDescriptor()
+			if !mKeepUnk.Has(xd) {
+				rt.Fatalf("decoded customWire missing known slot %d (tag %d)", kp.slotIdx, slotTags[kp.slotIdx])
+			}
+			gotSub := mKeepUnk.Get(xd).Message()
+			if gotText := gotSub.Get(gotSub.Descriptor().Fields().ByName("text")).String(); gotText != kp.text {
+				rt.Fatalf("slot %d text = %q, want %q", kp.slotIdx, gotText, kp.text)
+			}
+			if gotNum := gotSub.Get(gotSub.Descriptor().Fields().ByName("num")).Int(); gotNum != kp.num {
+				rt.Fatalf("slot %d num = %d, want %d", kp.slotIdx, gotNum, kp.num)
+			}
+		}
+		if (len(unknownPlans) > 0) != (len(mKeepUnk.GetUnknown()) > 0) {
+			rt.Fatalf("unknown preservation mismatch: len(unknownPlans)=%d len(GetUnknown)=%d", len(unknownPlans), len(mKeepUnk.GetUnknown()))
+		}
+		wKeep, err := proto.MarshalOptions{Deterministic: true}.Marshal(mKeepUnk.Interface())
+		if err != nil {
+			rt.Fatalf("Marshal(mKeepUnk) error: %v", err)
+		}
+		if sz := proto.Size(mKeepUnk.Interface()); sz != len(wKeep) {
+			rt.Fatalf("Size(mKeepUnk)=%d != len(wKeep)=%d", sz, len(wKeep))
+		}
+		mKeepUnk2 := busMT.New()
+		if err := (proto.UnmarshalOptions{Resolver: types, DiscardUnknown: false}).Unmarshal(wKeep, mKeepUnk2.Interface()); err != nil {
+			rt.Fatalf("re-Unmarshal(wKeep) error: %v", err)
+		}
+		wKeep2, err := proto.MarshalOptions{Deterministic: true}.Marshal(mKeepUnk2.Interface())
+		if err != nil || !bytes.Equal(wKeep, wKeep2) {
+			rt.Fatalf("unknown-preserving MessageSet wire round-trip mismatch: err=%v", err)
+		}
+
+		// 3. DiscardUnknown=true strips unknown MessageSet items cleanly back to w1.
+		mDropUnk := busMT.New()
+		if err := (proto.UnmarshalOptions{Resolver: types, DiscardUnknown: true}).Unmarshal(customWire, mDropUnk.Interface()); err != nil {
+			rt.Fatalf("Unmarshal(customWire, DiscardUnknown=true) error: %v", err)
+		}
+		wDrop, err := proto.MarshalOptions{Deterministic: true}.Marshal(mDropUnk.Interface())
+		if err != nil {
+			rt.Fatalf("Marshal(mDropUnk) error: %v", err)
+		}
+		if !bytes.Equal(wDrop, w1) {
+			rt.Fatalf("DiscardUnknown=true wire = %x, want canonical known-only wire %x", wDrop, w1)
 		}
 	})
 }
@@ -406,13 +606,15 @@ func TestDynamicMessageAndTypesFullProtoreflectSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	msWire := appendMessageSetItem(nil, 100, []byte{0x08, 0x01})
-	if err := (proto.UnmarshalOptions{Resolver: badSet.Types()}).Unmarshal(msWire, msMT.New().Interface()); err == nil {
-		t.Fatal("expected unmarshalMessageSet to reject scalar extension without panicking")
+	uErr := (proto.UnmarshalOptions{Resolver: badSet.Types()}).Unmarshal(msWire, msMT.New().Interface())
+	if !errors.Is(uErr, ErrMessageSetWire) {
+		t.Fatalf("expected ErrMessageSetWire from unmarshalMessageSet, got %v", uErr)
 	}
 	msBadVal := msMT.New()
 	msBadVal.Set(scalarXT.TypeDescriptor(), protoreflect.ValueOfInt32(7))
 	_ = proto.Size(msBadVal.Interface())
-	if _, err := proto.Marshal(msBadVal.Interface()); err == nil {
-		t.Fatal("expected marshalMessageSet to reject scalar extension without panicking")
+	_, mErr := proto.Marshal(msBadVal.Interface())
+	if !errors.Is(mErr, ErrMessageSetWire) {
+		t.Fatalf("expected ErrMessageSetWire from marshalMessageSet, got %v", mErr)
 	}
 }

@@ -1,10 +1,11 @@
 package descriptor
 
 import (
-	"errors"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -209,172 +210,584 @@ func DefaultBuildOptions() BuildOptions {
 	return BuildOptions{}
 }
 
+const (
+	setPathUnvisited uint8 = iota
+	setPathVisiting
+	setPathSettled
+)
+
+type setEdge struct {
+	targetID   int
+	targetPath string
+	required   bool
+}
+
+type setNode struct {
+	id    int
+	path  string
+	raw   *descriptorpb.FileDescriptorProto
+	fd    protoreflect.FileDescriptor
+	edges []setEdge
+}
+
+type uncompDescKey struct {
+	path   string
+	digest [sha256.Size]byte
+}
+
+type setBuilder struct {
+	allowConflicts bool
+	opts           BuildOptions
+
+	nodes            []setNode
+	expanded         []bool
+	expandingPath    map[string]int
+	compID           map[any]int
+	uncompPrimaryID  map[uncompDescKey]int
+	uncompConflictID map[uncompDescKey]int
+	rawNodeByPath    map[string]int
+	directPaths      map[string]bool
+	primaryByPath    map[string]int
+	nodesByPath      map[string][]int
+	rootIDs          []int
+	rootPaths        []string
+
+	fallbackTried map[string]bool
+	fallbackID    map[string]int
+	fallbackErr   map[string]error
+
+	pathState     map[string]uint8
+	protoReg      *protoregistry.Files
+	protoRegFiles []protoreflect.FileDescriptor
+	builtOrder    []*File
+	builtByPath   map[string]*File
+	allByPath     map[string]protoreflect.FileDescriptor
+	extraByName   map[protoreflect.FullName]protoreflect.Descriptor
+	allDescFiles  []protoreflect.FileDescriptor
+}
+
+func newSetBuilder(capHint int, allowConflicts bool, opts BuildOptions) *setBuilder {
+	return &setBuilder{
+		allowConflicts: allowConflicts,
+		opts:           opts,
+		nodes:          make([]setNode, 0, capHint),
+		expanded:       make([]bool, 0, capHint),
+		expandingPath:  make(map[string]int, capHint),
+		compID:         make(map[any]int, capHint),
+		directPaths:    make(map[string]bool, capHint),
+		primaryByPath:  make(map[string]int, capHint),
+		nodesByPath:    make(map[string][]int, capHint),
+		rootIDs:        make([]int, 0, capHint),
+		rootPaths:      make([]string, 0, capHint),
+		pathState:      make(map[string]uint8, capHint),
+		protoReg:       new(protoregistry.Files),
+		builtOrder:     make([]*File, 0, capHint),
+		builtByPath:    make(map[string]*File, capHint),
+		allByPath:      make(map[string]protoreflect.FileDescriptor, capHint),
+		allDescFiles:   make([]protoreflect.FileDescriptor, 0, capHint),
+	}
+}
+
+func (sb *setBuilder) addNode(n setNode) int {
+	id := len(sb.nodes)
+	n.id = id
+	sb.nodes = append(sb.nodes, n)
+	sb.expanded = append(sb.expanded, false)
+	return id
+}
+
+func (sb *setBuilder) internDescriptor(fd protoreflect.FileDescriptor) int {
+	fd = unwrapFileDescriptor(fd)
+	if isComparableValue(reflect.ValueOf(fd)) {
+		if id, ok := sb.compID[fd]; ok {
+			return id
+		}
+		id := sb.addNode(setNode{path: fd.Path(), fd: fd})
+		sb.compID[fd] = id
+		return id
+	}
+	p := fd.Path()
+	raw, _ := (proto.MarshalOptions{
+		Deterministic: true,
+	}).Marshal(ToFileDescriptorProto(fd))
+	key := uncompDescKey{
+		path:   p,
+		digest: sha256.Sum256(raw),
+	}
+	if id, ok := sb.uncompPrimaryID[key]; ok {
+		if sb.allowConflicts {
+			return id
+		}
+		if dupID, hasDup := sb.uncompConflictID[key]; hasDup {
+			return dupID
+		}
+		dupID := sb.addNode(setNode{path: p, fd: fd})
+		if sb.uncompConflictID == nil {
+			sb.uncompConflictID = make(map[uncompDescKey]int)
+		}
+		sb.uncompConflictID[key] = dupID
+		return dupID
+	}
+	id := sb.addNode(setNode{path: p, fd: fd})
+	if sb.uncompPrimaryID == nil {
+		sb.uncompPrimaryID = make(map[uncompDescKey]int)
+	}
+	sb.uncompPrimaryID[key] = id
+	return id
+}
+
+func (sb *setBuilder) lookupTopFallbackNode(path string) (int, bool) {
+	if sb.opts.Fallback == nil || path == "" {
+		return -1, false
+	}
+	if sb.fallbackTried == nil {
+		sb.fallbackTried = make(map[string]bool)
+		sb.fallbackID = make(map[string]int)
+		sb.fallbackErr = make(map[string]error)
+	}
+	if sb.fallbackTried[path] {
+		id, ok := sb.fallbackID[path]
+		return id, ok
+	}
+	sb.fallbackTried[path] = true
+	fb, fbErr := sb.opts.Fallback.FindFileByPath(path)
+	resolved := unwrapResolvedFileDescriptor(fb, path)
+	if fbErr != nil || resolved == nil {
+		cause := fbErr
+		if cause == nil {
+			cause = protoregistry.NotFound
+		}
+		sb.fallbackErr[path] = cause
+		return -1, false
+	}
+	id := sb.internDescriptor(resolved)
+	sb.fallbackID[path] = id
+	return id, true
+}
+
+func (sb *setBuilder) unresolvedCause(path string) error {
+	if sb.fallbackErr != nil {
+		if err, ok := sb.fallbackErr[path]; ok && err != nil {
+			return err
+		}
+	}
+	return protoregistry.NotFound
+}
+
+func (sb *setBuilder) discoverTargetPath(depPath string) {
+	if depPath == "" {
+		return
+	}
+	if _, active := sb.expandingPath[depPath]; active {
+		return
+	}
+	if rawID, inRaw := sb.rawNodeByPath[depPath]; inRaw {
+		sb.expandNode(rawID)
+		return
+	}
+	if fbID, ok := sb.lookupTopFallbackNode(depPath); ok {
+		sb.expandNode(fbID)
+	}
+}
+
+func (sb *setBuilder) expandNode(id int) {
+	if sb.expanded[id] {
+		return
+	}
+	sb.expanded[id] = true
+	p := sb.nodes[id].path
+	if !slices.Contains(sb.nodesByPath[p], id) {
+		sb.nodesByPath[p] = append(sb.nodesByPath[p], id)
+	}
+	if _, hasPrimary := sb.primaryByPath[p]; !hasPrimary {
+		sb.primaryByPath[p] = id
+	}
+	sb.expandingPath[p] = id
+	defer delete(sb.expandingPath, p)
+
+	if raw := sb.nodes[id].raw; raw != nil {
+		for _, depPath := range raw.GetDependency() {
+			sb.discoverTargetPath(depPath)
+		}
+		for _, odepPath := range raw.GetOptionDependency() {
+			sb.discoverTargetPath(odepPath)
+		}
+		return
+	}
+
+	fd := sb.nodes[id].fd
+	var edges []setEdge
+	collectImport := func(imp protoreflect.FileImport) {
+		childFD := unwrapFileDescriptor(imp.FileDescriptor)
+		if childFD == nil {
+			return
+		}
+		cp := childFD.Path()
+		if cp == "" {
+			return
+		}
+		if rawID, inRaw := sb.rawNodeByPath[cp]; inRaw {
+			edges = append(edges, setEdge{targetID: rawID, targetPath: cp})
+			sb.expandNode(rawID)
+			return
+		}
+		if childFD.IsPlaceholder() {
+			sb.discoverTargetPath(cp)
+			edges = append(edges, setEdge{targetID: -1, targetPath: cp})
+			return
+		}
+		if ancID, active := sb.expandingPath[cp]; active {
+			edges = append(edges, setEdge{targetID: ancID, targetPath: cp})
+			return
+		}
+		childID := sb.internDescriptor(childFD)
+		edges = append(edges, setEdge{targetID: childID, targetPath: cp})
+		sb.expandNode(childID)
+	}
+	for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+		collectImport(imps.Get(i))
+	}
+	for i, oimps := 0, OptionImports(fd); i < oimps.Len(); i++ {
+		collectImport(oimps.Get(i))
+	}
+	sb.nodes[id].edges = edges
+}
+
+func (sb *setBuilder) build() (*Set, error) {
+	// Phase 1a: Expand reachable nodes from roots in deterministic input order.
+	for _, rootID := range sb.rootIDs {
+		sb.expandNode(rootID)
+	}
+
+	// Phase 1b: Order primary descriptor first per path and bind deferred raw/placeholder edges.
+	for p, ids := range sb.nodesByPath {
+		primID := sb.primaryByPath[p]
+		if len(ids) > 1 && ids[0] != primID {
+			if idx := slices.Index(ids, primID); idx > 0 {
+				copy(ids[1:idx+1], ids[0:idx])
+				ids[0] = primID
+			}
+		}
+	}
+	for id := range sb.nodes {
+		if raw := sb.nodes[id].raw; raw != nil {
+			deps := raw.GetDependency()
+			odeps := raw.GetOptionDependency()
+			edges := make([]setEdge, 0, len(deps)+len(odeps))
+			for _, depPath := range deps {
+				tid, ok := sb.primaryByPath[depPath]
+				if !ok {
+					tid = -1
+				}
+				edges = append(edges, setEdge{targetID: tid, targetPath: depPath, required: true})
+			}
+			for _, odepPath := range odeps {
+				tid, ok := sb.primaryByPath[odepPath]
+				if !ok {
+					tid = -1
+				}
+				edges = append(edges, setEdge{targetID: tid, targetPath: odepPath, required: false})
+			}
+			sb.nodes[id].edges = edges
+			continue
+		}
+		edges := sb.nodes[id].edges
+		for i := range edges {
+			if edges[i].targetID < 0 {
+				if tid, ok := sb.primaryByPath[edges[i].targetPath]; ok {
+					edges[i].targetID = tid
+				}
+			}
+		}
+	}
+
+	// Phase 2: Validate acyclic/conflict-free path DAG, materialize raw files, and register post-order.
+	for _, p := range sb.rootPaths {
+		if err := sb.visitPath(p); err != nil {
+			return nil, err
+		}
+	}
+
+	types, err := NewTypes(sb.allDescFiles...)
+	if err != nil {
+		return nil, err
+	}
+	return &Set{
+		files:         sb.builtOrder,
+		byPath:        sb.builtByPath,
+		allDescFiles:  sb.allDescFiles,
+		protoRegFiles: sb.protoRegFiles,
+		allByPath:     sb.allByPath,
+		protoReg:      sb.protoReg,
+		extraByName:   sb.extraByName,
+		types:         types,
+	}, nil
+}
+
+func (sb *setBuilder) visitPath(p string) error {
+	if sb.pathState[p] == setPathSettled {
+		return nil
+	}
+	sb.pathState[p] = setPathVisiting
+
+	ids := sb.nodesByPath[p]
+	for _, id := range ids {
+		for _, edge := range sb.nodes[id].edges {
+			if edge.targetID < 0 {
+				if edge.required {
+					return &Error{
+						File:       p,
+						ImportPath: edge.targetPath,
+						Reason:     fmt.Sprintf("unresolved import %q", edge.targetPath),
+						Err:        ErrUnresolvedImport,
+						Cause:      sb.unresolvedCause(edge.targetPath),
+					}
+				}
+				continue
+			}
+			tp := edge.targetPath
+			switch sb.pathState[tp] {
+			case setPathVisiting:
+				return &Error{
+					File:       p,
+					ImportPath: tp,
+					Reason:     fmt.Sprintf("import cycle involving %q", tp),
+					Err:        ErrImportCycle,
+				}
+			case setPathUnvisited:
+				if err := sb.visitPath(tp); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !sb.allowConflicts && len(ids) > 1 {
+		return &Error{
+			File:   p,
+			Reason: fmt.Sprintf("conflicting File descriptors for %q", p),
+			Err:    ErrDescriptorConflict,
+		}
+	}
+
+	for idx, id := range ids {
+		fd := sb.nodes[id].fd
+		if raw := sb.nodes[id].raw; raw != nil {
+			var ann *SourceAnnotations
+			if sb.opts.Annotations != nil {
+				ann = sb.opts.Annotations[p]
+			}
+			builtFile, err := BuildFile(raw, sb.protoReg, sb.opts, ann)
+			if err != nil {
+				return err
+			}
+			fd = builtFile
+		} else if !sb.importsMatchSettled(fd) {
+			var ann *SourceAnnotations
+			if sb.opts.Annotations != nil {
+				ann = sb.opts.Annotations[p]
+			}
+			if ann == nil {
+				if fConcrete, ok := unwrapFileDescriptor(fd).(*File); ok {
+					ann = extractSourceAnnotations(fConcrete)
+				}
+			}
+			rematOpts := sb.opts
+			rematOpts.AllowUnstable = rematOpts.AllowUnstable || EditionOf(fd) == edition.Unstable
+			rematOpts.Fallback = FallbackFunc(sb.lookupSettled)
+			if builtFile, err := BuildFile(ToFileDescriptorProto(fd), sb.protoReg, rematOpts, ann); err == nil {
+				fd = builtFile
+			} else if !sb.allowConflicts {
+				return err
+			}
+		}
+
+		if idx == 0 {
+			if regErr := sb.protoReg.RegisterFile(fd); regErr != nil {
+				if !sb.allowConflicts {
+					return &Error{
+						File:     p,
+						FullName: extractConflictFullName(fd, sb.protoReg, sb.allDescFiles),
+						Reason:   fmt.Sprintf("registering %q", p),
+						Err:      ErrSymbolConflict,
+						Cause:    regErr,
+					}
+				}
+				sb.indexExtra(fd)
+			} else {
+				sb.protoRegFiles = append(sb.protoRegFiles, fd)
+			}
+			sb.allByPath[p] = fd
+			if sb.directPaths[p] {
+				f := fd.(*File)
+				sb.builtByPath[p] = f
+				sb.builtOrder = append(sb.builtOrder, f)
+			}
+		} else {
+			sb.indexExtra(fd)
+		}
+		sb.allDescFiles = append(sb.allDescFiles, fd)
+	}
+
+	sb.pathState[p] = setPathSettled
+	return nil
+}
+
+func (sb *setBuilder) importsMatchSettled(fd protoreflect.FileDescriptor) bool {
+	check := func(imp protoreflect.FileImport) bool {
+		impFD := unwrapFileDescriptor(imp.FileDescriptor)
+		if impFD == nil {
+			return true
+		}
+		cp := impFD.Path()
+		if cp == "" {
+			return true
+		}
+		settled := sb.allByPath[cp]
+		if impFD.IsPlaceholder() {
+			return settled == nil
+		}
+		return sameFileDescriptor(impFD, settled)
+	}
+	for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
+		if !check(imps.Get(i)) {
+			return false
+		}
+	}
+	for i, oimps := 0, OptionImports(fd); i < oimps.Len(); i++ {
+		if !check(oimps.Get(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (sb *setBuilder) lookupSettled(path string) (protoreflect.FileDescriptor, error) {
+	if fd := sb.allByPath[path]; fd != nil {
+		return fd, nil
+	}
+	return nil, sb.unresolvedCause(path)
+}
+
+func extractSourceAnnotations(f *File) *SourceAnnotations {
+	ann := &SourceAnnotations{
+		FileMeta:          f.meta,
+		ReferencedSymbols: slices.Clone(f.referencedSymbols),
+	}
+	for _, p := range f.pass2OnlyFeaturesPaths {
+		ann.RecordPass2OnlyFeaturesPath(p)
+	}
+	walkFileDeclarations(f, func(d protoreflect.Descriptor) {
+		switch td := d.(type) {
+		case *Message:
+			ann.RecordMeta(td.sourcePath, td.meta)
+			for i, xm := range td.extRangeMetas {
+				xrPath := append(slices.Clone([]int32(td.sourcePath)), PathMessageExtensionRange, int32(i))
+				ann.RecordMeta(xrPath, xm)
+			}
+		case *Field:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		case *Oneof:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		case *Enum:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		case *EnumValue:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		case *Service:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		case *Method:
+			ann.RecordMeta(td.sourcePath, td.meta)
+		}
+	})
+	return ann
+}
+
+func (sb *setBuilder) indexExtra(fd protoreflect.FileDescriptor) {
+	if sb.extraByName == nil {
+		sb.extraByName = make(map[protoreflect.FullName]protoreflect.Descriptor)
+	}
+	indexExtraFileDescriptors(fd, sb.protoReg, sb.extraByName)
+}
+
+func extractConflictFullName(
+	fd protoreflect.FileDescriptor,
+	protoReg *protoregistry.Files,
+	prevFiles []protoreflect.FileDescriptor,
+) string {
+	fd = unwrapFileDescriptor(fd)
+	if fd == nil || protoReg == nil {
+		return ""
+	}
+	var conflict string
+	walkFileDeclarations(fd, func(d protoreflect.Descriptor) {
+		if conflict != "" || d == nil || d.FullName() == "" {
+			return
+		}
+		if _, err := protoReg.FindDescriptorByName(d.FullName()); err == nil {
+			conflict = string(d.FullName())
+		}
+	})
+	if conflict != "" {
+		return conflict
+	}
+	for pkg := fd.Package(); pkg != ""; pkg = pkg.Parent() {
+		if _, err := protoReg.FindDescriptorByName(pkg); err == nil {
+			return string(pkg)
+		}
+	}
+	if len(prevFiles) > 0 {
+		pkgNamespaces := make(map[protoreflect.FullName]bool, len(prevFiles)*2)
+		for _, prev := range prevFiles {
+			for pkg := prev.Package(); pkg != ""; pkg = pkg.Parent() {
+				pkgNamespaces[pkg] = true
+			}
+		}
+		walkFileDeclarations(fd, func(d protoreflect.Descriptor) {
+			if conflict != "" || d == nil {
+				return
+			}
+			if pkgNamespaces[d.FullName()] {
+				conflict = string(d.FullName())
+			}
+		})
+	}
+	return conflict
+}
+
 // BuildFileDescriptorSet materializes an entire FileDescriptorSet into an
 // immutable *Set, topologically ordering files if needed and resolving omitted
 // imports through opts.Fallback.
 func BuildFileDescriptorSet(fds *descriptorpb.FileDescriptorSet, opts BuildOptions) (*Set, error) {
 	if fds == nil {
-		return &Set{
-			byPath:   map[string]*File{},
-			protoReg: new(protoregistry.Files),
-			types:    &Types{},
-		}, nil
+		return newSetBuilder(0, false, opts).build()
 	}
 
-	rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(fds.GetFile()))
-	orderHint := make([]string, 0, len(fds.GetFile()))
-	for _, fdp := range fds.GetFile() {
+	files := fds.GetFile()
+	sb := newSetBuilder(len(files)+4, false, opts)
+	sb.rawNodeByPath = make(map[string]int, len(files))
+	for _, fdp := range files {
 		name := fdp.GetName()
 		if name == "" {
-			return nil, errors.New("descriptor: FileDescriptorProto missing required name")
-		}
-		if _, dup := rawByPath[name]; dup {
-			return nil, fmt.Errorf("descriptor: duplicate file %q in FileDescriptorSet", name)
-		}
-		rawByPath[name] = fdp
-		orderHint = append(orderHint, name)
-	}
-
-	protoReg := new(protoregistry.Files)
-	builtByPath := make(map[string]*File, len(rawByPath))
-	builtOrder := make([]*File, 0, len(rawByPath))
-	allDescFiles := make([]protoreflect.FileDescriptor, 0, len(rawByPath)+4)
-	seenReg := make(map[string]bool, len(rawByPath)+4)
-
-	const (
-		stateUnvisited = 0
-		stateVisiting  = 1
-		stateBuilt     = 2
-	)
-	visitState := make(map[string]uint8, len(rawByPath))
-
-	registerOnce := func(fd protoreflect.FileDescriptor) error {
-		if seenReg[fd.Path()] {
-			return nil
-		}
-		seenReg[fd.Path()] = true
-		if err := protoReg.RegisterFile(fd); err != nil {
-			return fmt.Errorf("descriptor: registering %q: %w", fd.Path(), err)
-		}
-		allDescFiles = append(allDescFiles, fd)
-		return nil
-	}
-
-	visitingReg := make(map[string]bool)
-	var registerFallbackClosure func(fd protoreflect.FileDescriptor) error
-	registerFallbackClosure = func(fd protoreflect.FileDescriptor) error {
-		if fd == nil || fd.IsPlaceholder() || seenReg[fd.Path()] {
-			return nil
-		}
-		if visitingReg[fd.Path()] {
-			return fmt.Errorf("descriptor: import cycle involving %q", fd.Path())
-		}
-		visitingReg[fd.Path()] = true
-		defer delete(visitingReg, fd.Path())
-		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
-			if err := registerFallbackClosure(imps.Get(i).FileDescriptor); err != nil {
-				return err
+			return nil, &Error{
+				Reason: "FileDescriptorProto missing required name",
+				Err:    ErrInvalidDescriptor,
 			}
 		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			for i, oimps := 0, hasOpt.OptionImports(); i < oimps.Len(); i++ {
-				if err := registerFallbackClosure(oimps.Get(i).FileDescriptor); err != nil {
-					return err
-				}
+		if sb.directPaths[name] {
+			return nil, &Error{
+				File:   name,
+				Reason: fmt.Sprintf("duplicate file %q in FileDescriptorSet", name),
+				Err:    ErrDuplicateFile,
 			}
 		}
-		return registerOnce(fd)
+		id := sb.addNode(setNode{path: name, raw: fdp})
+		sb.directPaths[name] = true
+		sb.rawNodeByPath[name] = id
+		sb.primaryByPath[name] = id
+		sb.rootIDs = append(sb.rootIDs, id)
+		sb.rootPaths = append(sb.rootPaths, name)
 	}
-
-	var (
-		ensureDep func(depPath string) error
-		buildOne  func(path string, fdp *descriptorpb.FileDescriptorProto) error
-	)
-	ensureDep = func(depPath string) error {
-		if seenReg[depPath] {
-			return nil
-		}
-		if fdp, inSet := rawByPath[depPath]; inSet {
-			return buildOne(depPath, fdp)
-		}
-		if opts.Fallback != nil {
-			fb, err := opts.Fallback.FindFileByPath(depPath)
-			if err == nil && fb != nil {
-				return registerFallbackClosure(fb)
-			}
-		}
-		return fmt.Errorf("descriptor: unresolved import %q", depPath)
-	}
-
-	buildOne = func(path string, fdp *descriptorpb.FileDescriptorProto) error {
-		switch visitState[path] {
-		case stateBuilt:
-			return nil
-		case stateVisiting:
-			return fmt.Errorf("descriptor: import cycle involving %q", path)
-		}
-		visitState[path] = stateVisiting
-		for _, dep := range fdp.GetDependency() {
-			if err := ensureDep(dep); err != nil {
-				return err
-			}
-		}
-		for _, odep := range fdp.GetOptionDependency() {
-			if seenReg[odep] {
-				continue
-			}
-			if odepFDP, inSet := rawByPath[odep]; inSet {
-				if err := buildOne(odep, odepFDP); err != nil {
-					return err
-				}
-				continue
-			}
-			if opts.Fallback != nil {
-				if fb, fbErr := opts.Fallback.FindFileByPath(odep); fbErr == nil && fb != nil {
-					if err := registerFallbackClosure(fb); err != nil {
-						return err
-					}
-				}
-			}
-			// Omitted option_dependency files in runtime FileDescriptorSets are
-			// represented as placeholder FileImports on the importing file.
-		}
-		var ann *SourceAnnotations
-		if opts.Annotations != nil {
-			ann = opts.Annotations[path]
-		}
-		f, err := BuildFile(fdp, protoReg, opts, ann)
-		if err != nil {
-			return err
-		}
-		if err := registerOnce(f); err != nil {
-			return err
-		}
-		visitState[path] = stateBuilt
-		builtByPath[path] = f
-		builtOrder = append(builtOrder, f)
-		return nil
-	}
-
-	for _, path := range orderHint {
-		if err := buildOne(path, rawByPath[path]); err != nil {
-			return nil, err
-		}
-	}
-
-	types, err := NewTypes(allDescFiles...)
-	if err != nil {
-		return nil, err
-	}
-	return &Set{
-		files:        builtOrder,
-		byPath:       builtByPath,
-		allDescFiles: allDescFiles,
-		protoReg:     protoReg,
-		types:        types,
-	}, nil
+	return sb.build()
 }
 
 // NewSet constructs an immutable *Set from pre-built *File descriptors (and all
@@ -394,84 +807,24 @@ func NewPartialSet(files ...*File) (*Set, error) {
 }
 
 func newSet(allowConflicts bool, files ...*File) (*Set, error) {
-	protoReg := new(protoregistry.Files)
-	builtOrder := make([]*File, 0, len(files))
-	builtByPath := make(map[string]*File, len(files))
-	allByPath := make(map[string]protoreflect.FileDescriptor, len(files)*2)
-	var extraByName map[protoreflect.FullName]protoreflect.Descriptor
-	var allDescFiles []protoreflect.FileDescriptor
-	seenReg := make(map[string]bool, len(files)*2)
-	visitingReg := make(map[string]bool)
-
-	var registerClosure func(fd protoreflect.FileDescriptor) error
-	registerClosure = func(fd protoreflect.FileDescriptor) error {
-		if fd == nil || fd.IsPlaceholder() || seenReg[fd.Path()] {
-			return nil
-		}
-		if visitingReg[fd.Path()] {
-			return fmt.Errorf("descriptor: import cycle involving %q", fd.Path())
-		}
-		visitingReg[fd.Path()] = true
-		defer delete(visitingReg, fd.Path())
-		for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {
-			if err := registerClosure(imps.Get(i).FileDescriptor); err != nil {
-				return err
-			}
-		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			for i, oimps := 0, hasOpt.OptionImports(); i < oimps.Len(); i++ {
-				if err := registerClosure(oimps.Get(i).FileDescriptor); err != nil {
-					return err
-				}
-			}
-		}
-		if seenReg[fd.Path()] {
-			return nil
-		}
-		seenReg[fd.Path()] = true
-		if err := protoReg.RegisterFile(fd); err != nil {
-			if !allowConflicts {
-				return fmt.Errorf("descriptor: registering %q: %w", fd.Path(), err)
-			}
-			if extraByName == nil {
-				extraByName = make(map[protoreflect.FullName]protoreflect.Descriptor)
-			}
-			indexExtraFileDescriptors(fd, protoReg, extraByName)
-		}
-		allByPath[fd.Path()] = fd
-		allDescFiles = append(allDescFiles, fd)
-		return nil
-	}
-
+	sb := newSetBuilder(len(files)*2, allowConflicts, BuildOptions{})
 	for _, f := range files {
-		if f == nil || f.IsPlaceholder() {
+		if f.IsPlaceholder() {
 			continue
 		}
-		if _, dup := builtByPath[f.Path()]; dup {
+		p := f.Path()
+		if p == "" {
 			continue
 		}
-		if err := registerClosure(f); err != nil {
-			return nil, err
+		id := sb.internDescriptor(f)
+		sb.rootIDs = append(sb.rootIDs, id)
+		if !sb.directPaths[p] {
+			sb.directPaths[p] = true
+			sb.primaryByPath[p] = id
+			sb.rootPaths = append(sb.rootPaths, p)
 		}
-		builtByPath[f.Path()] = f
-		builtOrder = append(builtOrder, f)
 	}
-
-	types, err := NewTypes(allDescFiles...)
-	if err != nil {
-		return nil, err
-	}
-	return &Set{
-		files:        builtOrder,
-		byPath:       builtByPath,
-		allDescFiles: allDescFiles,
-		allByPath:    allByPath,
-		protoReg:     protoReg,
-		extraByName:  extraByName,
-		types:        types,
-	}, nil
+	return sb.build()
 }
 
 func indexExtraFileDescriptors(
@@ -479,10 +832,7 @@ func indexExtraFileDescriptors(
 	protoReg *protoregistry.Files,
 	extra map[protoreflect.FullName]protoreflect.Descriptor,
 ) {
-	if fd == nil {
-		return
-	}
-	record := func(d protoreflect.Descriptor) {
+	walkFileDeclarations(fd, func(d protoreflect.Descriptor) {
 		if d == nil || d.FullName() == "" {
 			return
 		}
@@ -496,51 +846,7 @@ func indexExtraFileDescriptors(
 			}
 		}
 		extra[fn] = d
-	}
-	recordEnum := func(ed protoreflect.EnumDescriptor) {
-		record(ed)
-		for i, vals := 0, ed.Values(); i < vals.Len(); i++ {
-			record(vals.Get(i))
-		}
-	}
-	var recordMsg func(md protoreflect.MessageDescriptor, depth int)
-	recordMsg = func(md protoreflect.MessageDescriptor, depth int) {
-		if md == nil || depth > maxDescriptorMessageDepth {
-			return
-		}
-		record(md)
-		for i, flds := 0, md.Fields(); i < flds.Len(); i++ {
-			record(flds.Get(i))
-		}
-		for i, oneofs := 0, md.Oneofs(); i < oneofs.Len(); i++ {
-			record(oneofs.Get(i))
-		}
-		for i, exts := 0, md.Extensions(); i < exts.Len(); i++ {
-			record(exts.Get(i))
-		}
-		for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
-			recordEnum(enums.Get(i))
-		}
-		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-			recordMsg(nested.Get(i), depth+1)
-		}
-	}
-	for i, enums := 0, fd.Enums(); i < enums.Len(); i++ {
-		recordEnum(enums.Get(i))
-	}
-	for i, msgs := 0, fd.Messages(); i < msgs.Len(); i++ {
-		recordMsg(msgs.Get(i), 0)
-	}
-	for i, exts := 0, fd.Extensions(); i < exts.Len(); i++ {
-		record(exts.Get(i))
-	}
-	for i, svcs := 0, fd.Services(); i < svcs.Len(); i++ {
-		sd := svcs.Get(i)
-		record(sd)
-		for j, meths := 0, sd.Methods(); j < meths.Len(); j++ {
-			record(meths.Get(j))
-		}
-	}
+	})
 }
 
 // BuildFile materializes a single *File from fdp against already-registered
@@ -553,66 +859,108 @@ func BuildFile(
 	ann *SourceAnnotations,
 ) (*File, error) {
 	if fdp == nil || fdp.GetName() == "" {
-		return nil, errors.New("descriptor: FileDescriptorProto missing required name")
+		return nil, &Error{
+			Reason: "FileDescriptorProto missing required name",
+			Err:    ErrInvalidDescriptor,
+		}
 	}
+	filePath := fdp.GetName()
 
 	ed, err := edition.FromFileDescriptorProto(fdp)
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s: %w", fdp.GetName(), err)
+		return nil, &Error{
+			File:  filePath,
+			Err:   ErrInvalidDescriptor,
+			Cause: err,
+		}
 	}
 	if err := edition.CheckSupported(ed, edition.AdmissionOptions{AllowUnstable: opts.AllowUnstable}); err != nil {
-		return nil, fmt.Errorf("descriptor %s: %w", fdp.GetName(), err)
+		return nil, &Error{
+			File:  filePath,
+			Err:   ErrInvalidDescriptor,
+			Cause: err,
+		}
+	}
+
+	// Resolve direct imports and option imports.
+	tryLookupImport := func(impPath string) (protoreflect.FileDescriptor, error) {
+		var cause error
+		if deps != nil {
+			df, findErr := deps.FindFileByPath(impPath)
+			if findErr == nil {
+				if resolved := unwrapResolvedFileDescriptor(df, impPath); resolved != nil {
+					return resolved, nil
+				}
+			} else {
+				cause = findErr
+			}
+		}
+		if opts.Fallback != nil {
+			df, findErr := opts.Fallback.FindFileByPath(impPath)
+			if findErr == nil {
+				if resolved := unwrapResolvedFileDescriptor(df, impPath); resolved != nil {
+					return resolved, nil
+				}
+			} else {
+				cause = findErr
+			}
+		}
+		if cause == nil {
+			cause = protoregistry.NotFound
+		}
+		return nil, cause
+	}
+	lookupImport := func(impPath string) (protoreflect.FileDescriptor, error) {
+		df, impErr := tryLookupImport(impPath)
+		if df != nil {
+			return df, nil
+		}
+		return nil, &Error{
+			File:       filePath,
+			ImportPath: impPath,
+			Reason:     fmt.Sprintf("unresolved import %q", impPath),
+			Err:        ErrUnresolvedImport,
+			Cause:      impErr,
+		}
 	}
 
 	defaults := opts.FeatureDefaults
 	if defaults == nil {
 		defaults = ResolveImportedFeatureDefaults(fdp, func(p string) protoreflect.FileDescriptor {
-			var df protoreflect.FileDescriptor
-			if deps != nil {
-				df, _ = deps.FindFileByPath(p)
-			}
-			if df == nil && opts.Fallback != nil {
-				df, _ = opts.Fallback.FindFileByPath(p)
-			}
-			if df == nil || df.IsPlaceholder() {
-				return nil
-			}
+			df, _ := tryLookupImport(p)
 			return df
 		})
 	}
 
 	featResolver, err := edition.NewResolver(ed, defaults)
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s: %w", fdp.GetName(), err)
-	}
-
-	// Resolve direct imports and option imports.
-	lookupImport := func(impPath string) (protoreflect.FileDescriptor, error) {
-		if deps != nil {
-			if df, findErr := deps.FindFileByPath(impPath); findErr == nil && df != nil {
-				return df, nil
-			}
+		return nil, &Error{
+			File:  filePath,
+			Err:   ErrInvalidDescriptor,
+			Cause: err,
 		}
-		if opts.Fallback != nil {
-			if df, findErr := opts.Fallback.FindFileByPath(impPath); findErr == nil && df != nil {
-				return df, nil
-			}
-		}
-		return nil, fmt.Errorf("descriptor %s: unresolved import %q", fdp.GetName(), impPath)
 	}
 
 	depCount := len(fdp.GetDependency())
 	pubSet := make(map[int32]bool, len(fdp.GetPublicDependency()))
 	for _, idx := range fdp.GetPublicDependency() {
 		if idx < 0 || int(idx) >= depCount {
-			return nil, fmt.Errorf("descriptor %s: public_dependency index %d out of range [0, %d)", fdp.GetName(), idx, depCount)
+			return nil, &Error{
+				File:   filePath,
+				Reason: fmt.Sprintf("public_dependency index %d out of range [0, %d)", idx, depCount),
+				Err:    ErrInvalidDescriptor,
+			}
 		}
 		pubSet[idx] = true
 	}
 	weakSet := make(map[int32]bool, len(fdp.GetWeakDependency()))
 	for _, idx := range fdp.GetWeakDependency() {
 		if idx < 0 || int(idx) >= depCount {
-			return nil, fmt.Errorf("descriptor %s: weak_dependency index %d out of range [0, %d)", fdp.GetName(), idx, depCount)
+			return nil, &Error{
+				File:   filePath,
+				Reason: fmt.Sprintf("weak_dependency index %d out of range [0, %d)", idx, depCount),
+				Err:    ErrInvalidDescriptor,
+			}
 		}
 		weakSet[idx] = true
 	}
@@ -635,7 +983,7 @@ func BuildFile(
 		df, impErr := lookupImport(odepPath)
 		if impErr != nil {
 			// Runtime FileDescriptorSets may omit option_dependency targets once
-			// options have been interpreted/stripped; represent absent option
+			// options have been interpreted/stripped. Represent absent option
 			// imports with a placeholder FileDescriptor unless uninterpreted
 			// options are still present on fdp.
 			if hasUninterpretedOptions(fdp) {
@@ -651,10 +999,10 @@ func BuildFile(
 		}
 	}
 
-	// Build symbol table across visible runtime dependencies (`dependency` +
-	// transitive `public_dependency` re-exports) for field/extendee/RPC linking,
-	// while collecting visible runtime + option dependencies (`RuntimeDeps ∪ OptionDeps`)
-	// in depFiles for Pass-3 custom option extension hydration.
+	// Build symbol table across visible runtime dependencies (dependency plus
+	// transitive public_dependency re-exports) for field/extendee/RPC linking,
+	// while collecting visible runtime and option dependencies in depFiles for
+	// Pass-3 custom option extension hydration.
 	b := &fileBuilder{
 		fdp:          fdp,
 		ed:           ed,
@@ -663,65 +1011,51 @@ func BuildFile(
 		msgsByFull:   make(map[protoreflect.FullName]protoreflect.MessageDescriptor),
 		enumsByFull:  make(map[protoreflect.FullName]protoreflect.EnumDescriptor),
 		symTable:     make(map[protoreflect.FullName]symKind),
-		depFiles:     make([]protoreflect.FileDescriptor, 0, len(impItems)+len(optImpItems)),
 	}
 
-	seenVisibleFile := make(map[string]bool)
-	var indexVisibleRuntimeDep func(df protoreflect.FileDescriptor)
-	indexVisibleRuntimeDep = func(df protoreflect.FileDescriptor) {
-		if df == nil || df.IsPlaceholder() || seenVisibleFile[df.Path()] {
-			return
-		}
-		seenVisibleFile[df.Path()] = true
+	resolveImport := func(p string) (protoreflect.FileDescriptor, bool) {
+		df, _ := tryLookupImport(p)
+		return df, df != nil
+	}
+	for _, df := range visibleImportedFiles(impItems, nil, resolveImport) {
 		b.indexExternalSymbols(df)
-		for i, imps := 0, df.Imports(); i < imps.Len(); i++ {
-			imp := imps.Get(i)
-			if imp.IsPublic {
-				indexVisibleRuntimeDep(imp.FileDescriptor)
-			}
-		}
 	}
-	for _, imp := range impItems {
-		indexVisibleRuntimeDep(imp.FileDescriptor)
-	}
-
-	b.depFiles = VisibleImportedFiles(impItems, optImpItems)
+	b.depFiles = visibleImportedFiles(impItems, optImpItems, resolveImport)
 
 	return b.build(impItems, optImpItems)
 }
 
 // VisibleImportedFiles returns the ordered visible runtime and option dependency
 // FileDescriptors reachable from impItems and optImpItems across transitive
-// IsPublic re-exports (`RuntimeDeps ∪ OptionDeps`, without forwarding transitive
-// OptionImports or private non-public transitive dependencies).
+// IsPublic re-exports (without forwarding transitive OptionImports or private
+// non-public transitive dependencies).
 func VisibleImportedFiles(
 	impItems []protoreflect.FileImport,
 	optImpItems []protoreflect.FileImport,
 ) []protoreflect.FileDescriptor {
-	var visibleDeps []protoreflect.FileDescriptor
-	seenVis := make(map[string]bool)
+	return visibleImportedFiles(impItems, optImpItems, nil)
+}
 
-	var visitVisible func(df protoreflect.FileDescriptor)
-	visitVisible = func(df protoreflect.FileDescriptor) {
-		if df == nil || df.IsPlaceholder() || seenVis[df.Path()] {
-			return
-		}
-		seenVis[df.Path()] = true
-		visibleDeps = append(visibleDeps, df)
-		for i, imps := 0, df.Imports(); i < imps.Len(); i++ {
-			imp := imps.Get(i)
-			if imp.IsPublic {
-				visitVisible(imp.FileDescriptor)
-			}
-		}
+func visibleImportedFiles(
+	impItems []protoreflect.FileImport,
+	optImpItems []protoreflect.FileImport,
+	lookup func(path string) (protoreflect.FileDescriptor, bool),
+) []protoreflect.FileDescriptor {
+	if len(impItems) == 0 && len(optImpItems) == 0 {
+		return nil
+	}
+	dfs := closureDFS{
+		publicOnly: true,
+		lookup:     lookup,
+		seen:       make(map[string]bool, len(impItems)+len(optImpItems)),
 	}
 	for _, imp := range impItems {
-		visitVisible(imp.FileDescriptor)
+		dfs.visit(imp.FileDescriptor)
 	}
 	for _, oimp := range optImpItems {
-		visitVisible(oimp.FileDescriptor)
+		dfs.visit(oimp.FileDescriptor)
 	}
-	return visibleDeps
+	return dfs.out
 }
 
 // ResolveImportedFeatureDefaults discovers all valid custom FeatureSet extensions
@@ -736,18 +1070,22 @@ func ResolveImportedFeatureDefaults(
 	}
 	var impItems []protoreflect.FileImport
 	for _, p := range fdp.GetDependency() {
-		if df := lookup(p); df != nil && !df.IsPlaceholder() {
+		if df := unwrapResolvedFileDescriptor(lookup(p), p); df != nil {
 			impItems = append(impItems, protoreflect.FileImport{FileDescriptor: df})
 		}
 	}
 	var optImpItems []protoreflect.FileImport
 	for _, p := range fdp.GetOptionDependency() {
-		if df := lookup(p); df != nil && !df.IsPlaceholder() {
+		if df := unwrapResolvedFileDescriptor(lookup(p), p); df != nil {
 			optImpItems = append(optImpItems, protoreflect.FileImport{FileDescriptor: df})
 		}
 	}
+	resolveImport := func(p string) (protoreflect.FileDescriptor, bool) {
+		df := unwrapResolvedFileDescriptor(lookup(p), p)
+		return df, df != nil
+	}
 	var exts []protoreflect.ExtensionDescriptor
-	for _, df := range VisibleImportedFiles(impItems, optImpItems) {
+	for _, df := range visibleImportedFiles(impItems, optImpItems, resolveImport) {
 		CollectCustomFeatureExtensions(df, &exts)
 	}
 	return CompileCustomFeatureDefaults(exts)
@@ -792,7 +1130,8 @@ func CompileCustomFeatureDefaults(exts []protoreflect.ExtensionDescriptor) *desc
 // google.protobuf.FeatureSet extensions declared in df (skipping built-in
 // feature schema files) to *dst.
 func CollectCustomFeatureExtensions(df protoreflect.FileDescriptor, dst *[]protoreflect.ExtensionDescriptor) {
-	if df == nil || df.IsPlaceholder() || dst == nil || edition.IsBuiltInFeatureSchemaFile(df.Path()) {
+	df = unwrapFileDescriptor(df)
+	if dst == nil || df == nil || df.IsPlaceholder() || edition.IsBuiltInFeatureSchemaFile(df.Path()) {
 		return
 	}
 	ForEachExtensionInFile(df, func(xd protoreflect.ExtensionDescriptor) bool {
@@ -972,53 +1311,25 @@ func (b *fileBuilder) recordPackagePrefixes(pkg protoreflect.FullName) {
 }
 
 func (b *fileBuilder) indexExternalSymbols(df protoreflect.FileDescriptor) {
+	df = unwrapFileDescriptor(df)
+	if df == nil || df.IsPlaceholder() {
+		return
+	}
 	b.recordPackagePrefixes(df.Package())
-	indexEnum := func(ed protoreflect.EnumDescriptor) {
-		b.enumsByFull[ed.FullName()] = ed
-		b.recordSym(ed.FullName(), symEnum)
-		for j, vals := 0, ed.Values(); j < vals.Len(); j++ {
-			b.recordSym(vals.Get(j).FullName(), symOther)
+	walkFileDeclarations(df, func(d protoreflect.Descriptor) {
+		switch td := d.(type) {
+		case protoreflect.MessageDescriptor:
+			b.msgsByFull[td.FullName()] = td
+			b.recordSym(td.FullName(), symMessage)
+		case protoreflect.EnumDescriptor:
+			b.enumsByFull[td.FullName()] = td
+			b.recordSym(td.FullName(), symEnum)
+		case protoreflect.ServiceDescriptor:
+			b.recordSym(td.FullName(), symService)
+		default:
+			b.recordSym(d.FullName(), symOther)
 		}
-	}
-	for i, enums := 0, df.Enums(); i < enums.Len(); i++ {
-		indexEnum(enums.Get(i))
-	}
-	for i, exts := 0, df.Extensions(); i < exts.Len(); i++ {
-		b.recordSym(exts.Get(i).FullName(), symOther)
-	}
-	for i, svcs := 0, df.Services(); i < svcs.Len(); i++ {
-		sd := svcs.Get(i)
-		b.recordSym(sd.FullName(), symService)
-		for j, meths := 0, sd.Methods(); j < meths.Len(); j++ {
-			b.recordSym(meths.Get(j).FullName(), symOther)
-		}
-	}
-	var walkMsg func(md protoreflect.MessageDescriptor, depth int)
-	walkMsg = func(md protoreflect.MessageDescriptor, depth int) {
-		if md == nil || depth > maxDescriptorMessageDepth {
-			return
-		}
-		b.msgsByFull[md.FullName()] = md
-		b.recordSym(md.FullName(), symMessage)
-		for i, flds := 0, md.Fields(); i < flds.Len(); i++ {
-			b.recordSym(flds.Get(i).FullName(), symOther)
-		}
-		for i, oneofs := 0, md.Oneofs(); i < oneofs.Len(); i++ {
-			b.recordSym(oneofs.Get(i).FullName(), symOther)
-		}
-		for i, exts := 0, md.Extensions(); i < exts.Len(); i++ {
-			b.recordSym(exts.Get(i).FullName(), symOther)
-		}
-		for i, enums := 0, md.Enums(); i < enums.Len(); i++ {
-			indexEnum(enums.Get(i))
-		}
-		for i, nested := 0, md.Messages(); i < nested.Len(); i++ {
-			walkMsg(nested.Get(i), depth+1)
-		}
-	}
-	for i, msgs := 0, df.Messages(); i < msgs.Len(); i++ {
-		walkMsg(msgs.Get(i), 0)
-	}
+	})
 }
 
 func (b *fileBuilder) build(
@@ -1031,7 +1342,12 @@ func (b *fileBuilder) build(
 	}
 	fileResolved, err := b.featResolver.Merge(nil, b.effectiveFeatures(nil, PathFileOptions, fileOpts.GetFeatures()))
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s: %w", b.fdp.GetName(), err)
+		return nil, &Error{
+			File:     b.fdp.GetName(),
+			FullName: b.fdp.GetPackage(),
+			Err:      ErrInvalidDescriptor,
+			Cause:    err,
+		}
 	}
 
 	f := &File{
@@ -1133,7 +1449,25 @@ func (b *fileBuilder) effectiveFeatures(parentPath []int32, optionsField int32, 
 	if b.ann != nil && b.ann.IsPass2OnlyFeaturesPath(append(slices.Clone(parentPath), optionsField)) {
 		return nil
 	}
-	return fs
+	return demoteCustomFeatureExtensions(fs)
+}
+
+func demoteCustomFeatureExtensions(fs *descriptorpb.FeatureSet) *descriptorpb.FeatureSet {
+	builtIn := edition.BuiltInExtensionResolver()
+	hasCustom := false
+	fs.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if fd.IsExtension() && !extensionMatchesResolver(fd, builtIn) {
+			hasCustom = true
+			return false
+		}
+		return true
+	})
+	if !hasCustom {
+		return fs
+	}
+	cloned := cloneFeatureSet(fs)
+	hydrateMessageInPlace(cloned, builtIn, newUnknownExtScanner())
+	return cloned
 }
 
 func (b *fileBuilder) mergeChildFeatures(parent, child *descriptorpb.FeatureSet) (*descriptorpb.FeatureSet, error) {
@@ -1153,35 +1487,12 @@ func anyFileDeclaresExtensions(files []protoreflect.FileDescriptor) bool {
 }
 
 func fileDeclaresExtensions(fd protoreflect.FileDescriptor) bool {
-	if fd == nil || fd.IsPlaceholder() {
+	hasExt := false
+	ForEachExtensionInFile(fd, func(protoreflect.ExtensionDescriptor) bool {
+		hasExt = true
 		return false
-	}
-	if fd.Extensions().Len() > 0 {
-		return true
-	}
-	msgs := fd.Messages()
-	for i := range msgs.Len() {
-		if msgDeclaresExtensions(msgs.Get(i), 0) {
-			return true
-		}
-	}
-	return false
-}
-
-func msgDeclaresExtensions(md protoreflect.MessageDescriptor, depth int) bool {
-	if md == nil || depth > maxDescriptorMessageDepth {
-		return false
-	}
-	if md.Extensions().Len() > 0 {
-		return true
-	}
-	nested := md.Messages()
-	for i := range nested.Len() {
-		if msgDeclaresExtensions(nested.Get(i), depth+1) {
-			return true
-		}
-	}
-	return false
+	})
+	return hasExt
 }
 
 func (b *fileBuilder) buildEnum(
@@ -1195,19 +1506,30 @@ func (b *fileBuilder) buildEnum(
 	parentFeatures *descriptorpb.FeatureSet,
 ) (*Enum, error) {
 	if edp == nil {
-		return nil, fmt.Errorf("descriptor %s: nil EnumDescriptorProto at index %d", b.file.path, index)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(scope),
+			Reason:   fmt.Sprintf("nil EnumDescriptorProto at index %d", index),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
+	name := protoreflect.Name(edp.GetName())
+	fullName := appendFullName(scope, name)
+
 	var opts *descriptorpb.EnumOptions
 	if edp.Options != nil {
 		opts = proto.Clone(edp.Options).(*descriptorpb.EnumOptions)
 	}
 	resolved, err := b.mergeChildFeatures(parentFeatures, b.effectiveFeatures(srcPath, PathEnumOptions, opts.GetFeatures()))
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, edp.GetName(), err)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Err:      ErrInvalidDescriptor,
+			Cause:    err,
+		}
 	}
 
-	name := protoreflect.Name(edp.GetName())
-	fullName := appendFullName(scope, name)
 	explicitVis := edp.GetVisibility()
 	en := &Enum{
 		file:             b.file,
@@ -1236,13 +1558,26 @@ func (b *fileBuilder) buildEnum(
 	}
 
 	if len(edp.GetValue()) == 0 {
-		return nil, fmt.Errorf("descriptor %s (%s): enums must contain at least one value", b.file.path, fullName)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Reason:   "enums must contain at least one value",
+			Err:      ErrInvalidDescriptor,
+		}
 	}
 	vals := make([]*EnumValue, len(edp.GetValue()))
 	for i, vdp := range edp.GetValue() {
 		if vdp == nil {
-			return nil, fmt.Errorf("descriptor %s (%s): nil EnumValueDescriptorProto at index %d", b.file.path, fullName, i)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(fullName),
+				Reason:   fmt.Sprintf("nil EnumValueDescriptorProto at index %d", i),
+				Err:      ErrInvalidDescriptor,
+			}
 		}
+		vName := protoreflect.Name(vdp.GetName())
+		// Enum values live in the sibling scope of their containing enum.
+		vFullName := appendFullName(scope, vName)
 		vPath := append(slices.Clone(srcPath), PathEnumValue, int32(i))
 		var vopts *descriptorpb.EnumValueOptions
 		if vdp.Options != nil {
@@ -1250,16 +1585,19 @@ func (b *fileBuilder) buildEnum(
 		}
 		vResolved, vErr := b.mergeChildFeatures(resolved, b.effectiveFeatures(vPath, PathEnumValueOptions, vopts.GetFeatures()))
 		if vErr != nil {
-			return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, vdp.GetName(), vErr)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(vFullName),
+				Err:      ErrInvalidDescriptor,
+				Cause:    vErr,
+			}
 		}
-		vName := protoreflect.Name(vdp.GetName())
-		// Enum values live in the sibling scope of their containing enum!
 		vals[i] = &EnumValue{
 			file:             b.file,
 			parent:           en,
 			index:            i,
 			name:             vName,
-			fullName:         appendFullName(scope, vName),
+			fullName:         vFullName,
 			sourcePath:       vPath,
 			number:           protoreflect.EnumNumber(vdp.GetNumber()),
 			opts:             vopts,
@@ -1286,10 +1624,22 @@ func (b *fileBuilder) buildMessage(
 	depth int,
 ) (*Message, error) {
 	if mdp == nil {
-		return nil, fmt.Errorf("descriptor %s: nil DescriptorProto at index %d", b.file.path, index)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(scope),
+			Reason:   fmt.Sprintf("nil DescriptorProto at index %d", index),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
+	name := protoreflect.Name(mdp.GetName())
+	fullName := appendFullName(scope, name)
 	if depth > maxDescriptorMessageDepth {
-		return nil, fmt.Errorf("descriptor %s (%s): message nesting depth exceeds limit of %d", b.file.path, mdp.GetName(), maxDescriptorMessageDepth)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Reason:   fmt.Sprintf("message nesting depth exceeds limit of %d", maxDescriptorMessageDepth),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
 	var opts *descriptorpb.MessageOptions
 	if mdp.Options != nil {
@@ -1297,11 +1647,14 @@ func (b *fileBuilder) buildMessage(
 	}
 	resolved, err := b.mergeChildFeatures(parentFeatures, b.effectiveFeatures(srcPath, PathMessageOptions, opts.GetFeatures()))
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, mdp.GetName(), err)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Err:      ErrInvalidDescriptor,
+			Cause:    err,
+		}
 	}
 
-	name := protoreflect.Name(mdp.GetName())
-	fullName := appendFullName(scope, name)
 	explicitVis := mdp.GetVisibility()
 	msg := &Message{
 		file:             b.file,
@@ -1341,7 +1694,12 @@ func (b *fileBuilder) buildMessage(
 		xrMetas := make([]SourceMeta, len(mdp.GetExtensionRange()))
 		for i, xr := range mdp.GetExtensionRange() {
 			if xr == nil {
-				return nil, fmt.Errorf("descriptor %s (%s): nil ExtensionRange at index %d", b.file.path, fullName, i)
+				return nil, &Error{
+					File:     b.file.path,
+					FullName: string(fullName),
+					Reason:   fmt.Sprintf("nil ExtensionRange at index %d", i),
+					Err:      ErrInvalidDescriptor,
+				}
 			}
 			xrs[i] = [2]protoreflect.FieldNumber{
 				protoreflect.FieldNumber(xr.GetStart()),
@@ -1353,7 +1711,13 @@ func (b *fileBuilder) buildMessage(
 			xrPath := append(slices.Clone(srcPath), PathMessageExtensionRange, int32(i))
 			xrResolved, xrErr := b.mergeChildFeatures(resolved, b.effectiveFeatures(xrPath, PathExtensionRangeOptions, xrOpts[i].GetFeatures()))
 			if xrErr != nil {
-				return nil, fmt.Errorf("descriptor %s (%s extension range %d): %w", b.file.path, fullName, i, xrErr)
+				return nil, &Error{
+					File:     b.file.path,
+					FullName: string(fullName),
+					Reason:   fmt.Sprintf("extension range %d", i),
+					Err:      ErrInvalidDescriptor,
+					Cause:    xrErr,
+				}
 			}
 			xrFeats[i] = xrResolved
 			xrMetas[i] = b.ann.MetaForPath(xrPath)
@@ -1364,12 +1728,19 @@ func (b *fileBuilder) buildMessage(
 		msg.extRangeMetas = xrMetas
 	}
 
-	// Resolve Oneofs BEFORE Fields because oneof member fields inherit from their Oneof!
+	// Resolve Oneofs BEFORE Fields because oneof member fields inherit from their Oneof.
 	oneofs := make([]*Oneof, len(mdp.GetOneofDecl()))
 	for i, odp := range mdp.GetOneofDecl() {
 		if odp == nil {
-			return nil, fmt.Errorf("descriptor %s (%s): nil OneofDescriptorProto at index %d", b.file.path, fullName, i)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(fullName),
+				Reason:   fmt.Sprintf("nil OneofDescriptorProto at index %d", i),
+				Err:      ErrInvalidDescriptor,
+			}
 		}
+		oName := protoreflect.Name(odp.GetName())
+		oFullName := appendFullName(fullName, oName)
 		oPath := append(slices.Clone(srcPath), PathMessageOneofDecl, int32(i))
 		var oopts *descriptorpb.OneofOptions
 		if odp.Options != nil {
@@ -1377,15 +1748,19 @@ func (b *fileBuilder) buildMessage(
 		}
 		oResolved, oErr := b.mergeChildFeatures(resolved, b.effectiveFeatures(oPath, PathOneofOptions, oopts.GetFeatures()))
 		if oErr != nil {
-			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, odp.GetName(), oErr)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(oFullName),
+				Err:      ErrInvalidDescriptor,
+				Cause:    oErr,
+			}
 		}
-		oName := protoreflect.Name(odp.GetName())
 		oneofs[i] = &Oneof{
 			file:             b.file,
 			parent:           msg,
 			index:            i,
 			name:             oName,
-			fullName:         appendFullName(fullName, oName),
+			fullName:         oFullName,
 			sourcePath:       oPath,
 			opts:             oopts,
 			resolvedFeatures: oResolved,
@@ -1399,14 +1774,24 @@ func (b *fileBuilder) buildMessage(
 	oneofMembers := make([][]*Field, len(oneofs))
 	for i, fdp := range mdp.GetField() {
 		if fdp == nil {
-			return nil, fmt.Errorf("descriptor %s (%s): nil FieldDescriptorProto at index %d", b.file.path, fullName, i)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(fullName),
+				Reason:   fmt.Sprintf("nil FieldDescriptorProto at index %d", i),
+				Err:      ErrInvalidDescriptor,
+			}
 		}
 		var containingOneof *Oneof
 		featParent := resolved
 		if fdp.OneofIndex != nil {
 			oidx := int(fdp.GetOneofIndex())
 			if oidx < 0 || oidx >= len(oneofs) {
-				return nil, fmt.Errorf("descriptor %s (%s.%s): invalid oneof_index %d", b.file.path, fullName, fdp.GetName(), oidx)
+				return nil, &Error{
+					File:     b.file.path,
+					FullName: string(appendFullName(fullName, protoreflect.Name(fdp.GetName()))),
+					Reason:   fmt.Sprintf("invalid oneof_index %d", oidx),
+					Err:      ErrInvalidDescriptor,
+				}
 			}
 			containingOneof = oneofs[oidx]
 			featParent = containingOneof.resolvedFeatures
@@ -1475,8 +1860,16 @@ func (b *fileBuilder) buildField(
 	parentFeatures *descriptorpb.FeatureSet,
 ) (*Field, error) {
 	if fdp == nil {
-		return nil, fmt.Errorf("descriptor %s (%s): nil FieldDescriptorProto at index %d", b.file.path, scope, index)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(scope),
+			Reason:   fmt.Sprintf("nil FieldDescriptorProto at index %d", index),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
+	name := protoreflect.Name(fdp.GetName())
+	fullName := appendFullName(scope, name)
+
 	var opts *descriptorpb.FieldOptions
 	if fdp.Options != nil {
 		opts = proto.Clone(fdp.Options).(*descriptorpb.FieldOptions)
@@ -1484,17 +1877,25 @@ func (b *fileBuilder) buildField(
 	baseFeatures := edition.SynthesizeFieldFeatures(b.ed, fdp, b.effectiveFeatures(srcPath, PathFieldOptions, opts.GetFeatures()))
 	resolved, err := b.mergeChildFeatures(parentFeatures, baseFeatures)
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, fdp.GetName(), err)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Err:      ErrInvalidDescriptor,
+			Cause:    err,
+		}
 	}
 
-	name := protoreflect.Name(fdp.GetName())
-	fullName := appendFullName(scope, name)
 	card := protoreflect.Cardinality(fdp.GetLabel())
 	if card == 0 {
 		card = protoreflect.Optional
 	}
 	if !card.IsValid() {
-		return nil, fmt.Errorf("descriptor %s (%s): invalid field label %d", b.file.path, fullName, fdp.GetLabel())
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Reason:   fmt.Sprintf("invalid field label %d", fdp.GetLabel()),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
 	if b.ed.IsEditions() && card == protoreflect.Optional && edition.IsLegacyRequired(resolved) {
 		card = protoreflect.Required
@@ -1537,19 +1938,30 @@ func (b *fileBuilder) buildService(
 	fileFeatures *descriptorpb.FeatureSet,
 ) (*Service, error) {
 	if sdp == nil {
-		return nil, fmt.Errorf("descriptor %s: nil ServiceDescriptorProto at index %d", b.file.path, index)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(b.file.pkg),
+			Reason:   fmt.Sprintf("nil ServiceDescriptorProto at index %d", index),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
+	name := protoreflect.Name(sdp.GetName())
+	fullName := appendFullName(b.file.pkg, name)
+
 	var opts *descriptorpb.ServiceOptions
 	if sdp.Options != nil {
 		opts = proto.Clone(sdp.Options).(*descriptorpb.ServiceOptions)
 	}
 	resolved, err := b.mergeChildFeatures(fileFeatures, b.effectiveFeatures(srcPath, PathServiceOptions, opts.GetFeatures()))
 	if err != nil {
-		return nil, fmt.Errorf("descriptor %s (%s): %w", b.file.path, sdp.GetName(), err)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(fullName),
+			Err:      ErrInvalidDescriptor,
+			Cause:    err,
+		}
 	}
 
-	name := protoreflect.Name(sdp.GetName())
-	fullName := appendFullName(b.file.pkg, name)
 	svc := &Service{
 		file:             b.file,
 		index:            index,
@@ -1565,8 +1977,15 @@ func (b *fileBuilder) buildService(
 	methods := make([]*Method, len(sdp.GetMethod()))
 	for i, mdp := range sdp.GetMethod() {
 		if mdp == nil {
-			return nil, fmt.Errorf("descriptor %s (%s): nil MethodDescriptorProto at index %d", b.file.path, fullName, i)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(fullName),
+				Reason:   fmt.Sprintf("nil MethodDescriptorProto at index %d", i),
+				Err:      ErrInvalidDescriptor,
+			}
 		}
+		mName := protoreflect.Name(mdp.GetName())
+		mFullName := appendFullName(fullName, mName)
 		mPath := append(slices.Clone(srcPath), PathServiceMethod, int32(i))
 		var mopts *descriptorpb.MethodOptions
 		if mdp.Options != nil {
@@ -1574,15 +1993,19 @@ func (b *fileBuilder) buildService(
 		}
 		mResolved, mErr := b.mergeChildFeatures(resolved, b.effectiveFeatures(mPath, PathMethodOptions, mopts.GetFeatures()))
 		if mErr != nil {
-			return nil, fmt.Errorf("descriptor %s (%s.%s): %w", b.file.path, fullName, mdp.GetName(), mErr)
+			return nil, &Error{
+				File:     b.file.path,
+				FullName: string(mFullName),
+				Err:      ErrInvalidDescriptor,
+				Cause:    mErr,
+			}
 		}
-		mName := protoreflect.Name(mdp.GetName())
 		meth := &Method{
 			file:              b.file,
 			parent:            svc,
 			index:             i,
 			name:              mName,
-			fullName:          appendFullName(fullName, mName),
+			fullName:          mFullName,
 			sourcePath:        mPath,
 			opts:              mopts,
 			resolvedFeatures:  mResolved,
@@ -1621,40 +2044,80 @@ func (b *fileBuilder) resolveSymbol(
 	return cand, kind, kind != symNone
 }
 
+func prefixLinkRole(role, reason string) string {
+	if role == "" {
+		return reason
+	}
+	return role + ": " + reason
+}
+
 func (b *fileBuilder) lookupMessage(
+	owner protoreflect.FullName,
+	role string,
 	raw string,
 	relativeTo protoreflect.FullName,
 	typeOnly bool,
 ) (protoreflect.MessageDescriptor, error) {
 	fn, kind, ok := b.resolveSymbol(raw, relativeTo, typeOnly)
 	if !ok {
-		return nil, fmt.Errorf("descriptor %s: unresolved message type %q", b.file.path, raw)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(owner),
+			Reason:   prefixLinkRole(role, fmt.Sprintf("unresolved message type %q", raw)),
+			Err:      ErrUnresolvedSymbol,
+		}
 	}
 	if kind != symMessage {
-		return nil, fmt.Errorf("descriptor %s: %q (%s) is not a message type", b.file.path, raw, fn)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(owner),
+			Reason:   prefixLinkRole(role, fmt.Sprintf("%q (%s) is not a message type", raw, fn)),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
 	if md, exists := b.msgsByFull[fn]; exists {
 		return md, nil
 	}
-	return nil, fmt.Errorf("descriptor %s: unresolved message type %q", b.file.path, raw)
+	return nil, &Error{
+		File:     b.file.path,
+		FullName: string(owner),
+		Reason:   prefixLinkRole(role, fmt.Sprintf("unresolved message type %q", raw)),
+		Err:      ErrUnresolvedSymbol,
+	}
 }
 
 func (b *fileBuilder) lookupEnum(
+	owner protoreflect.FullName,
 	raw string,
 	relativeTo protoreflect.FullName,
 	typeOnly bool,
 ) (protoreflect.EnumDescriptor, error) {
 	fn, kind, ok := b.resolveSymbol(raw, relativeTo, typeOnly)
 	if !ok {
-		return nil, fmt.Errorf("descriptor %s: unresolved enum type %q", b.file.path, raw)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(owner),
+			Reason:   fmt.Sprintf("unresolved enum type %q", raw),
+			Err:      ErrUnresolvedSymbol,
+		}
 	}
 	if kind != symEnum {
-		return nil, fmt.Errorf("descriptor %s: %q (%s) is not an enum type", b.file.path, raw, fn)
+		return nil, &Error{
+			File:     b.file.path,
+			FullName: string(owner),
+			Reason:   fmt.Sprintf("%q (%s) is not an enum type", raw, fn),
+			Err:      ErrInvalidDescriptor,
+		}
 	}
 	if ed, exists := b.enumsByFull[fn]; exists {
 		return ed, nil
 	}
-	return nil, fmt.Errorf("descriptor %s: unresolved enum type %q", b.file.path, raw)
+	return nil, &Error{
+		File:     b.file.path,
+		FullName: string(owner),
+		Reason:   fmt.Sprintf("unresolved enum type %q", raw),
+		Err:      ErrUnresolvedSymbol,
+	}
 }
 
 func (b *fileBuilder) crossLinkAll() error {
@@ -1663,44 +2126,75 @@ func (b *fileBuilder) crossLinkAll() error {
 		fdp := pf.proto
 
 		if f.isExtension {
-			extendee, err := b.lookupMessage(fdp.GetExtendee(), f.fullName, false)
+			extendee, err := b.lookupMessage(f.fullName, "extendee", fdp.GetExtendee(), f.fullName, false)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f.fullName, err)
+				return err
 			}
 			f.containingMsg = extendee
 		}
 
 		switch f.kind {
 		case protoreflect.MessageKind, protoreflect.GroupKind:
-			md, err := b.lookupMessage(fdp.GetTypeName(), f.fullName, true)
+			md, err := b.lookupMessage(f.fullName, "", fdp.GetTypeName(), f.fullName, true)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f.fullName, err)
+				return err
 			}
 			f.msgDesc = md
 		case protoreflect.EnumKind:
-			ed, err := b.lookupEnum(fdp.GetTypeName(), f.fullName, true)
+			ed, err := b.lookupEnum(f.fullName, fdp.GetTypeName(), f.fullName, true)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f.fullName, err)
+				return err
 			}
 			f.enumDesc = ed
 		case 0:
 			// Infer from type_name if Type was omitted in an unlinked proto.
-			fn, kind, ok := b.resolveSymbol(fdp.GetTypeName(), f.fullName, true)
+			rawType := fdp.GetTypeName()
+			if rawType == "" {
+				return &Error{
+					File:     b.file.path,
+					FullName: string(f.fullName),
+					Reason:   "missing field type",
+					Err:      ErrInvalidDescriptor,
+				}
+			}
+			fn, kind, ok := b.resolveSymbol(rawType, f.fullName, true)
 			if ok && kind == symMessage {
 				f.kind = protoreflect.MessageKind
 				f.msgDesc = b.msgsByFull[fn]
 			} else if ok && kind == symEnum {
 				f.kind = protoreflect.EnumKind
 				f.enumDesc = b.enumsByFull[fn]
+			} else if ok {
+				return &Error{
+					File:     b.file.path,
+					FullName: string(f.fullName),
+					Reason:   fmt.Sprintf("%q (%s) is not a message or enum type", rawType, fn),
+					Err:      ErrInvalidDescriptor,
+				}
 			} else {
-				return fmt.Errorf("descriptor %s: %s missing or unresolved field type %q", b.file.path, f.fullName, fdp.GetTypeName())
+				return &Error{
+					File:     b.file.path,
+					FullName: string(f.fullName),
+					Reason:   fmt.Sprintf("unresolved field type %q", rawType),
+					Err:      ErrUnresolvedSymbol,
+				}
 			}
 		default:
 			if !f.kind.IsValid() {
-				return fmt.Errorf("descriptor %s: %s invalid field type %d", b.file.path, f.fullName, fdp.GetType())
+				return &Error{
+					File:     b.file.path,
+					FullName: string(f.fullName),
+					Reason:   fmt.Sprintf("invalid field type %d", fdp.GetType()),
+					Err:      ErrInvalidDescriptor,
+				}
 			}
 			if fdp.GetTypeName() != "" {
-				return fmt.Errorf("descriptor %s: %s primitive field cannot set type_name %q", b.file.path, f.fullName, fdp.GetTypeName())
+				return &Error{
+					File:     b.file.path,
+					FullName: string(f.fullName),
+					Reason:   fmt.Sprintf("primitive field cannot set type_name %q", fdp.GetTypeName()),
+					Err:      ErrInvalidDescriptor,
+				}
 			}
 		}
 
@@ -1756,11 +2250,11 @@ func (b *fileBuilder) crossLinkAll() error {
 
 		// Default value decoding.
 		if err := initFieldDefault(f, fdp); err != nil {
-			return fmt.Errorf("descriptor %s (%s): %w", b.file.path, f.fullName, err)
+			return err
 		}
 	}
 
-	// Finalize Message field maps & RequiredNumbers now that JSON/Text names and
+	// Finalize Message field maps and RequiredNumbers now that JSON/Text names and
 	// Edition LEGACY_REQUIRED cardinalities are resolved.
 	for _, msg := range b.allMessages {
 		items := msg.fields.items
@@ -1773,7 +2267,12 @@ func (b *fileBuilder) crossLinkAll() error {
 				valFld.Cardinality() == protoreflect.Repeated ||
 				!IsValidMapKeyKind(keyFld.Kind()) ||
 				valFld.Kind() == protoreflect.GroupKind {
-				return fmt.Errorf("descriptor %s: map_entry message %s must declare valid non-repeated key (1) and non-group value (2) fields", b.file.path, msg.fullName)
+				return &Error{
+					File:     b.file.path,
+					FullName: string(msg.fullName),
+					Reason:   "map_entry message must declare valid non-repeated key (1) and non-group value (2) fields",
+					Err:      ErrInvalidDescriptor,
+				}
 			}
 		}
 		var reqNums []protoreflect.FieldNumber
@@ -1789,13 +2288,13 @@ func (b *fileBuilder) crossLinkAll() error {
 	}
 
 	for _, pm := range b.pendingMeth {
-		inDesc, err := b.lookupMessage(pm.proto.GetInputType(), pm.method.fullName, false)
+		inDesc, err := b.lookupMessage(pm.method.fullName, "input_type", pm.proto.GetInputType(), pm.method.fullName, false)
 		if err != nil {
-			return fmt.Errorf("%s input_type: %w", pm.method.fullName, err)
+			return err
 		}
-		outDesc, err := b.lookupMessage(pm.proto.GetOutputType(), pm.method.fullName, false)
+		outDesc, err := b.lookupMessage(pm.method.fullName, "output_type", pm.proto.GetOutputType(), pm.method.fullName, false)
 		if err != nil {
-			return fmt.Errorf("%s output_type: %w", pm.method.fullName, err)
+			return err
 		}
 		pm.method.input = inDesc
 		pm.method.output = outDesc
@@ -1804,15 +2303,21 @@ func (b *fileBuilder) crossLinkAll() error {
 }
 
 type unknownExtScanner struct {
-	depth int
-	found bool
-	visit func(protoreflect.FieldDescriptor, protoreflect.Value) bool
+	depth    int
+	found    bool
+	resolver protoregistry.ExtensionTypeResolver
+	visit    func(protoreflect.FieldDescriptor, protoreflect.Value) bool
 }
 
 func newUnknownExtScanner() *unknownExtScanner {
 	s := &unknownExtScanner{}
 	s.visit = s.visitField
 	return s
+}
+
+func extensionMatchesResolver(fd protoreflect.FieldDescriptor, resolver protoregistry.ExtensionTypeResolver) bool {
+	xt, err := resolver.FindExtensionByNumber(fd.ContainingMessage().FullName(), fd.Number())
+	return err == nil && SameExtensionDescriptor(fd, xt.TypeDescriptor())
 }
 
 func descriptorHasMessageOrGroupField(md protoreflect.MessageDescriptor) bool {
@@ -1830,10 +2335,13 @@ func descriptorHasMessageOrGroupField(md protoreflect.MessageDescriptor) bool {
 	return false
 }
 
-func (s *unknownExtScanner) has(m protoreflect.Message) bool {
+func (s *unknownExtScanner) has(m protoreflect.Message, resolver protoregistry.ExtensionTypeResolver) bool {
 	s.depth = 0
 	s.found = false
-	return s.scan(m)
+	s.resolver = resolver
+	ok := s.scan(m)
+	s.resolver = nil
+	return ok
 }
 
 func (s *unknownExtScanner) scan(m protoreflect.Message) bool {
@@ -1868,6 +2376,10 @@ func (s *unknownExtScanner) scan(m protoreflect.Message) bool {
 }
 
 func (s *unknownExtScanner) visitField(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+	if s.resolver != nil && fd.IsExtension() && !extensionMatchesResolver(fd, s.resolver) {
+		s.found = true
+		return false
+	}
 	if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
 		return true
 	}
@@ -2021,6 +2533,16 @@ func appendFullName(scope protoreflect.FullName, name protoreflect.Name) protore
 	return scope.Append(name)
 }
 
+func invalidDefaultError(f *Field, reason string, cause error) error {
+	return &Error{
+		File:     f.file.path,
+		FullName: string(f.fullName),
+		Reason:   reason,
+		Err:      ErrInvalidDefault,
+		Cause:    cause,
+	}
+}
+
 func initFieldDefault(f *Field, fdp *descriptorpb.FieldDescriptorProto) error {
 	if fdp.DefaultValue == nil {
 		if f.cardinality == protoreflect.Repeated || f.msgDesc != nil {
@@ -2030,16 +2552,16 @@ func initFieldDefault(f *Field, fdp *descriptorpb.FieldDescriptorProto) error {
 		return nil
 	}
 	if f.cardinality == protoreflect.Repeated {
-		return errors.New("repeated fields cannot have default values")
+		return invalidDefaultError(f, "repeated fields cannot have default values", nil)
 	}
 	if f.msgDesc != nil || f.kind == protoreflect.MessageKind || f.kind == protoreflect.GroupKind {
-		return errors.New("message fields cannot have default values")
+		return invalidDefaultError(f, "message fields cannot have default values", nil)
 	}
 	if f.file.ed == edition.Proto3 {
-		return errors.New("explicit default values are not allowed in proto3")
+		return invalidDefaultError(f, "explicit default values are not allowed in proto3", nil)
 	}
 	if !f.hasPresence {
-		return errors.New("implicit-presence fields cannot specify default values")
+		return invalidDefaultError(f, "implicit-presence fields cannot specify default values", nil)
 	}
 
 	raw := fdp.GetDefaultValue()
@@ -2053,42 +2575,42 @@ func initFieldDefault(f *Field, fdp *descriptorpb.FieldDescriptorProto) error {
 		case "false":
 			f.defaultVal = protoreflect.ValueOfBool(false)
 		default:
-			return fmt.Errorf("invalid bool default %q", raw)
+			return invalidDefaultError(f, fmt.Sprintf("invalid bool default %q", raw), nil)
 		}
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		v, err := parseDescriptorSignedInt(raw, 32)
-		if err != nil {
-			return fmt.Errorf("invalid int32 default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorSignedInt(raw, 32)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid int32 default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfInt32(int32(v))
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		v, err := parseDescriptorSignedInt(raw, 64)
-		if err != nil {
-			return fmt.Errorf("invalid int64 default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorSignedInt(raw, 64)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid int64 default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfInt64(v)
 	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		v, err := parseDescriptorUnsignedInt(raw, math.MaxUint32)
-		if err != nil {
-			return fmt.Errorf("invalid uint32 default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorUnsignedInt(raw, math.MaxUint32)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid uint32 default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfUint32(uint32(v))
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		v, err := parseDescriptorUnsignedInt(raw, math.MaxUint64)
-		if err != nil {
-			return fmt.Errorf("invalid uint64 default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorUnsignedInt(raw, math.MaxUint64)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid uint64 default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfUint64(v)
 	case protoreflect.FloatKind:
-		v, err := parseDescriptorFloat(raw)
-		if err != nil {
-			return fmt.Errorf("invalid float default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorFloat(raw)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid float default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfFloat32(token.NarrowFloat32(v))
 	case protoreflect.DoubleKind:
-		v, err := parseDescriptorFloat(raw)
-		if err != nil {
-			return fmt.Errorf("invalid double default %q: %w", raw, err)
+		v, reason, ok := parseDescriptorFloat(raw)
+		if !ok {
+			return invalidDefaultError(f, fmt.Sprintf("invalid double default %q: %s", raw, reason), nil)
 		}
 		f.defaultVal = protoreflect.ValueOfFloat64(v)
 	case protoreflect.StringKind:
@@ -2096,17 +2618,17 @@ func initFieldDefault(f *Field, fdp *descriptorpb.FieldDescriptorProto) error {
 	case protoreflect.BytesKind:
 		decoded, err := token.CUnescapeBytes(raw)
 		if err != nil {
-			return fmt.Errorf("Invalid escaping in default value: %w", err)
+			return invalidDefaultError(f, "invalid escaping in default value", err)
 		}
 		f.defaultBytes = decoded
 		f.defaultVal = protoreflect.ValueOfBytes(decoded)
 	case protoreflect.EnumKind:
 		if !token.IsIdent(raw) {
-			return fmt.Errorf("enum default value %q must be an identifier", raw)
+			return invalidDefaultError(f, fmt.Sprintf("enum default value %q must be an identifier", raw), nil)
 		}
 		ev := f.enumDesc.Values().ByName(protoreflect.Name(raw))
 		if ev == nil {
-			return fmt.Errorf("enum %s has no value named %q", f.enumDesc.FullName(), raw)
+			return invalidDefaultError(f, fmt.Sprintf("enum %s has no value named %q", f.enumDesc.FullName(), raw), nil)
 		}
 		f.defaultEnumVal = ev
 		f.defaultVal = protoreflect.ValueOfEnum(ev.Number())
@@ -2144,9 +2666,9 @@ func zeroScalarDefault(f *Field) protoreflect.Value {
 	}
 }
 
-func parseDescriptorSignedInt(raw string, bitSize int) (int64, error) {
+func parseDescriptorSignedInt(raw string, bitSize int) (int64, string, bool) {
 	if raw == "" {
-		return 0, errors.New("empty integer literal")
+		return 0, "empty integer literal", false
 	}
 	neg := raw[0] == '-'
 	digits := raw
@@ -2167,38 +2689,38 @@ func parseDescriptorSignedInt(raw string, bitSize int) (int64, error) {
 			maxMag = (1 << 63) - 1
 		}
 	}
-	mag, err := parseDescriptorUnsignedInt(digits, maxMag)
-	if err != nil {
-		return 0, err
+	mag, reason, ok := parseDescriptorUnsignedInt(digits, maxMag)
+	if !ok {
+		return 0, reason, false
 	}
 	if neg {
-		return -int64(mag), nil
+		return -int64(mag), "", true
 	}
-	return int64(mag), nil
+	return int64(mag), "", true
 }
 
-func parseDescriptorUnsignedInt(digits string, maxVal uint64) (uint64, error) {
+func parseDescriptorUnsignedInt(digits string, maxVal uint64) (uint64, string, bool) {
 	if digits == "" || digits == "0x" || digits == "0X" {
-		return 0, errors.New("invalid integer literal")
+		return 0, "invalid integer literal", false
 	}
 	v, ok := token.ParseUintLiteral(digits, maxVal)
 	if !ok {
-		return 0, errors.New("integer literal out of range or invalid")
+		return 0, "integer literal out of range or invalid", false
 	}
-	return v, nil
+	return v, "", true
 }
 
-func parseDescriptorFloat(raw string) (float64, error) {
+func parseDescriptorFloat(raw string) (float64, string, bool) {
 	switch raw {
 	case "inf":
-		return math.Inf(1), nil
+		return math.Inf(1), "", true
 	case "-inf":
-		return math.Inf(-1), nil
+		return math.Inf(-1), "", true
 	case "nan", "-nan":
-		return math.NaN(), nil
+		return math.NaN(), "", true
 	}
 	if raw == "" {
-		return 0, errors.New("empty float literal")
+		return 0, "empty float literal", false
 	}
 	neg := raw[0] == '-'
 	digits := raw
@@ -2206,18 +2728,18 @@ func parseDescriptorFloat(raw string) (float64, error) {
 		digits = raw[1:]
 	}
 	if digits == "" {
-		return 0, errors.New("missing digits in float literal")
+		return 0, "missing digits in float literal", false
 	}
 	last := digits[len(digits)-1]
 	if last == 'f' || last == 'F' || last == 'e' || last == 'E' || last == '+' || last == '-' {
-		return 0, errors.New("invalid float literal suffix")
+		return 0, "invalid float literal suffix", false
 	}
 	v, ok := token.ParseFloatLiteral(digits)
 	if !ok {
-		return 0, errors.New("invalid float literal")
+		return 0, "invalid float literal", false
 	}
 	if neg {
 		v = -v
 	}
-	return v, nil
+	return v, "", true
 }
