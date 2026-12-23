@@ -97,7 +97,7 @@ export message Consumer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decls := indexCSTDeclarationsWithLayout(depUnit.cursorLayout())
+	decls := indexCSTDeclarations(depUnit.tree)
 	wantDecls := map[protoreflect.FullName]compile.SymbolKind{
 		"dep.v1.Outer":                 compile.SymbolMessage,
 		"dep.v1.Outer.LocalNested":     compile.SymbolMessage,
@@ -115,7 +115,7 @@ export message Consumer {
 			}
 		}
 		if !found {
-			t.Fatalf("indexCSTDeclarationsWithLayout missing (%q, %v)", fn, wantKind)
+			t.Fatalf("indexCSTDeclarations missing (%q, %v)", fn, wantKind)
 		}
 	}
 }

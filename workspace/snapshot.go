@@ -117,6 +117,66 @@ type parseCacheKey struct {
 	requireSyntax bool
 }
 
+type importVisit struct {
+	modifier     syntax.ImportModifier
+	unquotedPath string
+	hasPath      bool
+	declSpan     span.Span
+	pathSpan     span.Span
+}
+
+func isCrossNewlineInvalidImportModifier(mode syntax.SyntaxMode, imp syntax.ImportDecl) bool {
+	modTok, hasMod := imp.ModifierToken()
+	if !hasMod || isValidImportModifier(modTok.Text(), mode) {
+		return false
+	}
+	kwTok, hasKW := imp.Keyword()
+	return hasKW && hasNewlineBetweenAdjacentTokens(kwTok, modTok)
+}
+
+func collectImports(tree *syntax.Tree) []importVisit {
+	if tree == nil {
+		return nil
+	}
+	mode := tree.Mode()
+	var out []importVisit
+	for imp := range tree.View().Imports() {
+		if isCrossNewlineInvalidImportModifier(mode, imp) {
+			continue
+		}
+		iv := importVisit{
+			modifier: imp.Modifier(),
+			declSpan: imp.Node().Span(),
+		}
+		if pn, ok := imp.Path(); ok {
+			iv.pathSpan = pn.Node().Span()
+			if unq, uOK := pn.Unescaped(); uOK {
+				iv.unquotedPath = unq
+				iv.hasPath = true
+			}
+		}
+		out = append(out, iv)
+	}
+	return out
+}
+
+func collectPackages(tree *syntax.Tree) ([]compile.PackageVisit, protoreflect.FullName) {
+	if tree == nil {
+		return nil, ""
+	}
+	var pkgs []compile.PackageVisit
+	var eff protoreflect.FullName
+	hasEff := false
+	compile.ForEachPackage(tree, func(pv compile.PackageVisit) {
+		pkgs = append(pkgs, pv)
+		if !hasEff && pv.HasName {
+			eff = pv.Name
+			hasEff = true
+		}
+	})
+	return pkgs, eff
+}
+
 type parsedUnit struct {
 	path             string
 	src              []byte
@@ -126,47 +186,48 @@ type parsedUnit struct {
 	exactKey         bool // true when lexical/header anomalies require exact contentHash in firewall key
 	fromCanonicalWKT bool
 
-	layoutOnce     sync.Once
-	layout         cursorTreeLayout
-	intelOnce      sync.Once
-	intelTr        *syntax.Tree
-	intelSum       *compile.FileSummary
+	headersOnce    sync.Once
+	pkg            protoreflect.FullName
+	pkgs           []compile.PackageVisit
+	imports        []importVisit
 	declsOnce      sync.Once
 	decls          []cstDeclEntry
 	declIndexOnce  sync.Once
 	declByFullName map[protoreflect.FullName][]int
 }
 
-func (u *parsedUnit) cursorLayout() cursorTreeLayout {
+func (u *parsedUnit) initHeaders() {
 	if u == nil {
-		return cursorTreeLayout{}
+		return
 	}
-	u.layoutOnce.Do(func() {
-		u.layout = buildCursorTreeLayout(u.tree)
+	u.headersOnce.Do(func() {
+		u.pkgs, u.pkg = collectPackages(u.tree)
+		u.imports = collectImports(u.tree)
 	})
-	return u.layout
 }
 
-func (u *parsedUnit) intelTreeAndSummary(requireSyntax bool) (*syntax.Tree, *compile.FileSummary) {
+func (u *parsedUnit) effectivePackage() protoreflect.FullName {
 	if u == nil {
-		return nil, nil
+		return ""
 	}
-	u.intelOnce.Do(func() {
-		layout := u.cursorLayout()
-		if len(layout.blanked) == 0 && (u.tree == nil || len(u.tree.Diagnostics()) == 0) {
-			u.intelTr = u.tree
-			u.intelSum = u.summary
-			return
-		}
-		u.intelTr = buildIntelTree(layout, requireSyntax)
-		if u.intelTr == nil || u.intelTr == u.tree {
-			u.intelTr = u.tree
-			u.intelSum = u.summary
-			return
-		}
-		u.intelSum = compile.ExtractSummary(u.intelTr)
-	})
-	return u.intelTr, u.intelSum
+	u.initHeaders()
+	return u.pkg
+}
+
+func (u *parsedUnit) effectivePackages() []compile.PackageVisit {
+	if u == nil {
+		return nil
+	}
+	u.initHeaders()
+	return u.pkgs
+}
+
+func (u *parsedUnit) effectiveImports() []importVisit {
+	if u == nil {
+		return nil
+	}
+	u.initHeaders()
+	return u.imports
 }
 
 func (u *parsedUnit) declarations() []cstDeclEntry {
@@ -174,7 +235,7 @@ func (u *parsedUnit) declarations() []cstDeclEntry {
 		return nil
 	}
 	u.declsOnce.Do(func() {
-		u.decls = indexCSTDeclarationsWithLayout(u.cursorLayout())
+		u.decls = indexCSTDeclarations(u.tree)
 	})
 	return u.decls
 }
@@ -278,6 +339,65 @@ var getCanonicalWKTUnits = sync.OnceValue(func() map[string]*parsedUnit {
 			exactKey:         hasFirewallExactTriggers(tr),
 			fromCanonicalWKT: true,
 		}
+	}
+	return out
+})
+
+var getCanonicalWKTDescriptorDocs = sync.OnceValue(func() map[protoreflect.Descriptor]string {
+	out := make(map[protoreflect.Descriptor]string, 768)
+	record := func(wf *descriptor.File, d protoreflect.Descriptor) {
+		if d == nil {
+			return
+		}
+		if doc := extractSourceLocationDoc(wf.SourceLocations().ByDescriptor(d)); doc != "" {
+			out[d] = doc
+		}
+	}
+	recordEnum := func(wf *descriptor.File, ed protoreflect.EnumDescriptor) {
+		record(wf, ed)
+		vals := ed.Values()
+		for i := range vals.Len() {
+			record(wf, vals.Get(i))
+		}
+	}
+	for _, wf := range wkt.DescriptorSet().Files() {
+		enums := wf.Enums()
+		for i := range enums.Len() {
+			recordEnum(wf, enums.Get(i))
+		}
+		exts := wf.Extensions()
+		for i := range exts.Len() {
+			record(wf, exts.Get(i))
+		}
+		svcs := wf.Services()
+		for i := range svcs.Len() {
+			sd := svcs.Get(i)
+			record(wf, sd)
+			meths := sd.Methods()
+			for j := range meths.Len() {
+				record(wf, meths.Get(j))
+			}
+		}
+		descriptor.ForEachMessageInFile(wf, func(md protoreflect.MessageDescriptor) bool {
+			record(wf, md)
+			flds := md.Fields()
+			for i := range flds.Len() {
+				record(wf, flds.Get(i))
+			}
+			ofs := md.Oneofs()
+			for i := range ofs.Len() {
+				record(wf, ofs.Get(i))
+			}
+			mExts := md.Extensions()
+			for i := range mExts.Len() {
+				record(wf, mExts.Get(i))
+			}
+			mEnums := md.Enums()
+			for i := range mEnums.Len() {
+				recordEnum(wf, mEnums.Get(i))
+			}
+			return true
+		})
 	}
 	return out
 })
@@ -451,38 +571,20 @@ func (s *Snapshot) readOnlyExtensionFiles() []protoreflect.FileDescriptor {
 		// Determine whether the transitive import graph of extPaths stays strictly
 		// inside read-only files and standard WKTs.
 		static := true
-		visited := make(map[string]bool, len(extPaths))
-		var checkDeps func(p string)
-		checkDeps = func(p string) {
-			if !static || visited[p] {
-				return
-			}
-			visited[p] = true
-			if w.includeStd && wkt.Contains(p) {
-				return
-			}
-			raw, err := w.baseResolver.Open(p)
-			if err != nil {
-				return
-			}
-			u := w.getOrParse(p, raw)
-			if u == nil || u.tree == nil {
-				return
-			}
-			forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
-				if !static || !imp.hasPath || imp.unquotedPath == "" {
-					return
-				}
-				if !w.isReadOnlyPath(imp.unquotedPath) {
-					static = false
-					return
-				}
-				checkDeps(imp.unquotedPath)
-			})
-		}
-		for _, p := range extPaths {
-			checkDeps(p)
-		}
+		w.initial.walkImportClosure(
+			extPaths,
+			func(_ importGraphNode, depPath string, _ syntax.ImportModifier) bool {
+				return depPath != "" && !(w.includeStd && wkt.Contains(depPath))
+			},
+			func(node importGraphNode) bool {
+				node.forEachImport(func(depPath string, _ syntax.ImportModifier) {
+					if static && depPath != "" && !w.isReadOnlyPath(depPath) {
+						static = false
+					}
+				})
+				return static
+			},
+		)
 		w.roExtStatic = static
 		if static {
 			w.roExtFiles = w.initial.compileExtensionFileDescriptors(extPaths)
@@ -498,7 +600,7 @@ func (s *Snapshot) compileExtensionFileDescriptors(extPaths []string) []protoref
 	if len(extPaths) == 0 {
 		return nil
 	}
-	res, _, err := s.compileIntelInternal(extPaths, CompileOptions{
+	res, _, err := s.compileInternal(extPaths, CompileOptions{
 		IncludeImports:      true,
 		IncludeSourceInfo:   true,
 		RetainSourceOptions: true,
@@ -760,6 +862,14 @@ func (s *Snapshot) visibleNonWKTSlice() []string {
 	return s.visibleNoWK
 }
 
+func (s *Snapshot) isAbsentInOverlay(path string) bool {
+	if s.ws.includeStd && wkt.Contains(path) {
+		return false
+	}
+	exists, err := s.overlay.Exists(path)
+	return err == nil && !exists
+}
+
 func (s *Snapshot) prebuiltDescriptor(path string) (*descriptor.File, bool) {
 	if s == nil || s.ws == nil || s.ws.descriptors == nil {
 		return nil, false
@@ -767,7 +877,7 @@ func (s *Snapshot) prebuiltDescriptor(path string) (*descriptor.File, bool) {
 	if err := source.ValidatePath(path); err != nil {
 		return nil, false
 	}
-	if s.Exists(path) {
+	if !s.isAbsentInOverlay(path) {
 		return nil, false
 	}
 	if df, ok := s.ws.descriptors.FileByPath(path); ok && df != nil && !df.IsPlaceholder() {
@@ -810,7 +920,7 @@ func (s *Snapshot) initFallbacks() {
 				if _, dup := seenPre[p]; dup {
 					continue
 				}
-				if source.ValidatePath(p) != nil || s.Exists(p) {
+				if source.ValidatePath(p) != nil || !s.isAbsentInOverlay(p) {
 					continue
 				}
 				seenPre[p] = struct{}{}
@@ -1016,6 +1126,22 @@ func (s *Snapshot) Tree(path string) (*syntax.Tree, error) {
 		return nil, err
 	}
 	return u.tree, nil
+}
+
+func (s *Snapshot) effectivePackages(path string) ([]compile.PackageVisit, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	return u.effectivePackages(), nil
+}
+
+func (s *Snapshot) effectiveImports(path string) ([]importVisit, error) {
+	u, err := s.parsedUnit(path)
+	if err != nil {
+		return nil, err
+	}
+	return u.effectiveImports(), nil
 }
 
 func (s *Snapshot) fileDeclarations(path string) ([]cstDeclEntry, *syntax.Tree, error) {
@@ -1475,21 +1601,6 @@ func (s *Snapshot) compileInternal(
 	entries []string,
 	opts CompileOptions,
 ) (*compile.Result, map[string]*parsedUnit, error) {
-	return s.compileInternalWithMode(entries, opts, false)
-}
-
-func (s *Snapshot) compileIntelInternal(
-	entries []string,
-	opts CompileOptions,
-) (*compile.Result, map[string]*parsedUnit, error) {
-	return s.compileInternalWithMode(entries, opts, true)
-}
-
-func (s *Snapshot) compileInternalWithMode(
-	entries []string,
-	opts CompileOptions,
-	useIntelTrees bool,
-) (*compile.Result, map[string]*parsedUnit, error) {
 	units := make(map[string]*parsedUnit, len(entries)*2)
 	trees := make(map[string]*syntax.Tree, len(entries)*2)
 	summaries := make(map[string]*compile.FileSummary, len(entries)*2)
@@ -1517,7 +1628,6 @@ func (s *Snapshot) compileInternalWithMode(
 	writeBool(opts.IncludeSourceInfo)
 	writeBool(opts.RetainSourceOptions)
 	writeBool(opts.Partial)
-	writeBool(useIntelTrees)
 
 	var countBuf [4]byte
 	binary.LittleEndian.PutUint32(countBuf[:], uint32(len(entries)))
@@ -1526,68 +1636,50 @@ func (s *Snapshot) compileInternalWithMode(
 		writeStr(e)
 	}
 
-	visited := make(map[string]bool, len(entries)*2)
-	var visit func(p string)
-	visit = func(p string) {
-		if visited[p] {
-			return
-		}
-		visited[p] = true
-		if err := source.ValidatePath(p); err != nil {
-			_, _ = h.Write([]byte{0xEE})
-			writeStr(p)
-			return
-		}
-		u, err := s.parsedUnit(p)
-		if err != nil {
-			if errors.Is(err, source.ErrNotFound) {
-				if df, ok := s.prebuiltDescriptor(p); ok {
-					_, _ = h.Write([]byte{0x03})
-					writeStr(p)
-					imps := df.Imports()
-					for i := range imps.Len() {
-						visit(imps.Get(i).Path())
-					}
-					optImps := df.OptionImports()
-					for i := range optImps.Len() {
-						visit(optImps.Get(i).Path())
-					}
-					return
+	s.walkImportClosure(
+		entries,
+		func(parent importGraphNode, _ string, _ syntax.ImportModifier) bool {
+			return parent.unit != nil || parent.prebuilt != nil
+		},
+		func(node importGraphNode) bool {
+			p := node.path
+			if err := source.ValidatePath(p); err != nil {
+				_, _ = h.Write([]byte{0xEE})
+				writeStr(p)
+				return true
+			}
+			if node.unit != nil {
+				u := node.unit
+				units[p] = u
+				if !u.fromCanonicalWKT || slices.Contains(entries, p) {
+					trees[p] = u.tree
+					summaries[p] = u.summary
 				}
+				_, _ = h.Write([]byte{0x01})
+				writeStr(p)
+				fp := u.summary.Fingerprint()
+				_, _ = h.Write(fp[:])
+				if u.exactKey {
+					_, _ = h.Write([]byte{0x02})
+					_, _ = h.Write(u.contentHash[:])
+				} else {
+					_, _ = h.Write([]byte{0x00})
+				}
+				return true
+			}
+			if node.prebuilt != nil {
+				_, _ = h.Write([]byte{0x03})
+				writeStr(p)
+				return true
 			}
 			_, _ = h.Write([]byte{0xFF})
 			writeStr(p)
-			writeStr(err.Error())
-			return
-		}
-		units[p] = u
-		tr, sum := u.tree, u.summary
-		if useIntelTrees {
-			tr, sum = u.intelTreeAndSummary(s.ws.requireSyntax)
-		}
-		if !u.fromCanonicalWKT || slices.Contains(entries, p) {
-			trees[p] = tr
-			summaries[p] = sum
-		}
-
-		_, _ = h.Write([]byte{0x01})
-		writeStr(p)
-		fp := sum.Fingerprint()
-		_, _ = h.Write(fp[:])
-		if u.exactKey {
-			_, _ = h.Write([]byte{0x02})
-			_, _ = h.Write(u.contentHash[:])
-		} else {
-			_, _ = h.Write([]byte{0x00})
-		}
-
-		for _, imp := range sum.Imports() {
-			visit(imp.Path)
-		}
-	}
-	for _, e := range entries {
-		visit(e)
-	}
+			if node.err != nil {
+				writeStr(node.err.Error())
+			}
+			return true
+		},
+	)
 
 	var closureDigest [32]byte
 	copy(closureDigest[:], h.Sum(nil))

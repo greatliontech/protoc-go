@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"runtime"
 	"slices"
 	"strings"
@@ -1329,5 +1330,325 @@ extend google.protobuf.MessageOptions {
 	}
 	if !found {
 		t.Fatalf("expected live field 'beta_live' from editable dependency of ReadOnlyFiles extension, got %v", items)
+	}
+}
+
+type funcResolver func(path string) ([]byte, error)
+
+func (f funcResolver) Open(path string) ([]byte, error) { return f(path) }
+
+type toctouPermResolver struct {
+	open func(path string) ([]byte, error)
+}
+
+func (r toctouPermResolver) Open(path string) ([]byte, error) { return r.open(path) }
+
+func (r toctouPermResolver) Exists(path string) (bool, error) {
+	if path == "main.proto" {
+		return true, nil
+	}
+	return false, nil
+}
+
+func TestSnapshotNonNotFoundResolverErrorNeverFallsBackToPrebuiltDescriptors(t *testing.T) {
+	t.Parallel()
+
+	preComp, err := compile.Compile([]string{"dep.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dep.proto": []byte("edition = \"2024\";\npackage dep;\nimport \"google/protobuf/timestamp.proto\";\nexport message Dep { google.protobuf.Timestamp ts = 1; }\n"),
+		}),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+	})
+	if err != nil {
+		t.Fatalf("precompile dep.proto: %v", err)
+	}
+	preSet := preComp.Set()
+
+	mainSrc := []byte("edition = \"2024\";\npackage app;\nimport \"dep.proto\";\nexport message M { dep.Dep d = 1; }\n")
+	permRes := funcResolver(func(path string) ([]byte, error) {
+		switch path {
+		case "main.proto":
+			return bytes.Clone(mainSrc), nil
+		case "dep.proto":
+			return nil, fmt.Errorf("open dep.proto: %w", fs.ErrPermission)
+		default:
+			return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+		}
+	})
+
+	// Canonical WKTs take precedence over Options.Descriptors when IncludeStandardImports is true,
+	// whereas Options.Descriptors supplies them when IncludeStandardImports is false.
+	wsNoStd, err := New(Options{
+		Resolver:               source.MustNewMap(map[string][]byte{"main.proto": mainSrc}),
+		Files:                  []string{"main.proto"},
+		Descriptors:            preSet,
+		IncludeStandardImports: false,
+	})
+	if err != nil {
+		t.Fatalf("New(wsNoStd): %v", err)
+	}
+	if _, ok := wsNoStd.Snapshot().prebuiltDescriptor("google/protobuf/timestamp.proto"); !ok {
+		t.Fatal("expected prebuiltDescriptor(timestamp.proto) == true when IncludeStandardImports is false")
+	}
+
+	assertMatchesCold := func(label string, snap *Snapshot, opts CompileOptions, wantErr bool) {
+		t.Helper()
+		gotRes, gotErr := snap.Compile([]string{"main.proto"}, opts)
+		coldRes, coldErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               snap.overlay,
+			Descriptors:            preSet,
+			IncludeStandardImports: true,
+			IncludeImports:         opts.IncludeImports,
+			IncludeSourceInfo:      opts.IncludeSourceInfo,
+			RetainSourceOptions:    opts.RetainSourceOptions,
+			Partial:                opts.Partial,
+		})
+		if (gotErr != nil) != (coldErr != nil) || (gotErr != nil) != wantErr {
+			t.Fatalf("%s error mismatch: snap=%v cold=%v wantErr=%v", label, gotErr, coldErr, wantErr)
+		}
+		if gotErr != nil {
+			var gotCompErr, coldCompErr *compile.Error
+			if !errors.As(gotErr, &gotCompErr) || !errors.As(coldErr, &coldCompErr) {
+				t.Fatalf("%s expected *compile.Error, got snap=%T cold=%T", label, gotErr, coldErr)
+			}
+			if !slices.EqualFunc(gotCompErr.Diagnostics(), coldCompErr.Diagnostics(), func(a, b diag.Diagnostic) bool {
+				return a.Severity == b.Severity && a.Code == b.Code && a.File == b.File && a.Span == b.Span && a.Message == b.Message
+			}) {
+				t.Fatalf("%s error diagnostics mismatch:\nsnap=%+v\ncold=%+v", label, gotCompErr.Diagnostics(), coldCompErr.Diagnostics())
+			}
+			return
+		}
+		if !slices.EqualFunc(gotRes.Diagnostics(), coldRes.Diagnostics(), func(a, b diag.Diagnostic) bool {
+			return a.Severity == b.Severity && a.Code == b.Code && a.File == b.File && a.Span == b.Span && a.Message == b.Message
+		}) {
+			t.Fatalf("%s diagnostics mismatch:\nsnap=%+v\ncold=%+v", label, gotRes.Diagnostics(), coldRes.Diagnostics())
+		}
+		if !proto.Equal(gotRes.DescriptorSet(), coldRes.DescriptorSet()) {
+			t.Fatalf("%s DescriptorSet mismatch against cold compile.Compile", label)
+		}
+	}
+
+	// Sequence 1: Open("dep.proto") -> Delete("dep.proto") -> Compile (prebuilt hit) -> Close("dep.proto") -> Compile (fs.ErrPermission).
+	ws1, err := New(Options{
+		Resolver:               permRes,
+		Files:                  []string{"main.proto"},
+		Descriptors:            preSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(ws1): %v", err)
+	}
+	if _, ok := ws1.Snapshot().prebuiltDescriptor("google/protobuf/timestamp.proto"); ok {
+		t.Fatal("prebuiltDescriptor(timestamp.proto) must be false when IncludeStandardImports is true")
+	}
+	if _, ok := ws1.Snapshot().prebuiltDescriptor("dep.proto"); ok {
+		t.Fatal("prebuiltDescriptor(dep.proto) must be false when baseResolver fails with fs.ErrPermission")
+	}
+	if gotPre := ws1.Snapshot().activePrebuiltDescriptors(); len(gotPre) != 0 {
+		t.Fatalf("activePrebuiltDescriptors() = %v, want empty", gotPre)
+	}
+
+	sOpen, err := ws1.Snapshot().Open("dep.proto", []byte("edition = \"2024\";\npackage dep;\nexport message Dep { int32 local_v = 1; }\n"))
+	if err != nil {
+		t.Fatalf("Open(dep.proto): %v", err)
+	}
+	sDel, err := sOpen.Delete("dep.proto")
+	if err != nil {
+		t.Fatalf("Delete(dep.proto): %v", err)
+	}
+	if _, ok := sDel.prebuiltDescriptor("dep.proto"); !ok {
+		t.Fatal("expected prebuiltDescriptor(dep.proto) == true after deletion tombstone")
+	}
+	assertMatchesCold("Open->Delete", sDel, DefaultCompileOptions(), false)
+
+	sClosed, err := sDel.Close("dep.proto")
+	if err != nil {
+		t.Fatalf("Close(dep.proto): %v", err)
+	}
+	if _, ok := sClosed.prebuiltDescriptor("dep.proto"); ok {
+		t.Fatal("prebuiltDescriptor(dep.proto) must be false after Close restores fs.ErrPermission")
+	}
+	if slices.Contains(sClosed.VisibleFiles(), "dep.proto") {
+		t.Fatalf("VisibleFiles() after Close must not expose dep.proto: %v", sClosed.VisibleFiles())
+	}
+	assertMatchesCold("Open->Delete->Close(strict)", sClosed, DefaultCompileOptions(), true)
+	assertMatchesCold("Open->Delete->Close(partial)", sClosed, CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	}, false)
+
+	// Sequence 2 (reverse): initial Compile (fs.ErrPermission) -> Open -> Delete -> Compile (prebuilt hit).
+	ws2, err := New(Options{
+		Resolver:               permRes,
+		Files:                  []string{"main.proto"},
+		Descriptors:            preSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(ws2): %v", err)
+	}
+	assertMatchesCold("Initial(strict)", ws2.Snapshot(), DefaultCompileOptions(), true)
+	s2Open, err := ws2.Snapshot().Open("dep.proto", []byte("edition = \"2024\";\npackage dep;\nexport message Dep { int32 local_v = 1; }\n"))
+	if err != nil {
+		t.Fatalf("ws2 Open: %v", err)
+	}
+	s2Del, err := s2Open.Delete("dep.proto")
+	if err != nil {
+		t.Fatalf("ws2 Delete: %v", err)
+	}
+	assertMatchesCold("Initial->Open->Delete", s2Del, DefaultCompileOptions(), false)
+
+	// Sequence 3: TOCTOU resolver where Exists("dep.proto") reports (false, nil) while Open("dep.proto")
+	// fails with fs.ErrPermission: resolveImportNode must still guard errors.Is(err, source.ErrNotFound).
+	ws3, err := New(Options{
+		Resolver:               toctouPermResolver{open: permRes},
+		Files:                  []string{"main.proto"},
+		Descriptors:            preSet,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(ws3): %v", err)
+	}
+	s3Open, err := ws3.Snapshot().Open("dep.proto", []byte("edition = \"2024\";\npackage dep;\nexport message Dep { int32 local_v = 1; }\n"))
+	if err != nil {
+		t.Fatalf("ws3 Open: %v", err)
+	}
+	s3Del, err := s3Open.Delete("dep.proto")
+	if err != nil {
+		t.Fatalf("ws3 Delete: %v", err)
+	}
+	assertMatchesCold("TOCTOU Open->Delete", s3Del, DefaultCompileOptions(), false)
+	s3Closed, err := s3Del.Close("dep.proto")
+	if err != nil {
+		t.Fatalf("ws3 Close: %v", err)
+	}
+	assertMatchesCold("TOCTOU Open->Delete->Close", s3Closed, DefaultCompileOptions(), true)
+}
+
+func TestSnapshotCrossNewlineInvalidModifierImportInvalidatesCompileAndROExtensions(t *testing.T) {
+	t.Parallel()
+
+	mainSrc := []byte("edition = \"2024\";\nimport\nweak \"dep.proto\";\nexport message M { Dep d = 1; }\n")
+	depV1 := []byte("edition = \"2024\";\nexport message Dep { string v1 = 1; }\n")
+	depV2 := []byte("edition = \"2024\";\nexport message Dep { int64 v2 = 2; }\n")
+
+	ws, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"main.proto": mainSrc,
+		}),
+		Files: []string{"main.proto"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	partialOpts := CompileOptions{
+		IncludeImports:      true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	}
+	assertCompileParity := func(label string, snap *Snapshot) *CompileResult {
+		t.Helper()
+		gotRes, gotErr := snap.Compile([]string{"main.proto"}, partialOpts)
+		if gotErr != nil {
+			t.Fatalf("%s snap.Compile: %v", label, gotErr)
+		}
+		coldRes, coldErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               snap.overlay,
+			IncludeStandardImports: true,
+			IncludeImports:         true,
+			RetainSourceOptions:    true,
+			Partial:                true,
+		})
+		if coldErr != nil {
+			t.Fatalf("%s cold compile.Compile: %v", label, coldErr)
+		}
+		if !slices.EqualFunc(gotRes.Diagnostics(), coldRes.Diagnostics(), func(a, b diag.Diagnostic) bool {
+			return a.Severity == b.Severity && a.Code == b.Code && a.File == b.File && a.Span == b.Span && a.Message == b.Message
+		}) {
+			t.Fatalf("%s diagnostics mismatch:\nsnap=%+v\ncold=%+v", label, gotRes.Diagnostics(), coldRes.Diagnostics())
+		}
+		if !proto.Equal(gotRes.DescriptorSet(), coldRes.DescriptorSet()) {
+			t.Fatalf("%s DescriptorSet mismatch:\nsnap=%v\ncold=%v", label, gotRes.DescriptorSet(), coldRes.DescriptorSet())
+		}
+		return gotRes
+	}
+
+	s1 := ws.Snapshot()
+	r1 := assertCompileParity("s1(missing dep)", s1)
+	if !slices.ContainsFunc(r1.Diagnostics(), func(d diag.Diagnostic) bool { return d.Code == compile.CodeImportNotFound }) {
+		t.Fatalf("s1 expected CodeImportNotFound, got %+v", r1.Diagnostics())
+	}
+
+	s2, err := s1.Create("dep.proto", depV1)
+	if err != nil {
+		t.Fatalf("Create(dep.proto): %v", err)
+	}
+	r2 := assertCompileParity("s2(created depV1)", s2)
+	if slices.ContainsFunc(r2.Diagnostics(), func(d diag.Diagnostic) bool { return d.Code == compile.CodeImportNotFound }) {
+		t.Fatalf("s2 still reported stale CodeImportNotFound: %+v", r2.Diagnostics())
+	}
+	depFD2, ok := r2.FileDescriptor("dep.proto")
+	if !ok || depFD2.Messages().ByName("Dep").Fields().ByName("v1") == nil {
+		t.Fatalf("s2 missing linked dep.proto Dep.v1: ok=%v", ok)
+	}
+
+	s3, err := s2.Update("dep.proto", depV2)
+	if err != nil {
+		t.Fatalf("Update(depV2): %v", err)
+	}
+	r3 := assertCompileParity("s3(updated depV2)", s3)
+	depFD3, ok := r3.FileDescriptor("dep.proto")
+	if !ok || depFD3.Messages().ByName("Dep").Fields().ByName("v2") == nil {
+		t.Fatalf("s3 missing updated dep.proto Dep.v2: ok=%v", ok)
+	}
+
+	s4, err := s3.Delete("dep.proto")
+	if err != nil {
+		t.Fatalf("Delete(dep.proto): %v", err)
+	}
+	r4 := assertCompileParity("s4(deleted dep)", s4)
+	if !slices.ContainsFunc(r4.Diagnostics(), func(d diag.Diagnostic) bool { return d.Code == compile.CodeImportNotFound }) {
+		t.Fatalf("s4 expected CodeImportNotFound after Delete, got %+v", r4.Diagnostics())
+	}
+
+	// ReadOnlyFiles extension with a 2-hop cross-newline invalid-modifier import chain to an editable
+	// dependency must NOT freeze roExtStatic = true across edits to that dependency.
+	roExtSrc := []byte("edition = \"2024\";\nimport\nweak \"ro/mid.proto\";\npackage ro.ext;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions {\n  ro.mid.MidCfg ro_cfg = 50123;\n}\n")
+	roMidSrc := []byte("edition = \"2024\";\nimport\nweak \"acme/cfg.proto\";\npackage ro.mid;\nexport message MidCfg { acme.Cfg sub = 1; }\n")
+	cfgV1 := []byte("edition = \"2024\";\npackage acme;\nexport message Cfg { string alpha = 1; }\n")
+	cfgV2 := []byte("edition = \"2024\";\npackage acme;\nexport message Cfg { string beta_live = 1; }\n")
+	appSrc := []byte("edition = \"2024\";\npackage app;\nexport message M {\n  option (ro.ext.ro_cfg) = { sub: { b\n}\n")
+
+	wsRO, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"ro/ext.proto":   roExtSrc,
+			"ro/mid.proto":   roMidSrc,
+			"acme/cfg.proto": cfgV1,
+			"app/app.proto":  appSrc,
+		}),
+		Files:                  []string{"acme/cfg.proto", "app/app.proto"},
+		ReadOnlyFiles:          []string{"ro/ext.proto", "ro/mid.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatalf("New(wsRO): %v", err)
+	}
+	off := bytes.Index(appSrc, []byte("{ b")) + len("{ b")
+	if _, err := wsRO.Snapshot().Completions("app/app.proto", off); err != nil {
+		t.Fatalf("wsRO v1 Completions: %v", err)
+	}
+	sRO2, err := wsRO.Snapshot().Update("acme/cfg.proto", cfgV2)
+	if err != nil {
+		t.Fatalf("wsRO Update(cfgV2): %v", err)
+	}
+	roItems, err := sRO2.Completions("app/app.proto", off)
+	if err != nil {
+		t.Fatalf("wsRO v2 Completions: %v", err)
+	}
+	if !slices.ContainsFunc(roItems, func(it CompletionItem) bool { return it.Label == "beta_live" }) {
+		t.Fatalf("expected live field 'beta_live' across cross-newline invalid-modifier import, got %+v", roItems)
 	}
 }

@@ -177,333 +177,198 @@ func (s *Snapshot) DocumentSymbols(path string) ([]DocumentSymbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildDocumentSymbolsWithLayout(u.cursorLayout()), nil
+	return buildDocumentSymbols(u.tree), nil
 }
 
 // DocumentSymbolsFromTree extracts the hierarchical declaration outline directly
 // from a parsed *syntax.Tree without allocating a Workspace or Snapshot.
 func DocumentSymbolsFromTree(tree *syntax.Tree) []DocumentSymbol {
-	if tree == nil {
-		return nil
-	}
-	return buildDocumentSymbolsWithLayout(buildCursorTreeLayout(tree))
+	return buildDocumentSymbols(tree)
 }
 
-func buildDocumentSymbolsWithLayout(layout cursorTreeLayout) []DocumentSymbol {
-	tree := layout.origTree
+func buildDocumentSymbols(tree *syntax.Tree) []DocumentSymbol {
 	if tree == nil {
 		return nil
 	}
-	walkRoot := layout.effectiveStructTree().Root()
-	atLeast2024 := tree.Mode().AtLeastEdition2024()
-
-	buildFieldSym := func(fd syntax.FieldDecl, maxEnd int, isExt bool) (DocumentSymbol, bool) {
-		nm, ok := validFieldDeclNameTokenInBound(fd, maxEnd)
-		if !ok {
-			return DocumentSymbol{}, false
-		}
-		kind := compile.SymbolField
-		if isExt {
-			kind = compile.SymbolExtension
-		}
-		var detail string
-		if mt, mOK := fd.MapType(); mOK {
-			var ks, vs string
-			if kt, kOK := mt.KeyType(); kOK && kt.Node().Span().End <= maxEnd {
-				ks = kt.Text()
-			}
-			if vt, vOK := mt.ValueType(); vOK && vt.Node().Span().End <= maxEnd {
-				vs = vt.Text()
-			}
-			detail = fmt.Sprintf("map<%s, %s>", ks, vs)
-		} else if tr, tOK := fd.TypeRef(); tOK && tr.Node().Span().End <= maxEnd {
-			detail = tr.Text()
-		}
-		sp := clampSpanEnd(fd.Node().Span(), maxEnd)
-		sel := clampSelectionSpan(sp, nm.Span())
-		return DocumentSymbol{
-			Name:          nm.Text(),
-			Detail:        detail,
-			Kind:          kind,
-			Deprecated:    isCSTDeclDeprecatedWithLayout(layout, fd.Node(), maxEnd),
-			Span:          sp,
-			SelectionSpan: sel,
-		}, true
+	stack := [][]DocumentSymbol{nil}
+	pushFrame := func() {
+		stack = append(stack, nil)
+	}
+	popFrameAndAppend := func(sym DocumentSymbol) {
+		children := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		sym.Children = children
+		stack[len(stack)-1] = append(stack[len(stack)-1], sym)
+	}
+	appendLeaf := func(sym DocumentSymbol) {
+		stack[len(stack)-1] = append(stack[len(stack)-1], sym)
 	}
 
-	buildEnumSym := func(ed syntax.EnumDecl, edRoot cst.Node, maxEnd int) (DocumentSymbol, bool) {
-		nm, ok := ed.NameToken()
-		nm, ok = validBlockOrMethodDeclNameToken(edRoot, ed.Node(), nm, ok, "{", atLeast2024)
-		if !ok || nm.Span().End > maxEnd {
-			return DocumentSymbol{}, false
-		}
-		sp := clampSpanEnd(ed.Node().Span(), maxEnd)
-		sym := DocumentSymbol{
-			Name:          nm.Text(),
-			Kind:          compile.SymbolEnum,
-			Deprecated:    isCSTDeclDeprecatedWithLayout(layout, ed.Node(), maxEnd),
-			Span:          sp,
-			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
-		}
-		layout.forEachChildNodes(ed.Node(), func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-			if ch.Kind() == cst.KindEnumValueDecl {
-				ev, _ := syntax.CastEnumValueDecl(ch)
-				if vnm, vOK := ev.NameToken(); vOK && vnm.Text() != "" && vnm.Span().End <= chMaxEnd {
-					vsp := clampSpanEnd(ev.Node().Span(), chMaxEnd)
-					var detail string
-					if numEl, nOK := ev.NumberElement(); nOK && numEl.Span().End <= chMaxEnd {
-						detail = strings.TrimSpace(elementText(numEl))
-					}
-					sym.Children = append(sym.Children, DocumentSymbol{
-						Name:          vnm.Text(),
-						Detail:        detail,
-						Kind:          compile.SymbolEnumValue,
-						Deprecated:    isCSTDeclDeprecatedWithLayout(layout, ev.Node(), chMaxEnd),
-						Span:          vsp,
-						SelectionSpan: clampSelectionSpan(vsp, vnm.Span()),
-					})
-				}
+	compile.WalkFile(tree, &compile.FileVisitor{
+		OnPackage: func(pv compile.PackageVisit) {
+			if pv.HasName {
+				appendLeaf(DocumentSymbol{
+					Name:          string(pv.Name),
+					Kind:          compile.SymbolPackage,
+					Span:          pv.DeclSpan,
+					SelectionSpan: clampSelectionSpan(pv.DeclSpan, pv.NameSpan),
+				})
 			}
-		})
-		return sym, true
-	}
-
-	var buildMsgChildren func(body cst.Node) []DocumentSymbol
-	buildGroupSym := func(gd syntax.GroupDecl, gdRoot cst.Node, maxEnd int, isExt bool) (DocumentSymbol, bool) {
-		nm, ok := validGroupDeclNameToken(gdRoot, gd, atLeast2024)
-		if !ok || nm.Span().End > maxEnd {
-			return DocumentSymbol{}, false
-		}
-		kind := compile.SymbolMessage
-		if isExt {
-			kind = compile.SymbolExtension
-		}
-		sp := clampSpanEnd(gd.Node().Span(), maxEnd)
-		return DocumentSymbol{
-			Name:          nm.Text(),
-			Detail:        "group",
-			Kind:          kind,
-			Deprecated:    isCSTDeclDeprecatedWithLayout(layout, gd.Node(), maxEnd),
-			Span:          sp,
-			SelectionSpan: clampSelectionSpan(sp, nm.Span()),
-			Children:      buildMsgChildren(gd.Node()),
-		}, true
-	}
-
-	buildExtendChildren := func(xd syntax.ExtendDecl) []DocumentSymbol {
-		var children []DocumentSymbol
-		layout.forEachChildNodes(xd.Node(), func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-			switch ch.Kind() {
-			case cst.KindFieldDecl:
-				fd, _ := syntax.CastFieldDecl(ch)
-				if fsym, ok := buildFieldSym(fd, chMaxEnd, true); ok {
-					children = append(children, fsym)
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				if gsym, ok := buildGroupSym(gd, chRoot, chMaxEnd, true); ok {
-					children = append(children, gsym)
-				}
+		},
+		EnterMessage: func(mv compile.MessageVisit) bool {
+			if !mv.HasName {
+				return false
 			}
-		})
-		return children
-	}
-
-	buildMsgChildren = func(body cst.Node) []DocumentSymbol {
-		var children []DocumentSymbol
-		layout.forEachChildNodes(body, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-			switch ch.Kind() {
-			case cst.KindFieldDecl:
-				fd, _ := syntax.CastFieldDecl(ch)
-				if fsym, ok := buildFieldSym(fd, chMaxEnd, false); ok {
-					children = append(children, fsym)
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				if gsym, ok := buildGroupSym(gd, chRoot, chMaxEnd, false); ok {
-					children = append(children, gsym)
-				}
-			case cst.KindOneofDecl:
-				od, _ := syntax.CastOneofDecl(ch)
-				nm, ok := od.NameToken()
-				if nm, ok = validBlockOrMethodDeclNameToken(chRoot, od.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-					osp := clampSpanEnd(od.Node().Span(), chMaxEnd)
-					osym := DocumentSymbol{
-						Name:          nm.Text(),
-						Kind:          compile.SymbolOneof,
-						Deprecated:    isCSTDeclDeprecatedWithLayout(layout, od.Node(), chMaxEnd),
-						Span:          osp,
-						SelectionSpan: clampSelectionSpan(osp, nm.Span()),
-					}
-					layout.forEachChildNodes(od.Node(), func(och cst.Node, ochRoot cst.Node, ochMaxEnd int) {
-						switch och.Kind() {
-						case cst.KindFieldDecl:
-							fd, _ := syntax.CastFieldDecl(och)
-							if fsym, fOK := buildFieldSym(fd, ochMaxEnd, false); fOK {
-								osym.Children = append(osym.Children, fsym)
-							}
-						case cst.KindGroupDecl:
-							gd, _ := syntax.CastGroupDecl(och)
-							if gsym, gOK := buildGroupSym(gd, ochRoot, ochMaxEnd, false); gOK {
-								osym.Children = append(osym.Children, gsym)
-							}
-						}
-					})
-					children = append(children, osym)
-				}
-			case cst.KindMessageDecl:
-				nmd, _ := syntax.CastMessageDecl(ch)
-				nm, ok := nmd.NameToken()
-				if nm, ok = validBlockOrMethodDeclNameToken(chRoot, nmd.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-					msp := clampSpanEnd(nmd.Node().Span(), chMaxEnd)
-					children = append(children, DocumentSymbol{
-						Name:          nm.Text(),
-						Kind:          compile.SymbolMessage,
-						Deprecated:    isCSTDeclDeprecatedWithLayout(layout, nmd.Node(), chMaxEnd),
-						Span:          msp,
-						SelectionSpan: clampSelectionSpan(msp, nm.Span()),
-						Children:      buildMsgChildren(nmd.Node()),
-					})
-				}
-			case cst.KindEnumDecl:
-				ned, _ := syntax.CastEnumDecl(ch)
-				if esym, ok := buildEnumSym(ned, chRoot, chMaxEnd); ok {
-					children = append(children, esym)
-				}
-			case cst.KindExtendDecl:
-				xd, _ := syntax.CastExtendDecl(ch)
-				children = append(children, buildExtendChildren(xd)...)
-			}
-		})
-		return children
-	}
-
-	var out []DocumentSymbol
-	forEachEffectivePackage(tree, func(pkgDecl effectivePackageDecl) {
-		if pkgDecl.hasName {
-			out = append(out, DocumentSymbol{
-				Name:          string(pkgDecl.name),
-				Kind:          compile.SymbolPackage,
-				Span:          pkgDecl.declSpan,
-				SelectionSpan: clampSelectionSpan(pkgDecl.declSpan, pkgDecl.nameSpan),
+			pushFrame()
+			return true
+		},
+		LeaveMessage: func(mv compile.MessageVisit) {
+			popFrameAndAppend(DocumentSymbol{
+				Name:          mv.Name,
+				Kind:          compile.SymbolMessage,
+				Deprecated:    compile.HasDeprecatedOption(mv.Decl.Node()),
+				Span:          mv.Span,
+				SelectionSpan: clampSelectionSpan(mv.Span, mv.NameSpan),
 			})
-		}
-	})
-	layout.forEachChildNodes(walkRoot, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindMessageDecl:
-			md, _ := syntax.CastMessageDecl(ch)
-			nm, ok := md.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, md.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				msp := clampSpanEnd(md.Node().Span(), chMaxEnd)
-				out = append(out, DocumentSymbol{
-					Name:          nm.Text(),
-					Kind:          compile.SymbolMessage,
-					Deprecated:    isCSTDeclDeprecatedWithLayout(layout, md.Node(), chMaxEnd),
-					Span:          msp,
-					SelectionSpan: clampSelectionSpan(msp, nm.Span()),
-					Children:      buildMsgChildren(md.Node()),
-				})
+		},
+		EnterGroup: func(gv compile.GroupVisit) bool {
+			if !gv.HasName {
+				return false
 			}
-		case cst.KindEnumDecl:
-			ed, _ := syntax.CastEnumDecl(ch)
-			if esym, ok := buildEnumSym(ed, chRoot, chMaxEnd); ok {
-				out = append(out, esym)
+			pushFrame()
+			return true
+		},
+		LeaveGroup: func(gv compile.GroupVisit) {
+			kind := compile.SymbolMessage
+			if gv.IsExtension {
+				kind = compile.SymbolExtension
 			}
-		case cst.KindExtendDecl:
-			xd, _ := syntax.CastExtendDecl(ch)
-			out = append(out, buildExtendChildren(xd)...)
-		case cst.KindServiceDecl:
-			sd, _ := syntax.CastServiceDecl(ch)
-			nm, ok := sd.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, sd.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				ssp := clampSpanEnd(sd.Node().Span(), chMaxEnd)
-				ssym := DocumentSymbol{
-					Name:          nm.Text(),
-					Kind:          compile.SymbolService,
-					Deprecated:    isCSTDeclDeprecatedWithLayout(layout, sd.Node(), chMaxEnd),
-					Span:          ssp,
-					SelectionSpan: clampSelectionSpan(ssp, nm.Span()),
-				}
-				layout.forEachChildNodes(sd.Node(), func(sch cst.Node, schRoot cst.Node, schMaxEnd int) {
-					if sch.Kind() == cst.KindMethodDecl {
-						meth, _ := syntax.CastMethodDecl(sch)
-						mnm, mOK := meth.NameToken()
-						if mnm, mOK = validBlockOrMethodDeclNameToken(schRoot, meth.Node(), mnm, mOK, "(", atLeast2024); mOK && mnm.Span().End <= schMaxEnd {
-							mtsp := clampSpanEnd(meth.Node().Span(), schMaxEnd)
-							var inStr, outStr string
-							if it, iOK := meth.Input(); iOK {
-								if tr, tOK := it.TypeRef(); tOK && tr.Node().Span().End <= schMaxEnd {
-									inStr = tr.Text()
-								}
-							}
-							if ot, oOK := meth.Output(); oOK {
-								if tr, tOK := ot.TypeRef(); tOK && tr.Node().Span().End <= schMaxEnd {
-									outStr = tr.Text()
-								}
-							}
-							ssym.Children = append(ssym.Children, DocumentSymbol{
-								Name:          mnm.Text(),
-								Detail:        fmt.Sprintf("(%s) returns (%s)", inStr, outStr),
-								Kind:          compile.SymbolMethod,
-								Deprecated:    isCSTDeclDeprecatedWithLayout(layout, meth.Node(), schMaxEnd),
-								Span:          mtsp,
-								SelectionSpan: clampSelectionSpan(mtsp, mnm.Span()),
-							})
-						}
-					}
-				})
-				out = append(out, ssym)
+			popFrameAndAppend(DocumentSymbol{
+				Name:          gv.Name,
+				Detail:        "group",
+				Kind:          kind,
+				Deprecated:    compile.HasDeprecatedOption(gv.Decl.Node()),
+				Span:          gv.Span,
+				SelectionSpan: clampSelectionSpan(gv.Span, gv.NameSpan),
+			})
+		},
+		EnterOneof: func(ov compile.OneofVisit) bool {
+			if !ov.HasName {
+				return false
 			}
-		}
-	})
-	return out
-}
-
-func isCSTDeclDeprecatedWithLayout(layout cursorTreeLayout, n cst.Node, maxEnd int) bool {
-	if n.IsZero() {
-		return false
-	}
-	isTrueToken := func(el cst.Element, ok bool, boundEnd int) bool {
-		if !ok || el.Span().End > boundEnd {
-			return false
-		}
-		tok, isTok := el.AsToken()
-		return isTok && tok.Kind() == token.KindIdent && tok.Text() == "true"
-	}
-	var deprecated bool
-	visitChild := func(ch cst.Node, boundEnd int) {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
-			if oname, ok := od.Name(); ok && oname.Node().Span().End <= boundEnd && oname.Canonical() == "deprecated" {
-				valEl, vOK := od.ValueElement()
-				deprecated = isTrueToken(valEl, vOK, boundEnd)
+			pushFrame()
+			return true
+		},
+		LeaveOneof: func(ov compile.OneofVisit) {
+			popFrameAndAppend(DocumentSymbol{
+				Name:          ov.Name,
+				Kind:          compile.SymbolOneof,
+				Deprecated:    compile.HasDeprecatedOption(ov.Decl.Node()),
+				Span:          ov.Span,
+				SelectionSpan: clampSelectionSpan(ov.Span, ov.NameSpan),
+			})
+		},
+		EnterEnum: func(ev compile.EnumVisit) bool {
+			if !ev.HasName {
+				return false
 			}
-		case cst.KindCompactOptions:
-			if ch.Span().End > boundEnd {
+			pushFrame()
+			return true
+		},
+		LeaveEnum: func(ev compile.EnumVisit) {
+			popFrameAndAppend(DocumentSymbol{
+				Name:          ev.Name,
+				Kind:          compile.SymbolEnum,
+				Deprecated:    compile.HasDeprecatedOption(ev.Decl.Node()),
+				Span:          ev.Span,
+				SelectionSpan: clampSelectionSpan(ev.Span, ev.NameSpan),
+			})
+		},
+		EnterService: func(sv compile.ServiceVisit) bool {
+			if !sv.HasName {
+				return false
+			}
+			pushFrame()
+			return true
+		},
+		LeaveService: func(sv compile.ServiceVisit) {
+			popFrameAndAppend(DocumentSymbol{
+				Name:          sv.Name,
+				Kind:          compile.SymbolService,
+				Deprecated:    compile.HasDeprecatedOption(sv.Decl.Node()),
+				Span:          sv.Span,
+				SelectionSpan: clampSelectionSpan(sv.Span, sv.NameSpan),
+			})
+		},
+		OnField: func(fv compile.FieldVisit) {
+			if !fv.HasName {
 				return
 			}
-			co, _ := syntax.CastCompactOptions(ch)
-			for entry := range co.Entries() {
-				if oname, ok := entry.Name(); ok && oname.Canonical() == "deprecated" {
-					valEl, vOK := entry.ValueElement()
-					deprecated = isTrueToken(valEl, vOK, boundEnd)
+			var detail string
+			if mt, mOK := fv.Decl.MapType(); mOK {
+				var ks, vs string
+				if kt, kOK := mt.KeyType(); kOK {
+					ks = kt.Text()
+				}
+				if vt, vOK := mt.ValueType(); vOK {
+					vs = vt.Text()
+				}
+				detail = fmt.Sprintf("map<%s, %s>", ks, vs)
+			} else if tr, tOK := fv.Decl.TypeRef(); tOK {
+				detail = tr.Text()
+			}
+			appendLeaf(DocumentSymbol{
+				Name:          fv.Name,
+				Detail:        detail,
+				Kind:          fv.Kind,
+				Deprecated:    compile.HasDeprecatedOption(fv.Decl.Node()),
+				Span:          fv.Span,
+				SelectionSpan: clampSelectionSpan(fv.Span, fv.NameSpan),
+			})
+		},
+		OnEnumValue: func(vv compile.EnumValueVisit) {
+			if !vv.HasName {
+				return
+			}
+			var detail string
+			if numEl, nOK := vv.Decl.NumberElement(); nOK {
+				detail = strings.TrimSpace(elementText(numEl))
+			}
+			appendLeaf(DocumentSymbol{
+				Name:          vv.Name,
+				Detail:        detail,
+				Kind:          compile.SymbolEnumValue,
+				Deprecated:    compile.HasDeprecatedOption(vv.Decl.Node()),
+				Span:          vv.Span,
+				SelectionSpan: clampSelectionSpan(vv.Span, vv.NameSpan),
+			})
+		},
+		OnMethod: func(mv compile.MethodVisit) {
+			if !mv.HasName {
+				return
+			}
+			var inStr, outStr string
+			if it, iOK := mv.Decl.Input(); iOK {
+				if tr, tOK := it.TypeRef(); tOK {
+					inStr = tr.Text()
 				}
 			}
-		}
-	}
-	switch n.Kind() {
-	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindServiceDecl, cst.KindOneofDecl:
-		layout.forEachChildNodes(n, func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-			visitChild(ch, chMaxEnd)
-		})
-	default:
-		for ch := range n.ChildNodes() {
-			visitChild(ch, maxEnd)
-		}
-	}
-	return deprecated
+			if ot, oOK := mv.Decl.Output(); oOK {
+				if tr, tOK := ot.TypeRef(); tOK {
+					outStr = tr.Text()
+				}
+			}
+			appendLeaf(DocumentSymbol{
+				Name:          mv.Name,
+				Detail:        fmt.Sprintf("(%s) returns (%s)", inStr, outStr),
+				Kind:          compile.SymbolMethod,
+				Deprecated:    compile.HasDeprecatedOption(mv.Decl.Node()),
+				Span:          mv.Span,
+				SelectionSpan: clampSelectionSpan(mv.Span, mv.NameSpan),
+			})
+		},
+	})
+	return stack[0]
 }
 
 func clampSelectionSpan(outer, sel span.Span) span.Span {
@@ -521,15 +386,18 @@ func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 	}
 	needle := strings.ToLower(strings.TrimSpace(query))
 	needleASCII := isASCIIString(needle)
-	var searchPaths []string
-	searchPaths = append(searchPaths, s.files...)
-	for _, ro := range s.ws.readOnlyFiles {
-		searchPaths = insertSortedUnique(searchPaths, ro)
+	searchPaths := s.files
+	if len(s.ws.readOnlyFiles) > 0 {
+		searchPaths = make([]string, 0, len(s.files)+len(s.ws.readOnlyFiles))
+		searchPaths = append(searchPaths, s.files...)
+		for _, ro := range s.ws.readOnlyFiles {
+			searchPaths = insertSortedUnique(searchPaths, ro)
+		}
 	}
 
-	initCap := 16
+	initCap := max(len(searchPaths)*2, 32)
 	if needle == "" {
-		initCap = max(len(searchPaths)*4, 16)
+		initCap = max(len(searchPaths)*6, 32)
 	}
 	out := make([]WorkspaceSymbol, 0, initCap)
 	for _, fp := range searchPaths {
@@ -538,10 +406,12 @@ func (s *Snapshot) WorkspaceSymbols(query string) ([]WorkspaceSymbol, error) {
 			continue
 		}
 		for _, d := range decls {
-			if needle != "" &&
-				!containsFoldPrelowered(d.name, needle, needleASCII) &&
-				!containsFoldPrelowered(string(d.fullName), needle, needleASCII) {
-				continue
+			if needle != "" {
+				full := string(d.fullName)
+				if !containsFoldPrelowered(full, needle, needleASCII) &&
+					(strings.HasSuffix(full, d.name) || !containsFoldPrelowered(d.name, needle, needleASCII)) {
+					continue
+				}
 			}
 			container := d.parent
 			if d.kind == compile.SymbolEnumValue && d.enumParent != "" {
@@ -585,7 +455,7 @@ func containsFoldPrelowered(s, needleLower string, needleASCII bool) bool {
 	if needleLower == "" {
 		return true
 	}
-	if needleASCII && isASCIIString(s) {
+	if needleASCII {
 		if len(s) < len(needleLower) {
 			return false
 		}
@@ -594,6 +464,9 @@ func containsFoldPrelowered(s, needleLower string, needleASCII bool) bool {
 		limit := len(s) - n
 		for i := 0; i <= limit; i++ {
 			c := s[i]
+			if c >= 0x80 {
+				return strings.Contains(strings.ToLower(s), needleLower)
+			}
 			if c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'
 			}
@@ -603,6 +476,9 @@ func containsFoldPrelowered(s, needleLower string, needleASCII bool) bool {
 			match := true
 			for j := 1; j < n; j++ {
 				sc := s[i+j]
+				if sc >= 0x80 {
+					return strings.Contains(strings.ToLower(s), needleLower)
+				}
 				if sc >= 'A' && sc <= 'Z' {
 					sc += 'a' - 'A'
 				}
@@ -613,6 +489,11 @@ func containsFoldPrelowered(s, needleLower string, needleASCII bool) bool {
 			}
 			if match {
 				return true
+			}
+		}
+		for i := limit + 1; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				return strings.Contains(strings.ToLower(s), needleLower)
 			}
 		}
 		return false
@@ -632,7 +513,7 @@ func (s *Snapshot) SemanticTokens(path string) ([]SemanticToken, error) {
 		return nil, err
 	}
 	compRes, _, _ := s.compileFilePartial(path)
-	return buildSemanticTokens(path, u.cursorLayout(), u.declarations(), s, compRes), nil
+	return buildSemanticTokens(path, u.tree, u.effectivePackages(), u.declarations(), s, compRes), nil
 }
 
 // SemanticTokensFromTree classifies comments, contextual keywords, modifiers,
@@ -642,18 +523,18 @@ func SemanticTokensFromTree(tree *syntax.Tree) []SemanticToken {
 	if tree == nil {
 		return nil
 	}
-	layout := buildCursorTreeLayout(tree)
-	return buildSemanticTokens(tree.File(), layout, indexCSTDeclarationsWithLayout(layout), nil, nil)
+	pkgs, _ := collectPackages(tree)
+	return buildSemanticTokens(tree.File(), tree, pkgs, indexCSTDeclarations(tree), nil, nil)
 }
 
 func buildSemanticTokens(
 	filePath string,
-	layout cursorTreeLayout,
+	tree *syntax.Tree,
+	pkgs []compile.PackageVisit,
 	decls []cstDeclEntry,
 	s *Snapshot,
 	compRes *compile.Result,
 ) []SemanticToken {
-	tree := layout.origTree
 	if tree == nil {
 		return nil
 	}
@@ -673,15 +554,15 @@ func buildSemanticTokens(
 	}
 
 	// Pre-index declaration name spans and resolved reference spans for O(1) lookup!
-	bySpan := make(map[span.Span]classifiedSpan, len(decls))
-	forEachEffectivePackage(tree, func(pkgDecl effectivePackageDecl) {
-		for _, isp := range pkgDecl.identSpans {
+	bySpan := make(map[span.Span]classifiedSpan, len(decls)*2+4)
+	for _, pkgDecl := range pkgs {
+		for _, isp := range pkgDecl.SegmentSpans {
 			bySpan[isp] = classifiedSpan{
 				kind: SemNamespace,
 				mods: SemModDeclaration | fileBaseMods,
 			}
 		}
-	})
+	}
 	for _, d := range decls {
 		mods := SemModDeclaration | fileBaseMods
 		if prev, exists := bySpan[d.nameSpan]; exists {
@@ -721,7 +602,7 @@ func buildSemanticTokens(
 		for _, r := range s.collectFileReferences(filePath, tree, compRes) {
 			if r.identSpan.Len() > 0 {
 				var kind SemanticTokenKind
-				if r.targetKind == compile.SymbolField && isOptionReferenceSpan(layout.treeAtOffset(r.identSpan.Start), r.identSpan) {
+				if r.targetKind == compile.SymbolField && isOptionReferenceSpan(tree, r.identSpan) {
 					kind = SemDecorator
 				} else if r.targetKind == compile.SymbolExtension {
 					kind = SemDecorator
@@ -779,16 +660,8 @@ func buildSemanticTokens(
 		if tok.Kind() != token.KindEOF {
 			if cs, ok := bySpan[tok.Span()]; ok {
 				appendTok(tok.Span(), cs.kind, cs.mods)
-			} else {
-				ctxTok := tok
-				if ownerTree := layout.treeAtOffset(tok.Span().Start); ownerTree != nil && ownerTree != tree {
-					if sTok, sOK := ownerTree.Root().TokenAtOffset(tok.Span().Start); sOK && sTok.Span() == tok.Span() {
-						ctxTok = sTok
-					}
-				}
-				if kind, mods := classifyContextualToken(ctxTok, tree.Mode()); kind != 0 {
-					appendTok(tok.Span(), kind, mods)
-				}
+			} else if kind, mods := classifyContextualToken(tok, tree.Mode()); kind != 0 {
+				appendTok(tok.Span(), kind, mods)
 			}
 		}
 		for tr := range tok.Trailing() {
@@ -1036,17 +909,21 @@ func hasFollowingDotInNode(parent cst.Node, target cst.Token) bool {
 }
 
 func isVisibilityToken(parent cst.Node, target cst.Token) bool {
-	var idents []cst.Token
+	var first cst.Token
+	seenFirst := false
 	for tok := range parent.ChildTokens() {
-		if tok.Kind() == token.KindIdent {
-			idents = append(idents, tok)
-			if len(idents) == 2 {
-				break
-			}
+		if tok.Kind() != token.KindIdent {
+			continue
 		}
+		if !seenFirst {
+			first = tok
+			seenFirst = true
+			continue
+		}
+		return first.Span() == target.Span() &&
+			(tok.Text() == "message" || tok.Text() == "enum")
 	}
-	return len(idents) >= 2 && idents[0].Span() == target.Span() &&
-		(idents[1].Text() == "message" || idents[1].Text() == "enum")
+	return false
 }
 
 func isDeclKeywordToken(parent cst.Node, target cst.Token, kw string) bool {
@@ -1071,7 +948,7 @@ func (s *Snapshot) FoldingRanges(path string) ([]FoldingRange, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildFoldingRangesWithLayout(u.cursorLayout()), nil
+	return buildFoldingRanges(u.tree, u.effectiveImports()), nil
 }
 
 // FoldingRangesFromTree computes multi-line foldable byte Spans directly from a
@@ -1080,18 +957,14 @@ func FoldingRangesFromTree(tree *syntax.Tree) []FoldingRange {
 	if tree == nil {
 		return nil
 	}
-	return buildFoldingRangesWithLayout(buildCursorTreeLayout(tree))
+	return buildFoldingRanges(tree, collectImports(tree))
 }
 
-func buildFoldingRangesWithLayout(layout cursorTreeLayout) []FoldingRange {
-	tree := layout.origTree
+func buildFoldingRanges(tree *syntax.Tree, imports []importVisit) []FoldingRange {
 	if tree == nil {
 		return nil
 	}
-	structRoot := tree.Root()
-	if layout.structTree != nil {
-		structRoot = layout.structTree.Root()
-	}
+	root := tree.Root()
 	li := tree.LineIndex()
 	isMultiLine := func(sp span.Span) bool {
 		if sp.End <= sp.Start {
@@ -1117,18 +990,18 @@ func buildFoldingRangesWithLayout(layout cursorTreeLayout) []FoldingRange {
 		impCount = 0
 	}
 	onlyEmptyBetween := func(endPrev, startNext int) bool {
-		cur, ok := tree.Root().TokenAtOffset(endPrev)
+		cur, ok := root.TokenAtOffset(endPrev)
 		for ok && cur.Kind() != token.KindEOF && cur.Span().Start < startNext {
 			if cur.Span().End > endPrev {
 				if cur.Kind() != token.KindSymbol || cur.Text() != ";" {
 					return false
 				}
 			}
-			cur, ok = nextTokenAfter(tree.Root(), cur)
+			cur, ok = nextTokenAfter(root, cur)
 		}
 		return true
 	}
-	forEachEffectiveImport(tree, func(imp effectiveImportDecl) {
+	for _, imp := range imports {
 		sp := imp.declSpan
 		if impCount > 0 && !onlyEmptyBetween(impEnd, sp.Start) {
 			flushImports()
@@ -1138,33 +1011,26 @@ func buildFoldingRangesWithLayout(layout cursorTreeLayout) []FoldingRange {
 		}
 		impEnd = sp.End
 		impCount++
-	})
+	}
 	flushImports()
 
 	// 2. Multi-line `{...}` / `<...>` / `[...]` AST regions.
-	var walkRegions func(n cst.Node, maxEnd int)
-	walkRegions = func(n cst.Node, maxEnd int) {
+	var walkRegions func(n cst.Node)
+	walkRegions = func(n cst.Node) {
 		switch n.Kind() {
 		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl,
 			cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl,
 			cst.KindMethodDecl, cst.KindMessageLiteral, cst.KindCompactOptions:
-			sp := clampSpanEnd(n.Span(), maxEnd)
+			sp := n.Span()
 			if isMultiLine(sp) {
 				out = append(out, FoldingRange{Span: sp, Kind: FoldRegion})
 			}
 		}
-		switch n.Kind() {
-		case cst.KindFile, cst.KindMessageDecl, cst.KindGroupDecl, cst.KindServiceDecl, cst.KindOneofDecl, cst.KindExtendDecl:
-			layout.forEachChildNodes(n, func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-				walkRegions(ch, chMaxEnd)
-			})
-		default:
-			for ch := range n.ChildNodes() {
-				walkRegions(ch, maxEnd)
-			}
+		for ch := range n.ChildNodes() {
+			walkRegions(ch)
 		}
 	}
-	walkRegions(structRoot, structRoot.FullSpan().End)
+	walkRegions(root)
 
 	// 3. Multi-line block comments and contiguous >= 2-line `//` comment runs.
 	for tok := range tree.Root().Tokens() {
@@ -1266,7 +1132,7 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 	var raw []DocumentHighlight
 	switch loc.Kind {
 	case TargetImport:
-		forEachEffectiveImport(u.tree, func(impDecl effectiveImportDecl) {
+		for _, impDecl := range u.effectiveImports() {
 			if impDecl.hasPath && impDecl.unquotedPath == loc.ImportPath {
 				pSpan := impDecl.declSpan
 				if impDecl.pathSpan.Len() > 0 {
@@ -1276,14 +1142,14 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 					raw = append(raw, DocumentHighlight{Span: pSpan, Kind: HighlightRead})
 				}
 			}
-		})
+		}
 
 	case TargetPackage:
-		forEachEffectivePackage(u.tree, func(pkgDecl effectivePackageDecl) {
-			if pkgDecl.hasName && pkgDecl.name == loc.PackageName && pkgDecl.nameSpan.Len() > 0 {
-				raw = append(raw, DocumentHighlight{Span: pkgDecl.nameSpan, Kind: HighlightWrite})
+		for _, pkgDecl := range u.effectivePackages() {
+			if pkgDecl.HasName && pkgDecl.Name == loc.PackageName && pkgDecl.NameSpan.Len() > 0 {
+				raw = append(raw, DocumentHighlight{Span: pkgDecl.NameSpan, Kind: HighlightWrite})
 			}
-		})
+		}
 		compRes, _, _ := s.compileFilePartial(path)
 		for _, ref := range s.collectFileReferences(path, u.tree, compRes) {
 			if pkgSp, ok := matchPackagePrefixSpan(ref, loc.PackageName); ok && pkgSp.Len() > 0 {
@@ -1329,7 +1195,7 @@ func (s *Snapshot) DocumentHighlights(path string, offset int) ([]DocumentHighli
 			if matchedDirect && ref.identSpan.Len() > 0 {
 				kind := HighlightRead
 				if (ref.targetKind == compile.SymbolField || ref.targetKind == compile.SymbolExtension) &&
-					isOptionOrAggregateFieldAssignment(u.cursorLayout().treeAtOffset(ref.identSpan.Start), ref.identSpan) {
+					isOptionOrAggregateFieldAssignment(u.tree, ref.identSpan) {
 					kind = HighlightWrite
 				}
 				raw = append(raw, DocumentHighlight{Span: ref.identSpan, Kind: kind})
@@ -1400,7 +1266,7 @@ func (s *Snapshot) SelectionRanges(path string, offsets []int) ([][]span.Span, e
 	if err != nil {
 		return nil, err
 	}
-	return buildSelectionRangesWithLayout(u.cursorLayout(), offsets), nil
+	return SelectionRangesFromTree(u.tree, offsets), nil
 }
 
 // SelectionRangesFromTree computes strictly expanding inner-to-outer byte-offset
@@ -1410,37 +1276,19 @@ func SelectionRangesFromTree(tree *syntax.Tree, offsets []int) [][]span.Span {
 	if tree == nil {
 		return nil
 	}
-	return buildSelectionRangesWithLayout(buildCursorTreeLayout(tree), offsets)
-}
-
-func buildSelectionRangesWithLayout(layout cursorTreeLayout, offsets []int) [][]span.Span {
-	if layout.origTree == nil {
-		return nil
-	}
 	out := make([][]span.Span, len(offsets))
-	rootFull := layout.origTree.Root().FullSpan()
+	root := tree.Root()
+	rootFull := root.FullSpan()
 	for i, rawOff := range offsets {
-		clamped := min(max(0, rawOff), rootFull.End)
-		useTree := layout.treeAtOffset(clamped)
-		if useTree == nil {
-			useTree = layout.origTree
-		}
-		clampSp, hasClamp := layout.blankedClampAtOffset(clamped)
-		out[i] = buildSelectionChain(useTree.Root(), rootFull, rawOff, clampSp, hasClamp)
+		out[i] = buildSelectionChain(root, rootFull, rawOff)
 	}
 	return out
 }
 
-func buildSelectionChain(root cst.Node, rootFull span.Span, rawOff int, clampSp span.Span, hasClamp bool) []span.Span {
+func buildSelectionChain(root cst.Node, rootFull span.Span, rawOff int) []span.Span {
 	off := min(max(0, rawOff), rootFull.End)
 	var cands []span.Span
 	walkedAncestors := false
-	clampAncSpan := func(anc cst.Node, sp span.Span) span.Span {
-		if hasClamp && anc.Kind() != cst.KindFile && anc.Span().Start >= clampSp.Start {
-			return clampSpanEnd(sp, clampSp.End)
-		}
-		return sp
-	}
 
 	if commentInner, commentFull, inComment := findCommentSelectionSpans(root, off); inComment {
 		cands = append(cands, commentInner, commentFull)
@@ -1468,13 +1316,10 @@ func buildSelectionChain(root cst.Node, rootFull span.Span, rawOff int, clampSp 
 			cands = append(cands, tsp)
 		}
 		for anc := range tokAncestorChain(tok) {
-			if bodySp, bOK := delimitedInteriorSpan(anc); bOK {
-				bodySp = clampAncSpan(anc, bodySp)
-				if bodySp.Start <= off && off <= bodySp.End {
-					cands = append(cands, bodySp)
-				}
+			if bodySp, bOK := delimitedInteriorSpan(anc); bOK && bodySp.Start <= off && off <= bodySp.End {
+				cands = append(cands, bodySp)
 			}
-			asp := clampAncSpan(anc, anc.Span())
+			asp := anc.Span()
 			if asp.Start <= off && off <= asp.End {
 				cands = append(cands, asp)
 			}
@@ -1489,13 +1334,10 @@ func buildSelectionChain(root cst.Node, rootFull span.Span, rawOff int, clampSp 
 		}
 		if ok {
 			for anc := range tokAncestorChain(triviaTok) {
-				if bodySp, bOK := delimitedInteriorSpan(anc); bOK {
-					bodySp = clampAncSpan(anc, bodySp)
-					if bodySp.Start <= off && off <= bodySp.End {
-						cands = append(cands, bodySp)
-					}
+				if bodySp, bOK := delimitedInteriorSpan(anc); bOK && bodySp.Start <= off && off <= bodySp.End {
+					cands = append(cands, bodySp)
 				}
-				asp := clampAncSpan(anc, anc.Span())
+				asp := anc.Span()
 				if asp.Start <= off && off <= asp.End {
 					cands = append(cands, asp)
 				}

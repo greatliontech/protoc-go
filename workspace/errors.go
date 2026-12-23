@@ -28,6 +28,10 @@ const (
 	// collide with an existing declaration, reserved name, C++ sibling enum
 	// value, or inner-scope shadow.
 	ErrRenameConflict sentinelError = "workspace: rename causes a symbol collision"
+
+	// ErrInvalidEdit is returned by ApplyEdits when a TextEdit span is out of
+	// bounds or overlaps an earlier edit.
+	ErrInvalidEdit sentinelError = "workspace: invalid text edit"
 )
 
 // RenameError describes a structured failure while planning a cross-file rename.

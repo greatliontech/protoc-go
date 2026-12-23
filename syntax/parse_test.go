@@ -1378,6 +1378,233 @@ extend .Target {
 				}
 			},
 		},
+		{
+			name: "leading_dot_fields_in_message_oneof_extend_and_rpc_after_unterminated_prefixes",
+			src: `syntax = "proto3";
+package a
+.dep.v1.Payload bad_pkg_tail = 1;
+message Outer {
+  option (dep.v1.msg_opt_holder)
+  .dep.v1.Payload y_opt_closed = 1;
+  option (dep.v1
+  .dep.v1.Payload y_opt_open = 2;
+  option (.dep.v1
+  .dep.v1.Payload y_opt_rooted_open = 3;
+  option deprecated
+  .dep.v1.Payload y_opt_bare = 4;
+  option (dep.v1.msg_opt_holder).sub
+  .dep.v1.Payload y_opt_sub = 5;
+  option (dep.v1.msg_opt_holder)
+  .= 1;
+  int32 compact_closed = 6 [(dep.v1.field_opt)
+  .dep.v1.Payload y_compact_closed = 7;
+  int32 compact_open = 8 [(dep.v1
+  .dep.v1.Payload y_compact_open = 9;
+  map<string, dep.v1
+  .dep.v1.Payload y_map_val = 10;
+  map<dep.v1
+  .dep.v1.Payload y_map_key = 11;
+  extend .dep.v1
+  .dep.v1.Payload y_extend = 12;
+  dep.v1.Payload
+  int32 y_after_type_stub = 13;
+  oneof choice {
+    option (dep.v1.oneof_opt)
+    .dep.v1.Payload oo_closed = 14;
+    option (dep.v1
+    .dep.v1.Payload oo_open = 15;
+    option (dep.v1.oneof_opt)
+    .dep.v1.Payload oo_neg = -16;
+    option (dep.v1.oneof_opt)
+    .dep.v1.Payload oo_bare
+  }
+}
+service Svc {
+  rpc Draft(dep.v1
+  .bad_rpc;
+  rpc Live(.a
+    .Req) returns (.a
+    .Resp);
+}
+`,
+			check: func(t *testing.T, tr *syntax.Tree) {
+				pkgs := slices.Collect(tr.View().Packages())
+				if len(pkgs) != 1 {
+					t.Fatalf("packages = %d, want 1", len(pkgs))
+				}
+				if pkgName, ok := pkgs[0].Name(); !ok || pkgName.Text() != "a" {
+					t.Fatalf("package name = %q (ok=%v), want \"a\"", pkgName.Text(), ok)
+				}
+
+				msgs := slices.Collect(tr.View().Messages())
+				if len(msgs) != 1 {
+					t.Fatalf("messages = %d, want 1", len(msgs))
+				}
+				outer := msgs[0]
+
+				opts := slices.Collect(outer.Options())
+				if len(opts) != 6 {
+					t.Fatalf("message options = %d, want 6", len(opts))
+				}
+				wantOptNames := []string{
+					"(dep.v1.msg_opt_holder)",
+					"(dep.v1)",
+					"(.dep.v1)",
+					"deprecated",
+					"(dep.v1.msg_opt_holder).sub",
+					"(dep.v1.msg_opt_holder)",
+				}
+				for i, wantName := range wantOptNames {
+					var gotName string
+					if nm, ok := opts[i].Name(); ok {
+						gotName = nm.Canonical()
+					} else if partNode, okPart := opts[i].Node().FirstChildNode(cst.KindOptionNamePart); okPart {
+						part, _ := syntax.CastOptionNamePart(partNode)
+						gotName = "(" + part.Text() + ")"
+					}
+					if gotName != wantName {
+						t.Fatalf("opts[%d] name = %q, want %q", i, gotName, wantName)
+					}
+					if lastTok, okTok := opts[i].Node().LastToken(); okTok && lastTok.Text() == "." {
+						t.Fatalf("opts[%d] OptionDecl swallowed trailing dot token: %q", i, lastTok.Text())
+					}
+				}
+
+				msgExts := slices.Collect(outer.Extends())
+				if len(msgExts) != 1 {
+					t.Fatalf("message extends = %d, want 1", len(msgExts))
+				}
+				if extTgt, ok := msgExts[0].Extendee(); !ok || extTgt.Text() != ".dep.v1" {
+					t.Fatalf("message extend target = %q (ok=%v), want \".dep.v1\"", extTgt.Text(), ok)
+				}
+
+				fieldsByName := make(map[string]syntax.FieldDecl)
+				var unnamedStubTypes []string
+				var mapValStubTypes, mapKeyStubTypes []string
+				for fd := range outer.Fields() {
+					if mt, isMap := fd.MapType(); isMap {
+						if vt, ok := mt.ValueType(); ok {
+							mapValStubTypes = append(mapValStubTypes, vt.Text())
+						} else if kt, ok := mt.KeyType(); ok {
+							mapKeyStubTypes = append(mapKeyStubTypes, kt.Text())
+						}
+						continue
+					}
+					if nm, ok := fd.NameToken(); ok {
+						fieldsByName[nm.Text()] = fd
+					} else if typ, ok := fd.TypeRef(); ok {
+						unnamedStubTypes = append(unnamedStubTypes, typ.Text())
+					}
+				}
+				if !slices.Equal(mapValStubTypes, []string{"dep.v1"}) {
+					t.Fatalf("map value stub types = %v, want [dep.v1]", mapValStubTypes)
+				}
+				if !slices.Equal(mapKeyStubTypes, []string{"dep.v1"}) {
+					t.Fatalf("map key stub types = %v, want [dep.v1]", mapKeyStubTypes)
+				}
+				if !slices.Equal(unnamedStubTypes, []string{"dep.v1.Payload"}) {
+					t.Fatalf("unnamed field stub types = %v, want [dep.v1.Payload]", unnamedStubTypes)
+				}
+
+				for _, want := range []struct {
+					name string
+					typ  string
+					tag  string
+				}{
+					{"y_opt_closed", ".dep.v1.Payload", "1"},
+					{"y_opt_open", ".dep.v1.Payload", "2"},
+					{"y_opt_rooted_open", ".dep.v1.Payload", "3"},
+					{"y_opt_bare", ".dep.v1.Payload", "4"},
+					{"y_opt_sub", ".dep.v1.Payload", "5"},
+					{"y_compact_closed", ".dep.v1.Payload", "7"},
+					{"y_compact_open", ".dep.v1.Payload", "9"},
+					{"y_map_val", ".dep.v1.Payload", "10"},
+					{"y_map_key", ".dep.v1.Payload", "11"},
+					{"y_extend", ".dep.v1.Payload", "12"},
+					{"y_after_type_stub", "int32", "13"},
+				} {
+					fd, ok := fieldsByName[want.name]
+					if !ok || fd.Node().Kind() != cst.KindFieldDecl {
+						t.Fatalf("missing message KindFieldDecl %q (have %v)", want.name, collectFieldNames(outer))
+					}
+					if typ, ok := fd.TypeRef(); !ok || typ.Text() != want.typ {
+						t.Fatalf("%s type = %q (ok=%v), want %q", want.name, typ.Text(), ok, want.typ)
+					}
+					if tok, ok := fd.TagToken(); !ok || tok.Text() != want.tag {
+						t.Fatalf("%s tag = %q (ok=%v), want %q", want.name, tok.Text(), ok, want.tag)
+					}
+				}
+
+				oneofs := slices.Collect(outer.Oneofs())
+				if len(oneofs) != 1 {
+					t.Fatalf("oneofs = %d, want 1", len(oneofs))
+				}
+				oneofFields := make(map[string]syntax.FieldDecl)
+				for fd := range oneofs[0].Fields() {
+					if fd.Node().Kind() != cst.KindFieldDecl {
+						t.Fatalf("oneof child kind = %v, want KindFieldDecl", fd.Node().Kind())
+					}
+					if nm, ok := fd.NameToken(); ok {
+						oneofFields[nm.Text()] = fd
+					}
+				}
+				for _, ooName := range []string{"oo_closed", "oo_open", "oo_neg", "oo_bare"} {
+					fd, ok := oneofFields[ooName]
+					if !ok {
+						t.Fatalf("missing oneof KindFieldDecl %q (have %v)", ooName, oneofFields)
+					}
+					if typ, ok := fd.TypeRef(); !ok || typ.Text() != ".dep.v1.Payload" {
+						t.Fatalf("oneof %s type = %q (ok=%v), want .dep.v1.Payload", ooName, typ.Text(), ok)
+					}
+				}
+				if tok, ok := oneofFields["oo_closed"].TagToken(); !ok || tok.Text() != "14" {
+					t.Fatalf("oo_closed tag = %q (ok=%v), want 14", tok.Text(), ok)
+				}
+				if tok, ok := oneofFields["oo_open"].TagToken(); !ok || tok.Text() != "15" {
+					t.Fatalf("oo_open tag = %q (ok=%v), want 15", tok.Text(), ok)
+				}
+
+				svcs := slices.Collect(tr.View().Services())
+				if len(svcs) != 1 {
+					t.Fatalf("services = %d, want 1", len(svcs))
+				}
+				methods := slices.Collect(svcs[0].Methods())
+				if len(methods) != 2 {
+					t.Fatalf("methods = %d, want 2", len(methods))
+				}
+				if in0, ok := methods[0].Input(); !ok {
+					t.Fatal("missing Draft input MethodType")
+				} else if tr0, ok := in0.TypeRef(); !ok || tr0.Text() != "dep.v1" {
+					t.Fatalf("Draft input type = %q (ok=%v), want \"dep.v1\"", tr0.Text(), ok)
+				}
+				if in1, ok := methods[1].Input(); !ok {
+					t.Fatal("missing Live input MethodType")
+				} else if tr1, ok := in1.TypeRef(); !ok || tr1.Text() != ".a.Req" {
+					t.Fatalf("Live input type = %q (ok=%v), want \".a.Req\"", tr1.Text(), ok)
+				}
+				if out1, ok := methods[1].Output(); !ok {
+					t.Fatal("missing Live output MethodType")
+				} else if trOut1, ok := out1.TypeRef(); !ok || trOut1.Text() != ".a.Resp" {
+					t.Fatalf("Live output type = %q (ok=%v), want \".a.Resp\"", trOut1.Text(), ok)
+				}
+			},
+		},
+		{
+			name: "package_same_line_dotted_segments_preserved_before_trailing_garbage",
+			src:  "syntax = \"proto3\";\npackage a.b extra_tok;\nmessage M { int32 id = 1; }\n",
+			check: func(t *testing.T, tr *syntax.Tree) {
+				pkgs := slices.Collect(tr.View().Packages())
+				if len(pkgs) != 1 {
+					t.Fatalf("packages = %d, want 1", len(pkgs))
+				}
+				if nm, ok := pkgs[0].Name(); !ok || nm.Text() != "a.b" {
+					t.Fatalf("package name = %q (ok=%v), want \"a.b\"", nm.Text(), ok)
+				}
+				if !slices.Equal(collectMessageNames(tr.View()), []string{"M"}) {
+					t.Fatalf("messages = %v, want [M]", collectMessageNames(tr.View()))
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1731,6 +1958,42 @@ message Holder {
 }
 `,
 		},
+		{
+			name: "leading_dot_multiline_package_option_extend_map_field_and_rpc_continuations",
+			src: `syntax = "proto2";
+package a
+.b;
+option (a
+.b)
+.c = 1;
+option (.a
+.b)
+.(c
+.d) = "ok";
+message B {
+  extensions 100 to 110;
+  map<string, .a
+  .B> m = 1;
+  repeated .a
+  .B f = 2 [(a
+  .b)
+  .c = 1];
+  oneof pick {
+    .a
+    .B oo_item = 3;
+  }
+}
+extend .a
+.B {
+  optional int32 ext_x = 100;
+}
+service Svc {
+  rpc Call(.a
+  .B) returns (.a
+  .B);
+}
+`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1986,6 +2249,16 @@ func TestMultilineDottedChainLookaheadLinearScaling(t *testing.T) {
 			t.Fatalf("option parts = %d, want %d", got, chainSegments+1)
 		}
 
+		leadingDotRaw := []byte("syntax = \"proto3\";\noption a" + strings.Repeat("\n.a", chainSegments) + " = 1;\n")
+		leadingDotTree := syntax.Parse(leadingDotRaw, syntax.Options{File: "leading_dot_opt_chain.proto"})
+		if leadingDotTree.HasErrors() || len(leadingDotTree.Diagnostics()) != 0 {
+			t.Fatalf("unexpected leading-dot option diagnostics: %v", leadingDotTree.Diagnostics())
+		}
+		if !bytes.Equal(leadingDotTree.Green().Bytes(), leadingDotRaw) {
+			t.Fatalf("lossless byte roundtrip mismatch on leading-dot option")
+		}
+		assertNoEmptyInteriorCSTNodesTB(t, leadingDotTree.Root())
+
 		mixedRaw := []byte(
 			"syntax = \"proto3\";\noption\na.\n(\n" +
 				strings.Repeat("b.\n", chainSegments/2) +
@@ -2075,6 +2348,782 @@ func TestMultilineDottedChainLookaheadLinearScaling(t *testing.T) {
 		})
 		if spillSlideAllocs >= 150 {
 			t.Fatalf("spill-then-slide Parse allocs = %.1f, want < 150 (heap-to-peekScratch compaction regression)", spillSlideAllocs)
+		}
+	})
+}
+
+func TestAngleAggregateOptionColonFieldRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("file_and_message_option_angle_colon_fields_do_not_split", func(t *testing.T) {
+		raw := []byte(
+			"edition = \"2024\";\n" +
+				"package acme.v1;\n" +
+				"option (foo) = <\n" +
+				"  string: \"hello\"\n" +
+				"  option: 1\n" +
+				"  reserved: 1\n" +
+				">;\n" +
+				"export message M {\n" +
+				"  int32 a = 1;\n" +
+				"  option (bar) = <\n" +
+				"    string: \"hello\"\n" +
+				"    option: 1\n" +
+				"    reserved: 1\n" +
+				"    enum: 1\n" +
+				"  >;\n" +
+				"  int32 b = 2;\n" +
+				"}\n",
+		)
+		tr := syntax.Parse(raw, syntax.Options{File: "angle_opt.proto"})
+		if !tr.HasProtoErrors() {
+			t.Fatal("expected HasProtoErrors() == true on top-level angle option value")
+		}
+		if !bytes.Equal(tr.Green().Bytes(), raw) {
+			t.Fatal("lossless byte roundtrip mismatch")
+		}
+		assertNoEmptyInteriorCSTNodesTB(t, tr.Root())
+
+		fileOpts := slices.Collect(tr.View().Options())
+		if len(fileOpts) != 1 {
+			t.Fatalf("file options = %d, want 1", len(fileOpts))
+		}
+		msgs := slices.Collect(tr.View().Messages())
+		if len(msgs) != 1 {
+			t.Fatalf("messages = %d, want 1", len(msgs))
+		}
+		if got := collectFieldNames(msgs[0]); !slices.Equal(got, []string{"a", "b"}) {
+			t.Fatalf("M fields = %v, want [a b]", got)
+		}
+		if got := len(slices.Collect(msgs[0].Options())); got != 1 {
+			t.Fatalf("M options = %d, want 1", got)
+		}
+		if got := len(slices.Collect(msgs[0].Reserveds())); got != 0 {
+			t.Fatalf("M reserved = %d, want 0", got)
+		}
+		if got := len(slices.Collect(msgs[0].Enums())); got != 0 {
+			t.Fatalf("M enums = %d, want 0", got)
+		}
+	})
+
+	t.Run("compact_options_angle_colon_fields_do_not_escape", func(t *testing.T) {
+		raw := []byte(
+			"edition = \"2024\";\n" +
+				"export message M {\n" +
+				"  int32 a = 1 [(foo) = <\n" +
+				"    string: \"hello\"\n" +
+				"    option: 1\n" +
+				"    message: \"x\"\n" +
+				"    reserved: 1\n" +
+				"    enum: 1\n" +
+				"  >];\n" +
+				"  int32 b = 2;\n" +
+				"}\n",
+		)
+		tr := syntax.Parse(raw, syntax.Options{File: "compact_angle_opt.proto"})
+		if !tr.HasProtoErrors() {
+			t.Fatal("expected HasProtoErrors() == true on compact angle option value")
+		}
+		if !bytes.Equal(tr.Green().Bytes(), raw) {
+			t.Fatal("lossless byte roundtrip mismatch")
+		}
+		assertNoEmptyInteriorCSTNodesTB(t, tr.Root())
+
+		msgs := slices.Collect(tr.View().Messages())
+		if len(msgs) != 1 {
+			t.Fatalf("messages = %d, want 1", len(msgs))
+		}
+		if got := collectFieldNames(msgs[0]); !slices.Equal(got, []string{"a", "b"}) {
+			t.Fatalf("M fields = %v, want [a b]", got)
+		}
+		fields := slices.Collect(msgs[0].Fields())
+		co, hasCO := fields[0].Options()
+		if !hasCO {
+			t.Fatal("field 'a' missing CompactOptions")
+		}
+		if _, hasRB := co.RBrack(); !hasRB {
+			t.Fatal("field 'a' CompactOptions prematurely escaped before closing ']'")
+		}
+		if got := len(slices.Collect(msgs[0].Options())); got != 0 {
+			t.Fatalf("M options = %d, want 0", got)
+		}
+		if got := len(slices.Collect(msgs[0].Messages())); got != 0 {
+			t.Fatalf("M nested messages = %d, want 0", got)
+		}
+		if got := len(slices.Collect(msgs[0].Reserveds())); got != 0 {
+			t.Fatalf("M reserved = %d, want 0", got)
+		}
+		if got := len(slices.Collect(msgs[0].Enums())); got != 0 {
+			t.Fatalf("M enums = %d, want 0", got)
+		}
+	})
+
+	t.Run("enum_service_method_oneof_extend_colon_fields_do_not_split", func(t *testing.T) {
+		raw := []byte(
+			"syntax = \"proto2\";\n" +
+				"enum E {\n" +
+				"  ZERO = 0 [(foo) = <\n" +
+				"    option: 1\n" +
+				"    reserved: 1\n" +
+				"  >];\n" +
+				"  option (eopt) = <\n" +
+				"    option: 1\n" +
+				"    reserved: 1\n" +
+				"  >;\n" +
+				"  ONE = 1;\n" +
+				"}\n" +
+				"message Target { extensions 1 to 100; }\n" +
+				"message Holder {\n" +
+				"  oneof u {\n" +
+				"    option (uopt) = <\n" +
+				"      option: 1\n" +
+				"      string: \"x\"\n" +
+				"    >;\n" +
+				"    int32 pick = 1 [(fopt) = <\n" +
+				"      option: 1\n" +
+				"    >];\n" +
+				"  }\n" +
+				"}\n" +
+				"extend Target {\n" +
+				"  optional int32 ext_a = 10 [(fopt) = <\n" +
+				"    optional: 1\n" +
+				"    repeated: 2\n" +
+				"  >];\n" +
+				"  optional int32 ext_b = 11;\n" +
+				"}\n" +
+				"service S {\n" +
+				"  option (sopt) = <\n" +
+				"    rpc: 1\n" +
+				"    option: 2\n" +
+				"  >;\n" +
+				"  rpc Call(Target) returns (Target) {\n" +
+				"    option (mopt) = <\n" +
+				"      option: 1\n" +
+				"    >;\n" +
+				"  }\n" +
+				"}\n",
+		)
+		tr := syntax.Parse(raw, syntax.Options{File: "all_scopes_angle.proto"})
+		if !tr.HasProtoErrors() {
+			t.Fatal("expected HasProtoErrors() == true")
+		}
+		if !bytes.Equal(tr.Green().Bytes(), raw) {
+			t.Fatal("lossless byte roundtrip mismatch")
+		}
+		assertNoEmptyInteriorCSTNodesTB(t, tr.Root())
+
+		enums := slices.Collect(tr.View().Enums())
+		if len(enums) != 1 || len(slices.Collect(enums[0].Options())) != 1 || len(slices.Collect(enums[0].Reserveds())) != 0 || len(slices.Collect(enums[0].Values())) != 2 {
+			t.Fatalf("unexpected enum recovery counts: opts=%d reserved=%d vals=%d",
+				len(slices.Collect(enums[0].Options())), len(slices.Collect(enums[0].Reserveds())), len(slices.Collect(enums[0].Values())))
+		}
+		svcs := slices.Collect(tr.View().Services())
+		if len(svcs) != 1 || len(slices.Collect(svcs[0].Options())) != 1 || len(slices.Collect(svcs[0].Methods())) != 1 {
+			t.Fatalf("unexpected service recovery counts: opts=%d methods=%d",
+				len(slices.Collect(svcs[0].Options())), len(slices.Collect(svcs[0].Methods())))
+		}
+		methods := slices.Collect(svcs[0].Methods())
+		if got := len(slices.Collect(methods[0].Options())); got != 1 {
+			t.Fatalf("method options = %d, want 1", got)
+		}
+		exts := slices.Collect(tr.View().Extends())
+		if len(exts) != 1 || len(slices.Collect(exts[0].Fields())) != 2 {
+			t.Fatalf("extend fields = %d, want 2", len(slices.Collect(exts[0].Fields())))
+		}
+	})
+
+	t.Run("real_next_declaration_without_colon_still_recovers", func(t *testing.T) {
+		raw := []byte(
+			"edition = \"2024\";\n" +
+				"export message M {\n" +
+				"  option (foo) = <\n" +
+				"  int32 a = 1 [\n" +
+				"    (bar) = <\n" +
+				"  int32 b = 2;\n" +
+				"}\n",
+		)
+		tr := syntax.Parse(raw, syntax.Options{File: "escape_angle.proto"})
+		if !bytes.Equal(tr.Green().Bytes(), raw) {
+			t.Fatal("lossless byte roundtrip mismatch")
+		}
+		msgs := slices.Collect(tr.View().Messages())
+		if len(msgs) != 1 || !slices.Equal(collectFieldNames(msgs[0]), []string{"a", "b"}) {
+			t.Fatalf("M fields = %v, want [a b]", collectFieldNames(msgs[0]))
+		}
+	})
+
+	t.Run("nested_brace_one_token_stubs_and_textformat_lookalikes_stay_in_single_option_node", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			src           string
+			wantFileOpts  int
+			wantMsgOpts   int
+			wantMsgFields []string
+			wantEnumOpts  int
+			wantEnumVals  int
+			wantSvcOpts   int
+			wantMethods   int
+			wantMethOpts  int
+		}{
+			{
+				name: "all_scopes_brace_then_stub_before_close_angle",
+				src: "edition = \"2024\";\n" +
+					"package acme.v1;\n" +
+					"option (file_box) = <\n  sub: { count: 1; inner: > }\n  message\n>;\n" +
+					"export message M {\n" +
+					"  int32 a = 1;\n" +
+					"  option (msg_box) = <\n    sub: { count: 1 }\n    mes\n  >;\n" +
+					"  oneof u {\n" +
+					"    option (oneof_box) = <\n      sub: { count: 1 }\n      option\n    >;\n" +
+					"    int32 pick = 2;\n" +
+					"  }\n" +
+					"}\n" +
+					"export enum E {\n" +
+					"  ZERO = 0;\n" +
+					"  option (enum_box) = <\n    sub: { count: 1 }\n    res\n  >;\n" +
+					"}\n" +
+					"service Svc {\n" +
+					"  option (svc_box) = <\n    sub: { count: 1 }\n    rpc\n  >;\n" +
+					"  rpc Call(M) returns (M) {\n" +
+					"    option (meth_box) = <\n      sub: { count: 1 }\n      option\n    >;\n" +
+					"  }\n" +
+					"}\n",
+				wantFileOpts:  1,
+				wantMsgOpts:   1,
+				wantMsgFields: []string{"a"},
+				wantEnumOpts:  1,
+				wantEnumVals:  1,
+				wantSvcOpts:   1,
+				wantMethods:   1,
+				wantMethOpts:  1,
+			},
+			{
+				name: "brace_then_stub_then_colon_field_and_nested_angles_and_lookalikes",
+				src: "edition = \"2024\";\n" +
+					"option (top_box) = <\n  stray_brace: }\n  message\n  count: 2\n  export\n  message: \"hi\"\n  import public: 1\n  extend Target: 1\n  foo bar\n  .leading.dot x = 1\n>;\n" +
+					"export message M {\n" +
+					"  int32 a = 1;\n" +
+					"  option (msg_box) = <\n" +
+					"    sub: { count: 1 }\n" +
+					"    mes\n" +
+					"    count: 2\n" +
+					"    message\n" +
+					"    sub { count: 1 }\n" +
+					"    inner: <\n" +
+					"      sub: { count: 1 }\n" +
+					"      mes\n" +
+					"    >\n" +
+					"    map < count: 1 >\n" +
+					"    optional\n" +
+					"    count: 3\n" +
+					"    export\n" +
+					"    message: \"hi\"\n" +
+					"    local\n" +
+					"    enum: \"lo\"\n" +
+					"    export message: \"inline\"\n" +
+					"    reserved foo: 1\n" +
+					"    optional group: 1\n" +
+					"    option foo: 1\n" +
+					"    message Sub: 1\n" +
+					"    extensions: 10\n" +
+					"    [ext.key]: 1\n" +
+					"    a.b\n" +
+					"    c\n" +
+					"    string b\n" +
+					"  >;\n" +
+					"  int32 after = 2;\n" +
+					"}\n",
+				wantFileOpts:  1,
+				wantMsgOpts:   1,
+				wantMsgFields: []string{"a", "after"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.src)
+				tr := syntax.Parse(raw, syntax.Options{File: "angle_unified.proto"})
+				if !tr.HasProtoErrors() {
+					t.Fatal("expected HasProtoErrors() == true")
+				}
+				if !bytes.Equal(tr.Green().Bytes(), raw) {
+					t.Fatal("lossless byte roundtrip mismatch")
+				}
+				assertNoEmptyInteriorCSTNodesTB(t, tr.Root())
+
+				v := tr.View()
+				fileOpts := slices.Collect(v.Options())
+				if len(fileOpts) != tc.wantFileOpts {
+					t.Fatalf("file options = %d, want %d", len(fileOpts), tc.wantFileOpts)
+				}
+				for _, fo := range fileOpts {
+					if _, hasVal := fo.ValueElement(); hasVal {
+						t.Fatal("recovered angle OptionDecl unexpectedly exposed non-empty ValueElement")
+					}
+					if _, hasSemi := fo.Semicolon(); !hasSemi {
+						t.Fatal("closed angle OptionDecl missing Semicolon token")
+					}
+				}
+				msgs := slices.Collect(v.Messages())
+				if len(msgs) != 1 {
+					t.Fatalf("messages = %d, want 1", len(msgs))
+				}
+				if got := len(slices.Collect(msgs[0].Options())); got != tc.wantMsgOpts {
+					t.Fatalf("M options = %d, want %d", got, tc.wantMsgOpts)
+				}
+				if got := collectFieldNames(msgs[0]); !slices.Equal(got, tc.wantMsgFields) {
+					t.Fatalf("M fields = %v, want %v", got, tc.wantMsgFields)
+				}
+				if len(slices.Collect(msgs[0].Messages())) != 0 || len(slices.Collect(msgs[0].Enums())) != 0 || len(slices.Collect(msgs[0].Reserveds())) != 0 {
+					t.Fatalf("unexpected inner decls in M: msgs=%d enums=%d res=%d",
+						len(slices.Collect(msgs[0].Messages())), len(slices.Collect(msgs[0].Enums())), len(slices.Collect(msgs[0].Reserveds())))
+				}
+				enums := slices.Collect(v.Enums())
+				if tc.wantEnumOpts > 0 {
+					if len(enums) != 1 || len(slices.Collect(enums[0].Options())) != tc.wantEnumOpts || len(slices.Collect(enums[0].Values())) != tc.wantEnumVals {
+						t.Fatalf("enum E mismatch: len=%d opts=%d vals=%d",
+							len(enums), len(slices.Collect(enums[0].Options())), len(slices.Collect(enums[0].Values())))
+					}
+					if len(slices.Collect(enums[0].Reserveds())) != 0 {
+						t.Fatalf("enum E unexpected reserved count = %d", len(slices.Collect(enums[0].Reserveds())))
+					}
+				}
+				svcs := slices.Collect(v.Services())
+				if tc.wantSvcOpts > 0 {
+					if len(svcs) != 1 || len(slices.Collect(svcs[0].Options())) != tc.wantSvcOpts {
+						t.Fatalf("service Svc options mismatch")
+					}
+					meths := slices.Collect(svcs[0].Methods())
+					if len(meths) != tc.wantMethods || len(slices.Collect(meths[0].Options())) != tc.wantMethOpts {
+						t.Fatalf("method Call options mismatch")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("visibility_and_label_colon_guards_and_option_meta_suppression", func(t *testing.T) {
+		visColonRaw := []byte("edition = \"2024\";\nexport\n  message: \"hi\";\nlocal\n  enum: \"lo\";\nexport message Ok {\n  export\n    message: \"in_msg\";\n  local\n    enum: \"in_msg\";\n  int32 x = 1;\n}\n")
+		trVis := syntax.Parse(visColonRaw, syntax.Options{File: "vis_colon.proto"})
+		if !bytes.Equal(trVis.Green().Bytes(), visColonRaw) {
+			t.Fatal("lossless roundtrip mismatch on vis_colon.proto")
+		}
+		msgs := slices.Collect(trVis.View().Messages())
+		if len(msgs) != 1 || !slices.Equal(collectFieldNames(msgs[0]), []string{"x"}) {
+			t.Fatalf("vis_colon messages = %d fields = %v, want 1 message [x]", len(msgs), collectFieldNames(msgs[0]))
+		}
+		if len(slices.Collect(trVis.View().Enums())) != 0 || len(slices.Collect(msgs[0].Messages())) != 0 || len(slices.Collect(msgs[0].Enums())) != 0 {
+			t.Fatal("export/local before `message:` or `enum:` unexpectedly parsed a message or enum declaration")
+		}
+		visDiagCount := 0
+		for _, d := range trVis.Diagnostics() {
+			if d.Code == syntax.CodeInvalidVisibilityTarget {
+				visDiagCount++
+			}
+		}
+		if visDiagCount != 4 {
+			t.Fatalf("CodeInvalidVisibilityTarget count = %d, want 4 (diags=%v)", visDiagCount, trVis.Diagnostics())
+		}
+
+		lblColonRaw := []byte("syntax = \"proto2\";\nmessage pkg { message Foo {} }\nmessage M {\n  optional\n    count: 2;\n  optional\n    .pkg.Foo ok = 2;\n}\n")
+		trLbl := syntax.Parse(lblColonRaw, syntax.Options{File: "lbl_colon.proto"})
+		if !bytes.Equal(trLbl.Green().Bytes(), lblColonRaw) {
+			t.Fatal("lossless roundtrip mismatch on lbl_colon.proto")
+		}
+		lblFields := slices.Collect(slices.Collect(trLbl.View().Messages())[1].Fields())
+		if len(lblFields) != 2 {
+			t.Fatalf("lbl_colon fields = %d, want 2", len(lblFields))
+		}
+		if _, hasTR := lblFields[0].TypeRef(); hasTR {
+			t.Fatal("`optional\\n  count: 2` unexpectedly consumed `count` as a TypeRef")
+		}
+		if nm, ok := lblFields[1].NameToken(); !ok || nm.Text() != "ok" {
+			t.Fatalf("second field name = %v, want ok", nm)
+		}
+
+		metaRaw := []byte("syntax = \"proto3\";\nmessage M {\n  option map_entry = < a: 1 >;\n  option neg = - < a: 1 >;\n  option semi_recover = < sub: { count: 1 } /*\n*/ ;\n}\nenum E {\n  ZERO = 0;\n  option allow_alias = < a: 1 >;\n}\n")
+		trMeta := syntax.Parse(metaRaw, syntax.Options{File: "meta_angle.proto"})
+		for _, d := range trMeta.Diagnostics() {
+			if d.Code == syntax.CodeExplicitMapEntry || d.Code == syntax.CodeAllowAliasFalse || d.Code == syntax.CodeUnusedAllowAlias {
+				t.Fatalf("unexpected semantic option diagnostic on angle-error value: %v", d)
+			}
+		}
+		mOpts := slices.Collect(slices.Collect(trMeta.View().Messages())[0].Options())
+		if len(mOpts) != 3 {
+			t.Fatalf("M options = %d, want 3", len(mOpts))
+		}
+		if _, hasSemi := mOpts[1].Semicolon(); hasSemi {
+			t.Fatal("`option neg = - < a: 1 >;` unexpectedly consumed `< a: 1 >;` into OptionDecl")
+		}
+		if _, hasSemi := mOpts[2].Semicolon(); !hasSemi {
+			t.Fatal("`option semi_recover = < sub: { count: 1 } /*\\n*/ ;` missing Semicolon on OptionDecl")
+		}
+
+		rbraceStopRaw := []byte("edition = \"2024\";\nexport message M {\n  option (o) = <\n    count: 1\n}\nexport message After {}\n")
+		trRB := syntax.Parse(rbraceStopRaw, syntax.Options{File: "rbrace_stop.proto"})
+		rbMsgs := slices.Collect(trRB.View().Messages())
+		if len(rbMsgs) != 2 {
+			t.Fatalf("rbrace_stop messages = %d, want 2", len(rbMsgs))
+		}
+		if _, hasRB := rbMsgs[0].RBrace(); !hasRB {
+			t.Fatal("unclosed angle option inside message M swallowed enclosing `}`")
+		}
+		for _, d := range trRB.Diagnostics() {
+			if d.Code == syntax.CodeMissingBrace {
+				t.Fatalf("unexpected CodeMissingBrace when unclosed angle option precedes `}`: %v", d)
+			}
+		}
+	})
+
+	t.Run("unclosed_angle_escapes_across_every_scope_starter", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			src   string
+			check func(t *testing.T, tr *syntax.Tree)
+		}{
+			{
+				name: "file_escape_syntax_and_edition",
+				src:  "option (a) = <\nsyntax = \"proto3\";\noption (b) = <\nedition = \"2024\";\n",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					opts := slices.Collect(tr.View().Options())
+					if len(opts) != 2 {
+						t.Fatalf("options = %d, want 2", len(opts))
+					}
+					if strings.Contains(string(opts[0].Node().Green().Bytes()), "syntax") ||
+						strings.Contains(string(opts[1].Node().Green().Bytes()), "edition") {
+						t.Fatalf("unclosed file option failed to escape before syntax/edition: %q / %q",
+							opts[0].Node().Green().Bytes(), opts[1].Node().Green().Bytes())
+					}
+				},
+			},
+			{
+				name: "file_escape_edition_package_imports_options_blocks",
+				src: "edition = \"2024\";\n" +
+					"option (b) = <\npackage acme.v1;\n" +
+					"option (c) = <\nimport \"a.proto\";\n" +
+					"option (d) = <\nimport public \"b.proto\";\n" +
+					"option (e) = <\nimport weak \"c.proto\";\n" +
+					"option (f) = <\nimport option \"d.proto\";\n" +
+					"option (g) = <\noption deprecated = true;\n" +
+					"option (h) = <\noption features.field_presence = EXPLICIT;\n" +
+					"option (i) = <\noption (ext) = 1;\n" +
+					"option (j) = <\nmessage PlainMsg {}\n" +
+					"option (k) = <\nenum PlainEnum { Z = 0; }\n" +
+					"option (l) = <\nservice PlainSvc {}\n" +
+					"option (m) = <\nextend PlainMsg { int32 ext_f = 1; }\n" +
+					"option (n) = <\nexport message ExpMsg {}\n" +
+					"option (o) = <\nlocal enum LocEnum { LZ = 0; }\n",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					v := tr.View()
+					if got := len(slices.Collect(v.Packages())); got != 1 {
+						t.Fatalf("packages = %d, want 1", got)
+					}
+					if got := len(slices.Collect(v.Imports())); got != 4 {
+						t.Fatalf("imports = %d, want 4", got)
+					}
+					if got := len(slices.Collect(v.Messages())); got != 2 {
+						t.Fatalf("messages = %d, want 2", got)
+					}
+					if got := len(slices.Collect(v.Enums())); got != 2 {
+						t.Fatalf("enums = %d, want 2", got)
+					}
+					if got := len(slices.Collect(v.Services())); got != 1 {
+						t.Fatalf("services = %d, want 1", got)
+					}
+					if got := len(slices.Collect(v.Extends())); got != 1 {
+						t.Fatalf("extends = %d, want 1", got)
+					}
+					if got := len(slices.Collect(v.Options())); got != 17 {
+						t.Fatalf("file options = %d, want 17", got)
+					}
+				},
+			},
+			{
+				name: "message_oneof_extend_enum_service_method_escapes",
+				src: "syntax = \"proto2\";\n" +
+					"message map {}\n" +
+					"message Outer {\n" +
+					"  option (o1) = <\n  message Sub { optional int32 x = 1; }\n" +
+					"  option (o2) = <\n  enum SubE { EZ = 0; }\n" +
+					"  option (o3) = <\n  oneof u {\n" +
+					"    option (uo1) = <\n    option (uo2) = 1;\n" +
+					"    option (uo3) = <\n    .Sub lead_u = 10;\n" +
+					"    option (uo4) = <\n    int32 plain_u = 11;\n" +
+					"  }\n" +
+					"  option (o4) = <\n  reserved 50 to 55;\n" +
+					"  option (o5) = <\n  reserved \"old_str\";\n" +
+					"  option (o6) = <\n  extensions 100 to 199;\n" +
+					"  option (o7) = <\n  extend Outer {\n" +
+					"    optional int32 ex1 = 100 [(fo) = <\n    optional int32 ex2 = 101 [(fo2) = <\n    repeated int32 ex3 = 102 [(fo3) = <\n    required int32 ex4 = 103 [(fo4) = <\n    optional group ExG = 104 { optional int32 g = 1; }\n" +
+					"    int32 ex5 = 105 [(fo5) = <\n    .Outer.Sub ex6 = 106;\n" +
+					"  }\n" +
+					"  option (o8) = <\n  optional int32 f_opt = 1;\n" +
+					"  option (o9) = <\n  repeated int32 f_rep = 2;\n" +
+					"  option (o10) = <\n  required int32 f_req = 3;\n" +
+					"  option (o11) = <\n  optional group Grp = 4 { optional int32 gf = 1; }\n" +
+					"  option (o12) = <\n  map<string, int32> mp = 5;\n" +
+					"  option (o13) = <\n  map user_map = 6;\n" +
+					"  option (o14) = <\n  .Outer.Sub lead_f = 7;\n" +
+					"  option (o15) = <\n  Outer.Sub\n    multiline_f = 8;\n" +
+					"  option (o16) = <\n  string untagged_semi;\n" +
+					"  option (o17) = <\n  string untagged_rbrace }\n" +
+					"enum E {\n" +
+					"  ZERO = 0;\n" +
+					"  option (eo1) = <\n  reserved -5 to -1;\n" +
+					"  option (eo2) = <\n  reserved 10;\n" +
+					"  option (eo3) = <\n  reserved \"OLD_E\";\n" +
+					"  option (eo4) = <\n  option (eo5) = 1;\n" +
+					"  option (eo6) = <\n  ONE = 1;\n" +
+					"}\n" +
+					"service S {\n" +
+					"  option (so1) = <\n  option (so2) = 1;\n" +
+					"  option (so3) = <\n  rpc Call(Outer) returns (Outer) {\n" +
+					"    option (mo1) = <\n      rpc NotEscapingInMethod\n" +
+					"    option (mo2) = 1;\n" +
+					"  }\n" +
+					"}\n",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					v := tr.View()
+					msgs := slices.Collect(v.Messages())
+					if len(msgs) != 2 {
+						t.Fatalf("messages = %d, want 2", len(msgs))
+					}
+					outer := msgs[1]
+					if got := collectFieldNames(outer); !slices.Equal(got, []string{"f_opt", "f_rep", "f_req", "mp", "user_map", "lead_f", "multiline_f", "untagged_semi", "untagged_rbrace"}) {
+						t.Fatalf("Outer fields = %v", got)
+					}
+					if len(slices.Collect(outer.Groups())) != 1 || len(slices.Collect(outer.Messages())) != 1 || len(slices.Collect(outer.Enums())) != 1 || len(slices.Collect(outer.Oneofs())) != 1 || len(slices.Collect(outer.Reserveds())) != 2 || len(slices.Collect(outer.Extensions())) != 1 || len(slices.Collect(outer.Extends())) != 1 {
+						t.Fatal("Outer member counts mismatch")
+					}
+					u := slices.Collect(outer.Oneofs())[0]
+					if len(slices.Collect(u.Fields())) != 2 || len(slices.Collect(u.Options())) != 4 {
+						t.Fatalf("oneof u fields=%d opts=%d, want 2 and 4", len(slices.Collect(u.Fields())), len(slices.Collect(u.Options())))
+					}
+					ext := slices.Collect(outer.Extends())[0]
+					if len(slices.Collect(ext.Fields())) != 6 || len(slices.Collect(ext.Groups())) != 1 {
+						t.Fatalf("extend Outer fields=%d groups=%d, want 6 and 1", len(slices.Collect(ext.Fields())), len(slices.Collect(ext.Groups())))
+					}
+					e := slices.Collect(v.Enums())[0]
+					if len(slices.Collect(e.Values())) != 2 || len(slices.Collect(e.Reserveds())) != 3 || len(slices.Collect(e.Options())) != 6 {
+						t.Fatalf("enum E vals=%d res=%d opts=%d", len(slices.Collect(e.Values())), len(slices.Collect(e.Reserveds())), len(slices.Collect(e.Options())))
+					}
+					s := slices.Collect(v.Services())[0]
+					if len(slices.Collect(s.Options())) != 3 || len(slices.Collect(s.Methods())) != 1 {
+						t.Fatalf("service S opts=%d methods=%d", len(slices.Collect(s.Options())), len(slices.Collect(s.Methods())))
+					}
+					m := slices.Collect(s.Methods())[0]
+					if len(slices.Collect(m.Options())) != 2 {
+						t.Fatalf("method Call opts = %d, want 2", len(slices.Collect(m.Options())))
+					}
+				},
+			},
+			{
+				name: "edition_2024_message_visibility_and_ident_reserved_and_eof_untagged_field_escapes",
+				src: "edition = \"2024\";\n" +
+					"export enum E {\n" +
+					"  ZERO = 0;\n" +
+					"  option (eo) = <\n  reserved OLD_A, OLD_B;\n" +
+					"}\n" +
+					"export message M {\n" +
+					"  option (o1) = <\n  export message ExpSub {}\n" +
+					"  option (o2) = <\n  local enum LocSub { Z = 0; }\n" +
+					"  option (o3) = <\n  reserved old_a, old_b;\n" +
+					"  option (o4) = <\n  option (o5) = 1;\n" +
+					"  option (o6) = <\n  string eof_untagged",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					v := tr.View()
+					e := slices.Collect(v.Enums())[0]
+					if len(slices.Collect(e.Reserveds())) != 1 {
+						t.Fatalf("Edition 2024 enum reserveds = %d, want 1", len(slices.Collect(e.Reserveds())))
+					}
+					m := slices.Collect(v.Messages())[0]
+					if len(slices.Collect(m.Messages())) != 1 || len(slices.Collect(m.Enums())) != 1 || len(slices.Collect(m.Reserveds())) != 1 {
+						t.Fatalf("Edition 2024 M nested decls mismatch")
+					}
+					if !slices.Equal(collectFieldNames(m), []string{"eof_untagged"}) {
+						t.Fatalf("Edition 2024 M fields = %v, want [eof_untagged]", collectFieldNames(m))
+					}
+				},
+			},
+			{
+				name: "semicolon_separators_inside_angle_options_and_trailing_semicolon_escapes",
+				src: "edition = \"2024\";\n" +
+					"option (file_brace_semi) = < count: 1; } count: 2 >;\n" +
+					"option (file_pkg_colon) = <\n  a: 1;\n  package: \"acme\"\n>;\n" +
+					"option (file_esc_semi) = <\n  count: 1;\nexport message M {\n" +
+					"  option (closed_semi) = <\n    count: 1;\n    option: 2;\n    reserved: 3;\n    reserved items: 2;\n    enum: 4;\n    mes\n  >;\n" +
+					"  option (msg_same_line_semi) = < count: 1; a b; c: 2 >;\n" +
+					"  option (nested_semi) = < inner: < count: 1; items: 2 > >;\n" +
+					"  int32 a = 1 [(foo) = < count: 1; option: 2 >];\n" +
+					"  option (esc_before_field) = <\n    count: 1;\n  int32 b = 2;\n" +
+					"  option (esc_before_ident_res) = <\n    count: 1;\n  reserved old_a;\n" +
+					"  option (esc_before_local_enum) = <\n    count: 1;\n  local enum LocE { LZ = 0; }\n" +
+					"  string id = 3 [(foo) = < count: 1 ];\n" +
+					"}\n" +
+					"export message UnclosedWithSemi {\n" +
+					"  option (foo) = <\n    count: 1;\n    items: 2\n  \n" +
+					"}\n" +
+					"option (eof_semi) = < count: 1;",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					v := tr.View()
+					fileOpts := slices.Collect(v.Options())
+					if len(fileOpts) != 4 {
+						t.Fatalf("file options = %d, want 4", len(fileOpts))
+					}
+					for idx, fo := range fileOpts {
+						if _, hasSemi := fo.Semicolon(); !hasSemi {
+							t.Fatalf("file option %d (%q) missing terminating semicolon", idx, fo.Node().Green().Bytes())
+						}
+					}
+					if !bytes.Contains(fileOpts[1].Node().Green().Bytes(), []byte("package: \"acme\"")) {
+						t.Fatalf("file_pkg_colon truncated before package: %q", fileOpts[1].Node().Green().Bytes())
+					}
+					if hasCode(tr.Diagnostics(), syntax.CodeUnmatchedBrace) {
+						t.Fatalf("unexpected CodeUnmatchedBrace diagnostic: %v", tr.Diagnostics())
+					}
+					msgs := slices.Collect(v.Messages())
+					if len(msgs) != 2 {
+						t.Fatalf("messages = %d, want 2", len(msgs))
+					}
+					m := msgs[0]
+					mOpts := slices.Collect(m.Options())
+					if len(mOpts) != 6 {
+						t.Fatalf("M options = %d, want 6", len(mOpts))
+					}
+					for idx, mo := range mOpts {
+						if _, hasSemi := mo.Semicolon(); !hasSemi {
+							t.Fatalf("M option %d (%q) missing terminating semicolon", idx, mo.Node().Green().Bytes())
+						}
+					}
+					if len(slices.Collect(m.Reserveds())) != 1 || len(slices.Collect(m.Enums())) != 1 {
+						t.Fatalf("M reserveds=%d enums=%d, want 1 and 1", len(slices.Collect(m.Reserveds())), len(slices.Collect(m.Enums())))
+					}
+					if !bytes.Contains(mOpts[0].Node().Green().Bytes(), []byte("mes")) {
+						t.Fatalf("closed_semi truncated before mes: %q", mOpts[0].Node().Green().Bytes())
+					}
+					if !bytes.Contains(mOpts[1].Node().Green().Bytes(), []byte("c: 2")) {
+						t.Fatalf("msg_same_line_semi truncated before c: 2: %q", mOpts[1].Node().Green().Bytes())
+					}
+					if got := collectFieldNames(m); !slices.Equal(got, []string{"a", "b", "id"}) {
+						t.Fatalf("M fields = %v, want [a b id]", got)
+					}
+					mFields := slices.Collect(m.Fields())
+					if _, hasSemi := mFields[0].Semicolon(); !hasSemi {
+						t.Fatal("field a missing semicolon")
+					}
+					if bytes.Contains(mFields[2].Node().Green().Bytes(), []byte(";")) {
+						t.Fatalf("field id unexpectedly swallowed statement-synchronizing semicolon into CompactOptions: %q", mFields[2].Node().Green().Bytes())
+					}
+					if _, hasRB := m.RBrace(); !hasRB {
+						t.Fatal("message M missing RBrace")
+					}
+					u := msgs[1]
+					uOpts := slices.Collect(u.Options())
+					if len(uOpts) != 1 {
+						t.Fatalf("UnclosedWithSemi options = %d, want 1", len(uOpts))
+					}
+					if _, hasSemi := uOpts[0].Semicolon(); hasSemi {
+						t.Fatalf("UnclosedWithSemi unexpectedly attached interior semicolon as OptionDecl terminator: %q", uOpts[0].Node().Green().Bytes())
+					}
+					if !bytes.Contains(uOpts[0].Node().Green().Bytes(), []byte("items: 2")) {
+						t.Fatalf("UnclosedWithSemi truncated before items: 2: %q", uOpts[0].Node().Green().Bytes())
+					}
+				},
+			},
+			{
+				name: "semicolon_newline_escapes_across_every_scope_starter",
+				src: "syntax = \"proto2\";\n" +
+					"option (f1) = < a: 1;\npackage acme.v1;\n" +
+					"option (f2) = < a: 1;\nimport \"a.proto\";\n" +
+					"option (f3) = < a: 1;\nimport public \"b.proto\";\n" +
+					"option (f4) = < a: 1;\noption deprecated = true;\n" +
+					"option (f5) = < a: 1;\nmessage map {}\n" +
+					"option (f6) = < a: 1;\nextend map {}\n" +
+					"message Outer {\n" +
+					"  option (m1) = < a: 1;\n  message Sub { optional int32 x = 1; }\n" +
+					"  option (m2) = < a: 1;\n  enum SubE { EZ = 0; }\n" +
+					"  option (m3) = < a: 1;\n  oneof u {\n" +
+					"    option (uo1) = < a: 1;\n    option (uo2) = 1;\n" +
+					"    option (uo3) = < a: 1;\n    .acme.v1.Outer.Sub lead_u = 10;\n" +
+					"    option (uo4) = < a: 1;\n    int32 plain_u = 11;\n" +
+					"  }\n" +
+					"  option (m4) = < a: 1;\n  reserved 50 to 55;\n" +
+					"  option (m5) = < a: 1;\n  extensions 100 to 199;\n" +
+					"  option (m6) = < a: 1;\n  extend Outer {\n" +
+					"    optional int32 ex1 = 100 [(fo1) = < a: 1;\n    optional int32 ex2 = 101;\n" +
+					"    int32 ex3 = 102 [(fo2) = < a: 1;\n    .acme.v1.Outer.Sub ex4 = 103;\n" +
+					"  }\n" +
+					"  option (m7) = < a: 1;\n  optional int32 f_opt = 1;\n" +
+					"  option (m8) = < a: 1;\n  repeated int32 f_rep = 2;\n" +
+					"  option (m9) = < a: 1;\n  required int32 f_req = 3;\n" +
+					"  option (m10) = < a: 1;\n  map<string, int32> mp = 4;\n" +
+					"  option (m11) = < a: 1;\n  .acme.v1.Outer.Sub lead_f = 5;\n" +
+					"}\n" +
+					"enum E {\n" +
+					"  ZERO = 0;\n" +
+					"  option (eo1) = < a: 1;\n  reserved -5 to -1;\n" +
+					"  option (eo2) = < a: 1;\n  option (eo3) = 1;\n" +
+					"  option (eo4) = < a: 1;\n  ONE = 1;\n" +
+					"}\n" +
+					"service S {\n" +
+					"  option (so_rpc_colon) = <\n    a: 1;\n    rpc: \"Call\"\n  >;\n" +
+					"  option (so1) = < a: 1;\n  option (so2) = 1;\n" +
+					"  option (so3) = < a: 1;\n  rpc Call(Outer) returns (Outer) {\n" +
+					"    option (mo1) = < a: 1;\n    option (mo2) = 1;\n" +
+					"  }\n" +
+					"}\n",
+				check: func(t *testing.T, tr *syntax.Tree) {
+					v := tr.View()
+					for idx, fo := range slices.Collect(v.Options()) {
+						if _, hasSemi := fo.Semicolon(); !hasSemi {
+							t.Fatalf("file option %d (%q) missing terminating semicolon", idx, fo.Node().Green().Bytes())
+						}
+					}
+					msgs := slices.Collect(v.Messages())
+					if len(msgs) != 2 {
+						t.Fatalf("messages = %d, want 2", len(msgs))
+					}
+					outer := msgs[1]
+					for idx, mo := range slices.Collect(outer.Options()) {
+						if _, hasSemi := mo.Semicolon(); !hasSemi {
+							t.Fatalf("Outer option %d (%q) missing terminating semicolon", idx, mo.Node().Green().Bytes())
+						}
+					}
+					if got := collectFieldNames(outer); !slices.Equal(got, []string{"f_opt", "f_rep", "f_req", "mp", "lead_f"}) {
+						t.Fatalf("Outer fields = %v", got)
+					}
+					e := slices.Collect(v.Enums())[0]
+					if len(slices.Collect(e.Values())) != 2 || len(slices.Collect(e.Reserveds())) != 1 {
+						t.Fatalf("enum E vals=%d res=%d", len(slices.Collect(e.Values())), len(slices.Collect(e.Reserveds())))
+					}
+					for idx, eo := range slices.Collect(e.Options()) {
+						if _, hasSemi := eo.Semicolon(); !hasSemi {
+							t.Fatalf("enum option %d (%q) missing terminating semicolon", idx, eo.Node().Green().Bytes())
+						}
+					}
+					s := slices.Collect(v.Services())[0]
+					if len(slices.Collect(s.Methods())) != 1 {
+						t.Fatalf("service S methods = %d, want 1", len(slices.Collect(s.Methods())))
+					}
+					sOpts := slices.Collect(s.Options())
+					if len(sOpts) != 4 || !bytes.Contains(sOpts[0].Node().Green().Bytes(), []byte("rpc: \"Call\"")) {
+						t.Fatalf("service S options = %d (%q), want 4 with rpc: \"Call\"", len(sOpts), sOpts[0].Node().Green().Bytes())
+					}
+					for idx, so := range sOpts {
+						if _, hasSemi := so.Semicolon(); !hasSemi {
+							t.Fatalf("service option %d (%q) missing terminating semicolon", idx, so.Node().Green().Bytes())
+						}
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.src)
+				tr := syntax.Parse(raw, syntax.Options{File: "escape_matrix.proto"})
+				if !bytes.Equal(tr.Green().Bytes(), raw) {
+					t.Fatal("lossless byte roundtrip mismatch")
+				}
+				assertNoEmptyInteriorCSTNodesTB(t, tr.Root())
+				tc.check(t, tr)
+			})
 		}
 	})
 }

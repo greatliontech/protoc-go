@@ -10,7 +10,11 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
 
@@ -1592,5 +1596,325 @@ export message Order {
 		}
 		runtime.KeepAlive(items)
 		runtime.KeepAlive(sug)
+	}
+}
+
+func TestSwallowedBlockRecoveryDifferentialRapid(t *testing.T) {
+	t.Parallel()
+
+	cfg := protogen.DefaultDraftConfig()
+	cfg.AST.Path = "app/main.proto"
+	cfg.AST.AllowStandaloneImports = false
+	cfg.AST.MaxImports = 0
+	gen := protogen.SpliceDraftFaults(cfg)
+
+	collectNonPkgSymbolKeys := func(syms []DocumentSymbol) []string {
+		var out []string
+		var walk func(prefix string, list []DocumentSymbol)
+		walk = func(prefix string, list []DocumentSymbol) {
+			for _, sym := range list {
+				if sym.Kind == compile.SymbolPackage {
+					continue
+				}
+				key := fmt.Sprintf("%s%s:%d", prefix, sym.Name, sym.Kind)
+				out = append(out, key)
+				walk(prefix+sym.Name+".", sym.Children)
+			}
+		}
+		walk("", syms)
+		return out
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		df := gen.Draw(rt, "draft")
+		cleanSrc := []byte(df.CleanSource)
+		brokenSrc := []byte(df.BrokenSource)
+
+		mkSnap := func(src []byte) *Snapshot {
+			ws, err := New(Options{
+				Resolver:               source.MustNewMap(map[string][]byte{"app/main.proto": src}),
+				Files:                  []string{"app/main.proto"},
+				IncludeStandardImports: true,
+				AllowUnstable:          true,
+			})
+			if err != nil {
+				rt.Fatalf("New: %v", err)
+			}
+			return ws.Snapshot()
+		}
+
+		sClean := mkSnap(cleanSrc)
+		sBroken := mkSnap(brokenSrc)
+
+		cleanDocSyms, err := sClean.DocumentSymbols("app/main.proto")
+		if err != nil {
+			rt.Fatalf("clean DocumentSymbols: %v", err)
+		}
+		brokenDocSyms, err := sBroken.DocumentSymbols("app/main.proto")
+		if err != nil {
+			rt.Fatalf("broken DocumentSymbols: %v", err)
+		}
+
+		var checkSymHierarchy func(list []DocumentSymbol)
+		checkSymHierarchy = func(list []DocumentSymbol) {
+			for i, sym := range list {
+				if sym.Span.Start < 0 || sym.Span.End > len(brokenSrc) || sym.Span.End < sym.Span.Start ||
+					sym.SelectionSpan.Start < sym.Span.Start || sym.SelectionSpan.End > sym.Span.End ||
+					sym.SelectionSpan.End < sym.SelectionSpan.Start {
+					rt.Fatalf("invalid DocumentSymbol span %+v\nbroken:\n%s", sym, df.BrokenSource)
+				}
+				if i > 0 && list[i-1].Span.End > sym.Span.Start {
+					rt.Fatalf("overlapping sibling DocumentSymbols %+v vs %+v\nbroken:\n%s", list[i-1], sym, df.BrokenSource)
+				}
+				if sym.Kind != compile.SymbolPackage {
+					off := sym.SelectionSpan.Start
+					loc, lErr := sBroken.Locate("app/main.proto", off)
+					if lErr != nil || loc == nil || loc.Symbol == nil ||
+						(loc.Symbol.Name != sym.Name && !(sym.Kind == compile.SymbolMessage && loc.Symbol.Name == strings.ToLower(sym.Name))) {
+						rt.Fatalf("Locate(%q at %d) = (%+v, %v)\nbroken:\n%s", sym.Name, off, loc, lErr, df.BrokenSource)
+					}
+					hov, hErr := sBroken.Hover("app/main.proto", off)
+					if hErr != nil || hov == nil || hov.Signature == "" {
+						rt.Fatalf("Hover(%q at %d) = (%+v, %v)\nbroken:\n%s", sym.Name, off, hov, hErr, df.BrokenSource)
+					}
+				}
+				checkSymHierarchy(sym.Children)
+			}
+		}
+		checkSymHierarchy(brokenDocSyms)
+
+		cleanKeys := collectNonPkgSymbolKeys(cleanDocSyms)
+		brokenKeySet := make(map[string]bool, len(cleanKeys)+4)
+		for _, k := range collectNonPkgSymbolKeys(brokenDocSyms) {
+			brokenKeySet[k] = true
+		}
+		for _, wantKey := range cleanKeys {
+			if !brokenKeySet[wantKey] {
+				rt.Fatalf("declaration %q lost after draft fault injection\ngot=%v\nbroken:\n%s",
+					wantKey, slices.Collect(func(yield func(string) bool) {
+						for k := range brokenKeySet {
+							if !yield(k) {
+								return
+							}
+						}
+					}), df.BrokenSource)
+			}
+		}
+
+		for _, flt := range df.Faults {
+			start := flt.ByteOffset
+			mid := start + len(flt.Snippet)/2
+			end := start + len(flt.Snippet)
+			for _, off := range []int{start, mid, end} {
+				items, cErr := sBroken.Completions("app/main.proto", off)
+				if cErr != nil {
+					rt.Fatalf("Completions(%d): %v", off, cErr)
+				}
+				for _, it := range items {
+					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(brokenSrc) {
+						rt.Fatalf("invalid CompletionItem ReplaceSpan %+v at off=%d", it, off)
+					}
+				}
+				if loc, lErr := sBroken.Locate("app/main.proto", off); lErr != nil || loc == nil {
+					rt.Fatalf("Locate(%d) = (%+v, %v)", off, loc, lErr)
+				}
+				if _, hErr := sBroken.Hover("app/main.proto", off); hErr != nil {
+					rt.Fatalf("Hover(%d): %v", off, hErr)
+				}
+				if _, _, nErr := sBroken.NextMessageFieldNumber("app/main.proto", off); nErr != nil {
+					rt.Fatalf("NextMessageFieldNumber(%d): %v", off, nErr)
+				}
+				if _, _, sErr := sBroken.SuggestFieldNumber("app/main.proto", off); sErr != nil {
+					rt.Fatalf("SuggestFieldNumber(%d): %v", off, sErr)
+				}
+			}
+
+			sels, selErr := sBroken.SelectionRanges("app/main.proto", []int{start, end})
+			if selErr != nil || len(sels) != 2 {
+				rt.Fatalf("SelectionRanges([%d,%d]) = (%+v, %v)", start, end, sels, selErr)
+			}
+			for pi, chain := range sels {
+				off := start
+				if pi == 1 {
+					off = end
+				}
+				for ci, sp := range chain {
+					if sp.Start < 0 || sp.End > len(brokenSrc) || off < sp.Start || off > sp.End {
+						rt.Fatalf("invalid SelectionRange[%d]=%+v at off=%d", ci, sp, off)
+					}
+					if ci > 0 && (sp.Start > chain[ci-1].Start || sp.End < chain[ci-1].End || sp == chain[ci-1]) {
+						rt.Fatalf("non-expanding SelectionRange[%d]=%+v after %+v", ci, sp, chain[ci-1])
+					}
+				}
+			}
+		}
+
+		if _, fErr := sBroken.FoldingRanges("app/main.proto"); fErr != nil {
+			rt.Fatalf("FoldingRanges: %v", fErr)
+		}
+		if _, stErr := sBroken.SemanticTokens("app/main.proto"); stErr != nil {
+			rt.Fatalf("SemanticTokens: %v", stErr)
+		}
+	})
+}
+
+func TestDeepNestedGroupAndPrebuiltTypeCompletions(t *testing.T) {
+	t.Parallel()
+
+	const groupLevels = 38 // > 34 levels (well within maxGroupParseDepth = 128)
+	var b strings.Builder
+	b.WriteString("syntax = \"proto2\";\npackage dep.deep;\nmessage Root {\n")
+	chainParts := []string{"Root"}
+	for i := 1; i <= groupLevels; i++ {
+		indent := strings.Repeat("  ", i)
+		gName := fmt.Sprintf("G%d", i)
+		chainParts = append(chainParts, gName)
+		fmt.Fprintf(&b, "%soptional group %s = 1 {\n", indent, gName)
+	}
+	leafIndent := strings.Repeat("  ", groupLevels+1)
+	fmt.Fprintf(&b, "%smessage Leaf {\n%s  map<string, int32> tags = 1;\n%s}\n", leafIndent, leafIndent, leafIndent)
+	fmt.Fprintf(&b, "%senum LeafEnum {\n%s  LEAF_ZERO = 0;\n%s}\n", leafIndent, leafIndent, leafIndent)
+	for i := groupLevels; i >= 1; i-- {
+		fmt.Fprintf(&b, "%s}\n", strings.Repeat("  ", i))
+	}
+	b.WriteString("}\n")
+	deepSrc := []byte(b.String())
+
+	// Build a matching >34-level pre-materialized descriptor.Set (`dep/deep.proto`).
+	tagsEntryDesc := &descriptorpb.DescriptorProto{
+		Name:    proto.String("TagsEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+			{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+		},
+	}
+	curMsg := &descriptorpb.DescriptorProto{
+		Name: proto.String(fmt.Sprintf("G%d", groupLevels)),
+		NestedType: []*descriptorpb.DescriptorProto{
+			{
+				Name:       proto.String("Leaf"),
+				NestedType: []*descriptorpb.DescriptorProto{tagsEntryDesc},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("tags"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String("TagsEntry"),
+					},
+				},
+			},
+		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: proto.String("LeafEnum"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("LEAF_ZERO"), Number: proto.Int32(0)},
+				},
+			},
+		},
+	}
+	for i := groupLevels - 1; i >= 1; i-- {
+		child := curMsg
+		curMsg = &descriptorpb.DescriptorProto{
+			Name:       proto.String(fmt.Sprintf("G%d", i)),
+			NestedType: []*descriptorpb.DescriptorProto{child},
+		}
+	}
+	rootMsg := &descriptorpb.DescriptorProto{
+		Name:       proto.String("Root"),
+		NestedType: []*descriptorpb.DescriptorProto{curMsg},
+	}
+	preSet, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:        proto.String("dep/deep.proto"),
+				Package:     proto.String("dep.deep"),
+				Syntax:      proto.String("proto2"),
+				MessageType: []*descriptorpb.DescriptorProto{rootMsg},
+			},
+		},
+	}, descriptor.DefaultBuildOptions())
+	if err != nil {
+		t.Fatalf("descriptor.NewSet(>34 levels): %v", err)
+	}
+	fd, ok := preSet.FileByPath("dep/deep.proto")
+	if !ok {
+		t.Fatal("missing prebuilt descriptor for dep/deep.proto")
+	}
+
+	chain := strings.Join(chainParts, ".")
+	leafFull := protoreflect.FullName("dep.deep." + chain + ".Leaf")
+	enumFull := protoreflect.FullName("dep.deep." + chain + ".LeafEnum")
+	mapEntryFull := protoreflect.FullName("dep.deep." + chain + ".Leaf.TagsEntry")
+	missingFull := protoreflect.FullName("dep.deep." + chain + ".Missing")
+	missingMidFull := protoreflect.FullName("dep.deep.Root.Nope.Leaf")
+	emptySegFull := protoreflect.FullName("dep.deep.Root..G1.Leaf")
+
+	if !fileDescriptorHasType(fd, leafFull, false) {
+		t.Fatalf("fileDescriptorHasType(%q, allowEnums=false) = false, want true", leafFull)
+	}
+	if !fileDescriptorHasType(fd, leafFull, true) {
+		t.Fatalf("fileDescriptorHasType(%q, allowEnums=true) = false, want true", leafFull)
+	}
+	if !fileDescriptorHasType(fd, enumFull, true) {
+		t.Fatalf("fileDescriptorHasType(%q, allowEnums=true) = false, want true", enumFull)
+	}
+	if fileDescriptorHasType(fd, enumFull, false) {
+		t.Fatalf("fileDescriptorHasType(%q, allowEnums=false) = true, want false", enumFull)
+	}
+	for _, neg := range []protoreflect.FullName{"", "other.pkg.Root", "dep.deep", mapEntryFull, missingFull, missingMidFull, emptySegFull} {
+		if fileDescriptorHasType(fd, neg, true) {
+			t.Fatalf("fileDescriptorHasType(%q) = true, want false", neg)
+		}
+	}
+	if fileDescriptorHasType(nil, leafFull, true) {
+		t.Fatal("fileDescriptorHasType(nil) = true, want false")
+	}
+
+	// End-to-end Completions from prebuilt descriptor set and from unimported >34-level Proto2 group source file.
+	typedPrefix := ".dep.deep." + chain + ".L"
+	mainImported := fmt.Sprintf("syntax = \"proto2\";\npackage app;\nimport \"dep/deep.proto\";\nmessage M {\n  optional %s\n}\n", typedPrefix)
+	offImported := strings.Index(mainImported, typedPrefix) + len(typedPrefix)
+
+	wsPrebuilt, err := New(Options{
+		Resolver:    source.MustNewMap(map[string][]byte{"app/main.proto": []byte(mainImported)}),
+		Files:       []string{"app/main.proto"},
+		Descriptors: preSet,
+	})
+	if err != nil {
+		t.Fatalf("New(Descriptors): %v", err)
+	}
+	preItems, err := wsPrebuilt.Snapshot().Completions("app/main.proto", offImported)
+	if err != nil {
+		t.Fatalf("Completions(prebuilt >34 levels): %v", err)
+	}
+	for _, want := range []string{"." + string(leafFull), "." + string(enumFull)} {
+		if !slices.ContainsFunc(preItems, func(it CompletionItem) bool { return it.Label == want }) {
+			t.Fatalf("Completions(prebuilt >34 levels) missing %q in %+v", want, preItems)
+		}
+	}
+
+	mainUnimported := fmt.Sprintf("syntax = \"proto2\";\npackage app;\nmessage M {\n  optional %s\n}\n", typedPrefix)
+	offUnimported := strings.Index(mainUnimported, typedPrefix) + len(typedPrefix)
+	wsSource, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dep/deep.proto": deepSrc,
+			"app/main.proto": []byte(mainUnimported),
+		}),
+		Files: []string{"dep/deep.proto", "app/main.proto"},
+	})
+	if err != nil {
+		t.Fatalf("New(source): %v", err)
+	}
+	srcItems, err := wsSource.Snapshot().Completions("app/main.proto", offUnimported)
+	if err != nil {
+		t.Fatalf("Completions(unimported source >34 levels): %v", err)
+	}
+	if !slices.ContainsFunc(srcItems, func(it CompletionItem) bool {
+		return it.Label == "."+string(leafFull) && it.ImportPath == "dep/deep.proto"
+	}) {
+		t.Fatalf("Completions(unimported source >34 levels) missing auto-import %q in %+v", leafFull, srcItems)
 	}
 }

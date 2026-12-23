@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"unicode"
 
+	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -26,7 +27,7 @@ func (s *Snapshot) PlanImportEdit(path, importPath string) (TextEdit, bool, bool
 	if err != nil {
 		return TextEdit{}, false, false, err
 	}
-	ed, already, ok := planImportEdit(path, u.src, u.tree, importPath)
+	ed, already, ok := planImportEdit(path, u.src, u.tree, u.effectiveImports(), u.effectivePackages(), importPath)
 	return ed, already, ok, nil
 }
 
@@ -35,7 +36,8 @@ func (s *Snapshot) PlanImportEdit(path, importPath string) (TextEdit, bool, bool
 // Snapshot.
 func PlanImportEditInSource(file string, src []byte, importPath string) (TextEdit, bool, bool) {
 	tree := syntax.Parse(src, syntax.Options{File: file})
-	return planImportEdit(file, src, tree, importPath)
+	pkgs, _ := collectPackages(tree)
+	return planImportEdit(file, src, tree, collectImports(tree), pkgs, importPath)
 }
 
 func isValidImportLiteralPath(importPath string) bool {
@@ -50,7 +52,14 @@ func isValidImportLiteralPath(importPath string) bool {
 	return true
 }
 
-func planImportEdit(file string, raw []byte, tree *syntax.Tree, importPath string) (TextEdit, bool, bool) {
+func planImportEdit(
+	file string,
+	raw []byte,
+	tree *syntax.Tree,
+	imports []importVisit,
+	pkgs []compile.PackageVisit,
+	importPath string,
+) (TextEdit, bool, bool) {
 	if !isValidImportLiteralPath(importPath) {
 		return TextEdit{}, false, false
 	}
@@ -75,35 +84,23 @@ func planImportEdit(file string, raw []byte, tree *syntax.Tree, importPath strin
 	lastRegImportBeforeOptEnd := -1
 	lastRegImportEnd := -1
 	firstOptImportStart := -1
-	conflictOrAlready := false
-	alreadyImported := false
-	forEachEffectiveImport(tree, func(imp effectiveImportDecl) {
-		if conflictOrAlready {
-			return
-		}
+	for _, imp := range imports {
 		if imp.modifier == syntax.ImportOption {
 			if imp.hasPath && imp.unquotedPath == importPath {
-				conflictOrAlready = true
-				alreadyImported = false
-				return
+				return TextEdit{}, false, false
 			}
 			if firstOptImportStart < 0 {
 				firstOptImportStart = imp.declSpan.Start
 			}
-			return
+			continue
 		}
 		if imp.hasPath && imp.unquotedPath == importPath {
-			conflictOrAlready = true
-			alreadyImported = true
-			return
+			return TextEdit{}, true, true
 		}
 		lastRegImportEnd = imp.declSpan.End
 		if firstOptImportStart < 0 {
 			lastRegImportBeforeOptEnd = imp.declSpan.End
 		}
-	})
-	if conflictOrAlready {
-		return TextEdit{}, alreadyImported, alreadyImported
 	}
 
 	var insByte int
@@ -143,9 +140,9 @@ func planImportEdit(file string, raw []byte, tree *syntax.Tree, importPath strin
 
 	default:
 		headerEnd := -1
-		forEachEffectivePackage(tree, func(pkg effectivePackageDecl) {
-			headerEnd = pkg.declSpan.End
-		})
+		if len(pkgs) > 0 {
+			headerEnd = pkgs[len(pkgs)-1].DeclSpan.End
+		}
 		if headerEnd < 0 {
 			if hdrSp, ok := effectiveSyntaxOrEditionSpan(tree); ok {
 				headerEnd = hdrSp.End

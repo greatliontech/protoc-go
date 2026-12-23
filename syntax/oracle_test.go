@@ -276,6 +276,44 @@ message Holder {
 			},
 			wantValid: true,
 		},
+		{
+			name:  "multiline_leading_dot_package_option_extend_map_field_and_rpc_valid",
+			entry: "leading_dot.proto",
+			files: map[string][]byte{
+				"leading_dot.proto": []byte(`syntax = "proto2";
+package a
+  .b;
+import "google/protobuf/descriptor.proto";
+
+message SubOpt {
+  optional string c = 1;
+}
+extend google.protobuf.MessageOptions {
+  optional SubOpt opt_holder = 50001;
+}
+message Payload {
+  extensions 100 to 110;
+  option (a
+    .b.opt_holder)
+    .c = "ok";
+  map<string, .a
+    .b.Payload> mp = 1;
+  repeated .a
+    .b.Payload items = 2;
+}
+extend .a
+  .b.Payload {
+  optional int32 ext_id = 100;
+}
+service Svc {
+  rpc Call(.a
+    .b.Payload) returns (.a
+    .b.Payload);
+}
+`),
+			},
+			wantValid: true,
+		},
 	}
 
 	for _, tc := range cases {

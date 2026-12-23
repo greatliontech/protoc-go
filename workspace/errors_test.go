@@ -18,6 +18,9 @@ func TestRenameErrorFormattingAndUnwrap(t *testing.T) {
 	if nilErr.Unwrap() != nil {
 		t.Fatalf("nil RenameError.Unwrap() = %v, want nil", nilErr.Unwrap())
 	}
+	if got := ErrInvalidEdit.Error(); got != "workspace: invalid text edit" {
+		t.Fatalf("ErrInvalidEdit.Error() = %q, want %q", got, "workspace: invalid text edit")
+	}
 
 	cases := []struct {
 		name     string
@@ -77,7 +80,7 @@ func TestRenameErrorFormattingAndUnwrap(t *testing.T) {
 func TestRenameErrorRapidRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	sentinels := []error{ErrAlreadyExists, ErrReadOnly, ErrInvalidName, ErrRenameTarget, ErrRenameConflict}
+	sentinels := []error{ErrAlreadyExists, ErrReadOnly, ErrInvalidName, ErrRenameTarget, ErrRenameConflict, ErrInvalidEdit}
 	rapid.Check(t, func(rt *rapid.T) {
 		path := rapid.StringMatching(`[a-z]{0,8}(\.proto)?`).Draw(rt, "path")
 		target := rapid.StringMatching(`[a-zA-Z]{0,10}`).Draw(rt, "target")

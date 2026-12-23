@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
 	"pgregory.net/rapid"
 )
 
@@ -1757,4 +1759,618 @@ export message Holder {
 			rt.Fatalf("expected custom extension completions, got 0 in %v\nmain:\n%s", items, mainSrc)
 		}
 	})
+}
+
+func TestBracketedAggregateKeyColonSuppressionBoundaries(t *testing.T) {
+	t.Parallel()
+
+	depSrc := []byte(`syntax = "proto2";
+package acme.ext;
+import "google/protobuf/descriptor.proto";
+
+message Sub {
+  optional int32 count = 1;
+}
+
+message Box {
+  extensions 100 to 200;
+}
+
+extend google.protobuf.MessageOptions {
+  optional Box box_opt = 50001;
+}
+
+extend Box {
+  optional Sub sub_ext = 100;
+  repeated Sub rep_ext = 101;
+}
+`)
+
+	for _, tc := range []struct {
+		name      string
+		fieldText string
+		wantColon bool
+	}{
+		{name: "unclosed_eof", fieldText: "[acme.ext.sub", wantColon: true},
+		{name: "unclosed_newline_eof", fieldText: "[acme.ext.sub\n", wantColon: true},
+		{name: "unclosed_newline_colon", fieldText: "[acme.ext.sub\n: {}", wantColon: true},
+		{name: "unclosed_split_url_colon", fieldText: "[acme.ext.sub: {}", wantColon: false},
+		{name: "unclosed_split_url_lbrace", fieldText: "[acme.ext.sub{}", wantColon: false},
+		{name: "unclosed_split_url_langle", fieldText: "[acme.ext.sub<>", wantColon: false},
+		{name: "unclosed_split_url_semi", fieldText: "[acme.ext.sub;", wantColon: true},
+		{name: "unclosed_spaced_colon", fieldText: "[acme.ext.sub : {}", wantColon: false},
+		{name: "unclosed_spaced_lbrace", fieldText: "[acme.ext.sub {}", wantColon: false},
+		{name: "unclosed_spaced_langle", fieldText: "[acme.ext.sub <>", wantColon: false},
+		{name: "unclosed_spaced_ident", fieldText: "[acme.ext.sub other", wantColon: true},
+		{name: "closed_before_colon", fieldText: "[acme.ext.sub]: {}", wantColon: false},
+		{name: "closed_before_lbrace", fieldText: "[acme.ext.sub] {}", wantColon: false},
+		{name: "closed_before_langle", fieldText: "[acme.ext.sub] <>", wantColon: false},
+		{name: "closed_before_lbrack", fieldText: "[acme.ext.rep] [{}]", wantColon: false},
+		{name: "closed_before_ident", fieldText: "[acme.ext.sub] other: 1", wantColon: true},
+		{name: "closed_at_rbrace", fieldText: "[acme.ext.sub]", wantColon: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			prefix := "syntax = \"proto2\";\npackage app;\nimport \"acme/ext.proto\";\nmessage M {\n  option (acme.ext.box_opt) = { "
+			suffix := ""
+			if !strings.HasPrefix(tc.name, "unclosed_eof") && !strings.HasPrefix(tc.name, "unclosed_newline_eof") {
+				suffix = " };\n}\n"
+			}
+			appSrc := prefix + tc.fieldText + suffix
+			ws, err := New(Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"acme/ext.proto": depSrc,
+					"app.proto":      []byte(appSrc),
+				}),
+				Files:                  []string{"acme/ext.proto", "app.proto"},
+				IncludeStandardImports: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cursorOff := len(prefix) + len("[acme.ext.sub")
+			if strings.Contains(tc.fieldText, "[acme.ext.rep") {
+				cursorOff = len(prefix) + len("[acme.ext.rep")
+			}
+			items, err := ws.Snapshot().Completions("app.proto", cursorOff)
+			if err != nil {
+				t.Fatalf("Completions: %v", err)
+			}
+			if len(items) == 0 {
+				t.Fatalf("expected >= 1 completion item for %q, got 0", tc.fieldText)
+			}
+			gotColon := strings.HasSuffix(items[0].InsertText, ": ")
+			if gotColon != tc.wantColon {
+				t.Fatalf("InsertText=%q gotColon=%v, want %v", items[0].InsertText, gotColon, tc.wantColon)
+			}
+		})
+	}
+}
+
+func TestDetectOptionContextOuterDelimScannerConsolidation(t *testing.T) {
+	t.Parallel()
+
+	depSrc := []byte(`edition = "2024";
+package acme.dep;
+import "google/protobuf/descriptor.proto";
+
+export message SubOpt {
+  int32 count = 1;
+}
+
+export message BoxOpt {
+  SubOpt sub = 1;
+  repeated int32 items = 2;
+}
+
+extend google.protobuf.FieldOptions {
+  BoxOpt box = 50001;
+  string audit_tag = 50002;
+}
+
+extend google.protobuf.EnumValueOptions {
+  BoxOpt ev_box = 50003;
+}
+
+extend google.protobuf.ExtensionRangeOptions {
+  BoxOpt ext_range_box = 50004;
+}
+`)
+
+	newSnap := func(appSrc string) *Snapshot {
+		t.Helper()
+		ws, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"acme/dep.proto": depSrc,
+				"app.proto":      []byte(appSrc),
+			}),
+			Files:                  []string{"acme/dep.proto", "app.proto"},
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return ws.Snapshot()
+	}
+
+	// 1. Unclosed `<` inside closed `{ ... }` in compact options must not poison `, (` entry slicing.
+	unclosedAngleInBraces := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = {\n    sub: <\n      count: 1\n  },\n  (\n}\n"
+	parenOff := strings.LastIndex(unclosedAngleInBraces, "(\n}") + 1
+	items, err := newSnap(unclosedAngleInBraces).Completions("app.proto", parenOff)
+	if err != nil {
+		t.Fatalf("Completions(after closed `{ sub: < count: 1 }, (`): %v", err)
+	}
+	if !slices.ContainsFunc(items, func(it CompletionItem) bool { return strings.Contains(it.Label, "audit_tag") }) {
+		t.Fatalf("Completions(after closed `{ sub: < count: 1 }, (`) = %+v, want custom extension audit_tag", items)
+	}
+
+	// 2. Unmatched `>` (and `]`) inside closed `{ ... }` in compact options must neither close `[`
+	//    nor break top-level `,` entry slicing.
+	unmatchedCloseAngleInBraces := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [deprecated = true, (acme.dep.box) = { sub: 1 > }\n}\n"
+	afterBraceOff := strings.Index(unmatchedCloseAngleInBraces, "> }") + len("> }")
+	trCloseAngle := syntax.Parse([]byte(unmatchedCloseAngleInBraces), syntax.Options{File: "app.proto"})
+	targetMsg, inBrack, optToks, ok := detectOptionContext(analyzeCursor(trCloseAngle, afterBraceOff))
+	if !ok || !inBrack || targetMsg != "google.protobuf.FieldOptions" || len(optToks) == 0 || optToks[0].Text() != "(" {
+		t.Fatalf("detectOptionContext(`{ sub: 1 > }|`) = (%q, %v, %+v, %v), want FieldOptions starting at `(`",
+			targetMsg, inBrack, optToks, ok)
+	}
+	if itemsAfterBrace, cErr := newSnap(unmatchedCloseAngleInBraces).Completions("app.proto", afterBraceOff); cErr != nil || len(itemsAfterBrace) != 0 {
+		t.Fatalf("Completions(`{ sub: 1 > }|`) = (%+v, %v), want empty", itemsAfterBrace, cErr)
+	}
+
+	unmatchedAngleAndBrackNextOpt := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [deprecated = true, (acme.dep.box) = { sub: 1 > items: ] }, (\n}\n"
+	nextParenOff := strings.LastIndex(unmatchedAngleAndBrackNextOpt, "(\n}") + 1
+	nextItems, err := newSnap(unmatchedAngleAndBrackNextOpt).Completions("app.proto", nextParenOff)
+	if err != nil || !slices.ContainsFunc(nextItems, func(it CompletionItem) bool { return strings.Contains(it.Label, "audit_tag") }) {
+		t.Fatalf("Completions(after `{ sub: 1 > items: ] }, (`) = (%+v, %v), want custom extension audit_tag", nextItems, err)
+	}
+
+	// 3. Outer `;` terminates an unclosed `[` compact options list.
+	afterSemiSameLine := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [deprecated = true; \n}\n"
+	semiSpaceOff := strings.Index(afterSemiSameLine, "; ") + 2
+	semiItems, err := newSnap(afterSemiSameLine).Completions("app.proto", semiSpaceOff)
+	if err != nil || !slices.ContainsFunc(semiItems, func(it CompletionItem) bool { return it.Kind == CompletionScalarType && it.Label == "int32" }) {
+		t.Fatalf("Completions(after `[deprecated = true; |`) = (%+v, %v), want message field type completions", semiItems, err)
+	}
+	if slices.ContainsFunc(semiItems, func(it CompletionItem) bool { return it.Label == "json_name" }) {
+		t.Fatalf("Completions(after `[deprecated = true; |`) leaked FieldOptions: %+v", semiItems)
+	}
+	// Also verify detectOptionContext directly when stmtToks explicitly carries `[ ... ; ...`.
+	trSemiDirect := syntax.Parse([]byte("edition = \"2024\";\nexport message M {\n  string id = 1 [deprecated = true; foo\n}\n"), syntax.Options{File: "app.proto"})
+	var rawSemiToks []cst.Token
+	for tok := range trSemiDirect.Root().Tokens() {
+		if tok.Text() == "string" || len(rawSemiToks) > 0 {
+			rawSemiToks = append(rawSemiToks, tok)
+			if tok.Text() == "foo" {
+				break
+			}
+		}
+	}
+	if _, _, _, okSemi := detectOptionContext(cursorContext{
+		tree:              trSemiDirect,
+		cursorContainment: cursorContainment{blockKind: cst.KindMessageDecl},
+		stmtToks:          rawSemiToks,
+	}); okSemi {
+		t.Fatalf("detectOptionContext with outer `;` inside stmtToks returned ok=true, want false")
+	}
+
+	// 4. Negative controls: commas inside `{ ... }`, `(...)`, or nested `[...]` must not advance entryStartIdx,
+	//    and an unclosed `{` inside `[` (`braceDepth > 0`) must not match outer compact-option context.
+	commaInBraces := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = { count: 1, items: 2 }\n}\n"
+	commaInBracesOff := strings.Index(commaInBraces, "2 }") + 3
+	trCommaBraces := syntax.Parse([]byte(commaInBraces), syntax.Options{File: "app.proto"})
+	if _, _, cbToks, okCB := detectOptionContext(analyzeCursor(trCommaBraces, commaInBracesOff)); !okCB || len(cbToks) == 0 || cbToks[0].Text() != "(" {
+		t.Fatalf("detectOptionContext(after `{ count: 1, items: 2 }|`) = (%+v, %v), want optTokens starting at `(`", cbToks, okCB)
+	}
+	if got, cErr := newSnap(commaInBraces).Completions("app.proto", commaInBracesOff); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(after `{ count: 1, items: 2 }|`) = (%+v, %v), want empty", got, cErr)
+	}
+	insideOpenBrace := strings.Index(commaInBraces, "{ count:") + 2
+	if _, _, _, okInBrace := detectOptionContext(analyzeCursor(trCommaBraces, insideOpenBrace)); okInBrace {
+		t.Fatalf("detectOptionContext(inside `{ |count: 1`) returned ok=true at braceDepth=1, want false")
+	}
+	commaInParens := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box, \n}\n"
+	if got, cErr := newSnap(commaInParens).Completions("app.proto", strings.Index(commaInParens, "box, ")+len("box, ")); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(`[(acme.dep.box, |`) = (%+v, %v), want empty", got, cErr)
+	}
+	nestedBrack := "edition = \"2024\";\npackage acme.app;\nexport message M {\n  string id = 1 [foo = [1, 2]\n}\n"
+	trNested := syntax.Parse([]byte(nestedBrack), syntax.Options{File: "app.proto"})
+	_, _, nestedToks, okNested := detectOptionContext(analyzeCursor(trNested, strings.Index(nestedBrack, "2]")+2))
+	if !okNested || len(nestedToks) == 0 || nestedToks[0].Text() != "foo" {
+		t.Fatalf("detectOptionContext(`[foo = [1, 2]|`) = (%+v, %v), want optTokens starting at `foo`", nestedToks, okNested)
+	}
+	unclosedNestedBrack := "edition = \"2024\";\npackage acme.app;\nexport message M {\n  string id = 1 [foo = [\n}\n"
+	trUnclosedNested := syntax.Parse([]byte(unclosedNestedBrack), syntax.Options{File: "app.proto"})
+	if _, _, _, okUN := detectOptionContext(analyzeCursor(trUnclosedNested, strings.Index(unclosedNestedBrack, "= [")+3)); okUN {
+		t.Fatalf("detectOptionContext(`[foo = [|`) returned ok=true at brackDepth=2, want false")
+	}
+
+	// 5. Spilled `{ ... }` cst.KindError inside unclosed `[` preserves outer compact-option context
+	//    across sibling CST nodes (suppressing block completions after `}` and completing `, (acme.dep.`
+	//    across field, enum value, and `extensions` declarations), while closed `]` recovers on the next line.
+	spilledFieldBlank := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [\n    deprecated = true\n    edition_defaults = { edition: EDITION_2023, value: \"foo\" }\n    \n}\n"
+	spilledFieldBlankOff := strings.Index(spilledFieldBlank, "}\n    \n}") + len("}\n    ")
+	if got, cErr := newSnap(spilledFieldBlank).Completions("app.proto", spilledFieldBlankOff); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(blank line below spilled `{ ... }` inside unclosed `[`) = (%+v, %v), want empty", got, cErr)
+	}
+	spilledSingleLine := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) { count: 1 } \n}\n"
+	if got, cErr := newSnap(spilledSingleLine).Completions("app.proto", strings.Index(spilledSingleLine, "{ count: 1 } ")+len("{ count: 1 } ")); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(`[(acme.dep.box) { count: 1 } |`) = (%+v, %v), want empty", got, cErr)
+	}
+	for _, tc := range []struct {
+		name      string
+		src       string
+		after     string
+		wantLabel string
+	}{
+		{
+			name:      "field_spilled_comma_next_line",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [\n    deprecated = true\n    edition_defaults = { edition: EDITION_2023, value: \"foo\" },\n    (acme.dep.\n}\n",
+			after:     "(acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "field_spilled_comma_same_line",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) { count: 1 }, (acme.dep.\n}\n",
+			after:     ", (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "enum_value_spilled_comma",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport enum E {\n  ZERO = 0 [(acme.dep.ev_box) { count: 1 }, (acme.dep.\n}\n",
+			after:     ", (acme.dep.",
+			wantLabel: "(acme.dep.ev_box)",
+		},
+		{
+			name:      "extensions_spilled_comma",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  extensions 1 to 10 [(acme.dep.ext_range_box) { count: 1 }, (acme.dep.\n}\n",
+			after:     ", (acme.dep.",
+			wantLabel: "(acme.dep.ext_range_box)",
+		},
+		{
+			name:      "field_unclosed_paren_closed_brace_comma_same_line",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box = { count: 1 }, (acme.dep.\n}\n",
+			after:     ", (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "field_unclosed_paren_closed_brace_comma_next_line",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box = { count: 1 },\n    (acme.dep.\n}\n",
+			after:     ",\n    (acme.dep.",
+			wantLabel: "(acme.dep.audit_tag)",
+		},
+	} {
+		off := strings.Index(tc.src, tc.after) + len(tc.after)
+		got, cErr := newSnap(tc.src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Label == tc.wantLabel }) {
+			t.Fatalf("%s: Completions = (%+v, %v), want %q", tc.name, got, cErr, tc.wantLabel)
+		}
+	}
+	closedSpilledNextLine := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) { count: 1 }]\n  \n}\n"
+	if got, cErr := newSnap(closedSpilledNextLine).Completions("app.proto", strings.Index(closedSpilledNextLine, "]\n  ")+len("]\n  ")); cErr != nil ||
+		!slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Kind == CompletionScalarType && it.Label == "int32" }) {
+		t.Fatalf("Completions(closed `[(acme.dep.box) { count: 1 }]\\n  |`) = (%+v, %v), want message field completions", got, cErr)
+	}
+
+	// 6. Built-in `EnumValueOptions` fields after `,` inside an unclosed `[` complete option values
+	//    (`deprecated = |`, `deprecated = t|`, `debug_redact = |`), while `deprecated = 1;` and `ONE = |`
+	//    complete enum value numbers.
+	for _, tc := range []struct {
+		name        string
+		tail        string
+		cursorAfter string
+		wantKind    CompletionKind
+		wantLabel   string
+	}{
+		{
+			name:        "enum_opt_deprecated_eq_value",
+			tail:        "deprecated = ",
+			cursorAfter: "deprecated = ",
+			wantKind:    CompletionKeyword,
+			wantLabel:   "true",
+		},
+		{
+			name:        "enum_opt_deprecated_eq_t",
+			tail:        "deprecated = t",
+			cursorAfter: "deprecated = t",
+			wantKind:    CompletionKeyword,
+			wantLabel:   "true",
+		},
+		{
+			name:        "enum_opt_debug_redact_eq_value",
+			tail:        "debug_redact = ",
+			cursorAfter: "debug_redact = ",
+			wantKind:    CompletionKeyword,
+			wantLabel:   "false",
+		},
+		{
+			name:        "enum_val_named_deprecated_with_int",
+			tail:        "deprecated = 1;",
+			cursorAfter: "deprecated = ",
+			wantKind:    CompletionFieldNumber,
+			wantLabel:   "2",
+		},
+		{
+			name:        "enum_val_ONE_eq",
+			tail:        "ONE = ",
+			cursorAfter: "ONE = ",
+			wantKind:    CompletionFieldNumber,
+			wantLabel:   "1",
+		},
+	} {
+		src := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport enum E {\n  ZERO = 0 [(acme.dep.ev_box) { count: 1 },\n    " + tc.tail + "\n}\n"
+		off := strings.Index(src, tc.cursorAfter) + len(tc.cursorAfter)
+		got, cErr := newSnap(src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool {
+			return it.Kind == tc.wantKind && it.Label == tc.wantLabel
+		}) {
+			t.Fatalf("%s: Completions = (%+v, %v), want kind=%v label=%q", tc.name, got, cErr, tc.wantKind, tc.wantLabel)
+		}
+	}
+
+	// 7. Angle-bracket `= < ... >` symmetry inside compact options `[...]`:
+	//    - Commas inside unclosed `= < count: 1, |` (and nested `< sub: < count: 1 >, |`) must NOT suggest root FieldOptions.
+	//    - Closed `= < count: 1, items: 2 >|` keeps `optTokens` rooted at `(` and completes `(acme.dep.box)` after `, (`.
+	//    - Bracketed keys `[ext]` (and unmatched `]`) inside `= < ... >` must NOT prematurely decrement outer `compactDepth`.
+	for _, unclosedAngleCompact := range []struct {
+		name  string
+		src   string
+		after string
+	}{
+		{
+			name:  "comma_inside_unclosed_angle_compact_opt",
+			src:   "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < count: 1, \n}\n",
+			after: "count: 1, ",
+		},
+		{
+			name:  "comma_inside_nested_angle_compact_opt",
+			src:   "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < sub: = < count: 1 >, \n}\n",
+			after: "count: 1 >, ",
+		},
+	} {
+		off := strings.Index(unclosedAngleCompact.src, unclosedAngleCompact.after) + len(unclosedAngleCompact.after)
+		trUA := syntax.Parse([]byte(unclosedAngleCompact.src), syntax.Options{File: "app.proto"})
+		if _, _, _, okUA := detectOptionContext(analyzeCursor(trUA, off)); okUA {
+			t.Fatalf("%s: detectOptionContext returned ok=true inside unclosed `= < ...`, want false", unclosedAngleCompact.name)
+		}
+		if got, cErr := newSnap(unclosedAngleCompact.src).Completions("app.proto", off); cErr != nil || len(got) != 0 {
+			t.Fatalf("%s: Completions = (%+v, %v), want empty without leaked FieldOptions", unclosedAngleCompact.name, got, cErr)
+		}
+	}
+
+	closedAngleWithComma := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < count: 1, items: 2 >\n}\n"
+	closedAngleEndOff := strings.Index(closedAngleWithComma, "2 >") + len("2 >")
+	trClosedAngle := syntax.Parse([]byte(closedAngleWithComma), syntax.Options{File: "app.proto"})
+	targetCA, inBrackCA, toksCA, okCA := detectOptionContext(analyzeCursor(trClosedAngle, closedAngleEndOff))
+	if !okCA || !inBrackCA || targetCA != "google.protobuf.FieldOptions" || len(toksCA) == 0 || toksCA[0].Text() != "(" {
+		t.Fatalf("detectOptionContext(`= < count: 1, items: 2 >|`) = (%q, %v, %+v, %v), want FieldOptions starting at `(`",
+			targetCA, inBrackCA, toksCA, okCA)
+	}
+	if got, cErr := newSnap(closedAngleWithComma).Completions("app.proto", closedAngleEndOff); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(`= < count: 1, items: 2 >|`) = (%+v, %v), want empty", got, cErr)
+	}
+
+	for _, nextEntryAfterAngle := range []struct {
+		name      string
+		src       string
+		after     string
+		wantLabel string
+	}{
+		{
+			name:      "after_angle_comma_open_paren",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < count: 1, items: 2 >, (\n}\n",
+			after:     ">, (",
+			wantLabel: "(dep.box)",
+		},
+		{
+			name:      "after_angle_with_bracketed_ext_key_comma_prefix",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < [ext]: 1 >, (acme.dep.\n}\n",
+			after:     ">, (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "after_angle_with_unmatched_close_brack_comma_prefix",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < items: ] >, (acme.dep.\n}\n",
+			after:     ">, (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+	} {
+		off := strings.Index(nextEntryAfterAngle.src, nextEntryAfterAngle.after) + len(nextEntryAfterAngle.after)
+		got, cErr := newSnap(nextEntryAfterAngle.src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Label == nextEntryAfterAngle.wantLabel }) {
+			t.Fatalf("%s: Completions = (%+v, %v), want %s", nextEntryAfterAngle.name, got, cErr, nextEntryAfterAngle.wantLabel)
+		}
+	}
+
+	closedAngleAndOuterBrack := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < [ext]: 1 >]\n  \n}\n"
+	afterOuterBrackBlank := strings.Index(closedAngleAndOuterBrack, ">]\n  ") + len(">]\n  ")
+	if got, cErr := newSnap(closedAngleAndOuterBrack).Completions("app.proto", afterOuterBrackBlank); cErr != nil ||
+		!slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Kind == CompletionScalarType && it.Label == "int32" }) {
+		t.Fatalf("Completions(blank line after `= < [ext]: 1 >]`) = (%+v, %v), want message field completions", got, cErr)
+	}
+
+	// 8. Split CST compact-option recovery when `= < ... >` spans `KindCompactOptions` + `KindError`
+	//    siblings (due to nested `{ ... }` or multiple `]` tokens inside `< ... >`):
+	for _, splitAngleCompact := range []struct {
+		name      string
+		src       string
+		after     string
+		wantLabel string
+	}{
+		{
+			name:      "split_brace_and_close_brack_inside_angle_then_builtin_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < sub: { count: 1 }, items: ] >,\n    dep\n}\n",
+			after:     ",\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_brace_and_close_brack_inside_angle_then_custom_opt",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < sub: { count: 1 }, items: ] >,\n    (acme.dep.\n}\n",
+			after:     ",\n    (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "split_brace_newline_after_inner_comma_then_close_brack_in_angle",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < sub: { count: 1 },\n    string: ] >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "two_close_bracks_inside_angle_then_builtin_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < a: ], b: ] >,\n    dep\n}\n",
+			after:     ",\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "two_close_bracks_inside_angle_then_custom_opt",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < a: ], b: ] >,\n    (acme.dep.\n}\n",
+			after:     ",\n    (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+		{
+			name:      "extensions_two_close_bracks_inside_angle_then_verif",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  extensions 10 to 20 [(acme.dep.ext_range_box) = < a: ], b: ] >,\n    verif\n}\n",
+			after:     ",\n    verif",
+			wantLabel: "verification",
+		},
+		{
+			name:      "enum_value_split_brace_and_close_brack_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport enum E {\n  ZERO = 0 [(acme.dep.ev_box) = < sub: { count: 1 }, items: ] >,\n    dep\n}\n",
+			after:     ",\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_brace_no_comma_then_items_close_brack_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub: { count: 1 }\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_keyword_message_brace_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    message: { count: 1 },\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_brace_no_comma_then_keyword_message_brace_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub: { count: 1 }\n    message: { count: 1 },\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_colonless_sub_brace_no_comma_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub { count: 1 }\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "split_two_colonless_sub_braces_no_comma_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    a: { count: 1 }\n    sub { count: 1 }\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "enum_value_split_brace_no_comma_then_items_close_brack_inside_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport enum E {\n  ZERO = 0 [(acme.dep.ev_box) = <\n    sub: { count: 1 }\n    items: ]\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+	} {
+		off := strings.Index(splitAngleCompact.src, splitAngleCompact.after) + len(splitAngleCompact.after)
+		got, cErr := newSnap(splitAngleCompact.src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Label == splitAngleCompact.wantLabel }) {
+			t.Fatalf("%s: Completions = (%+v, %v), want %q", splitAngleCompact.name, got, cErr, splitAngleCompact.wantLabel)
+		}
+		if slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Kind == CompletionScalarType && it.Label == "int32" }) {
+			t.Fatalf("%s: Completions leaked scalar type 'int32': %+v", splitAngleCompact.name, got)
+		}
+		if tag, ok := NextMessageFieldNumberInSource("app.proto", []byte(splitAngleCompact.src), off); ok {
+			t.Fatalf("%s: false-positive NextMessageFieldNumberInSource=%d at off=%d", splitAngleCompact.name, tag, off)
+		}
+	}
+
+	closedTwoBracksInAngle := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < a: ], b: ] >]\n  \n}\n"
+	closedTwoBracksBlankOff := strings.Index(closedTwoBracksInAngle, ">]\n  ") + len(">]\n  ")
+	if got, cErr := newSnap(closedTwoBracksInAngle).Completions("app.proto", closedTwoBracksBlankOff); cErr != nil ||
+		!slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Kind == CompletionScalarType && it.Label == "int32" }) {
+		t.Fatalf("Completions(blank line after `= < a: ], b: ] >]`) = (%+v, %v), want message field completions", got, cErr)
+	}
+
+	// 9. Compact and block `< ... >` option recovery across interior `{ count: 1 }` followed by 1-token stubs
+	//    (`mes`, `mes\n  count: 2`) and textformat lookalikes (`map < count: 1 >`, `optional\n  count: 2`,
+	//    `export\n  message: "hi"`).
+	for _, tc := range []struct {
+		name      string
+		src       string
+		after     string
+		wantLabel string
+	}{
+		{
+			name:      "compact_brace_then_mes_stub_before_close_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub: { count: 1 }\n    mes\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "compact_brace_then_mes_and_count_before_close_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub: { count: 1 }\n    mes\n    count: 2\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "compact_brace_then_map_optional_export_lookalikes_before_close_angle_then_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = <\n    sub: { count: 1 }\n    map < count: 1 >\n    optional\n    count: 2\n    export\n    message: \"hi\"\n  >,\n    dep\n}\n",
+			after:     ">,\n    dep",
+			wantLabel: "deprecated",
+		},
+	} {
+		off := strings.Index(tc.src, tc.after) + len(tc.after)
+		got, cErr := newSnap(tc.src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Label == tc.wantLabel }) {
+			t.Fatalf("%s: Completions = (%+v, %v), want %q", tc.name, got, cErr, tc.wantLabel)
+		}
+		if tag, ok := NextMessageFieldNumberInSource("app.proto", []byte(tc.src), off); ok {
+			t.Fatalf("%s: false-positive NextMessageFieldNumberInSource=%d at off=%d", tc.name, tag, off)
+		}
+	}
+
+	// 10. Semicolon textformat field separators inside compact and block `= < ... >` option aggregates.
+	for _, tc := range []struct {
+		name      string
+		src       string
+		after     string
+		wantLabel string
+	}{
+		{
+			name:      "compact_angle_with_semicolon_separator_then_builtin_dep",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < count: 1; items: 2 >, dep\n}\n",
+			after:     ">, dep",
+			wantLabel: "deprecated",
+		},
+		{
+			name:      "compact_nested_angle_with_semicolon_separator_then_custom_opt",
+			src:       "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < sub: < count: 1; option: 2 >; reserved: 3 >, (acme.dep.\n}\n",
+			after:     ">, (acme.dep.",
+			wantLabel: "(acme.dep.box)",
+		},
+	} {
+		off := strings.Index(tc.src, tc.after) + len(tc.after)
+		got, cErr := newSnap(tc.src).Completions("app.proto", off)
+		if cErr != nil || !slices.ContainsFunc(got, func(it CompletionItem) bool { return it.Label == tc.wantLabel }) {
+			t.Fatalf("%s: Completions = (%+v, %v), want %q", tc.name, got, cErr, tc.wantLabel)
+		}
+		if tag, ok := NextMessageFieldNumberInSource("app.proto", []byte(tc.src), off); ok {
+			t.Fatalf("%s: false-positive NextMessageFieldNumberInSource=%d at off=%d", tc.name, tag, off)
+		}
+	}
+
+	unclosedCompactSemiAngle := "edition = \"2024\";\npackage acme.app;\nimport \"acme/dep.proto\";\nexport message M {\n  string id = 1 [(acme.dep.box) = < count: 1; items: 2, \n}\n"
+	unclosedCompactSemiOff := strings.Index(unclosedCompactSemiAngle, "items: 2, ") + len("items: 2, ")
+	trUCSA := syntax.Parse([]byte(unclosedCompactSemiAngle), syntax.Options{File: "app.proto"})
+	if _, _, _, okUCSA := detectOptionContext(analyzeCursor(trUCSA, unclosedCompactSemiOff)); okUCSA {
+		t.Fatal("detectOptionContext returned ok=true inside unclosed `= < count: 1; items: 2, |`, want false")
+	}
+	if got, cErr := newSnap(unclosedCompactSemiAngle).Completions("app.proto", unclosedCompactSemiOff); cErr != nil || len(got) != 0 {
+		t.Fatalf("Completions(unclosed `= < count: 1; items: 2, |`) = (%+v, %v), want empty", got, cErr)
+	}
 }

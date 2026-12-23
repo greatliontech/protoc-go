@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -140,16 +142,13 @@ func (s *Snapshot) compiledFeaturesDescriptor(depPath string, depTree *syntax.Tr
 		return nil
 	}
 	checkTree := depTree
-	if u, err := s.parsedUnit(depPath); err == nil && u != nil {
-		requireSyntax := s.ws != nil && s.ws.requireSyntax
-		if intelTr, _ := u.intelTreeAndSummary(requireSyntax); intelTr != nil {
-			checkTree = intelTr
-		}
+	if u, err := s.parsedUnit(depPath); err == nil && u != nil && u.tree != nil {
+		checkTree = u.tree
 	}
 	if !treeHasTopLevelFeaturesOption(checkTree) {
 		return nil
 	}
-	res, _, _ := s.compileIntelInternal([]string{depPath}, CompileOptions{
+	res, _, _ := s.compileInternal([]string{depPath}, CompileOptions{
 		IncludeImports: false,
 		Partial:        true,
 	})
@@ -187,16 +186,22 @@ func (s *Snapshot) isTypeDescriptorVisibleToCaller(callerFile, defFile string, d
 	return true
 }
 
-func directOptionImports(tree *syntax.Tree) map[string]bool {
+func (s *Snapshot) directOptionImports(filePath string, tree *syntax.Tree) map[string]bool {
 	out := make(map[string]bool)
-	if tree == nil {
-		return out
+	var imps []importVisit
+	if s != nil {
+		if u, err := s.parsedUnit(filePath); err == nil && u != nil && u.tree == tree {
+			imps = u.effectiveImports()
+		}
 	}
-	forEachEffectiveImport(tree, func(imp effectiveImportDecl) {
+	if imps == nil {
+		imps = collectImports(tree)
+	}
+	for _, imp := range imps {
 		if imp.modifier == syntax.ImportOption && imp.hasPath && imp.unquotedPath != "" {
 			out[imp.unquotedPath] = true
 		}
-	})
+	}
 	return out
 }
 
@@ -302,78 +307,128 @@ func (s *Snapshot) isCrossFileVisibleExtension(xd protoreflect.FieldDescriptor, 
 	return true
 }
 
+type importGraphNode struct {
+	path     string
+	unit     *parsedUnit
+	prebuilt *descriptor.File
+	err      error
+}
+
+func (n importGraphNode) forEachImport(fn func(depPath string, mod syntax.ImportModifier)) {
+	if n.unit != nil {
+		for _, imp := range n.unit.summary.Imports() {
+			fn(imp.Path, imp.Modifier)
+		}
+		return
+	}
+	if n.prebuilt != nil {
+		imps := n.prebuilt.Imports()
+		for i := range imps.Len() {
+			imp := imps.Get(i)
+			mod := syntax.ImportNone
+			if imp.IsPublic {
+				mod = syntax.ImportPublic
+			}
+			fn(imp.Path(), mod)
+		}
+		optImps := n.prebuilt.OptionImports()
+		for i := range optImps.Len() {
+			fn(optImps.Get(i).Path(), syntax.ImportOption)
+		}
+	}
+}
+
+func (s *Snapshot) resolveImportNode(p string) importGraphNode {
+	if err := source.ValidatePath(p); err != nil {
+		return importGraphNode{path: p, err: err}
+	}
+	u, err := s.parsedUnit(p)
+	if err == nil {
+		return importGraphNode{path: p, unit: u}
+	}
+	if errors.Is(err, source.ErrNotFound) {
+		if df, ok := s.prebuiltDescriptor(p); ok {
+			return importGraphNode{path: p, prebuilt: df}
+		}
+	}
+	return importGraphNode{path: p, err: err}
+}
+
+func (s *Snapshot) walkImportClosure(
+	roots []string,
+	followEdge func(parent importGraphNode, depPath string, mod syntax.ImportModifier) bool,
+	visit func(node importGraphNode) bool,
+) {
+	visited := make(map[string]bool)
+	stopped := false
+	var step func(p string)
+	step = func(p string) {
+		if stopped || visited[p] {
+			return
+		}
+		visited[p] = true
+		node := s.resolveImportNode(p)
+		if !visit(node) {
+			stopped = true
+			return
+		}
+		node.forEachImport(func(depPath string, mod syntax.ImportModifier) {
+			if !stopped && followEdge(node, depPath, mod) {
+				step(depPath)
+			}
+		})
+	}
+	for _, r := range roots {
+		step(r)
+	}
+}
+
 // computeCSTImportClosures computes separate transitive runtime and option
 // import closures from CST import declarations, propagating only `import public`
 // transitively and keeping `import option` strictly isolated in optDeps.
 func computeCSTImportClosures(filePath string, tree *syntax.Tree, s *Snapshot) (rtDeps, optDeps map[string]bool) {
 	rtDeps = map[string]bool{filePath: true}
 	optDeps = make(map[string]bool)
-	if tree == nil {
+	if tree == nil || s == nil {
 		return rtDeps, optDeps
 	}
 
-	var addRuntime func(p string)
-	addRuntime = func(p string) {
-		if p == "" || rtDeps[p] {
-			return
-		}
-		if t, err := s.Tree(p); err == nil {
-			rtDeps[p] = true
-			forEachEffectiveImport(t, func(imp effectiveImportDecl) {
-				if imp.modifier == syntax.ImportPublic && imp.hasPath {
-					addRuntime(imp.unquotedPath)
-				}
-			})
-			return
-		}
-		if df, ok := s.prebuiltDescriptor(p); ok {
-			rtDeps[p] = true
-			imps := df.Imports()
-			for i := range imps.Len() {
-				imp := imps.Get(i)
-				if imp.IsPublic {
-					addRuntime(imp.Path())
-				}
-			}
-		}
+	var imps []importVisit
+	if u, err := s.parsedUnit(filePath); err == nil && u != nil && u.tree == tree {
+		imps = u.effectiveImports()
+	} else {
+		imps = collectImports(tree)
 	}
 
-	var addOption func(p string)
-	addOption = func(p string) {
-		if p == "" || optDeps[p] {
-			return
-		}
-		if t, err := s.Tree(p); err == nil {
-			optDeps[p] = true
-			forEachEffectiveImport(t, func(imp effectiveImportDecl) {
-				if imp.modifier == syntax.ImportPublic && imp.hasPath {
-					addOption(imp.unquotedPath)
-				}
-			})
-			return
-		}
-		if df, ok := s.prebuiltDescriptor(p); ok {
-			optDeps[p] = true
-			imps := df.Imports()
-			for i := range imps.Len() {
-				imp := imps.Get(i)
-				if imp.IsPublic {
-					addOption(imp.Path())
-				}
-			}
-		}
-	}
-
-	forEachEffectiveImport(tree, func(imp effectiveImportDecl) {
-		if !imp.hasPath || imp.unquotedPath == "" {
-			return
+	var rtRoots, optRoots []string
+	for _, imp := range imps {
+		if !imp.hasPath {
+			continue
 		}
 		if imp.modifier == syntax.ImportOption {
-			addOption(imp.unquotedPath)
+			optRoots = append(optRoots, imp.unquotedPath)
 		} else {
-			addRuntime(imp.unquotedPath)
+			rtRoots = append(rtRoots, imp.unquotedPath)
 		}
-	})
+	}
+
+	addPublicClosure := func(dst map[string]bool, roots []string) {
+		s.walkImportClosure(
+			roots,
+			func(_ importGraphNode, _ string, mod syntax.ImportModifier) bool {
+				return mod == syntax.ImportPublic
+			},
+			func(node importGraphNode) bool {
+				if node.unit != nil || node.prebuilt != nil {
+					dst[node.path] = true
+				}
+				return true
+			},
+		)
+	}
+
+	addPublicClosure(rtDeps, rtRoots)
+	addPublicClosure(optDeps, optRoots)
 	return rtDeps, optDeps
 }
 

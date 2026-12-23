@@ -463,12 +463,13 @@ func (p *parser) scanOptionNamePartFrom(startK int) (nextK int, ok bool) {
 // outer spans are memoized in absolute token coordinates with parenthesis depth
 // so multi-line multipart option names parse in linear time.
 func (p *parser) scanOptionNameChainFrom(startK int) (nextK int, ok bool) {
-	if startK == 0 {
-		absStart := p.tokenCount
+	canMemo := startK == 0 || (startK == 1 && p.atSymbol("."))
+	if canMemo {
+		absStart := p.tokenCount + startK
 		if absStart >= p.optChainFrom &&
 			absStart < p.optChainEnd &&
 			p.parenDepth == p.optChainDepth &&
-			(p.cur.Kind == token.KindIdent || p.atSymbol("(")) {
+			(p.nth(startK).Kind == token.KindIdent || p.nthIsSymbol(startK, "(")) {
 			return p.optChainEnd - p.tokenCount, true
 		}
 	}
@@ -483,8 +484,8 @@ func (p *parser) scanOptionNameChainFrom(startK int) (nextK int, ok bool) {
 		}
 		k = partEndK
 	}
-	if startK == 0 {
-		p.optChainFrom = p.tokenCount
+	if canMemo {
+		p.optChainFrom = p.tokenCount + startK
 		p.optChainEnd = p.tokenCount + k
 		p.optChainDepth = p.parenDepth
 	}
@@ -633,6 +634,9 @@ func (p *parser) canStartTypeLedFieldAtNewLine() bool {
 // line break) can unambiguously begin a new statement or close the enclosing
 // block in scope.
 func (p *parser) canStartStatementAtNewLine(scope parseScope) bool {
+	if p.cur.Kind == token.KindIdent && p.nthIsSymbol(1, ":") {
+		return false
+	}
 	if scope != scopeFile && p.atSymbol("}") {
 		return true
 	}
@@ -907,7 +911,7 @@ func (p *parser) parseVisibility() (VisibilityKind, bool) {
 		vis = VisibilityLocal
 		p.bump()
 	}
-	if vis != VisibilityUnset && !p.atIdent("message") && !p.atIdent("enum") {
+	if vis != VisibilityUnset && !((p.atIdent("message") || p.atIdent("enum")) && !p.nthIsSymbol(1, ":")) {
 		p.errorCurrent(
 			CodeInvalidVisibilityTarget,
 			"'local' and 'export' visibility modifiers are valid only on 'message' and 'enum'",
@@ -942,7 +946,7 @@ func (p *parser) parsePackageDecl(cp cst.Checkpoint) bool {
 		p.b.FinishNode()
 		return false
 	}
-	for p.atSymbol(".") {
+	for p.atSymbol(".") && (!p.atNewLine() || p.canContinuePackageIdentAtNewLine()) {
 		p.bump()
 		if _, _, ok := p.expectGuardedIdent(p.canContinuePackageIdentAtNewLine, "Expected identifier."); !ok {
 			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
@@ -1122,6 +1126,9 @@ func isDeclKeywordAfterLabel(word string) bool {
 }
 
 func (p *parser) canStartFieldTypeAfterLabelAtNewLine() bool {
+	if p.cur.Kind == token.KindIdent && p.nthIsSymbol(1, ":") {
+		return false
+	}
 	if p.atIdent("map") && p.nthIsSymbol(1, "<") {
 		return false
 	}
@@ -1405,7 +1412,7 @@ func (p *parser) parseTypeRef(tctx typeRefContext) (ScalarType, bool) {
 		p.finishNonEmpty(tMark, cst.KindTypeRef)
 		return ScalarNone, false
 	}
-	for p.atSymbol(".") {
+	for p.atSymbol(".") && (!p.atNewLine() || p.canContinueTypeRefIdentAtNewLine(tctx)) {
 		p.bump()
 		if _, _, ok := p.expectGuardedIdent(allowIdent, "Expected identifier."); !ok {
 			p.b.StartNodeAt(qMark, cst.KindQualifiedIdent)
@@ -2071,7 +2078,186 @@ func (p *parser) isTypedFieldAssignAtNewLine() bool {
 	return ok && p.nth(nextK).Kind == token.KindIdent && p.nthIsSymbol(nextK+1, "=")
 }
 
+func (p *parser) isTypedFieldDeclFrom(startK int) bool {
+	nextK, ok := p.scanIdentChainFrom(startK)
+	if !ok || p.nth(nextK).Kind != token.KindIdent {
+		return false
+	}
+	if p.nthIsSymbol(nextK+1, "=") {
+		return true
+	}
+	return !p.lineBreakBeforeNth(nextK) &&
+		(p.nthIsSymbol(nextK+1, ";") ||
+			p.nthIsSymbol(nextK+1, "}") ||
+			p.nth(nextK+1).Kind == token.KindEOF ||
+			(p.lineBreakBeforeNth(nextK+1) && !p.nthIsSymbol(nextK+1, ">")))
+}
+
+func (p *parser) isOptionDeclFrom(startK int) bool {
+	return p.nthIsIdent(startK, "option") &&
+		(p.nthIsSymbol(startK+1, "(") || (p.nth(startK+1).Kind == token.KindIdent && (p.nthIsSymbol(startK+2, "=") || p.nthIsSymbol(startK+2, "."))))
+}
+
+func (p *parser) isExtendDeclFrom(startK int) bool {
+	nextK, ok := p.scanIdentChainFrom(startK + 1)
+	return ok && p.nthIsSymbol(nextK, "{")
+}
+
+func (p *parser) isVisibilityBlockDeclFrom(startK int) bool {
+	return (p.nthIsIdent(startK+1, "message") || p.nthIsIdent(startK+1, "enum")) &&
+		p.nth(startK+2).Kind == token.KindIdent
+}
+
+func (p *parser) isReservedDeclFrom(startK int, allowNeg bool) bool {
+	if !p.nthIsIdent(startK, "reserved") {
+		return false
+	}
+	switch p.nth(startK + 1).Kind {
+	case token.KindInt, token.KindString:
+		return true
+	case token.KindIdent:
+		return !p.nthIsSymbol(startK+2, ":")
+	default:
+		return allowNeg && p.nthIsSymbol(startK+1, "-") && p.nth(startK+2).Kind == token.KindInt
+	}
+}
+
+func (p *parser) isLabeledFieldOrGroupFrom(startK int) bool {
+	return (p.nthIsIdent(startK, "optional") || p.nthIsIdent(startK, "repeated") || p.nthIsIdent(startK, "required")) &&
+		p.isTypedFieldDeclFrom(startK+1)
+}
+
+func (p *parser) canEscapeAngleOptionFrom(startK int, scope parseScope) bool {
+	if p.lineBreakBeforeNth(startK + 1) {
+		return false
+	}
+	if p.nthIsSymbol(startK, ".") {
+		return (scope == scopeMessage || scope == scopeOneof || scope == scopeExtend) &&
+			p.isTypedFieldDeclFrom(startK)
+	}
+	tok := p.nth(startK)
+	if tok.Kind != token.KindIdent {
+		return false
+	}
+	kw := p.lexText(tok)
+	switch scope {
+	case scopeFile:
+		switch kw {
+		case "syntax", "edition":
+			return p.nthIsSymbol(startK+1, "=")
+		case "package", "message", "enum", "service":
+			return p.nth(startK+1).Kind == token.KindIdent
+		case "import":
+			return p.nth(startK+1).Kind == token.KindString ||
+				((p.nthIsIdent(startK+1, "public") || p.nthIsIdent(startK+1, "weak") || p.nthIsIdent(startK+1, "option")) && p.nth(startK+2).Kind == token.KindString)
+		case "option":
+			return p.isOptionDeclFrom(startK)
+		case "extend":
+			return p.isExtendDeclFrom(startK)
+		case "export", "local":
+			return p.isVisibilityBlockDeclFrom(startK)
+		default:
+			return false
+		}
+
+	case scopeMessage:
+		switch kw {
+		case "message", "enum", "oneof":
+			if p.nth(startK+1).Kind == token.KindIdent && p.nthIsSymbol(startK+2, "{") {
+				return true
+			}
+		case "export", "local":
+			if p.isVisibilityBlockDeclFrom(startK) {
+				return true
+			}
+		case "option":
+			if p.isOptionDeclFrom(startK) {
+				return true
+			}
+		case "reserved":
+			if p.isReservedDeclFrom(startK, false) {
+				return true
+			}
+		case "extensions":
+			if p.nth(startK+1).Kind == token.KindInt {
+				return true
+			}
+		case "extend":
+			if p.isExtendDeclFrom(startK) {
+				return true
+			}
+		case "optional", "repeated", "required":
+			if p.isLabeledFieldOrGroupFrom(startK) {
+				return true
+			}
+		case "map":
+			if p.nthIsSymbol(startK+1, "<") {
+				nextK, ok := p.scanIdentChainFrom(startK + 2)
+				return ok && p.nthIsSymbol(nextK, ",")
+			}
+		}
+		return p.isTypedFieldDeclFrom(startK)
+
+	case scopeOneof:
+		return p.isOptionDeclFrom(startK) || p.isTypedFieldDeclFrom(startK)
+
+	case scopeExtend:
+		return p.isLabeledFieldOrGroupFrom(startK) || p.isTypedFieldDeclFrom(startK)
+
+	case scopeEnum:
+		return p.isOptionDeclFrom(startK) || p.isReservedDeclFrom(startK, true) || p.nthIsSymbol(startK+1, "=")
+
+	case scopeService:
+		return p.isOptionDeclFrom(startK) || (kw == "rpc" && p.nth(startK+1).Kind == token.KindIdent)
+
+	default:
+		return p.isOptionDeclFrom(startK)
+	}
+}
+
+func (p *parser) canEscapeAngleOptionAtNewLine(scope parseScope) bool {
+	return p.canEscapeAngleOptionFrom(0, scope)
+}
+
+func (p *parser) recoverAngleOptionValue() bool {
+	errMark := p.b.Mark()
+	p.bump() // "<"
+	angleDepth := 1
+	for !p.atEOF() && angleDepth > 0 {
+		if p.scope != scopeFile && p.atSymbol("}") {
+			break
+		}
+		if p.atSymbol(";") && (p.nth(1).Kind == token.KindEOF ||
+			(p.scope != scopeFile && p.nthIsSymbol(1, "}")) ||
+			(p.lineBreakBeforeNth(1) && p.canEscapeAngleOptionFrom(1, p.scope))) {
+			break
+		}
+		if p.atNewLine() && p.canEscapeAngleOptionAtNewLine(p.scope) {
+			break
+		}
+		if p.cur.Kind == token.KindSymbol {
+			switch p.curText() {
+			case "{":
+				p.bump()
+				p.skipRestOfBlock()
+				continue
+			case "<":
+				angleDepth++
+			case ">":
+				angleDepth--
+			}
+		}
+		p.bump()
+	}
+	p.b.StartNodeAt(errMark, cst.KindError)
+	p.b.FinishNode()
+	return angleDepth == 0
+}
+
 func (p *parser) canEscapeCompactOptionsAtNewLine(scope parseScope) bool {
+	if p.cur.Kind == token.KindIdent && p.nthIsSymbol(1, ":") {
+		return false
+	}
 	notOptAssign := !p.nthIsSymbol(1, "=") && !p.nthIsSymbol(1, ".")
 	switch scope {
 	case scopeEnum:
@@ -2333,6 +2519,11 @@ func (p *parser) canContinueOptionValueIdentAtNewLine(octx optionContext) bool {
 	return p.nthIsSymbol(1, ";") || (p.lineBreakBeforeNth(1) && !p.canStartStatementAtNewLine(p.scope))
 }
 
+func (p *parser) canContinueOptionNameAfterDotAtNewLine() bool {
+	nextK, ok := p.scanOptionNameChainFrom(1)
+	return ok && p.nthIsSymbol(nextK, "=")
+}
+
 func (p *parser) parseOptionNameAndValue(octx optionContext) (parsedOptionMeta, bool) {
 	var meta parsedOptionMeta
 	nMark := p.b.Mark()
@@ -2344,7 +2535,7 @@ func (p *parser) parseOptionNameAndValue(octx optionContext) (parsedOptionMeta, 
 	meta.firstName = firstName
 	meta.firstIsExt = firstExt
 
-	for p.atSymbol(".") {
+	for p.atSymbol(".") && (!p.atNewLine() || p.canContinueOptionNameAfterDotAtNewLine()) {
 		p.bump()
 		if _, _, ok := p.parseOptionNamePart(); !ok {
 			p.b.StartNodeAt(nMark, cst.KindOptionName)
@@ -2443,6 +2634,11 @@ func (p *parser) parseOptionNameAndValue(octx optionContext) (parsedOptionMeta, 
 		if p.atSymbol("{") {
 			return meta, p.parseEmbeddedMessageLiteral()
 		}
+		if !isNeg && p.atSymbol("<") {
+			p.errorCurrent(CodeUnexpectedToken, "Expected option value.")
+			closed := p.recoverAngleOptionValue()
+			return parsedOptionMeta{}, closed || (octx == optCtxDecl && p.atSymbol(";"))
+		}
 		p.errorCurrent(CodeUnexpectedToken, "Expected option value.")
 		return meta, false
 
@@ -2468,7 +2664,7 @@ func (p *parser) parseOptionNamePart() (name string, isExt bool, ok bool) {
 			p.bump()
 			hasTokens = true
 		}
-		for p.atSymbol(".") && (hasTokens || !p.atNewLine() || canContinueExtChain()) {
+		for p.atSymbol(".") && (!p.atNewLine() || canContinueExtChain()) {
 			sb.WriteByte('.')
 			p.bump()
 			hasTokens = true

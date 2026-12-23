@@ -13,6 +13,7 @@ import (
 	"github.com/greatliontech/protoc-go/span"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
@@ -1509,7 +1510,7 @@ extend google.protobuf.MessageOptions {
 					rt.Fatal(mErr)
 				}
 				unmarshaled := &descriptorpb.FileDescriptorSet{}
-				if uErr := proto.Unmarshal(rawBytes, unmarshaled); uErr != nil {
+				if uErr := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawBytes, unmarshaled); uErr != nil {
 					rt.Fatal(uErr)
 				}
 				targetFDS = unmarshaled
@@ -2299,7 +2300,7 @@ export message Svc {
 			t.Fatal(err)
 		}
 		var rawBinpbFDS descriptorpb.FileDescriptorSet
-		if err := proto.Unmarshal(rawBinpbBytes, &rawBinpbFDS); err != nil {
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawBinpbBytes, &rawBinpbFDS); err != nil {
 			t.Fatal(err)
 		}
 		rawBinpbPreSet, err := descriptor.BuildFileDescriptorSet(&rawBinpbFDS, descriptor.BuildOptions{})
@@ -2685,7 +2686,7 @@ export message Svc {
 			t.Fatal(err)
 		}
 		wireFDS := &descriptorpb.FileDescriptorSet{}
-		if err := proto.Unmarshal(rawBinpb, wireFDS); err != nil {
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawBinpb, wireFDS); err != nil {
 			t.Fatal(err)
 		}
 		binpbSet, err := descriptor.BuildFileDescriptorSet(wireFDS, descriptor.DefaultBuildOptions())
@@ -2814,7 +2815,7 @@ export message Use {
 			t.Fatal(err)
 		}
 		wireTrimmed := &descriptorpb.FileDescriptorSet{}
-		if err := proto.Unmarshal(rawTrimmed, wireTrimmed); err != nil {
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawTrimmed, wireTrimmed); err != nil {
 			t.Fatal(err)
 		}
 		anyPreSet, err := descriptor.BuildFileDescriptorSet(wireTrimmed, descriptor.DefaultBuildOptions())
@@ -3035,7 +3036,7 @@ export message Use {
 			t.Fatal(err)
 		}
 		wireCollFDS := &descriptorpb.FileDescriptorSet{}
-		if err := proto.Unmarshal(rawCollBytes, wireCollFDS); err != nil {
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawCollBytes, wireCollFDS); err != nil {
 			t.Fatal(err)
 		}
 		wireCollSet, err := descriptor.BuildFileDescriptorSet(wireCollFDS, descriptor.DefaultBuildOptions())
@@ -3329,7 +3330,7 @@ export message Use {
 			t.Fatal(err)
 		}
 		wireHijackFDS := &descriptorpb.FileDescriptorSet{}
-		if err := proto.Unmarshal(rawHijackBytes, wireHijackFDS); err != nil {
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawHijackBytes, wireHijackFDS); err != nil {
 			t.Fatal(err)
 		}
 		wireHijackSet, err := descriptor.BuildFileDescriptorSet(wireHijackFDS, descriptor.DefaultBuildOptions())
@@ -5831,4 +5832,82 @@ extend google.protobuf.MessageOptions { RoCfg ro_cfg = 50099; }
 			rt.Fatalf("negative control RenameSymbol(CleanMsg -> OtherMsg) = %v, want ErrRenameConflict", err)
 		}
 	})
+}
+
+func TestApplyEditsInvalidEditBoundaries(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("abcdef")
+	for _, tc := range []struct {
+		name  string
+		edits []TextEdit
+	}{
+		{
+			name:  "negative_start",
+			edits: []TextEdit{{Span: span.Span{Start: -1, End: 0}, NewText: "x"}},
+		},
+		{
+			name:  "end_before_start",
+			edits: []TextEdit{{Span: span.Span{Start: 3, End: 2}, NewText: "x"}},
+		},
+		{
+			name:  "end_past_len",
+			edits: []TextEdit{{Span: span.Span{Start: 2, End: len(src) + 1}, NewText: "x"}},
+		},
+		{
+			name:  "zero_len_past_len",
+			edits: []TextEdit{{Span: span.Span{Start: len(src) + 1, End: len(src) + 1}, NewText: "x"}},
+		},
+		{
+			name: "overlapping_spans",
+			edits: []TextEdit{
+				{Span: span.Span{Start: 1, End: 4}, NewText: "X"},
+				{Span: span.Span{Start: 3, End: 5}, NewText: "Y"},
+			},
+		},
+		{
+			name: "insertion_inside_replacement",
+			edits: []TextEdit{
+				{Span: span.Span{Start: 1, End: 4}, NewText: "X"},
+				{Span: span.Span{Start: 2, End: 2}, NewText: "Y"},
+			},
+		},
+		{
+			name: "duplicate_non_empty_span",
+			edits: []TextEdit{
+				{Span: span.Span{Start: 2, End: 4}, NewText: "X"},
+				{Span: span.Span{Start: 2, End: 4}, NewText: "Y"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ApplyEdits(src, tc.edits)
+			if !errors.Is(err, ErrInvalidEdit) {
+				t.Fatalf("ApplyEdits(%+v) = (%q, %v), want errors.Is(err, ErrInvalidEdit)", tc.edits, got, err)
+			}
+		})
+	}
+
+	origCopy := append([]byte(nil), src...)
+	emptyOut, err := ApplyEdits(src, nil)
+	if err != nil || string(emptyOut) != "abcdef" {
+		t.Fatalf("ApplyEdits(nil) = (%q, %v), want (\"abcdef\", nil)", emptyOut, err)
+	}
+	emptyOut[0] = 'Z'
+	if !bytes.Equal(src, origCopy) {
+		t.Fatalf("ApplyEdits(nil) aliased input src: %q", src)
+	}
+
+	validEdits := []TextEdit{
+		{Span: span.Span{Start: 6, End: 6}, NewText: "!"},
+		{Span: span.Span{Start: 2, End: 4}, NewText: "CD"},
+		{Span: span.Span{Start: 2, End: 2}, NewText: "("},
+		{Span: span.Span{Start: 0, End: 0}, NewText: "^"},
+		{Span: span.Span{Start: 4, End: 6}, NewText: "EF"},
+	}
+	patched, err := ApplyEdits(src, validEdits)
+	if err != nil || string(patched) != "^ab(CDEF!" {
+		t.Fatalf("ApplyEdits(valid touching boundaries) = (%q, %v), want (\"^ab(CDEF!\", nil)", patched, err)
+	}
 }

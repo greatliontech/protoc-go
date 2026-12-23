@@ -3,21 +3,25 @@ package workspace
 import (
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/token"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// cursorContainment captures the structural declaration block and lexical symbol
-// scopes enclosing a byte offset in a parsed .proto CST.
+// cursorContainment captures the structural declaration block, lexical symbol
+// scopes, and innermost enclosing field-slot message or group declaration at a
+// byte offset in a parsed .proto CST.
 type cursorContainment struct {
-	layout             cursorTreeLayout
+	pkg                protoreflect.FullName
 	blockKind          cst.NodeKind
 	blockNode          cst.Node
+	fieldSlotMsg       cst.Node
 	lexicalScope       protoreflect.FullName
 	parentMessageScope protoreflect.FullName
 	serviceScope       protoreflect.FullName
@@ -34,132 +38,267 @@ type cursorContext struct {
 	cursorContainment
 	offset        int
 	inComment     bool
-	tokensBefore  []cst.Token
 	stmtToks      []cst.Token
 	completedToks []cst.Token
 	activeTok     cst.Token
 	hasActiveTok  bool
 }
 
-func resolveCursorContainmentWithLayout(layout cursorTreeLayout, offset int) cursorContainment {
-	pkg := filePackage(layout.origTree)
+func resolveCursorContainment(tree *syntax.Tree, offset int) cursorContainment {
+	return resolveCursorContainmentWithPkg(tree, filePackage(tree), offset)
+}
+
+func resolveCursorContainmentWithPkg(tree *syntax.Tree, pkg protoreflect.FullName, offset int) cursorContainment {
+	var childBuf [32]cst.Node
+	var brackBuf [33]childBrackState
+	cont, _, _, _ := descendCursorBlock(tree, pkg, offset, childBuf[:0], brackBuf[:0])
+	return cont
+}
+
+func descendCursorBlock(
+	tree *syntax.Tree,
+	pkg protoreflect.FullName,
+	offset int,
+	childScratch []cst.Node,
+	brackScratch []childBrackState,
+) (cursorContainment, int, []cst.Node, []childBrackState) {
 	out := cursorContainment{
-		layout:             layout,
+		pkg:                pkg,
 		blockKind:          cst.KindFile,
 		lexicalScope:       pkg,
 		parentMessageScope: pkg,
 	}
-	if layout.structTree == nil {
-		return out
+	if tree == nil {
+		return out, 0, nil, nil
 	}
-	root := layout.structTree.Root()
+	root := tree.Root()
 	out.blockNode = root
+	atLeast2024 := tree.Mode().AtLeastEdition2024()
+	li := tree.LineIndex()
 	offset = min(max(0, offset), root.FullSpan().End)
 
-	var walkChildren func(parent cst.Node, curScope protoreflect.FullName, limitEnd int)
-	walkChildren = func(parent cst.Node, curScope protoreflect.FullName, limitEnd int) {
-		children := slices.Collect(parent.ChildNodes())
-		for i, ch := range children {
+	parent := root
+	curScope := pkg
+	bodyStart := 0
+	limitEnd := root.FullSpan().End
+	var children []cst.Node
+	var inBrack []childBrackState
+
+descend:
+	for {
+		parentAllowsVis := atLeast2024 && (parent.Kind() == cst.KindMessageDecl || parent.Kind() == cst.KindGroupDecl)
+		children = childScratch[:0]
+		for ch := range parent.ChildNodes() {
+			if ch.Span().Start >= bodyStart {
+				children = append(children, ch)
+			}
+		}
+		inBrack = append(brackScratch[:0], childBrackState{})
+
+		for i := 0; i < len(children); i++ {
+			ch := children[i]
 			fs := ch.FullSpan()
 			if offset < fs.Start {
+				break
+			}
+			var prevCh, nextCh cst.Node
+			if i > 0 {
+				prevCh = children[i-1]
+			}
+			if i+1 < len(children) {
+				nextCh = children[i+1]
+			}
+			cLimit := interChildBoundEnd(li, ch.Span().End, fs.End, nextCh, limitEnd)
+			var nextAfterCh cst.Node
+			if i+2 < len(children) {
+				nextAfterCh = children[i+2]
+			}
+
+			inState := inBrack[i]
+			inBrack = append(inBrack, advanceChildBrackState(prevCh, ch, nextCh, inState))
+
+			if isBrackCommaOptionIdentChild(prevCh, ch, inState.compactDepth) {
+				if offset <= cLimit {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
 				continue
 			}
-			cLimit := limitEnd
-			if i+1 < len(children) {
-				cLimit = children[i+1].FullSpan().Start
+
+			if handled, enterErr, reject := checkTwoNodeIllegalBlock(root, li, children, i, limitEnd, parentAllowsVis, offset); handled {
+				inBrack = append(inBrack, advanceChildBrackState(ch, children[i+1], nextAfterCh, inBrack[i+1]))
+				if enterErr {
+					out.blockKind = cst.KindError
+					out.blockNode = children[i+1]
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+				if reject {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+				i++
+				continue
+			}
+
+			nextDeclStart := -1
+			if !nextCh.IsZero() && nextCh.Kind() != cst.KindError &&
+				!isBrackCommaOptionIdentChild(ch, nextCh, inBrack[i+1].compactDepth) {
+				nextDeclStart = nextCh.Span().Start
 			}
 
 			switch ch.Kind() {
 			case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl,
-				cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl, cst.KindMethodDecl:
-				lbrace, hasOpen := findChildSymbol(ch, "{")
-				if !hasOpen {
+				cst.KindExtendDecl, cst.KindEnumDecl, cst.KindServiceDecl, cst.KindMethodDecl:
+				if ch.Kind() == cst.KindGroupDecl && hasCompactOptionsContainingOffset(ch, cLimit, nextDeclStart, offset) {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+				lb, hasLB := findChildSymbol(ch, "{")
+				if !hasLB {
+					if ch.Kind() == cst.KindGroupDecl {
+						continue
+					}
+					if ch.Kind() == cst.KindOneofDecl &&
+						(parent.Kind() == cst.KindMessageDecl || parent.Kind() == cst.KindGroupDecl) {
+						if only, ok := nodeSingleToken(ch); ok && only.Kind() == token.KindIdent &&
+							only.Text() == "oneof" && offset <= only.Span().End {
+							continue
+						}
+					}
+					if ch.Span().Start <= offset && offset <= cLimit {
+						out.fieldSlotMsg = cst.Node{}
+						break descend
+					}
 					continue
 				}
-				rbrace, hasClose := findLastChildSymbol(ch, "}")
-				bodyStart := lbrace.Span().End
-				bodyEnd := max(fs.End, cLimit)
-				if hasClose {
-					bodyEnd = rbrace.Span().Start
+				chBodyStart := lb.Span().End
+				if ch.Span().Start <= offset && offset < chBodyStart {
+					if ch.Kind() != cst.KindGroupDecl {
+						out.fieldSlotMsg = cst.Node{}
+					}
+					break descend
 				}
-				if offset < bodyStart || offset > bodyEnd {
-					continue
+				rb, hasRB := findLastChildSymbol(ch, "}")
+				chBodyEnd := cLimit
+				if hasRB {
+					chBodyEnd = rb.Span().Start
+				}
+				if chBodyStart <= offset && offset <= chBodyEnd {
+					out.blockKind = ch.Kind()
+					out.blockNode = ch
+					switch ch.Kind() {
+					case cst.KindMessageDecl, cst.KindGroupDecl:
+						nm, _ := blockDeclNameToken(ch)
+						nextScope := descriptor.JoinFullName(curScope, nm.Text())
+						out.parentMessageScope = curScope
+						out.lexicalScope = nextScope
+						out.fieldSlotMsg = ch
+						curScope = nextScope
+					case cst.KindOneofDecl:
+					case cst.KindServiceDecl:
+						nm, _ := blockDeclNameToken(ch)
+						out.serviceScope = descriptor.JoinFullName(pkg, nm.Text())
+						out.hasServiceScope = true
+						out.fieldSlotMsg = cst.Node{}
+					default:
+						out.fieldSlotMsg = cst.Node{}
+					}
+					parent = ch
+					bodyStart = chBodyStart
+					limitEnd = chBodyEnd
+					continue descend
+				}
+				if hasRB && offset <= rb.Span().End &&
+					(ch.Kind() == cst.KindEnumDecl || ch.Kind() == cst.KindExtendDecl) {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
 				}
 
-				out.blockKind = ch.Kind()
-				out.blockNode = ch
-				nextScope := curScope
-				switch ch.Kind() {
-				case cst.KindMessageDecl:
-					md, _ := syntax.CastMessageDecl(ch)
-					var name string
-					if nm, ok := md.NameToken(); ok {
-						name = nm.Text()
+			case cst.KindOptionDecl, cst.KindReservedDecl, cst.KindExtensionsDecl:
+				if semi, hasSemi := findLastChildSymbol(ch, ";"); hasSemi && !nodeHasUnclosedDelimiter(ch) {
+					if ch.Span().Start <= offset && offset < semi.Span().End {
+						out.fieldSlotMsg = cst.Node{}
+						break descend
 					}
-					out.parentMessageScope = curScope
-					nextScope = descriptor.JoinFullName(curScope, name)
-					out.lexicalScope = nextScope
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(ch)
-					var name string
-					if nm, ok := gd.NameToken(); ok {
-						name = nm.Text()
-					}
-					out.parentMessageScope = curScope
-					nextScope = descriptor.JoinFullName(curScope, name)
-					out.lexicalScope = nextScope
-				case cst.KindServiceDecl:
-					sd, _ := syntax.CastServiceDecl(ch)
-					var name string
-					if nm, ok := sd.NameToken(); ok {
-						name = nm.Text()
-					}
-					out.serviceScope = descriptor.JoinFullName(pkg, name)
-					out.hasServiceScope = true
+					continue
 				}
-				walkChildren(ch, nextScope, bodyEnd)
-				return
+				end := ch.Span().End
+				if nodeHasUnclosedDelimiter(ch) {
+					end = cLimit
+				}
+				if !(nextDeclStart >= 0 && offset >= nextDeclStart) && ch.Span().Start <= offset && offset <= end {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+
+			case cst.KindCompactOptions, cst.KindMessageLiteral:
+				end := ch.Span().End
+				if nodeHasUnclosedDelimiter(ch) {
+					end = cLimit
+				}
+				if !(nextDeclStart >= 0 && offset >= nextDeclStart) && ch.Span().Start <= offset && offset <= end {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+
+			case cst.KindFieldDecl:
+				if hasCompactOptionsContainingOffset(ch, cLimit, nextDeclStart, offset) {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+				if firstTok, ok := ch.FirstToken(); ok && firstTok.Kind() == token.KindIdent &&
+					isMisplacedDeclKeyword(firstTok.Text()) {
+					next, nOK := nextTokenAfter(root, firstTok)
+					hasDot := nOK && next.Span().End <= ch.Span().End && next.Kind() == token.KindSymbol && next.Text() == "."
+					if !hasDot && ch.Span().Start <= offset && offset <= ch.Span().End {
+						out.fieldSlotMsg = cst.Node{}
+						break descend
+					}
+				}
+
+			case cst.KindEmptyDecl:
+				if inState.hasOpen() && fs.Start <= offset && offset < ch.Span().End {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
 
 			case cst.KindError:
-				lbrace, hasOpen := findChildSymbol(ch, "{")
-				if !hasOpen {
-					continue
-				}
-				rbrace, hasClose := findLastChildSymbol(ch, "}")
-				bodyStart := lbrace.Span().End
-				bodyEnd := max(fs.End, cLimit)
-				if hasClose && !nodeHasUnclosedDelimiter(ch) {
-					bodyEnd = rbrace.Span().Start
-				}
-				if offset >= bodyStart && offset <= bodyEnd {
+				lb, chBodyEnd, errEnd, hasLB := errBraceBounds(ch, cLimit)
+				if hasLB && lb.Span().End <= offset && offset <= chBodyEnd {
 					out.blockKind = cst.KindError
 					out.blockNode = ch
-					return
+					out.fieldSlotMsg = cst.Node{}
+					break descend
+				}
+				if errorChildBlocksFieldSlot(root, li, parent, prevCh, ch, hasLB, cLimit, errEnd, nextDeclStart, inState, atLeast2024, offset) {
+					out.fieldSlotMsg = cst.Node{}
+					break descend
 				}
 			}
 		}
+		break
 	}
 
-	walkChildren(root, pkg, root.FullSpan().End)
-	out.allowsVisibility = layout.origTree.Mode().AtLeastEdition2024() &&
+	out.allowsVisibility = atLeast2024 &&
 		(out.blockKind == cst.KindFile || out.blockKind == cst.KindMessageDecl || out.blockKind == cst.KindGroupDecl)
-	return out
+	return out, bodyStart, children, inBrack
 }
 
 func analyzeCursor(tree *syntax.Tree, offset int) cursorContext {
-	return analyzeCursorWithLayout(buildCursorTreeLayout(tree), offset)
+	return analyzeCursorWithPkg(tree, filePackage(tree), offset)
 }
 
-func analyzeCursorWithLayout(layout cursorTreeLayout, offset int) cursorContext {
-	tree := layout.origTree
+func analyzeCursorWithPkg(tree *syntax.Tree, pkg protoreflect.FullName, offset int) cursorContext {
 	if tree != nil {
 		offset = min(max(0, offset), tree.Root().FullSpan().End)
 	} else if offset < 0 {
 		offset = 0
 	}
-	cont := resolveCursorContainmentWithLayout(layout, offset)
-	tokensBefore := collectTokensBeforeOffset(tree, offset)
-	stmtToks := trimLeadingBrokenLineTokens(tree, cont.blockKind, sliceCurrentStatementTokens(tokensBefore), offset)
+	var childBuf [32]cst.Node
+	var brackBuf [33]childBrackState
+	cont, bodyStart, children, inBrack := descendCursorBlock(tree, pkg, offset, childBuf[:0], brackBuf[:0])
+	stmtToks := collectStatementTokensBeforeOffset(tree, cont, bodyStart, children, inBrack, offset)
 
 	completedToks := stmtToks
 	var activeTok cst.Token
@@ -178,7 +317,6 @@ func analyzeCursorWithLayout(layout cursorTreeLayout, offset int) cursorContext 
 		cursorContainment: cont,
 		offset:            offset,
 		inComment:         isOffsetInComment(tree, offset),
-		tokensBefore:      tokensBefore,
 		stmtToks:          stmtToks,
 		completedToks:     completedToks,
 		activeTok:         activeTok,
@@ -242,7 +380,7 @@ func optionLookupScopeAndAnchor(
 	cont cursorContainment,
 	optionsMsgFull protoreflect.FullName,
 ) (scope protoreflect.FullName, anchor protoreflect.FullName) {
-	pkg := filePackage(cont.layout.origTree)
+	pkg := cont.pkg
 	switch optionsMsgFull {
 	case "google.protobuf.FileOptions", "google.protobuf.ServiceOptions":
 		return pkg, descriptor.ScopeAnchor(pkg, "")
@@ -291,6 +429,251 @@ func nextTokenAfter(root cst.Node, tok cst.Token) (cst.Token, bool) {
 		return cst.Token{}, false
 	}
 	return next, true
+}
+
+func hasNewlineBetweenAdjacentTokens(first, second cst.Token) bool {
+	for tr := range first.Trailing() {
+		if tr.Kind() == token.TriviaNewline || strings.IndexByte(tr.Text(), '\n') >= 0 {
+			return true
+		}
+	}
+	for tr := range second.Leading() {
+		if tr.Kind() == token.TriviaNewline || strings.IndexByte(tr.Text(), '\n') >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNewlineBetweenNodes(prev, cur cst.Node) bool {
+	lastPrev, ok1 := prev.LastToken()
+	firstCur, ok2 := cur.FirstToken()
+	if !ok1 || !ok2 {
+		return false
+	}
+	return hasNewlineBetweenAdjacentTokens(lastPrev, firstCur)
+}
+
+type eqKind uint8
+
+const (
+	eqNone eqKind = iota
+	eqErr
+	eqOpt
+)
+
+type childBrackState struct {
+	compactDepth int
+	errDepth     int
+	angleDepth   int
+	errSawBrace  bool
+	errAngle     bool
+	afterEq      eqKind
+}
+
+func (s childBrackState) total() int {
+	return s.compactDepth + s.errDepth
+}
+
+func (s childBrackState) hasOpen() bool {
+	return s.total() > 0 || s.angleDepth > 0
+}
+
+func isCompactOptionsOpenBrack(tok cst.Token) bool {
+	p, _ := tok.Parent()
+	return p.Kind() == cst.KindCompactOptions
+}
+
+func isOptionDeclEq(tok cst.Token) bool {
+	p, _ := tok.Parent()
+	return p.Kind() == cst.KindOptionDecl || p.Kind() == cst.KindOptionAssign
+}
+
+func isInteriorAngleOptionSemi(tok cst.Token) bool {
+	errParent, _ := tok.Parent()
+	if errParent.Kind() != cst.KindError {
+		return false
+	}
+	optParent, _ := errParent.Parent()
+	return optParent.Kind() == cst.KindOptionDecl || optParent.Kind() == cst.KindOptionAssign
+}
+
+func interChildBoundEnd(li *span.LineIndex, spanEnd, fsEnd int, nextCh cst.Node, limitEnd int) int {
+	if nextCh.IsZero() {
+		return limitEnd
+	}
+	nextPos, _ := li.OffsetToPos(nextCh.Span().Start)
+	nextLineSpan, _ := li.LineSpan(nextPos.Line)
+	if nextLineSpan.Start > spanEnd {
+		return nextLineSpan.Start - 1
+	}
+	return max(fsEnd, nextCh.FullSpan().Start)
+}
+
+func tokenLineEnd(li *span.LineIndex, tok cst.Token) int {
+	pos, _ := li.OffsetToPos(tok.Span().Start)
+	lsp, _ := li.LineSpan(pos.Line)
+	return lsp.End
+}
+
+type outerDelimScanner struct {
+	braceDepth int
+	brackState childBrackState
+	parenDepth int
+	prevSym    string
+	prevTok    cst.Token
+}
+
+func newOuterDelimScanner(inState childBrackState) outerDelimScanner {
+	return outerDelimScanner{brackState: inState}
+}
+
+func (s *outerDelimScanner) brackDepth() int {
+	return s.brackState.total()
+}
+
+func (s *outerDelimScanner) hasUnclosedOuter() bool {
+	return s.braceDepth > 0 || s.brackState.hasOpen()
+}
+
+func (s *outerDelimScanner) clampErrBrackAtNewline() {
+	if s.braceDepth == 0 && s.brackState.errSawBrace {
+		s.brackState.errDepth = 0
+		s.brackState.errSawBrace = false
+		s.brackState.angleDepth = 0
+		s.brackState.errAngle = false
+		s.brackState.afterEq = eqNone
+	}
+}
+
+func (s *outerDelimScanner) advanceNewline(tok cst.Token) {
+	if !s.prevTok.IsZero() && hasNewlineBetweenAdjacentTokens(s.prevTok, tok) {
+		s.clampErrBrackAtNewline()
+	}
+}
+
+func (s *outerDelimScanner) step(tok cst.Token) {
+	s.advanceNewline(tok)
+	s.stepToken(tok)
+}
+
+func (s *outerDelimScanner) stepToken(tok cst.Token) {
+	s.prevTok = tok
+	wasAfterEq := s.brackState.afterEq
+	s.brackState.afterEq = eqNone
+	if tok.Kind() != token.KindSymbol {
+		s.prevSym = ""
+		return
+	}
+	txt := tok.Text()
+	switch txt {
+	case "{":
+		s.braceDepth++
+	case "}":
+		if s.braceDepth > 0 {
+			s.braceDepth--
+			if s.braceDepth == 0 {
+				s.parenDepth = 0
+				if s.brackState.errDepth > 0 || s.brackState.errAngle {
+					s.brackState.errSawBrace = true
+				}
+			}
+		}
+	default:
+		if s.braceDepth == 0 {
+			switch txt {
+			case "[":
+				if s.brackState.angleDepth == 0 {
+					if s.brackState.compactDepth > 0 || isCompactOptionsOpenBrack(tok) {
+						s.brackState.compactDepth++
+					} else {
+						s.brackState.errDepth++
+						s.brackState.errSawBrace = false
+					}
+				}
+			case "]":
+				if s.brackState.angleDepth == 0 {
+					if s.brackState.compactDepth > 0 {
+						s.brackState.compactDepth--
+						if s.brackState.compactDepth == 0 {
+							s.parenDepth = 0
+						}
+					} else if s.brackState.errDepth > 0 {
+						s.brackState.errDepth--
+						if s.brackState.errDepth == 0 {
+							s.brackState.errSawBrace = false
+							s.parenDepth = 0
+						}
+					}
+				}
+			case "(":
+				s.parenDepth++
+			case ")":
+				if s.parenDepth > 0 {
+					s.parenDepth--
+				}
+			case "=":
+				if isOptionDeclEq(tok) {
+					s.brackState.afterEq = eqOpt
+				} else {
+					s.brackState.afterEq = eqErr
+				}
+			case "<":
+				if s.brackState.angleDepth > 0 || wasAfterEq != eqNone {
+					if s.brackState.angleDepth == 0 && wasAfterEq == eqErr {
+						s.brackState.errAngle = true
+					}
+					s.brackState.angleDepth++
+				}
+			case ">":
+				if s.brackState.angleDepth > 0 {
+					s.brackState.angleDepth--
+					if s.brackState.angleDepth == 0 {
+						s.brackState.errAngle = false
+						if s.brackState.errDepth == 0 {
+							s.brackState.errSawBrace = false
+						}
+						s.parenDepth = 0
+					}
+				}
+			case ";":
+				if !(s.brackState.angleDepth > 0 && !s.brackState.errAngle && isInteriorAngleOptionSemi(tok)) {
+					s.brackState = childBrackState{}
+				}
+				s.parenDepth = 0
+			}
+		}
+	}
+	s.prevSym = txt
+}
+
+func scanNodeOuterDelims(n cst.Node) outerDelimScanner {
+	var s outerDelimScanner
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		s.step(tok)
+	}
+	return s
+}
+
+func nodeHasUnclosedDelimiter(n cst.Node) bool {
+	s := scanNodeOuterDelims(n)
+	return s.hasUnclosedOuter()
+}
+
+func nodeHasUnclosedBracketOrParen(n cst.Node) bool {
+	s := scanNodeOuterDelims(n)
+	return s.brackDepth() > 0 || s.parenDepth > 0
+}
+
+func tokensHaveUnclosedBracket(toks []cst.Token) bool {
+	var s outerDelimScanner
+	for _, tok := range toks {
+		s.step(tok)
+	}
+	return s.hasUnclosedOuter()
 }
 
 // parseSingleIdentPrefixSlot parses a slot that accepts at most one identifier
@@ -383,6 +766,41 @@ func parseQualifiedPrefixSlotWithFollowers(
 	return b.String(), span.Span{Start: toks[0].Span().Start, End: max(last.Span().End, offset)}, true
 }
 
+func canIdentContinueTrailingDotAcrossNewline(
+	root cst.Node,
+	li *span.LineIndex,
+	atLeast2024 bool,
+	next cst.Token,
+) bool {
+	if !isNonQualifiedTailIdent(next.Text(), atLeast2024) {
+		return true
+	}
+	afterNext, hasAfter := nextTokenAfter(root, next)
+	if !hasAfter {
+		return false
+	}
+	if afterNext.Kind() == token.KindSymbol {
+		switch afterNext.Text() {
+		case ".", ")", ">", "{":
+			return true
+		}
+		return false
+	}
+	if (next.Text() == "export" || next.Text() == "local") &&
+		afterNext.Kind() == token.KindIdent &&
+		afterNext.Text() != "message" && afterNext.Text() != "enum" {
+		nextPos, nOK := li.OffsetToPos(next.Span().Start)
+		if afterPos, aOK := li.OffsetToPos(afterNext.Span().Start); nOK && aOK && afterPos.Line == nextPos.Line {
+			return true
+		}
+		if tokAfterIdent, hasAfterIdent := nextTokenAfter(root, afterNext); hasAfterIdent &&
+			tokAfterIdent.Kind() == token.KindSymbol && tokAfterIdent.Text() == "=" {
+			return true
+		}
+	}
+	return false
+}
+
 // parseTypeRefPrefixSlot parses a type-reference slot (`[.]ident{.ident}[.]`),
 // extending ReplaceSpan.End across any trailing `.` and identifier segments of
 // the active qualified type reference so mid-chain completions (`de|p.v1.Msg`,
@@ -430,33 +848,10 @@ func parseTypeRefPrefixSlot(tree *syntax.Tree, toks []cst.Token, offset int) (st
 			if next.Kind() != token.KindIdent {
 				break
 			}
-			// Do not swallow a new statement on a later line after an incomplete trailing
-			// dot (`acme.dep.\n  string next = 1;`) when `next` is a scalar/declaration
-			// keyword, unless it continues a qualified type or delimiter (`app.v1.\n  local val = 2;`,
-			// `extend app.v1.\n  local {`, `rpc Call(app.v1.\n  local)`).
 			if curPos, cOK := li.OffsetToPos(curTok.Span().Start); cOK {
 				if nextPos, nOK := li.OffsetToPos(next.Span().Start); nOK && nextPos.Line > curPos.Line &&
-					isNonQualifiedTailIdent(next.Text(), atLeast2024) {
-					afterNext, hasAfter := nextTokenAfter(root, next)
-					allowAfterDot := false
-					if hasAfter && afterNext.Kind() == token.KindSymbol {
-						switch afterNext.Text() {
-						case ".", ")", ">", "{":
-							allowAfterDot = true
-						}
-					} else if hasAfter && (next.Text() == "export" || next.Text() == "local") &&
-						afterNext.Kind() == token.KindIdent &&
-						afterNext.Text() != "message" && afterNext.Text() != "enum" {
-						if afterPos, aOK := li.OffsetToPos(afterNext.Span().Start); aOK && afterPos.Line == nextPos.Line {
-							allowAfterDot = true
-						} else if tokAfterIdent, hasAfterIdent := nextTokenAfter(root, afterNext); hasAfterIdent &&
-							tokAfterIdent.Kind() == token.KindSymbol && tokAfterIdent.Text() == "=" {
-							allowAfterDot = true
-						}
-					}
-					if !allowAfterDot {
-						break
-					}
+					!canIdentContinueTrailingDotAcrossNewline(root, li, atLeast2024, next) {
+					break
 				}
 			}
 			curTok = next
@@ -491,82 +886,8 @@ func isFieldLabelKeyword(txt string) bool {
 	return txt == "optional" || txt == "repeated" || txt == "required"
 }
 
-func isTopLevelStarterKeyword(txt string, atLeast2024 bool) bool {
-	switch txt {
-	case "syntax", "edition", "import", "package", "option",
-		"message", "enum", "service", "extend":
-		return true
-	case "export", "local":
-		return atLeast2024
-	}
-	return false
-}
-
 func isNonQualifiedTailIdent(txt string, atLeast2024 bool) bool {
 	return isNonFieldStarterKeyword(txt, atLeast2024) || isFieldLabelKeyword(txt) || txt == "map" || syntax.IsScalarTypeName(txt)
-}
-
-func collectTokensBeforeOffset(tree *syntax.Tree, offset int) []cst.Token {
-	if tree == nil {
-		return nil
-	}
-	var out []cst.Token
-	for tok := range tree.Root().Tokens() {
-		if tok.Kind() == token.KindEOF {
-			break
-		}
-		if tok.Span().Start >= offset {
-			break
-		}
-		out = append(out, tok)
-	}
-	return out
-}
-
-func sliceCurrentStatementTokens(before []cst.Token) []cst.Token {
-	brackDepth := 0
-	braceDepth := 0
-	for i := len(before) - 1; i >= 0; i-- {
-		t := before[i]
-		if t.Kind() != token.KindSymbol {
-			continue
-		}
-		switch t.Text() {
-		case "]":
-			brackDepth++
-		case "[":
-			if brackDepth > 0 {
-				brackDepth--
-			}
-		case "}":
-			if brackDepth > 0 {
-				braceDepth++
-			} else if openIdx := findMatchingAggregateOpenBrace(before, i); openIdx >= 0 {
-				i = openIdx
-			} else {
-				return before[i+1:]
-			}
-		case "{":
-			if brackDepth > 0 && braceDepth > 0 {
-				braceDepth--
-			} else if brackDepth == 0 {
-				return before[i+1:]
-			}
-		case ";":
-			if brackDepth == 0 && braceDepth == 0 {
-				return before[i+1:]
-			}
-		}
-	}
-	return before
-}
-
-func blockAllowsFields(k cst.NodeKind) bool {
-	switch k {
-	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl, cst.KindExtendDecl:
-		return true
-	}
-	return false
 }
 
 func isAnyImportModifier(txt string) bool {
@@ -585,166 +906,509 @@ func isValidImportModifier(txt string, mode syntax.SyntaxMode) bool {
 	return false
 }
 
-// trimLeadingBrokenLineTokens drops tokens from an earlier unterminated line
-// (missing `;`) outside `[...]` and `{...}` containers whenever concatenating
-// the new line onto the accumulated prefix does not form a valid prefix of a
-// single Protocol Buffers statement in blockKind.
-func trimLeadingBrokenLineTokens(tree *syntax.Tree, blockKind cst.NodeKind, stmtToks []cst.Token, offset int) []cst.Token {
-	if tree == nil || len(stmtToks) == 0 {
-		return stmtToks
+func isDeclBlockNodeKind(k cst.NodeKind) bool {
+	switch k {
+	case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindOneofDecl,
+		cst.KindEnumDecl, cst.KindServiceDecl, cst.KindExtendDecl, cst.KindMethodDecl:
+		return true
+	default:
+		return false
 	}
-	li := tree.LineIndex()
-	curPos, ok := li.OffsetToPos(offset)
+}
+
+func isBalancedBraceErrorNode(ch cst.Node) bool {
+	if ch.Kind() != cst.KindError || scanNodeOuterDelims(ch).braceDepth != 0 {
+		return false
+	}
+	last, ok := ch.LastToken()
+	return ok && last.Kind() == token.KindSymbol && last.Text() == "}"
+}
+
+func unclosedCompactBrackState(n cst.Node) childBrackState {
+	for sub := range n.ChildNodes() {
+		if sub.Kind() == cst.KindCompactOptions {
+			return scanNodeOuterDelims(sub).brackState
+		}
+	}
+	return childBrackState{}
+}
+
+var builtinEnumValueOptionsFields = sync.OnceValue(func() protoreflect.FieldDescriptors {
+	d, _ := wkt.DescriptorSet().FindDescriptorByName("google.protobuf.EnumValueOptions")
+	return d.(protoreflect.MessageDescriptor).Fields()
+})
+
+func isBuiltinEnumValueOptionField(name string) bool {
+	return builtinEnumValueOptionsFields().ByName(protoreflect.Name(name)) != nil
+}
+
+func isBrackCommaOptionIdentChild(prev, cur cst.Node, compactBrackDepth int) bool {
+	if compactBrackDepth <= 0 {
+		return false
+	}
+	lastPrev, _ := prev.LastToken()
+	if lastPrev.Text() != "," {
+		return false
+	}
+	if isBareTypeRefFieldDecl(cur) {
+		return true
+	}
+	if ev, ok := syntax.CastEnumValueDecl(cur); ok {
+		if _, hasEq := ev.Equals(); !hasEq {
+			return true
+		}
+		if _, hasNum := ev.NumberElement(); hasNum {
+			return false
+		}
+		nm, _ := ev.NameToken()
+		return isBuiltinEnumValueOptionField(nm.Text())
+	}
+	return false
+}
+
+func advanceChildBrackState(prevCh, ch, nextCh cst.Node, inState childBrackState) childBrackState {
+	if isBrackCommaOptionIdentChild(prevCh, ch, inState.compactDepth) {
+		return inState
+	}
+	switch ch.Kind() {
+	case cst.KindFieldDecl, cst.KindGroupDecl, cst.KindExtensionsDecl, cst.KindEnumValueDecl:
+		return unclosedCompactBrackState(ch)
+	case cst.KindCompactOptions:
+		return scanNodeOuterDelims(ch).brackState
+	case cst.KindError:
+		s := newOuterDelimScanner(inState)
+		for tok := range ch.Tokens() {
+			if tok.Kind() == token.KindEOF {
+				break
+			}
+			s.step(tok)
+		}
+		if nextCh.Kind() != cst.KindError || hasNewlineBetweenNodes(ch, nextCh) {
+			s.clampErrBrackAtNewline()
+		}
+		return s.brackState
+	default:
+		return childBrackState{}
+	}
+}
+
+func isCompletedChildNode(ch cst.Node) bool {
+	if ch.Kind() == cst.KindEmptyDecl {
+		return true
+	}
+	if _, hasSemi := findLastChildSymbol(ch, ";"); hasSemi && !nodeHasUnclosedDelimiter(ch) {
+		return true
+	}
+	if isDeclBlockNodeKind(ch.Kind()) {
+		if _, hasLB := findChildSymbol(ch, "{"); hasLB {
+			if _, hasRB := findLastChildSymbol(ch, "}"); hasRB {
+				return true
+			}
+		}
+	}
+	return isBalancedBraceErrorNode(ch)
+}
+
+func isCompletedChildBeforeOffset(li *span.LineIndex, ch cst.Node, inState childBrackState, offset int) bool {
+	if ch.Kind() == cst.KindEmptyDecl {
+		return ch.Span().End <= offset
+	}
+	if ch.Kind() == cst.KindError {
+		s := newOuterDelimScanner(inState)
+		for tok := range ch.Tokens() {
+			if tok.Kind() == token.KindEOF || tok.Span().End > offset {
+				break
+			}
+			s.step(tok)
+			if !s.hasUnclosedOuter() && s.prevSym == ";" {
+				return true
+			}
+		}
+		if ch.Span().End > offset || s.braceDepth != 0 || s.brackState.compactDepth != 0 {
+			return false
+		}
+		if isBalancedBraceErrorNode(ch) && !s.hasUnclosedOuter() {
+			return true
+		}
+		if s.brackState.errSawBrace {
+			return offset > tokenLineEnd(li, s.prevTok)
+		}
+		return false
+	}
+	if semi, hasSemi := findLastChildSymbol(ch, ";"); hasSemi && semi.Span().End <= offset && !nodeHasUnclosedDelimiter(ch) {
+		return true
+	}
+	if isDeclBlockNodeKind(ch.Kind()) {
+		if _, hasLB := findChildSymbol(ch, "{"); hasLB {
+			if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB && rb.Span().End <= offset {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeSingleToken(n cst.Node) (cst.Token, bool) {
+	var only cst.Token
+	count := 0
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		count++
+		if count > 1 {
+			return cst.Token{}, false
+		}
+		only = tok
+	}
+	return only, count == 1
+}
+
+func isBareTypeRefFieldDecl(n cst.Node) bool {
+	fd, ok := syntax.CastFieldDecl(n)
 	if !ok {
-		return stmtToks
+		return false
 	}
-	mode := tree.Mode()
+	if _, hasLabel := fd.LabelToken(); hasLabel {
+		return false
+	}
+	if _, hasName := fd.NameToken(); hasName {
+		return false
+	}
+	if _, hasEq := fd.Equals(); hasEq {
+		return false
+	}
+	_, hasTR := fd.TypeRef()
+	return hasTR
+}
 
+func blockDeclNameToken(n cst.Node) (cst.Token, bool) {
+	switch n.Kind() {
+	case cst.KindMessageDecl:
+		md, _ := syntax.CastMessageDecl(n)
+		return md.NameToken()
+	case cst.KindGroupDecl:
+		gd, _ := syntax.CastGroupDecl(n)
+		return gd.NameToken()
+	case cst.KindEnumDecl:
+		ed, _ := syntax.CastEnumDecl(n)
+		return ed.NameToken()
+	case cst.KindOneofDecl:
+		od, _ := syntax.CastOneofDecl(n)
+		return od.NameToken()
+	case cst.KindServiceDecl:
+		sd, _ := syntax.CastServiceDecl(n)
+		return sd.NameToken()
+	default:
+		return cst.Token{}, false
+	}
+}
+
+func isUnbracedUnnamedBlockDecl(n cst.Node) bool {
+	switch n.Kind() {
+	case cst.KindMessageDecl, cst.KindEnumDecl, cst.KindOneofDecl, cst.KindServiceDecl:
+		_, hasLB := findChildSymbol(n, "{")
+		_, hasName := blockDeclNameToken(n)
+		return !hasLB && !hasName
+	default:
+		return false
+	}
+}
+
+func scanUnclosedParenOrMapAngle(toks []cst.Token) (unclosedParen, unclosedMapAngle bool) {
+	var scan outerDelimScanner
+	for i, t := range toks {
+		scan.step(t)
+		if t.Kind() == token.KindSymbol {
+			switch t.Text() {
+			case "<":
+				if i == 1 && toks[0].Kind() == token.KindIdent && toks[0].Text() == "map" {
+					unclosedMapAngle = true
+				}
+			case ">":
+				unclosedMapAngle = false
+			}
+		}
+	}
+	return scan.parenDepth > 0, unclosedMapAngle
+}
+
+func canChildContinuePrevNode(
+	tree *syntax.Tree,
+	cont cursorContainment,
+	mode syntax.SyntaxMode,
+	prev, cur cst.Node,
+	inState childBrackState,
+) bool {
+	if inState.hasOpen() && cur.Kind() == cst.KindError {
+		return true
+	}
+	if isBrackCommaOptionIdentChild(prev, cur, inState.compactDepth) {
+		return true
+	}
+	if isCompletedChildNode(prev) {
+		return false
+	}
+	if !hasNewlineBetweenNodes(prev, cur) {
+		return cur.Kind() == cst.KindError
+	}
+
+	lastPrev, okPrev := prev.LastToken()
+	firstCur, okCur := cur.FirstToken()
+	if !okPrev || !okCur {
+		return false
+	}
+	atLeast2024 := mode.AtLeastEdition2024()
+	root := tree.Root()
+	li := tree.LineIndex()
+
+	if nodeHasUnclosedBracketOrParen(prev) {
+		if cur.Kind() == cst.KindError {
+			return true
+		}
+	}
+
+	if isUnbracedUnnamedBlockDecl(prev) && (cur.Kind() == cst.KindError || isBareTypeRefFieldDecl(cur)) {
+		if onlyCur, okC := nodeSingleToken(cur); okC && onlyCur.Kind() == token.KindIdent &&
+			!isNonQualifiedTailIdent(onlyCur.Text(), atLeast2024) {
+			return true
+		}
+	}
+
+	if lastPrev.Kind() == token.KindSymbol {
+		switch lastPrev.Text() {
+		case ".":
+			if cur.Kind() == cst.KindError || isBareTypeRefFieldDecl(cur) {
+				if firstCur.Kind() == token.KindIdent {
+					return canIdentContinueTrailingDotAcrossNewline(root, li, atLeast2024, firstCur)
+				}
+			}
+			// Also allow `acme.dep.\n  local|` while user is actively typing `local` or `export`
+			// unless followed by `message` or `enum`.
+			if firstCur.Kind() == token.KindIdent && (firstCur.Text() == "export" || firstCur.Text() == "local") {
+				if cur.Kind() != cst.KindMessageDecl && cur.Kind() != cst.KindEnumDecl {
+					return true
+				}
+			}
+			return false
+
+		case "(":
+			return cur.Kind() == cst.KindError || isBareTypeRefFieldDecl(cur)
+
+		case ")":
+			if prev.Kind() == cst.KindMethodDecl && cur.Kind() == cst.KindError {
+				if only, ok := nodeSingleToken(cur); ok && only.Kind() == token.KindIdent && strings.HasPrefix("returns", only.Text()) {
+					return true
+				}
+			}
+
+		case "<":
+			if fd, ok := syntax.CastFieldDecl(prev); ok {
+				if _, isMap := fd.MapType(); isMap && isBareTypeRefFieldDecl(cur) {
+					if only, okOnly := nodeSingleToken(cur); okOnly && only.Kind() == token.KindIdent && isMapKeyScalarOrPrefix(only.Text()) {
+						return true
+					}
+				}
+			}
+
+		case ",":
+			if fd, ok := syntax.CastFieldDecl(prev); ok {
+				if _, isMap := fd.MapType(); isMap {
+					return cur.Kind() == cst.KindError || isBareTypeRefFieldDecl(cur)
+				}
+			}
+
+		case "=":
+			if cur.Kind() == cst.KindError &&
+				(prev.Kind() == cst.KindFieldDecl || prev.Kind() == cst.KindGroupDecl || prev.Kind() == cst.KindEnumValueDecl) &&
+				firstCur.Text() == "-" {
+				return true
+			}
+		}
+	}
+
+	if prev.Kind() == cst.KindMethodDecl && lastPrev.Kind() == token.KindIdent && lastPrev.Text() == "stream" {
+		return cur.Kind() == cst.KindError || isBareTypeRefFieldDecl(cur)
+	}
+
+	if onlyPrev, okOnly := nodeSingleToken(prev); okOnly && onlyPrev.Kind() == token.KindIdent {
+		switch onlyPrev.Text() {
+		case "export", "local":
+			if cont.allowsVisibility && cur.Kind() == cst.KindError {
+				if onlyCur, okC := nodeSingleToken(cur); okC && onlyCur.Kind() == token.KindIdent {
+					return true
+				}
+			}
+		case "import":
+			if prev.Kind() == cst.KindImportDecl && cur.Kind() == cst.KindError {
+				if onlyCur, okC := nodeSingleToken(cur); okC && onlyCur.Kind() == token.KindIdent {
+					for _, mod := range []string{"public", "weak", "option"} {
+						if isValidImportModifier(mod, mode) && strings.HasPrefix(mod, onlyCur.Text()) {
+							return true
+						}
+					}
+				}
+			}
+		case "optional", "repeated", "required":
+			if cur.Kind() == cst.KindError &&
+				(firstCur.Kind() == token.KindSymbol && firstCur.Text() == ".") {
+				return true
+			}
+		case "extend":
+			if prev.Kind() == cst.KindExtendDecl && cur.Kind() == cst.KindError &&
+				(firstCur.Kind() == token.KindSymbol && firstCur.Text() == ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func trimMultiLinePrefix(mode syntax.SyntaxMode, toks []cst.Token) []cst.Token {
+	if len(toks) <= 1 {
+		return toks
+	}
 	startIdx := 0
-	brackDepth := 0
-	braceDepth := 0
-
-	updateContainerDepth := func(tok cst.Token) {
-		if tok.Kind() != token.KindSymbol {
-			return
+	var scan outerDelimScanner
+	for i, tok := range toks {
+		scan.advanceNewline(tok)
+		if i > 0 && !scan.hasUnclosedOuter() && scan.parenDepth == 0 &&
+			hasNewlineBetweenAdjacentTokens(toks[i-1], tok) &&
+			!isIncompleteStatementPrefix(mode, toks[startIdx:i]) {
+			startIdx = i
+			scan = outerDelimScanner{}
 		}
-		switch tok.Text() {
-		case "[":
-			if braceDepth == 0 {
-				brackDepth++
+		scan.stepToken(tok)
+	}
+	return toks[startIdx:]
+}
+
+func firstChildTokenAtOrAfter(n cst.Node, offset int) (cst.Token, bool) {
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		if tok.Span().Start >= offset {
+			return tok, true
+		}
+	}
+	return cst.Token{}, false
+}
+
+func collectStatementTokensBeforeOffset(
+	tree *syntax.Tree,
+	cont cursorContainment,
+	bodyStart int,
+	children []cst.Node,
+	inBrack []childBrackState,
+	offset int,
+) []cst.Token {
+	if tree == nil || cont.blockKind == cst.KindError || cont.blockNode.IsZero() {
+		return nil
+	}
+	k := -1
+	for i, ch := range children {
+		if ch.Span().Start >= offset {
+			break
+		}
+		k = i
+	}
+	if k < 0 {
+		return nil
+	}
+
+	li := tree.LineIndex()
+	if isCompletedChildBeforeOffset(li, children[k], inBrack[k], offset) {
+		return nil
+	}
+
+	mode := tree.Mode()
+	startK := k
+	for startK > 0 {
+		if !canChildContinuePrevNode(tree, cont, mode, children[startK-1], children[startK], inBrack[startK]) {
+			break
+		}
+		startK--
+	}
+
+	var tokBuf [64]cst.Token
+	toks := tokBuf[:0]
+	for idx := startK; idx <= k; idx++ {
+		for tok := range children[idx].Tokens() {
+			if tok.Kind() == token.KindEOF || tok.Span().Start >= offset {
+				break
 			}
-		case "]":
-			if braceDepth == 0 && brackDepth > 0 {
-				brackDepth--
-			}
-		case "{":
-			if brackDepth == 0 {
-				braceDepth++
-			}
-		case "}":
-			if brackDepth == 0 && braceDepth > 0 {
-				braceDepth--
+			if tok.Span().Start >= bodyStart {
+				toks = append(toks, tok)
 			}
 		}
 	}
-
-	prevEndPos, pOK := li.OffsetToPos(max(stmtToks[0].Span().Start, stmtToks[0].Span().End-1))
-	prevEndLine := 0
-	if pOK {
-		prevEndLine = prevEndPos.Line
-	}
-	updateContainerDepth(stmtToks[0])
-
-	for i := 1; i < len(stmtToks); i++ {
-		tok := stmtToks[i]
-		tp, tOK := li.OffsetToPos(tok.Span().Start)
-		tokLine := prevEndLine
-		if tOK {
-			tokLine = tp.Line
-		}
-		if tokLine > prevEndLine && brackDepth == 0 && braceDepth == 0 {
-			lineToks, la := collectLineTokensFromTree(tree, tok)
-			if !canContinueSingleStatementAcrossNewline(blockKind, mode, stmtToks[startIdx:i], lineToks, la) {
-				startIdx = i
-			}
-		}
-		ep, eOK := li.OffsetToPos(max(tok.Span().Start, tok.Span().End-1))
-		if eOK {
-			prevEndLine = ep.Line
-		} else {
-			prevEndLine = tokLine
-		}
-		updateContainerDepth(tok)
+	if len(toks) == 0 {
+		return nil
 	}
 
-	if curPos.Line > prevEndLine && brackDepth == 0 && braceDepth == 0 {
-		prevStmt := stmtToks[startIdx:]
-		nextTok, hasNext := nextTokenAfter(tree.Root(), stmtToks[len(stmtToks)-1])
-		if !hasNext {
-			if !isIncompleteStatementPrefix(mode, prevStmt) {
-				return nil
-			}
-			return prevStmt
+	isInvalidSplitImport := false
+	if children[k].Kind() == cst.KindImportDecl {
+		if imp, ok := syntax.CastImportDecl(children[k]); ok && isCrossNewlineInvalidImportModifier(mode, imp) {
+			isInvalidSplitImport = true
 		}
-		if nextTok.Kind() == token.KindSymbol && (nextTok.Text() == "}" || nextTok.Text() == ";") {
-			if !isIncompleteStatementPrefix(mode, prevStmt) {
-				return nil
-			}
-			return prevStmt
-		}
-		if np, nOK := li.OffsetToPos(nextTok.Span().Start); nOK && np.Line > curPos.Line {
-			if !isIncompleteStatementPrefix(mode, prevStmt) {
-				return nil
-			}
-			return prevStmt
-		}
-		lineToks, la := collectLineTokensFromTree(tree, nextTok)
-		if !canContinueSingleStatementAcrossNewline(blockKind, mode, prevStmt, lineToks, la) {
+	}
+
+	isCompletedSingle := startK == k && children[k].Kind() != cst.KindError &&
+		!isInvalidSplitImport && isCompletedChildNode(children[k])
+	if isCompletedSingle {
+		return slices.Clone(toks)
+	}
+
+	if children[k].Kind() == cst.KindError || isInvalidSplitImport {
+		toks = trimMultiLinePrefix(mode, toks)
+		if len(toks) == 0 {
 			return nil
 		}
 	}
-	return stmtToks[startIdx:]
-}
 
-type lineLookahead struct {
-	termSym       string
-	afterTok      cst.Token
-	hasAfter      bool
-	afterAfterTok cst.Token
-	hasAfterAfter bool
-}
+	lastTok := toks[len(toks)-1]
+	if offset > lastTok.Span().End {
+		curPos, cOK := li.OffsetToPos(offset)
+		lastEndPos, lOK := li.OffsetToPos(max(lastTok.Span().Start, lastTok.Span().End-1))
+		if cOK && lOK && curPos.Line > lastEndPos.Line {
+			if offset < children[k].Span().End {
+				if children[k].Kind() != cst.KindError {
+					if nextInChild, hasNext := firstChildTokenAtOrAfter(children[k], offset); hasNext {
+						if np, nOK := li.OffsetToPos(nextInChild.Span().Start); nOK && np.Line == curPos.Line &&
+							nextInChild.Kind() == token.KindSymbol && nextInChild.Text() == "." {
+							return slices.Clone(toks)
+						}
+					}
+				}
+				if !tokensHaveUnclosedBracket(toks) && !isIncompleteStatementPrefix(mode, toks) {
+					return nil
+				}
+				return slices.Clone(toks)
+			}
 
-func collectLineTokensFromTree(tree *syntax.Tree, firstTok cst.Token) ([]cst.Token, lineLookahead) {
-	var out []cst.Token
-	cur := firstTok
-	for {
-		if cur.Kind() == token.KindSymbol {
-			switch cur.Text() {
-			case ";", "{", "}", "[":
-				return out, lineLookahead{termSym: cur.Text()}
+			hasNextSiblingOnCurLine := false
+			nextSiblingContinues := false
+			if k+1 < len(children) {
+				if firstNext, okNext := children[k+1].FirstToken(); okNext {
+					if np, nOK := li.OffsetToPos(firstNext.Span().Start); nOK && np.Line == curPos.Line {
+						hasNextSiblingOnCurLine = true
+						nextSiblingContinues = canChildContinuePrevNode(tree, cont, mode, children[k], children[k+1], inBrack[k+1])
+					}
+				}
+			}
+			if hasNextSiblingOnCurLine && !nextSiblingContinues {
+				return nil
+			}
+			if !tokensHaveUnclosedBracket(toks) && !nextSiblingContinues {
+				if !isIncompleteStatementPrefix(mode, toks) {
+					return nil
+				}
 			}
 		}
-		out = append(out, cur)
-		next, ok := nextTokenAfter(tree.Root(), cur)
-		if !ok {
-			return out, lineLookahead{}
-		}
-		if hasNewlineBetweenAdjacentTokens(cur, next) {
-			after2, ok2 := nextTokenAfter(tree.Root(), next)
-			return out, lineLookahead{
-				afterTok:      next,
-				hasAfter:      true,
-				afterAfterTok: after2,
-				hasAfterAfter: ok2,
-			}
-		}
-		cur = next
 	}
-}
 
-func collectLineTokensFromSlice(tail []cst.Token) ([]cst.Token, lineLookahead) {
-	var out []cst.Token
-	for i, cur := range tail {
-		if i > 0 && hasNewlineBetweenAdjacentTokens(tail[i-1], cur) {
-			la := lineLookahead{
-				afterTok: cur,
-				hasAfter: true,
-			}
-			if i+1 < len(tail) {
-				la.afterAfterTok = tail[i+1]
-				la.hasAfterAfter = true
-			}
-			return out, la
-		}
-		if cur.Kind() == token.KindSymbol {
-			switch cur.Text() {
-			case ";", "{", "}", "[":
-				return out, lineLookahead{termSym: cur.Text()}
-			}
-		}
-		out = append(out, cur)
-	}
-	return out, lineLookahead{}
+	return slices.Clone(toks)
 }
 
 func isIncompleteStatementPrefix(mode syntax.SyntaxMode, prevStmt []cst.Token) bool {
@@ -761,41 +1425,13 @@ func isIncompleteStatementPrefix(mode syntax.SyntaxMode, prevStmt []cst.Token) b
 			return len(prevStmt) == 2 && prevStmt[0].Kind() == token.KindIdent && prevStmt[0].Text() == "map"
 		}
 	}
-	openParens := 0
-	openMapAngle := false
-	for i, t := range prevStmt {
-		if t.Kind() == token.KindSymbol {
-			switch t.Text() {
-			case "(":
-				openParens++
-			case ")":
-				if openParens > 0 {
-					openParens--
-				}
-			case "<":
-				if i == 1 && prevStmt[0].Kind() == token.KindIdent && prevStmt[0].Text() == "map" {
-					openMapAngle = true
-				}
-			case ">":
-				openMapAngle = false
-			}
-		}
-	}
-	if openParens > 0 || openMapAngle {
+	openParen, openMapAngle := scanUnclosedParenOrMapAngle(prevStmt)
+	if openParen || openMapAngle {
 		return true
 	}
 	firstTxt := prevStmt[0].Text()
 	if len(prevStmt) == 1 && prevStmt[0].Kind() == token.KindIdent {
-		switch firstTxt {
-		case "syntax", "edition", "package", "import", "option",
-			"optional", "repeated", "required",
-			"message", "enum", "service", "oneof", "extend",
-			"extensions", "reserved", "rpc", "group":
-			return true
-		case "export", "local":
-			return atLeast2024
-		}
-		return false
+		return isNonFieldStarterKeyword(firstTxt, atLeast2024) || isFieldLabelKeyword(firstTxt)
 	}
 	if last.Kind() != token.KindIdent {
 		return false
@@ -817,1273 +1453,279 @@ func isIncompleteStatementPrefix(mode syntax.SyntaxMode, prevStmt []cst.Token) b
 	return false
 }
 
-func stripClosedBracketSpans(raw []cst.Token, splitIdx int) ([]cst.Token, int, bool, bool) {
-	var out []cst.Token
-	adjSplit := splitIdx
-	hadCompact := false
-	afterCompact := false
-	for i := 0; i < len(raw); i++ {
-		t := raw[i]
-		if t.Kind() == token.KindSymbol && t.Text() == "[" {
-			hadCompact = true
-			depth := 1
-			j := i + 1
-			for j < len(raw) && depth > 0 {
-				if raw[j].Kind() == token.KindSymbol {
-					if raw[j].Text() == "[" {
-						depth++
-					} else if raw[j].Text() == "]" {
-						depth--
-					}
-				}
-				j++
-			}
-			removed := j - i
-			if i < splitIdx {
-				if j <= splitIdx {
-					adjSplit -= removed
-				} else {
-					adjSplit = len(out)
-				}
-			}
-			i = j - 1
-			continue
-		}
-		if hadCompact {
-			afterCompact = true
-		}
-		out = append(out, t)
-	}
-	return out, adjSplit, hadCompact, afterCompact
-}
+type declKwFlags uint8
 
-func canContinueSingleStatementAcrossNewline(
-	blockKind cst.NodeKind,
-	mode syntax.SyntaxMode,
-	prevStmt []cst.Token,
-	nextLine []cst.Token,
-	la lineLookahead,
-) bool {
-	if len(prevStmt) == 0 {
-		return false
-	}
-	if len(nextLine) == 0 && (la.termSym == "" || la.termSym == "}") {
-		return false
-	}
-	if len(nextLine) >= 1 && nextLine[0].Kind() == token.KindIdent && nextLine[0].Text() == "map" {
-		if len(nextLine) >= 2 && nextLine[1].Kind() == token.KindSymbol && nextLine[1].Text() == "<" {
-			return false
-		}
-		if len(nextLine) == 1 && la.termSym == "" && la.hasAfter && la.afterTok.Kind() == token.KindSymbol && la.afterTok.Text() == "<" {
-			return false
-		}
-	}
+const (
+	kwNonFieldStarter   declKwFlags = 1 << iota // unconditional non-field declaration starter
+	kwVisibilityStarter                         // Edition 2024+ `export` / `local` visibility starter
+	kwMisplacedDecl                             // declaration keyword disallowed as bare unlabelled field type
+	kwMsgMemberDecl                             // intercepted before field parsing in message or group bodies
+	kwOneofMemberDecl                           // intercepted before field parsing in oneof bodies (`option`)
+	kwUnbracedBlockHdr                          // introduces a `{ ... }` declaration block when incomplete
+	kwTwoNodeBlockStart                         // decl starter that can precede an illegal `{ ... }` KindError
+)
 
-	combined := make([]cst.Token, 0, len(prevStmt)+len(nextLine))
-	combined = append(combined, prevStmt...)
-	splitIdx := len(combined)
-	combined = append(combined, nextLine...)
-
-	toks, adjSplit, hadCompact, afterCompact := stripClosedBracketSpans(combined, splitIdx)
-	if afterCompact || len(toks) == 0 {
-		return false
-	}
-	if hadCompact && la.termSym == "[" {
-		return false
-	}
-	return isValidSingleStatementPrefix(blockKind, mode, toks, adjSplit, hadCompact, la)
-}
-
-func tokenFollowedBySymbol(toks []cst.Token, idx int, la lineLookahead, sym string) bool {
-	if idx+1 < len(toks) {
-		return toks[idx+1].Kind() == token.KindSymbol && toks[idx+1].Text() == sym
-	}
-	if la.termSym != "" {
-		return la.termSym == sym
-	}
-	return la.hasAfter && la.afterTok.Kind() == token.KindSymbol && la.afterTok.Text() == sym
-}
-
-func isValidSingleStatementPrefix(
-	blockKind cst.NodeKind,
-	mode syntax.SyntaxMode,
-	toks []cst.Token,
-	splitIdx int,
-	hadCompact bool,
-	la lineLookahead,
-) bool {
-	termSym := la.termSym
-	atLeast2024 := mode.AtLeastEdition2024()
-	forbidVis := atLeast2024 && (blockKind == cst.KindFile || blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl)
-	first := toks[0]
-	if first.Kind() == token.KindSymbol {
-		if first.Text() == "." && blockAllowsFields(blockKind) {
-			return isValidFieldOrMapOrGroupPrefix(blockKind, forbidVis, toks, splitIdx, hadCompact, la)
-		}
-		return false
-	}
-	if first.Kind() != token.KindIdent {
-		return false
-	}
-
-	switch first.Text() {
-	case "syntax", "edition":
-		if blockKind == cst.KindFile {
-			if hadCompact || (termSym != "" && termSym != ";") || len(toks) > 3 {
-				return false
-			}
-			if len(toks) >= 2 && (toks[1].Kind() != token.KindSymbol || toks[1].Text() != "=") {
-				return false
-			}
-			if len(toks) == 3 && toks[2].Kind() != token.KindString {
-				return false
-			}
-			if termSym == ";" && len(toks) < 3 {
-				return false
-			}
-			return true
-		}
-
-	case "package":
-		if blockKind == cst.KindFile {
-			if hadCompact || (termSym != "" && termSym != ";") || len(toks) < 2 {
-				return false
-			}
-			for i := 1; i < len(toks); i++ {
-				if i%2 == 1 {
-					if toks[i].Kind() != token.KindIdent {
-						return false
-					}
-					if i >= splitIdx && isTopLevelStarterKeyword(toks[i].Text(), atLeast2024) {
-						if !tokenFollowedBySymbol(toks, i, la, ".") {
-							return false
-						}
-					}
-				} else if toks[i].Kind() != token.KindSymbol || toks[i].Text() != "." {
-					return false
-				}
-			}
-			if termSym == ";" && len(toks)%2 == 1 {
-				return false
-			}
-			return true
-		}
-
-	case "import":
-		if blockKind == cst.KindFile {
-			if hadCompact || (termSym != "" && termSym != ";") || len(toks) < 2 {
-				return false
-			}
-			i := 1
-			if toks[i].Kind() == token.KindIdent &&
-				(isValidImportModifier(toks[i].Text(), mode) || (i < splitIdx && isAnyImportModifier(toks[i].Text()))) {
-				i++
-				if i >= len(toks) {
-					return termSym == ""
-				}
-			}
-			for ; i < len(toks); i++ {
-				if toks[i].Kind() != token.KindString {
-					return false
-				}
-			}
-			return true
-		}
-
+func classifyDeclKeyword(kw string) declKwFlags {
+	switch kw {
+	case "syntax", "edition", "package", "import":
+		return kwNonFieldStarter | kwMisplacedDecl
+	case "service", "rpc":
+		return kwNonFieldStarter | kwMisplacedDecl | kwUnbracedBlockHdr | kwTwoNodeBlockStart
+	case "message", "enum", "extend", "oneof":
+		return kwNonFieldStarter | kwMisplacedDecl | kwMsgMemberDecl | kwUnbracedBlockHdr | kwTwoNodeBlockStart
+	case "reserved", "extensions":
+		return kwNonFieldStarter | kwMisplacedDecl | kwMsgMemberDecl | kwTwoNodeBlockStart
 	case "option":
-		if blockKind != cst.KindExtendDecl {
-			if hadCompact {
-				return false
-			}
-			return isValidOptionStatementPrefix(forbidVis, toks, splitIdx, la)
-		}
-
-	case "reserved":
-		if blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl || blockKind == cst.KindEnumDecl {
-			if hadCompact || (termSym != "" && termSym != ";") {
-				return false
-			}
-			return isValidReservedPrefix(mode, toks[1:], max(0, splitIdx-1), termSym)
-		}
-
-	case "extensions":
-		if blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl {
-			if termSym != "" && termSym != ";" && termSym != "[" {
-				return false
-			}
-			return isValidExtensionsPrefix(toks[1:], termSym)
-		}
-
-	case "service":
-		if blockKind == cst.KindFile {
-			if hadCompact || (termSym != "" && termSym != "{") || len(toks) != 2 {
-				return false
-			}
-			return toks[1].Kind() == token.KindIdent &&
-				!(1 >= splitIdx && isNonQualifiedTailIdent(toks[1].Text(), atLeast2024) && !tokenFollowedBySymbol(toks, 1, la, "{"))
-		}
-
-	case "message", "enum":
-		if blockKind == cst.KindFile || blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl {
-			if hadCompact || (termSym != "" && termSym != "{") || len(toks) != 2 {
-				return false
-			}
-			return toks[1].Kind() == token.KindIdent &&
-				!(1 >= splitIdx && isNonQualifiedTailIdent(toks[1].Text(), atLeast2024) && !tokenFollowedBySymbol(toks, 1, la, "{"))
-		}
-
-	case "oneof":
-		if blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl {
-			if hadCompact || (termSym != "" && termSym != "{") || len(toks) != 2 {
-				return false
-			}
-			return toks[1].Kind() == token.KindIdent &&
-				!(1 >= splitIdx && isNonQualifiedTailIdent(toks[1].Text(), atLeast2024) && !tokenFollowedBySymbol(toks, 1, la, "{"))
-		}
-
+		return kwNonFieldStarter | kwMsgMemberDecl | kwOneofMemberDecl | kwTwoNodeBlockStart
 	case "export", "local":
-		if forbidVis {
-			if hadCompact || (termSym != "" && termSym != "{") || len(toks) > 3 {
-				return false
-			}
-			if len(toks) >= 2 && (toks[1].Kind() != token.KindIdent || (toks[1].Text() != "message" && toks[1].Text() != "enum")) {
-				return false
-			}
-			if len(toks) == 3 {
-				if toks[2].Kind() != token.KindIdent ||
-					(2 >= splitIdx && isNonQualifiedTailIdent(toks[2].Text(), atLeast2024) && !tokenFollowedBySymbol(toks, 2, la, "{")) {
-					return false
-				}
-			} else if termSym == "{" {
-				return false
-			}
-			return true
-		}
-
-	case "extend":
-		if blockKind == cst.KindFile || blockKind == cst.KindMessageDecl || blockKind == cst.KindGroupDecl {
-			if hadCompact || (termSym != "" && termSym != "{") || len(toks) < 2 {
-				return false
-			}
-			_, ok := consumeQualTypeTokens(toks, 1, splitIdx, forbidVis, false, false, "{", la)
-			if !ok {
-				return false
-			}
-			if termSym == "{" && toks[len(toks)-1].Kind() == token.KindSymbol && toks[len(toks)-1].Text() == "." {
-				return false
-			}
-			return true
-		}
-
-	case "rpc":
-		if blockKind == cst.KindServiceDecl {
-			if hadCompact || (termSym != "" && termSym != "{" && termSym != ";") {
-				return false
-			}
-			return isValidRPCPrefix(forbidVis, toks, splitIdx, la)
-		}
+		return kwVisibilityStarter | kwUnbracedBlockHdr
+	case "group":
+		return kwNonFieldStarter
+	default:
+		return 0
 	}
-
-	if blockKind == cst.KindEnumDecl {
-		if termSym != "" && termSym != ";" && termSym != "[" {
-			return false
-		}
-		if len(toks) > 4 {
-			return false
-		}
-		if len(toks) >= 2 && (toks[1].Kind() != token.KindSymbol || toks[1].Text() != "=") {
-			return false
-		}
-		if len(toks) == 2 {
-			return termSym == ""
-		}
-		i := 2
-		if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "-" {
-			i++
-			if i >= len(toks) {
-				return termSym == ""
-			}
-		}
-		if toks[i].Kind() != token.KindInt {
-			return false
-		}
-		return i+1 == len(toks)
-	}
-
-	if blockAllowsFields(blockKind) {
-		return isValidFieldOrMapOrGroupPrefix(blockKind, forbidVis, toks, splitIdx, hadCompact, la)
-	}
-	return false
 }
 
-func isAllowedQualTypeIdent(
-	toks []cst.Token,
-	idx int,
-	afterDot bool,
-	allowVisType bool,
-	forbidVis bool,
-	endDelim string,
-	la lineLookahead,
-) bool {
-	txt := toks[idx].Text()
-	if !isNonQualifiedTailIdent(txt, forbidVis) {
-		return true
-	}
-	if tokenFollowedBySymbol(toks, idx, la, ".") {
-		return true
-	}
-	if endDelim != "" && tokenFollowedBySymbol(toks, idx, la, endDelim) {
-		return true
-	}
-	if (afterDot || endDelim != "" || allowVisType) && (txt == "export" || txt == "local") {
-		if idx+1 < len(toks) && toks[idx+1].Kind() == token.KindIdent &&
-			toks[idx+1].Text() != "message" && toks[idx+1].Text() != "enum" {
-			return true
-		}
-		if idx+1 == len(toks) && la.termSym == "" && la.hasAfter &&
-			la.afterTok.Kind() == token.KindIdent &&
-			la.afterTok.Text() != "message" && la.afterTok.Text() != "enum" &&
-			la.hasAfterAfter && la.afterAfterTok.Kind() == token.KindSymbol && la.afterAfterTok.Text() == "=" {
-			return true
-		}
-	}
-	return false
+func isNonFieldStarterKeyword(kw string, atLeastEdition2024 bool) bool {
+	f := classifyDeclKeyword(kw)
+	return f&kwNonFieldStarter != 0 || (atLeastEdition2024 && f&kwVisibilityStarter != 0)
 }
 
-func consumeQualTypeTokens(
-	toks []cst.Token,
-	start, splitIdx int,
-	forbidVis, allowVisType, stopAtNonType bool,
-	endDelim string,
-	la lineLookahead,
-) (int, bool) {
-	i := start
-	if i >= len(toks) {
-		return i, true
-	}
-	hasLeadingDot := false
-	if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "." {
-		hasLeadingDot = true
-		i++
-		if i >= len(toks) {
-			return i, true
-		}
-	}
-	if toks[i].Kind() != token.KindIdent {
-		return i, false
-	}
-	if !hasLeadingDot {
-		if !isAllowedQualTypeIdent(toks, i, false, allowVisType, forbidVis, endDelim, la) {
-			return i, false
-		}
-	} else if (i == splitIdx || i == splitIdx+1) &&
-		!isAllowedQualTypeIdent(toks, i, true, false, forbidVis, endDelim, la) {
-		return i, false
-	}
-	i++
-	for i < len(toks) && toks[i].Kind() == token.KindSymbol && toks[i].Text() == "." {
-		i++
-		if i >= len(toks) {
-			return i, true
-		}
-		if toks[i].Kind() != token.KindIdent {
-			return i, false
-		}
-		if (i == splitIdx || i == splitIdx+1) &&
-			!isAllowedQualTypeIdent(toks, i, true, false, forbidVis, endDelim, la) {
-			return i, false
-		}
-		i++
-	}
-	if !stopAtNonType && i != len(toks) {
-		return i, false
-	}
-	return i, true
+func isMisplacedDeclKeyword(kw string) bool {
+	return classifyDeclKeyword(kw)&kwMisplacedDecl != 0
 }
 
-func isValidOptionStatementPrefix(
-	forbidVis bool,
-	toks []cst.Token,
-	splitIdx int,
-	la lineLookahead,
-) bool {
-	termSym := la.termSym
-	i := 1
-	if i >= len(toks) {
-		return termSym == ""
-	}
-	for {
-		if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "(" {
-			i++
-			if i >= len(toks) {
-				return termSym == ""
-			}
-			nextIdx, ok := consumeQualTypeTokens(toks, i, splitIdx, forbidVis, false, true, ")", la)
-			if !ok {
-				return false
-			}
-			i = nextIdx
-			if i >= len(toks) {
-				return termSym == ""
-			}
-			if toks[i].Kind() != token.KindSymbol || toks[i].Text() != ")" {
-				return false
-			}
-			i++
-		} else if toks[i].Kind() == token.KindIdent {
-			if i >= splitIdx && isNonQualifiedTailIdent(toks[i].Text(), forbidVis) {
-				if !tokenFollowedBySymbol(toks, i, la, ".") &&
-					!tokenFollowedBySymbol(toks, i, la, "=") {
-					return false
-				}
-			}
-			i++
-		} else {
-			return false
-		}
-
-		if i >= len(toks) {
-			return termSym == ""
-		}
-		if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "." {
-			i++
-			if i >= len(toks) {
-				return termSym == ""
-			}
-			continue
-		}
-		break
-	}
-
-	if toks[i].Kind() != token.KindSymbol || toks[i].Text() != "=" {
+func isBlockInterceptedNonFieldKeyword(blockKind cst.NodeKind, allowsVisibility bool, kw string) bool {
+	f := classifyDeclKeyword(kw)
+	switch blockKind {
+	case cst.KindMessageDecl, cst.KindGroupDecl:
+		return f&kwMsgMemberDecl != 0 || (allowsVisibility && f&kwVisibilityStarter != 0)
+	case cst.KindOneofDecl:
+		return f&kwOneofMemberDecl != 0
+	default:
 		return false
 	}
-	i++
-	if i >= len(toks) {
-		return termSym == "" || termSym == "{"
-	}
+}
 
-	switch toks[i].Kind() {
-	case token.KindString:
-		for ; i < len(toks); i++ {
-			if toks[i].Kind() != token.KindString {
+func isNewlineCompletedDecl(ch cst.Node) bool {
+	if nodeHasUnclosedDelimiter(ch) {
+		return false
+	}
+	switch ch.Kind() {
+	case cst.KindOptionDecl:
+		od, _ := syntax.CastOptionDecl(ch)
+		_, hasVal := od.ValueElement()
+		last, _ := ch.LastToken()
+		return (hasVal && last.Text() != "-") || last.Text() == ">"
+	case cst.KindReservedDecl:
+		last, _ := ch.LastToken()
+		txt := last.Text()
+		return txt != "reserved" && txt != "," && txt != "to"
+	case cst.KindExtensionsDecl:
+		last, _ := ch.LastToken()
+		txt := last.Text()
+		return txt != "extensions" && txt != "," && txt != "to"
+	default:
+		return false
+	}
+}
+
+func isNonFieldBlockStart(root, ch, errNode cst.Node, parentAllowsVis bool) bool {
+	if fd, ok := syntax.CastFieldDecl(ch); ok {
+		if _, hasEq := fd.Equals(); hasEq {
+			return false
+		}
+	}
+	if hasNewlineBetweenNodes(ch, errNode) && isNewlineCompletedDecl(ch) {
+		return false
+	}
+	sawVis := false
+	for _, n := range [2]cst.Node{ch, errNode} {
+		for tok := range n.Tokens() {
+			txt := tok.Text()
+			if isFieldLabelKeyword(txt) {
+				continue
+			}
+			if txt == "export" || txt == "local" {
+				sawVis = true
+				continue
+			}
+			if txt == "{" {
+				return !sawVis || parentAllowsVis
+			}
+			if classifyDeclKeyword(txt)&kwTwoNodeBlockStart == 0 {
 				return false
 			}
+			next, _ := nextTokenAfter(root, tok)
+			return next.Text() != "."
 		}
-		return termSym == "" || termSym == ";"
-	case token.KindInt, token.KindFloat:
-		return i+1 == len(toks) && (termSym == "" || termSym == ";")
-	case token.KindIdent:
-		if isNonQualifiedTailIdent(toks[i].Text(), forbidVis) {
-			return false
-		}
-		return i+1 == len(toks) && (termSym == "" || termSym == ";")
-	case token.KindSymbol:
-		if toks[i].Text() != "-" {
-			return false
-		}
-		i++
-		if i >= len(toks) {
-			return termSym == ""
-		}
-		if i+1 != len(toks) {
-			return false
-		}
-		if toks[i].Kind() == token.KindInt || toks[i].Kind() == token.KindFloat ||
-			(toks[i].Kind() == token.KindIdent && (toks[i].Text() == "inf" || toks[i].Text() == "nan")) {
-			return termSym == "" || termSym == ";"
-		}
-		return false
 	}
 	return false
 }
 
-func isValidReservedPrefix(mode syntax.SyntaxMode, toks []cst.Token, splitIdx int, termSym string) bool {
-	if len(toks) == 0 {
-		return termSym == ""
+// isNegativeGroupTagErrorTail reports whether (prevCh, errCh) is a Proto2
+// group declaration ending in `=` followed by a KindError tail beginning with `-`.
+func isNegativeGroupTagErrorTail(prevCh, errCh cst.Node) bool {
+	if prevCh.Kind() != cst.KindGroupDecl || errCh.Kind() != cst.KindError {
+		return false
 	}
-	atLeast2024 := mode.AtLeastEdition2024()
-	if toks[0].Kind() == token.KindString {
-		if mode.IsEdition() {
-			return false
-		}
-		prevComma := true
-		for _, t := range toks {
-			if t.Kind() == token.KindString {
-				prevComma = false
-				continue
-			}
-			if t.Kind() == token.KindSymbol && t.Text() == "," && !prevComma {
-				prevComma = true
-				continue
-			}
-			return false
-		}
-		return !(termSym == ";" && prevComma)
+	lastPrev, okPrev := prevCh.LastToken()
+	if !okPrev || lastPrev.Kind() != token.KindSymbol || lastPrev.Text() != "=" {
+		return false
 	}
-	if toks[0].Kind() == token.KindIdent {
-		if !mode.IsEdition() {
-			return false
+	firstErr, okErr := errCh.FirstToken()
+	return okErr && firstErr.Kind() == token.KindSymbol && firstErr.Text() == "-"
+}
+
+func errNodeHasBraceBeforeSemi(errNode cst.Node) bool {
+	for tok := range errNode.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
 		}
-		for i, t := range toks {
-			if i%2 == 0 {
-				if t.Kind() != token.KindIdent || (i >= splitIdx && isNonQualifiedTailIdent(t.Text(), atLeast2024)) {
-					return false
-				}
-			} else if t.Kind() != token.KindSymbol || t.Text() != "," {
+		if tok.Kind() == token.KindSymbol {
+			switch tok.Text() {
+			case ";":
 				return false
-			}
-		}
-		return !(termSym == ";" && len(toks)%2 == 0)
-	}
-	return isValidRangeListPrefix(toks, true, termSym)
-}
-
-func isValidExtensionsPrefix(toks []cst.Token, termSym string) bool {
-	return isValidRangeListPrefix(toks, false, termSym)
-}
-
-func isValidRangeListPrefix(toks []cst.Token, allowSigned bool, termSym string) bool {
-	if len(toks) == 0 {
-		return termSym == ""
-	}
-	i := 0
-	for {
-		if allowSigned && toks[i].Kind() == token.KindSymbol && toks[i].Text() == "-" {
-			i++
-			if i >= len(toks) {
-				return termSym == ""
-			}
-		}
-		if toks[i].Kind() != token.KindInt {
-			return false
-		}
-		i++
-		if i >= len(toks) {
-			return true
-		}
-		if toks[i].Kind() == token.KindIdent && toks[i].Text() == "to" {
-			i++
-			if i >= len(toks) {
-				return termSym == ""
-			}
-			if toks[i].Kind() == token.KindIdent && toks[i].Text() == "max" {
-				i++
-			} else {
-				if allowSigned && toks[i].Kind() == token.KindSymbol && toks[i].Text() == "-" {
-					i++
-					if i >= len(toks) {
-						return termSym == ""
-					}
-				}
-				if toks[i].Kind() != token.KindInt {
-					return false
-				}
-				i++
-			}
-			if i >= len(toks) {
+			case "{":
 				return true
 			}
 		}
-		if toks[i].Kind() != token.KindSymbol || toks[i].Text() != "," {
-			return false
-		}
-		i++
-		if i >= len(toks) {
-			return termSym == ""
-		}
 	}
-}
-
-func isValidRPCPrefix(
-	forbidVis bool,
-	toks []cst.Token,
-	splitIdx int,
-	la lineLookahead,
-) bool {
-	termSym := la.termSym
-	if len(toks) < 2 {
-		return termSym == ""
-	}
-	if toks[1].Kind() != token.KindIdent ||
-		(1 >= splitIdx && isNonQualifiedTailIdent(toks[1].Text(), forbidVis) &&
-			!tokenFollowedBySymbol(toks, 1, la, "(")) {
-		return false
-	}
-	consumeParam := func(idx int) (int, bool, bool) {
-		if idx >= len(toks) {
-			return idx, false, termSym == ""
-		}
-		if toks[idx].Kind() != token.KindSymbol || toks[idx].Text() != "(" {
-			return idx, false, false
-		}
-		idx++
-		if idx >= len(toks) {
-			return idx, false, termSym == ""
-		}
-		if toks[idx].Kind() == token.KindIdent && toks[idx].Text() == "stream" {
-			if !tokenFollowedBySymbol(toks, idx, la, ".") &&
-				!tokenFollowedBySymbol(toks, idx, la, ")") {
-				idx++
-				if idx >= len(toks) {
-					return idx, false, termSym == ""
-				}
-			}
-		}
-		endIdx, ok := consumeQualTypeTokens(toks, idx, splitIdx, forbidVis, false, true, ")", la)
-		if !ok {
-			return idx, false, false
-		}
-		idx = endIdx
-		if idx >= len(toks) {
-			return idx, false, termSym == ""
-		}
-		if toks[idx].Kind() != token.KindSymbol || toks[idx].Text() != ")" {
-			return idx, false, false
-		}
-		return idx + 1, true, true
-	}
-
-	i, doneIn, okIn := consumeParam(2)
-	if !okIn || !doneIn {
-		return okIn
-	}
-	if i >= len(toks) {
-		return termSym == ""
-	}
-	if toks[i].Kind() != token.KindIdent || toks[i].Text() != "returns" {
-		return false
-	}
-	i++
-	if i >= len(toks) {
-		return termSym == ""
-	}
-	i, doneOut, okOut := consumeParam(i)
-	if !okOut || !doneOut {
-		return okOut
-	}
-	return i == len(toks)
-}
-
-func isValidFieldOrMapOrGroupPrefix(
-	blockKind cst.NodeKind,
-	forbidVis bool,
-	toks []cst.Token,
-	splitIdx int,
-	hadCompact bool,
-	la lineLookahead,
-) bool {
-	termSym := la.termSym
-	var i int
-	if toks[0].Kind() == token.KindIdent && toks[0].Text() == "map" &&
-		len(toks) >= 2 && toks[1].Kind() == token.KindSymbol && toks[1].Text() == "<" {
-		if blockKind != cst.KindMessageDecl && blockKind != cst.KindGroupDecl {
-			return false
-		}
-		if termSym == "{" {
-			return false
-		}
-		if len(toks) == 2 {
-			return termSym == "" && !hadCompact
-		}
-		if toks[2].Kind() != token.KindIdent {
-			return false
-		}
-		if len(toks) == 3 && 2 >= splitIdx && !tokenFollowedBySymbol(toks, 2, la, ",") {
-			if !isMapKeyScalarOrPrefix(toks[2].Text()) {
-				return false
-			}
-			return termSym == "" && !hadCompact
-		}
-		if !syntax.IsMapKeyScalarTypeName(toks[2].Text()) {
-			return false
-		}
-		if len(toks) == 3 {
-			return termSym == "" && !hadCompact
-		}
-		if toks[3].Kind() != token.KindSymbol || toks[3].Text() != "," {
-			return false
-		}
-		if len(toks) == 4 {
-			return termSym == "" && !hadCompact
-		}
-		i = 4
-		if toks[i].Kind() == token.KindIdent && syntax.IsScalarTypeName(toks[i].Text()) {
-			i++
-		} else {
-			nextIdx, ok := consumeQualTypeTokens(toks, i, splitIdx, forbidVis, false, true, ">", la)
-			if !ok {
-				return false
-			}
-			i = nextIdx
-			if toks[i-1].Kind() == token.KindSymbol && toks[i-1].Text() == "." && i < len(toks) {
-				return false
-			}
-		}
-		if i >= len(toks) {
-			return termSym == "" && !hadCompact
-		}
-		if toks[i].Kind() != token.KindSymbol || toks[i].Text() != ">" {
-			return false
-		}
-		i++
-	} else {
-		hadLabel := false
-		if toks[i].Kind() == token.KindIdent && isFieldLabelKeyword(toks[i].Text()) {
-			if blockKind == cst.KindOneofDecl {
-				return false
-			}
-			hadLabel = true
-			i++
-			if i >= len(toks) {
-				return termSym == "" && !hadCompact
-			}
-		}
-
-		if toks[i].Kind() == token.KindIdent && toks[i].Text() == "group" {
-			if (!hadLabel && blockKind != cst.KindOneofDecl) || termSym == ";" {
-				return false
-			}
-			i++
-			if i >= len(toks) {
-				return termSym == "" && !hadCompact
-			}
-			if toks[i].Kind() != token.KindIdent ||
-				(i >= splitIdx && (!isASCIIUpperIdentStart(toks[i].Text()) || isNonQualifiedTailIdent(toks[i].Text(), forbidVis)) &&
-					!tokenFollowedBySymbol(toks, i, la, "=")) {
-				return false
-			}
-			i++
-			if i >= len(toks) {
-				return termSym == "" && !hadCompact
-			}
-			if toks[i].Kind() != token.KindSymbol || toks[i].Text() != "=" {
-				return false
-			}
-			i++
-			if i >= len(toks) {
-				return termSym == "" && !hadCompact
-			}
-			if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "-" {
-				i++
-				if i >= len(toks) {
-					return termSym == "" && !hadCompact
-				}
-			}
-			if toks[i].Kind() != token.KindInt {
-				return false
-			}
-			return i+1 == len(toks)
-		}
-
-		if termSym == "{" {
-			return false
-		}
-		if toks[i].Kind() == token.KindIdent && (syntax.IsScalarTypeName(toks[i].Text()) || toks[i].Text() == "map") {
-			if tokenFollowedBySymbol(toks, i, la, ".") {
-				return false
-			}
-			i++
-		} else {
-			nextIdx, ok := consumeQualTypeTokens(toks, i, splitIdx, forbidVis, hadLabel, true, "", la)
-			if !ok {
-				return false
-			}
-			i = nextIdx
-			if toks[i-1].Kind() == token.KindSymbol && toks[i-1].Text() == "." && i < len(toks) {
-				return false
-			}
-		}
-	}
-
-	if i >= len(toks) {
-		return termSym == "" && !hadCompact
-	}
-	if toks[i].Kind() != token.KindIdent {
-		return false
-	}
-	if i == splitIdx {
-		if !tokenFollowedBySymbol(toks, i, la, "=") {
-			return false
-		}
-	}
-	i++
-	if i >= len(toks) {
-		return !hadCompact && (termSym == "" || termSym == ";")
-	}
-	if toks[i].Kind() != token.KindSymbol || toks[i].Text() != "=" {
-		return false
-	}
-	i++
-	if i >= len(toks) {
-		return !hadCompact && (termSym == "" || termSym == ";")
-	}
-	if toks[i].Kind() == token.KindSymbol && toks[i].Text() == "-" {
-		i++
-		if i >= len(toks) {
-			return !hadCompact && (termSym == "" || termSym == ";")
-		}
-	}
-	if toks[i].Kind() != token.KindInt {
-		return false
-	}
-	return i+1 == len(toks)
-}
-
-// findMatchingAggregateOpenBrace checks whether before[closeIdx] (`}`) closes an
-// option aggregate `{ ... }` value preceded by `=`, returning the index of `{`
-// when it does and -1 when `}` closes a declaration block (`message`, `enum`, etc.).
-func findMatchingAggregateOpenBrace(before []cst.Token, closeIdx int) int {
-	depth := 1
-	for j := closeIdx - 1; j >= 0; j-- {
-		if before[j].Kind() != token.KindSymbol {
-			continue
-		}
-		switch before[j].Text() {
-		case "}":
-			depth++
-		case "{":
-			depth--
-			if depth == 0 {
-				if j > 0 && before[j-1].Kind() == token.KindSymbol && before[j-1].Text() == "=" {
-					return j
-				}
-				return -1
-			}
-		}
-	}
-	return -1
-}
-
-type fieldSlotResolver struct {
-	ctx         cursorContext
-	offset      int
-	mode        syntax.SyntaxMode
-	atLeast2024 bool
-	best        cst.Node
+	return false
 }
 
 // resolveFieldSlotMessage returns the innermost enclosing KindMessageDecl or
 // KindGroupDecl when ctx sits in a legal field or bare `oneof|` prefix slot of
-// that message/group body, and a zero cst.Node otherwise.
+// that message or group body, and a zero cst.Node otherwise.
 func resolveFieldSlotMessage(ctx cursorContext) cst.Node {
-	if ctx.tree == nil || ctx.layout.structTree == nil || ctx.inComment {
+	if ctx.tree == nil || ctx.inComment || ctx.fieldSlotMsg.IsZero() ||
+		tokensHaveUnclosedBracket(ctx.stmtToks) || isBlockedByStatementKeyword(ctx) {
 		return cst.Node{}
 	}
-	mode := ctx.tree.Mode()
-	r := fieldSlotResolver{
-		ctx:         ctx,
-		offset:      ctx.offset,
-		mode:        mode,
-		atLeast2024: mode.AtLeastEdition2024(),
-	}
-	root := ctx.layout.structTree.Root()
-	r.walk(root, root.FullSpan().End)
-	if r.best.IsZero() || r.isBlockedByBlankedSpan() || r.isBlockedByStatementKeyword() {
-		return cst.Node{}
-	}
-	return r.best
+	return ctx.fieldSlotMsg
 }
 
-func (r *fieldSlotResolver) parentAllowsVisibility(parent cst.Node) bool {
-	return r.atLeast2024 && (parent.Kind() == cst.KindMessageDecl || parent.Kind() == cst.KindGroupDecl)
-}
-
-func (r *fieldSlotResolver) checkUnterminatedNode(parent, ch cst.Node, cLimit int) (handled, isNonField bool) {
-	prevToks, okPrev := isUnterminatedPreErrorNode(ch)
-	if !okPrev {
-		return false, false
+func hasCompactOptionsContainingOffset(n cst.Node, cLimit, nextDeclStart, offset int) bool {
+	if nextDeclStart >= 0 && offset >= nextDeclStart {
+		return false
 	}
-	return true, offsetIsNonFieldInErrorTokens(
-		prevToks,
-		max(ch.FullSpan().End, cLimit),
-		r.offset,
-		r.parentAllowsVisibility(parent),
-		parent.Kind() == cst.KindOneofDecl,
-		r.mode,
-	)
-}
-
-func (r *fieldSlotResolver) hasCompactOptionsContainingOffset(n cst.Node, cLimit int) bool {
 	for sub := range n.ChildNodes() {
 		if sub.Kind() != cst.KindCompactOptions {
 			continue
 		}
 		subEnd := sub.Span().End
 		if nodeHasUnclosedDelimiter(sub) {
-			subEnd = max(sub.FullSpan().End, cLimit)
+			subEnd = cLimit
 		}
-		if sub.Span().Start <= r.offset && r.offset <= subEnd {
+		if sub.Span().Start <= offset && offset <= subEnd {
 			return true
 		}
 	}
 	return false
+}
+
+func errBraceBounds(errNode cst.Node, defaultEnd int) (lb cst.Token, bodyEnd, closeEnd int, hasLB bool) {
+	lb, hasLB = findChildSymbol(errNode, "{")
+	if !hasLB {
+		return cst.Token{}, defaultEnd, defaultEnd, false
+	}
+	bodyEnd = defaultEnd
+	closeEnd = defaultEnd
+	if rb, hasRB := findLastChildSymbol(errNode, "}"); hasRB && scanNodeOuterDelims(errNode).braceDepth == 0 {
+		bodyEnd = rb.Span().Start
+		closeEnd = rb.Span().End
+	}
+	return lb, bodyEnd, closeEnd, true
 }
 
 // checkTwoNodeIllegalBlock detects illegal two-node error-recovered blocks
 // (such as `service Svc { ... }` or `export service\n Svc { ... }` inside a
 // message body) with zero trivia cracks.
-func (r *fieldSlotResolver) checkTwoNodeIllegalBlock(children []cst.Node, idx, childBound int) (handled, reject bool) {
-	if idx+1 >= len(children) || children[idx+1].Kind() != cst.KindError || !isNonFieldBlockStart(children[idx]) {
-		return false, false
+func checkTwoNodeIllegalBlock(root cst.Node, li *span.LineIndex, children []cst.Node, idx, childBound int, parentAllowsVis bool, offset int) (handled, enterErr, reject bool) {
+	if idx+1 >= len(children) || children[idx+1].Kind() != cst.KindError ||
+		isCompletedChildNode(children[idx]) || !errNodeHasBraceBeforeSemi(children[idx+1]) ||
+		!isNonFieldBlockStart(root, children[idx], children[idx+1], parentAllowsVis) {
+		return false, false, false
 	}
 	errNode := children[idx+1]
-	if !errNodeHasBlockBraceHeader(errNode) {
-		return false, false
-	}
-	nextLimit := childBound
+	var nextAfter cst.Node
 	if idx+2 < len(children) {
-		nextLimit = children[idx+2].FullSpan().Start
+		nextAfter = children[idx+2]
 	}
-	errCloseEnd := max(errNode.FullSpan().End, nextLimit)
-	if errRB, hasErrRB := findLastChildSymbol(errNode, "}"); hasErrRB && !nodeHasUnclosedDelimiter(errNode) {
-		errCloseEnd = errRB.Span().End
+	nextLimit := interChildBoundEnd(li, errNode.Span().End, errNode.FullSpan().End, nextAfter, childBound)
+	lb, errBodyEnd, errCloseEnd, _ := errBraceBounds(errNode, nextLimit)
+	if lb.Span().End <= offset && offset <= errBodyEnd {
+		return true, true, true
 	}
-	if children[idx].Span().Start <= r.offset && r.offset <= errCloseEnd {
-		return true, true
+	if children[idx].Span().Start <= offset && offset <= errCloseEnd {
+		return true, false, true
 	}
-	return true, false
+	return true, false, false
 }
 
-// checkCoalescedPreErrorRun coalesces an unterminated statement node immediately
-// preceding a `cst.KindError` sibling (such as `repeated string\n reserved 2 to 4;`
-// where the parser consumed `reserved` as the field name into `children[idx]`
-// and left `2 to 4;` in `children[idx+1]`).
-func (r *fieldSlotResolver) checkCoalescedPreErrorRun(
-	parent cst.Node,
-	children []cst.Node,
-	idx, childBound int,
-) (newIdx int, handled, reject bool) {
-	if idx+1 >= len(children) || children[idx+1].Kind() != cst.KindError {
-		return idx, false, false
-	}
-	ch := children[idx]
-	prevToks, okPrev := isUnterminatedPreErrorNode(ch)
-	if !okPrev {
-		return idx, false, false
-	}
-	errToks := slices.Clone(prevToks)
-	errFullEnd := ch.FullSpan().End
-	cLimit := childBound
-	for idx+1 < len(children) && children[idx+1].Kind() == cst.KindError {
-		idx++
-		for tok := range children[idx].Tokens() {
-			if tok.Kind() == token.KindEOF {
-				break
-			}
-			errToks = append(errToks, tok)
-		}
-		errFullEnd = children[idx].FullSpan().End
-		cLimit = childBound
-		if idx+1 < len(children) {
-			cLimit = children[idx+1].FullSpan().Start
-		}
-		if !tokensHaveUnclosedDelimiter(errToks) {
-			break
-		}
-	}
-	nonField := offsetIsNonFieldInErrorTokens(
-		errToks,
-		max(errFullEnd, cLimit),
-		r.offset,
-		r.parentAllowsVisibility(parent),
-		parent.Kind() == cst.KindOneofDecl,
-		r.mode,
-	)
-	return idx, true, nonField
-}
-
-func (r *fieldSlotResolver) visitMessageOrGroup(parent, ch cst.Node, cLimit int) (stop bool) {
-	if ch.Kind() == cst.KindGroupDecl && r.hasCompactOptionsContainingOffset(ch, cLimit) {
-		r.best = cst.Node{}
+func errorChildBlocksFieldSlot(
+	root cst.Node,
+	li *span.LineIndex,
+	parent, prevCh, ch cst.Node,
+	hasLB bool,
+	boundEnd, errEnd, nextDeclStart int,
+	inState childBrackState,
+	atLeast2024 bool,
+	offset int,
+) bool {
+	if offsetInBracketOrBraceNode(li, ch, inState, boundEnd, nextDeclStart, offset) {
 		return true
 	}
-	lb, hasLB := findChildSymbol(ch, "{")
-	if !hasLB {
-		if ch.Kind() == cst.KindMessageDecl {
-			if handled, nonField := r.checkUnterminatedNode(parent, ch, cLimit); handled {
-				if nonField {
-					r.best = cst.Node{}
-					return true
-				}
-				return false
-			}
-			end := max(ch.FullSpan().End, cLimit)
-			if ch.Span().Start <= r.offset && r.offset <= end {
-				r.best = cst.Node{}
-				return true
-			}
-		}
-		return false
-	}
-	bodyStart := lb.Span().End
-	if ch.Span().Start <= r.offset && r.offset < bodyStart {
-		if ch.Kind() == cst.KindMessageDecl {
-			r.best = cst.Node{}
-		}
-		return true
-	}
-	bodyEnd := max(ch.FullSpan().End, cLimit)
-	if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-		bodyEnd = rb.Span().Start
-	}
-	if bodyStart <= r.offset && r.offset <= bodyEnd {
-		r.best = ch
-		r.walk(ch, bodyEnd)
-		return true
-	}
-	return false
-}
-
-func (r *fieldSlotResolver) visitOneofOrExtend(parent, ch cst.Node, cLimit int, clearBestOnBody bool) (stop bool) {
-	lb, hasLB := findChildSymbol(ch, "{")
-	if !hasLB {
-		if handled, nonField := r.checkUnterminatedNode(parent, ch, cLimit); handled {
-			if nonField {
-				r.best = cst.Node{}
-				return true
-			}
+	if hasLB {
+		if isNegativeGroupTagErrorTail(prevCh, ch) {
 			return false
 		}
-		end := max(ch.FullSpan().End, cLimit)
-		if ch.Span().Start <= r.offset && r.offset <= end {
-			r.best = cst.Node{}
-			return true
-		}
+		return ch.Span().Start <= offset && offset <= errEnd
+	}
+	firstTok, ok := ch.FirstToken()
+	if !ok || firstTok.Kind() != token.KindIdent {
 		return false
 	}
-	bodyStart := lb.Span().End
-	if ch.Span().Start <= r.offset && r.offset < bodyStart {
-		r.best = cst.Node{}
-		return true
+	kw := firstTok.Text()
+	firstHasDot := false
+	if next, nOK := nextTokenAfter(root, firstTok); nOK &&
+		next.Span().End <= ch.Span().End && next.Kind() == token.KindSymbol && next.Text() == "." {
+		firstHasDot = true
 	}
-	bodyEnd := max(ch.FullSpan().End, cLimit)
-	if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-		bodyEnd = rb.Span().Start
+	parentAllowsVis := atLeast2024 && (parent.Kind() == cst.KindMessageDecl || parent.Kind() == cst.KindGroupDecl)
+	isNonField := false
+	if kw == "oneof" && parent.Kind() != cst.KindOneofDecl {
+		isNonField = ch.Span().End > firstTok.Span().End || offset > firstTok.Span().End
+	} else if isBlockInterceptedNonFieldKeyword(parent.Kind(), parentAllowsVis, kw) {
+		isNonField = true
+	} else if isMisplacedDeclKeyword(kw) && !firstHasDot {
+		isNonField = true
 	}
-	if bodyStart <= r.offset && r.offset <= bodyEnd {
-		if clearBestOnBody {
-			r.best = cst.Node{}
-		}
-		r.walk(ch, bodyEnd)
-		return true
-	}
-	return false
-}
-
-func (r *fieldSlotResolver) visitErrorRun(parent cst.Node, children []cst.Node, idx, childBound, cLimit int) (newIdx int, reject bool) {
-	var errToks []cst.Token
-	appendErrToks := func(n cst.Node) {
-		for tok := range n.Tokens() {
-			if tok.Kind() == token.KindEOF {
-				break
-			}
-			errToks = append(errToks, tok)
-		}
-	}
-	appendErrToks(children[idx])
-	errFullEnd := children[idx].FullSpan().End
-	for idx+1 < len(children) && children[idx+1].Kind() == cst.KindError && tokensHaveUnclosedDelimiter(errToks) {
-		idx++
-		appendErrToks(children[idx])
-		errFullEnd = children[idx].FullSpan().End
-		cLimit = childBound
-		if idx+1 < len(children) {
-			cLimit = children[idx+1].FullSpan().Start
-		}
-	}
-	nonField := offsetIsNonFieldInErrorTokens(
-		errToks,
-		max(errFullEnd, cLimit),
-		r.offset,
-		r.parentAllowsVisibility(parent),
-		parent.Kind() == cst.KindOneofDecl,
-		r.mode,
-	)
-	return idx, nonField
-}
-
-func (r *fieldSlotResolver) walk(parent cst.Node, childBound int) {
-	children := slices.Collect(parent.ChildNodes())
-	for i := 0; i < len(children); i++ {
-		ch := children[i]
-		cLimit := childBound
-		if i+1 < len(children) {
-			cLimit = children[i+1].FullSpan().Start
-		}
-
-		if handled, reject := r.checkTwoNodeIllegalBlock(children, i, childBound); handled {
-			if reject {
-				r.best = cst.Node{}
-				return
-			}
-			i++
-			continue
-		}
-
-		if nextIdx, handled, reject := r.checkCoalescedPreErrorRun(parent, children, i, childBound); handled {
-			if reject {
-				r.best = cst.Node{}
-				return
-			}
-			i = nextIdx
-			continue
-		}
-
-		switch ch.Kind() {
-		case cst.KindMessageDecl, cst.KindGroupDecl:
-			if r.visitMessageOrGroup(parent, ch, cLimit) {
-				return
-			}
-
-		case cst.KindOneofDecl:
-			if r.visitOneofOrExtend(parent, ch, cLimit, false) {
-				return
-			}
-
-		case cst.KindExtendDecl:
-			if r.visitOneofOrExtend(parent, ch, cLimit, true) {
-				return
-			}
-
-		case cst.KindEnumDecl, cst.KindServiceDecl, cst.KindMethodDecl:
-			_, hasLB := findChildSymbol(ch, "{")
-			_, hasSemi := findLastChildSymbol(ch, ";")
-			if !hasLB && !hasSemi {
-				if handled, nonField := r.checkUnterminatedNode(parent, ch, cLimit); handled {
-					if nonField {
-						r.best = cst.Node{}
-						return
-					}
-					continue
-				}
-			}
-			end := max(ch.FullSpan().End, cLimit)
-			if hasLB {
-				if rb, hasRB := findLastChildSymbol(ch, "}"); hasRB {
-					end = rb.Span().End
-				}
-			}
-			if ch.Span().Start <= r.offset && r.offset <= end {
-				r.best = cst.Node{}
-				return
-			}
-
-		case cst.KindOptionDecl, cst.KindReservedDecl, cst.KindExtensionsDecl:
-			semi, hasSemi := findLastChildSymbol(ch, ";")
-			if hasSemi && !nodeHasUnclosedDelimiter(ch) {
-				if ch.Span().Start <= r.offset && r.offset < semi.Span().End {
-					r.best = cst.Node{}
-					return
-				}
-				continue
-			}
-			if handled, nonField := r.checkUnterminatedNode(parent, ch, cLimit); handled {
-				if nonField {
-					r.best = cst.Node{}
-					return
-				}
-				continue
-			}
-			end := ch.Span().End
-			if nodeHasUnclosedDelimiter(ch) {
-				end = max(ch.FullSpan().End, cLimit)
-			}
-			if ch.Span().Start <= r.offset && r.offset <= end {
-				r.best = cst.Node{}
-				return
-			}
-
-		case cst.KindCompactOptions, cst.KindMessageLiteral:
-			end := ch.Span().End
-			if nodeHasUnclosedDelimiter(ch) {
-				end = max(ch.FullSpan().End, cLimit)
-			}
-			if ch.Span().Start <= r.offset && r.offset <= end {
-				r.best = cst.Node{}
-				return
-			}
-
-		case cst.KindFieldDecl:
-			if handled, nonField := r.checkUnterminatedNode(parent, ch, cLimit); handled {
-				if nonField {
-					r.best = cst.Node{}
-					return
-				}
-				continue
-			}
-			if r.hasCompactOptionsContainingOffset(ch, cLimit) {
-				r.best = cst.Node{}
-				return
-			}
-
-		case cst.KindError:
-			nextIdx, reject := r.visitErrorRun(parent, children, i, childBound, cLimit)
-			i = nextIdx
-			if reject {
-				r.best = cst.Node{}
-				return
-			}
-		}
-	}
-}
-
-func (r *fieldSlotResolver) isBlockedByBlankedSpan() bool {
-	bestStart := r.best.Span().Start
-	for _, b := range r.ctx.layout.blanked {
-		if b.msgOwnerStart == bestStart && r.offset >= b.span.Start && r.offset < b.span.End {
-			bAllowsVis := r.atLeast2024 && (b.parentKind == cst.KindMessageDecl || b.parentKind == cst.KindGroupDecl)
-			if offsetIsNonFieldInErrorTokens(
-				b.preHeaderToks,
-				b.span.End,
-				r.offset,
-				bAllowsVis,
-				b.parentKind == cst.KindOneofDecl,
-				r.mode,
-			) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (r *fieldSlotResolver) isBlockedByStatementKeyword() bool {
-	if len(r.ctx.stmtToks) == 0 || r.ctx.stmtToks[0].Kind() != token.KindIdent {
+	if !isNonField {
 		return false
 	}
-	kw := r.ctx.stmtToks[0].Text()
-	if kw == "oneof" && (r.ctx.blockKind == cst.KindMessageDecl || r.ctx.blockKind == cst.KindGroupDecl) {
-		return len(r.ctx.stmtToks) > 1 || r.offset > r.ctx.stmtToks[0].Span().End
+	if semi, hasSemi := findLastChildSymbol(ch, ";"); hasSemi {
+		return ch.Span().Start <= offset && offset < semi.Span().End
 	}
-	if isBlockInterceptedNonFieldKeyword(r.ctx.blockKind, r.ctx.allowsVisibility, kw) {
-		return true
+	end := ch.Span().End
+	if classifyDeclKeyword(kw)&kwUnbracedBlockHdr != 0 {
+		end = boundEnd
 	}
-	return isMisplacedDeclKeyword(kw) && !stmtFirstIdentFollowedByDot(r.ctx.tree, r.ctx.stmtToks)
+	return ch.Span().Start <= offset && offset <= end
 }
 
-func isBlockInterceptedNonFieldKeyword(blockKind cst.NodeKind, allowsVisibility bool, kw string) bool {
-	switch blockKind {
-	case cst.KindMessageDecl, cst.KindGroupDecl:
-		switch kw {
-		case "message", "enum", "oneof", "reserved", "extensions", "extend", "option":
-			return true
-		case "export", "local":
-			return allowsVisibility
-		}
-	case cst.KindOneofDecl:
-		return kw == "option"
+func isBlockedByStatementKeyword(ctx cursorContext) bool {
+	if len(ctx.stmtToks) == 0 || ctx.stmtToks[0].Kind() != token.KindIdent {
+		return false
 	}
-	return false
-}
-
-func isMisplacedDeclKeyword(kw string) bool {
-	switch kw {
-	case "service", "rpc", "syntax", "edition", "package", "import",
-		"message", "enum", "oneof", "reserved", "extensions", "extend":
+	kw := ctx.stmtToks[0].Text()
+	if kw == "oneof" && (ctx.blockKind == cst.KindMessageDecl || ctx.blockKind == cst.KindGroupDecl) {
+		return len(ctx.stmtToks) > 1 || ctx.offset > ctx.stmtToks[0].Span().End
+	}
+	if isBlockInterceptedNonFieldKeyword(ctx.blockKind, ctx.allowsVisibility, kw) {
 		return true
 	}
-	return false
+	return isMisplacedDeclKeyword(kw) && !stmtFirstIdentFollowedByDot(ctx.tree, ctx.stmtToks)
 }
 
 func stmtFirstIdentFollowedByDot(tree *syntax.Tree, stmtToks []cst.Token) bool {
@@ -2097,52 +1739,52 @@ func stmtFirstIdentFollowedByDot(tree *syntax.Tree, stmtToks []cst.Token) bool {
 	return false
 }
 
-func offsetInBracketOrBraceTokens(toks []cst.Token, boundEnd, offset int) bool {
-	brackDepth := 0
-	brackStart := -1
-	braceDepth := 0
-	braceStart := -1
-	for _, tok := range toks {
-		if tok.Kind() != token.KindSymbol {
-			continue
+func offsetInBracketOrBraceNode(
+	li *span.LineIndex,
+	n cst.Node,
+	inState childBrackState,
+	boundEnd, nextDeclStart, offset int,
+) bool {
+	s := newOuterDelimScanner(inState)
+	outerStart := n.FullSpan().Start
+	for tok := range n.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
 		}
-		sp := tok.Span()
-		switch tok.Text() {
-		case "[":
-			if braceDepth == 0 {
-				if brackDepth == 0 {
-					brackStart = sp.Start
-				}
-				brackDepth++
+		prevTok := s.prevTok
+		wasOpen := s.hasUnclosedOuter()
+		s.advanceNewline(tok)
+		if wasOpen && !s.hasUnclosedOuter() {
+			if outerStart <= offset && offset <= tokenLineEnd(li, prevTok) {
+				return true
 			}
-		case "]":
-			if braceDepth == 0 && brackDepth > 0 {
-				brackDepth--
-				if brackDepth == 0 && brackStart <= offset && offset <= sp.End {
-					return true
-				}
+			wasOpen = false
+		}
+		s.stepToken(tok)
+		nowOpen := s.hasUnclosedOuter()
+		if !wasOpen && nowOpen {
+			outerStart = tok.Span().Start
+		} else if wasOpen && !nowOpen {
+			closeEnd := tok.Span().End
+			if s.prevSym == ";" {
+				closeEnd = tok.Span().Start
 			}
-		case "{":
-			if brackDepth == 0 {
-				if braceDepth == 0 {
-					braceStart = sp.Start
-				}
-				braceDepth++
-			}
-		case "}":
-			if brackDepth == 0 && braceDepth > 0 {
-				braceDepth--
-				if braceDepth == 0 && braceStart <= offset && offset <= sp.End {
-					return true
-				}
+			if outerStart <= offset && offset <= closeEnd {
+				return true
 			}
 		}
 	}
-	if brackDepth > 0 && brackStart <= offset && offset <= boundEnd {
-		return true
-	}
-	if braceDepth > 0 && braceStart <= offset && offset <= boundEnd {
-		return true
+	if s.hasUnclosedOuter() {
+		if nextDeclStart >= 0 && offset >= nextDeclStart {
+			return false
+		}
+		end := boundEnd
+		if s.braceDepth == 0 && s.brackState.compactDepth == 0 && s.brackState.errSawBrace {
+			end = min(end, tokenLineEnd(li, s.prevTok))
+		}
+		if outerStart <= offset && offset <= end {
+			return true
+		}
 	}
 	return false
 }

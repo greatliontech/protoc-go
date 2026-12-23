@@ -263,255 +263,150 @@ func matchParentMessagePrefixSpan(ref fileRefOccurrence, parentMsg protoreflect.
 	return span.Span{}, false
 }
 
-func indexCSTDeclarationsWithLayout(layout cursorTreeLayout) []cstDeclEntry {
-	tree := layout.origTree
+func indexCSTDeclarations(tree *syntax.Tree) []cstDeclEntry {
 	if tree == nil {
 		return nil
 	}
-	walkRoot := layout.effectiveStructTree().Root()
-	pkg := filePackage(tree)
-	atLeast2024 := tree.Mode().AtLeastEdition2024()
 	var out []cstDeclEntry
-	appendDecl := func(entry cstDeclEntry, maxEnd int) {
-		entry.span = clampSpanEnd(entry.span, maxEnd)
-		entry.deprecated = isCSTDeclDeprecatedWithLayout(layout, entry.node, maxEnd)
-		out = append(out, entry)
-	}
-
-	var walkEnum func(ed syntax.EnumDecl, edRoot cst.Node, maxEnd int, scope protoreflect.FullName)
-	walkEnum = func(ed syntax.EnumDecl, edRoot cst.Node, maxEnd int, scope protoreflect.FullName) {
-		nm, ok := ed.NameToken()
-		nm, ok = validBlockOrMethodDeclNameToken(edRoot, ed.Node(), nm, ok, "{", atLeast2024)
-		if !ok || nm.Span().End > maxEnd {
-			return
-		}
-		enumFull := descriptor.JoinFullName(scope, nm.Text())
-		appendDecl(cstDeclEntry{
-			fullName: enumFull,
-			name:     nm.Text(),
-			parent:   scope,
-			kind:     compile.SymbolEnum,
-			span:     ed.Node().Span(),
-			nameSpan: nm.Span(),
-			node:     ed.Node(),
-		}, maxEnd)
-		layout.forEachChildNodes(ed.Node(), func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-			if ch.Kind() == cst.KindEnumValueDecl {
-				ev, _ := syntax.CastEnumValueDecl(ch)
-				if vnm, vOK := ev.NameToken(); vOK && vnm.Text() != "" && vnm.Span().End <= chMaxEnd {
-					// Sibling enum-value scoping: enum value's FullName lives in `scope`.
-					valFull := descriptor.JoinFullName(scope, vnm.Text())
-					appendDecl(cstDeclEntry{
-						fullName:   valFull,
-						name:       vnm.Text(),
-						parent:     scope,
-						enumParent: enumFull,
-						kind:       compile.SymbolEnumValue,
-						span:       ev.Node().Span(),
-						nameSpan:   vnm.Span(),
-						node:       ev.Node(),
-					}, chMaxEnd)
-				}
+	compile.WalkFile(tree, &compile.FileVisitor{
+		EnterMessage: func(mv compile.MessageVisit) bool {
+			if !mv.HasName {
+				return false
 			}
-		})
-	}
-
-	var walkExtend func(xd syntax.ExtendDecl, lexicalScope protoreflect.FullName)
-	var walkMsgBody func(body cst.Node, msgFull protoreflect.FullName)
-
-	walkGroup := func(gd syntax.GroupDecl, gdRoot cst.Node, maxEnd int, lexicalScope protoreflect.FullName, isExt bool) {
-		nm, ok := validGroupDeclNameToken(gdRoot, gd, atLeast2024)
-		if !ok || nm.Span().End > maxEnd {
-			return
-		}
-		groupName := nm.Text()
-		fldName := strings.ToLower(groupName)
-		fldFull := descriptor.JoinFullName(lexicalScope, fldName)
-		fldKind := compile.SymbolField
-		if isExt {
-			fldKind = compile.SymbolExtension
-		}
-		appendDecl(cstDeclEntry{
-			fullName: fldFull,
-			name:     fldName,
-			parent:   lexicalScope,
-			kind:     fldKind,
-			span:     gd.Node().Span(),
-			nameSpan: nm.Span(),
-			node:     gd.Node(),
-		}, maxEnd)
-		msgFull := descriptor.JoinFullName(lexicalScope, groupName)
-		appendDecl(cstDeclEntry{
-			fullName: msgFull,
-			name:     groupName,
-			parent:   lexicalScope,
-			kind:     compile.SymbolMessage,
-			span:     gd.Node().Span(),
-			nameSpan: nm.Span(),
-			node:     gd.Node(),
-		}, maxEnd)
-		walkMsgBody(gd.Node(), msgFull)
-	}
-
-	walkExtend = func(xd syntax.ExtendDecl, lexicalScope protoreflect.FullName) {
-		layout.forEachChildNodes(xd.Node(), func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-			switch ch.Kind() {
-			case cst.KindFieldDecl:
-				fd, _ := syntax.CastFieldDecl(ch)
-				if nm, ok := validFieldDeclNameTokenInBound(fd, chMaxEnd); ok {
-					appendDecl(cstDeclEntry{
-						fullName: descriptor.JoinFullName(lexicalScope, nm.Text()),
-						name:     nm.Text(),
-						parent:   lexicalScope,
-						kind:     compile.SymbolExtension,
-						span:     fd.Node().Span(),
-						nameSpan: nm.Span(),
-						node:     fd.Node(),
-					}, chMaxEnd)
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				walkGroup(gd, chRoot, chMaxEnd, lexicalScope, true)
+			out = append(out, cstDeclEntry{
+				fullName:   mv.FullName,
+				name:       mv.Name,
+				parent:     mv.ParentScope,
+				kind:       compile.SymbolMessage,
+				span:       mv.Span,
+				nameSpan:   mv.NameSpan,
+				node:       mv.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(mv.Decl.Node()),
+			})
+			return true
+		},
+		EnterGroup: func(gv compile.GroupVisit) bool {
+			if !gv.HasName {
+				return false
 			}
-		})
-	}
-
-	walkMsgBody = func(body cst.Node, msgFull protoreflect.FullName) {
-		layout.forEachChildNodes(body, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-			switch ch.Kind() {
-			case cst.KindFieldDecl:
-				fd, _ := syntax.CastFieldDecl(ch)
-				if nm, ok := validFieldDeclNameTokenInBound(fd, chMaxEnd); ok {
-					appendDecl(cstDeclEntry{
-						fullName: descriptor.JoinFullName(msgFull, nm.Text()),
-						name:     nm.Text(),
-						parent:   msgFull,
-						kind:     compile.SymbolField,
-						span:     fd.Node().Span(),
-						nameSpan: nm.Span(),
-						node:     fd.Node(),
-					}, chMaxEnd)
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				walkGroup(gd, chRoot, chMaxEnd, msgFull, false)
-			case cst.KindOneofDecl:
-				od, _ := syntax.CastOneofDecl(ch)
-				nm, ok := od.NameToken()
-				if nm, ok = validBlockOrMethodDeclNameToken(chRoot, od.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-					appendDecl(cstDeclEntry{
-						fullName: descriptor.JoinFullName(msgFull, nm.Text()),
-						name:     nm.Text(),
-						parent:   msgFull,
-						kind:     compile.SymbolOneof,
-						span:     od.Node().Span(),
-						nameSpan: nm.Span(),
-						node:     od.Node(),
-					}, chMaxEnd)
-				}
-				layout.forEachChildNodes(od.Node(), func(och cst.Node, ochRoot cst.Node, ochMaxEnd int) {
-					switch och.Kind() {
-					case cst.KindFieldDecl:
-						fd, _ := syntax.CastFieldDecl(och)
-						if fnm, fOK := validFieldDeclNameTokenInBound(fd, ochMaxEnd); fOK {
-							appendDecl(cstDeclEntry{
-								fullName: descriptor.JoinFullName(msgFull, fnm.Text()),
-								name:     fnm.Text(),
-								parent:   msgFull,
-								kind:     compile.SymbolField,
-								span:     fd.Node().Span(),
-								nameSpan: fnm.Span(),
-								node:     fd.Node(),
-							}, ochMaxEnd)
-						}
-					case cst.KindGroupDecl:
-						gd, _ := syntax.CastGroupDecl(och)
-						walkGroup(gd, ochRoot, ochMaxEnd, msgFull, false)
-					}
-				})
-			case cst.KindMessageDecl:
-				nmd, _ := syntax.CastMessageDecl(ch)
-				nm, ok := nmd.NameToken()
-				if nm, ok = validBlockOrMethodDeclNameToken(chRoot, nmd.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-					nestedFull := descriptor.JoinFullName(msgFull, nm.Text())
-					appendDecl(cstDeclEntry{
-						fullName: nestedFull,
-						name:     nm.Text(),
-						parent:   msgFull,
-						kind:     compile.SymbolMessage,
-						span:     nmd.Node().Span(),
-						nameSpan: nm.Span(),
-						node:     nmd.Node(),
-					}, chMaxEnd)
-					walkMsgBody(nmd.Node(), nestedFull)
-				}
-			case cst.KindEnumDecl:
-				ned, _ := syntax.CastEnumDecl(ch)
-				walkEnum(ned, chRoot, chMaxEnd, msgFull)
-			case cst.KindExtendDecl:
-				xd, _ := syntax.CastExtendDecl(ch)
-				walkExtend(xd, msgFull)
-			}
-		})
-	}
-
-	layout.forEachChildNodes(walkRoot, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindMessageDecl:
-			md, _ := syntax.CastMessageDecl(ch)
-			nm, ok := md.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, md.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				msgFull := descriptor.JoinFullName(pkg, nm.Text())
-				appendDecl(cstDeclEntry{
-					fullName: msgFull,
-					name:     nm.Text(),
-					parent:   pkg,
-					kind:     compile.SymbolMessage,
-					span:     md.Node().Span(),
-					nameSpan: nm.Span(),
-					node:     md.Node(),
-				}, chMaxEnd)
-				walkMsgBody(md.Node(), msgFull)
-			}
-		case cst.KindEnumDecl:
-			ed, _ := syntax.CastEnumDecl(ch)
-			walkEnum(ed, chRoot, chMaxEnd, pkg)
-		case cst.KindExtendDecl:
-			xd, _ := syntax.CastExtendDecl(ch)
-			walkExtend(xd, pkg)
-		case cst.KindServiceDecl:
-			sd, _ := syntax.CastServiceDecl(ch)
-			nm, ok := sd.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, sd.Node(), nm, ok, "{", atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				svcFull := descriptor.JoinFullName(pkg, nm.Text())
-				appendDecl(cstDeclEntry{
-					fullName: svcFull,
-					name:     nm.Text(),
-					parent:   pkg,
-					kind:     compile.SymbolService,
-					span:     sd.Node().Span(),
-					nameSpan: nm.Span(),
-					node:     sd.Node(),
-				}, chMaxEnd)
-				layout.forEachChildNodes(sd.Node(), func(sch cst.Node, schRoot cst.Node, schMaxEnd int) {
-					if sch.Kind() == cst.KindMethodDecl {
-						meth, _ := syntax.CastMethodDecl(sch)
-						mnm, mOK := meth.NameToken()
-						if mnm, mOK = validBlockOrMethodDeclNameToken(schRoot, meth.Node(), mnm, mOK, "(", atLeast2024); mOK && mnm.Span().End <= schMaxEnd {
-							appendDecl(cstDeclEntry{
-								fullName: descriptor.JoinFullName(svcFull, mnm.Text()),
-								name:     mnm.Text(),
-								parent:   svcFull,
-								kind:     compile.SymbolMethod,
-								span:     meth.Node().Span(),
-								nameSpan: mnm.Span(),
-								node:     meth.Node(),
-							}, schMaxEnd)
-						}
-					}
+			dep := compile.HasDeprecatedOption(gv.Decl.Node())
+			out = append(out,
+				cstDeclEntry{
+					fullName:   gv.FieldFullName,
+					name:       gv.FieldName,
+					parent:     gv.LexicalScope,
+					kind:       gv.FieldKind,
+					span:       gv.Span,
+					nameSpan:   gv.NameSpan,
+					node:       gv.Decl.Node(),
+					deprecated: dep,
+				},
+				cstDeclEntry{
+					fullName:   gv.MessageFullName,
+					name:       gv.Name,
+					parent:     gv.LexicalScope,
+					kind:       compile.SymbolMessage,
+					span:       gv.Span,
+					nameSpan:   gv.NameSpan,
+					node:       gv.Decl.Node(),
+					deprecated: dep,
+				},
+			)
+			return true
+		},
+		EnterOneof: func(ov compile.OneofVisit) bool {
+			if ov.HasName {
+				out = append(out, cstDeclEntry{
+					fullName:   ov.FullName,
+					name:       ov.Name,
+					parent:     ov.ParentScope,
+					kind:       compile.SymbolOneof,
+					span:       ov.Span,
+					nameSpan:   ov.NameSpan,
+					node:       ov.Decl.Node(),
+					deprecated: compile.HasDeprecatedOption(ov.Decl.Node()),
 				})
 			}
-		}
+			return true
+		},
+		EnterEnum: func(ev compile.EnumVisit) bool {
+			if !ev.HasName {
+				return false
+			}
+			out = append(out, cstDeclEntry{
+				fullName:   ev.FullName,
+				name:       ev.Name,
+				parent:     ev.ParentScope,
+				kind:       compile.SymbolEnum,
+				span:       ev.Span,
+				nameSpan:   ev.NameSpan,
+				node:       ev.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(ev.Decl.Node()),
+			})
+			return true
+		},
+		EnterService: func(sv compile.ServiceVisit) bool {
+			if !sv.HasName {
+				return false
+			}
+			out = append(out, cstDeclEntry{
+				fullName:   sv.FullName,
+				name:       sv.Name,
+				parent:     sv.Package,
+				kind:       compile.SymbolService,
+				span:       sv.Span,
+				nameSpan:   sv.NameSpan,
+				node:       sv.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(sv.Decl.Node()),
+			})
+			return true
+		},
+		OnField: func(fv compile.FieldVisit) {
+			if !fv.HasName {
+				return
+			}
+			out = append(out, cstDeclEntry{
+				fullName:   fv.FullName,
+				name:       fv.Name,
+				parent:     fv.LexicalScope,
+				kind:       fv.Kind,
+				span:       fv.Span,
+				nameSpan:   fv.NameSpan,
+				node:       fv.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(fv.Decl.Node()),
+			})
+		},
+		OnEnumValue: func(vv compile.EnumValueVisit) {
+			if !vv.HasName {
+				return
+			}
+			out = append(out, cstDeclEntry{
+				fullName:   vv.FullName,
+				name:       vv.Name,
+				parent:     vv.Parent,
+				enumParent: vv.EnumParent,
+				kind:       compile.SymbolEnumValue,
+				span:       vv.Span,
+				nameSpan:   vv.NameSpan,
+				node:       vv.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(vv.Decl.Node()),
+			})
+		},
+		OnMethod: func(mv compile.MethodVisit) {
+			if !mv.HasName {
+				return
+			}
+			out = append(out, cstDeclEntry{
+				fullName:   mv.FullName,
+				name:       mv.Name,
+				parent:     mv.ServiceFullName,
+				kind:       compile.SymbolMethod,
+				span:       mv.Span,
+				nameSpan:   mv.NameSpan,
+				node:       mv.Decl.Node(),
+				deprecated: compile.HasDeprecatedOption(mv.Decl.Node()),
+			})
+		},
 	})
 	return out
 }
@@ -555,18 +450,16 @@ func (s *Snapshot) collectFileReferences(
 }
 
 type fileRefCollector struct {
-	s           *Snapshot
-	filePath    string
-	tree        *syntax.Tree
-	layout      cursorTreeLayout
-	compRes     *compile.Result
-	syms        *compile.SymbolTable
-	pkg         protoreflect.FullName
-	mode        syntax.SyntaxMode
-	atLeast2024 bool
-	rtDeps      map[string]bool
-	optDeps     map[string]bool
-	out         []fileRefOccurrence
+	s        *Snapshot
+	filePath string
+	tree     *syntax.Tree
+	compRes  *compile.Result
+	syms     *compile.SymbolTable
+	pkg      protoreflect.FullName
+	mode     syntax.SyntaxMode
+	rtDeps   map[string]bool
+	optDeps  map[string]bool
+	out      []fileRefOccurrence
 }
 
 func (s *Snapshot) computeFileReferences(
@@ -574,59 +467,76 @@ func (s *Snapshot) computeFileReferences(
 	tree *syntax.Tree,
 	compRes *compile.Result,
 ) []fileRefOccurrence {
-	var layout cursorTreeLayout
+	pkg := filePackage(tree)
 	if s != nil {
 		if u, err := s.parsedUnit(filePath); err == nil && u != nil && u.tree == tree {
-			layout = u.cursorLayout()
+			pkg = u.effectivePackage()
 		}
-	}
-	if layout.origTree == nil {
-		layout = buildCursorTreeLayout(tree)
 	}
 	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
 	c := fileRefCollector{
-		s:           s,
-		filePath:    filePath,
-		tree:        tree,
-		layout:      layout,
-		compRes:     compRes,
-		syms:        compRes.Symbols(),
-		pkg:         filePackage(tree),
-		mode:        tree.Mode(),
-		atLeast2024: tree.Mode().AtLeastEdition2024(),
-		rtDeps:      rtDeps,
-		optDeps:     optDeps,
+		s:        s,
+		filePath: filePath,
+		tree:     tree,
+		compRes:  compRes,
+		syms:     compRes.Symbols(),
+		pkg:      pkg,
+		mode:     tree.Mode(),
+		rtDeps:   rtDeps,
+		optDeps:  optDeps,
 	}
 	c.collectFile()
 	return c.out
 }
 
 func (c *fileRefCollector) collectFile() {
-	walkRoot := c.layout.effectiveStructTree().Root()
-	fileAnchor := descriptor.ScopeAnchor(c.pkg, "")
-	c.layout.forEachChildNodes(walkRoot, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
-			c.collectOptionDeclRefs(od, chMaxEnd, "google.protobuf.FileOptions", fileAnchor)
-		case cst.KindMessageDecl:
-			md, _ := syntax.CastMessageDecl(ch)
-			var mName string
-			nm, ok := md.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, md.Node(), nm, ok, "{", c.atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				mName = nm.Text()
+	compile.WalkFile(c.tree, &compile.FileVisitor{
+		EnterExtend: func(xv compile.ExtendVisit) bool {
+			if tr, ok := xv.Decl.Extendee(); ok {
+				c.recordTypeRef(tr, xv.Anchor, compile.LookupAll, compile.SymbolMessage)
 			}
-			c.collectMessageRefs(md.Node(), c.pkg, mName)
-		case cst.KindEnumDecl:
-			ed, _ := syntax.CastEnumDecl(ch)
-			c.collectEnumRefs(ed, chRoot, chMaxEnd, c.pkg)
-		case cst.KindExtendDecl:
-			xd, _ := syntax.CastExtendDecl(ch)
-			c.collectExtendRefs(xd, chMaxEnd, c.pkg)
-		case cst.KindServiceDecl:
-			sd, _ := syntax.CastServiceDecl(ch)
-			c.collectServiceRefs(sd, chRoot, chMaxEnd)
-		}
+			return true
+		},
+		OnField: func(fv compile.FieldVisit) {
+			if mt, isMap := fv.Decl.MapType(); isMap {
+				if kt, ok := mt.KeyType(); ok {
+					c.recordTypeRef(kt, fv.Anchor, compile.LookupTypes, 0)
+				}
+				if vt, ok := mt.ValueType(); ok {
+					c.recordTypeRef(vt, fv.Anchor, compile.LookupTypes, 0)
+				}
+			} else if tr, ok := fv.Decl.TypeRef(); ok {
+				c.recordTypeRef(tr, fv.Anchor, compile.LookupTypes, 0)
+			}
+		},
+		OnMethod: func(mv compile.MethodVisit) {
+			if inT, ok := mv.Decl.Input(); ok {
+				if tr, tOK := inT.TypeRef(); tOK {
+					c.recordTypeRef(tr, mv.Anchor, compile.LookupAll, compile.SymbolMessage)
+				}
+			}
+			if outT, ok := mv.Decl.Output(); ok {
+				if tr, tOK := outT.TypeRef(); tOK {
+					c.recordTypeRef(tr, mv.Anchor, compile.LookupAll, compile.SymbolMessage)
+				}
+			}
+		},
+		OnOptionDecl: func(ov compile.OptionDeclVisit) {
+			if oname, ok := ov.Decl.Name(); ok {
+				valEl, hasVal := ov.Decl.ValueElement()
+				c.collectOptionRefs(oname, valEl, hasVal, protoreflect.FullName(ov.TargetOptions), ov.Anchor, nil)
+			}
+		},
+		OnCompactOptions: func(cv compile.CompactOptionsVisit) {
+			for entry := range cv.Options.Entries() {
+				oname, ok := entry.Name()
+				if !ok {
+					continue
+				}
+				valEl, hasVal := entry.ValueElement()
+				c.collectOptionRefs(oname, valEl, hasVal, protoreflect.FullName(cv.TargetOptions), cv.Anchor, cv.Field)
+			}
+		},
 	})
 }
 
@@ -705,211 +615,6 @@ func (c *fileRefCollector) recordTypeRef(
 	)
 	occ.lookupTypesOnly = lookupMode == compile.LookupTypes
 	c.out = append(c.out, occ)
-}
-
-func (c *fileRefCollector) collectEnumRefs(ed syntax.EnumDecl, edRoot cst.Node, maxEnd int, scope protoreflect.FullName) {
-	var name string
-	nm, ok := ed.NameToken()
-	if nm, ok = validBlockOrMethodDeclNameToken(edRoot, ed.Node(), nm, ok, "{", c.atLeast2024); ok && nm.Span().End <= maxEnd {
-		name = nm.Text()
-	}
-	enumAnchor := descriptor.ScopeAnchor(scope, name)
-	c.layout.forEachChildNodes(ed.Node(), func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
-			c.collectOptionDeclRefs(od, chMaxEnd, "google.protobuf.EnumOptions", enumAnchor)
-		case cst.KindEnumValueDecl:
-			ev, _ := syntax.CastEnumValueDecl(ch)
-			var vName string
-			if vnm, ok := ev.NameToken(); ok && vnm.Span().End <= chMaxEnd {
-				vName = vnm.Text()
-			}
-			vAnchor := descriptor.ScopeAnchor(scope, vName)
-			if copts, ok := ev.Options(); ok && copts.Node().Span().End <= chMaxEnd {
-				c.collectCompactOptionRefs(copts, "google.protobuf.EnumValueOptions", vAnchor, nil)
-			}
-		}
-	})
-}
-
-func (c *fileRefCollector) collectFieldRefs(fd syntax.FieldDecl, lexicalScope protoreflect.FullName, maxEnd int) {
-	var fName string
-	if nm, ok := validFieldDeclNameTokenInBound(fd, maxEnd); ok {
-		fName = nm.Text()
-	}
-	fAnchor := descriptor.ScopeAnchor(lexicalScope, fName)
-	if mt, isMap := fd.MapType(); isMap {
-		if kt, ok := mt.KeyType(); ok && kt.Node().Span().End <= maxEnd {
-			c.recordTypeRef(kt, fAnchor, compile.LookupTypes, 0)
-		}
-		if vt, ok := mt.ValueType(); ok && vt.Node().Span().End <= maxEnd {
-			c.recordTypeRef(vt, fAnchor, compile.LookupTypes, 0)
-		}
-	} else if tr, ok := fd.TypeRef(); ok && tr.Node().Span().End <= maxEnd {
-		c.recordTypeRef(tr, fAnchor, compile.LookupTypes, 0)
-	}
-	if copts, ok := fd.Options(); ok && copts.Node().Span().End <= maxEnd {
-		fdCopy := fd
-		c.collectCompactOptionRefs(copts, "google.protobuf.FieldOptions", fAnchor, &fdCopy)
-	}
-}
-
-func (c *fileRefCollector) collectGroupRefs(gd syntax.GroupDecl, gdRoot cst.Node, maxEnd int, lexicalScope protoreflect.FullName) {
-	var gName string
-	if nm, ok := validGroupDeclNameToken(gdRoot, gd, c.atLeast2024); ok && nm.Span().End <= maxEnd {
-		gName = nm.Text()
-	}
-	gAnchor := descriptor.ScopeAnchor(lexicalScope, strings.ToLower(gName))
-	if copts, ok := gd.Options(); ok && copts.Node().Span().End <= maxEnd {
-		c.collectCompactOptionRefs(copts, "google.protobuf.FieldOptions", gAnchor, nil)
-	}
-	c.collectMessageRefs(gd.Node(), lexicalScope, gName)
-}
-
-func (c *fileRefCollector) collectExtendRefs(xd syntax.ExtendDecl, maxEnd int, lexicalScope protoreflect.FullName) {
-	extAnchor := descriptor.ScopeAnchor(lexicalScope, "")
-	if tr, ok := xd.Extendee(); ok && tr.Node().Span().End <= maxEnd {
-		c.recordTypeRef(tr, extAnchor, compile.LookupAll, compile.SymbolMessage)
-	}
-	c.layout.forEachChildNodes(xd.Node(), func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			c.collectFieldRefs(fd, lexicalScope, chMaxEnd)
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			c.collectGroupRefs(gd, chRoot, chMaxEnd, lexicalScope)
-		}
-	})
-}
-
-func (c *fileRefCollector) collectMessageRefs(body cst.Node, parentScope protoreflect.FullName, mName string) {
-	msgFull := descriptor.JoinFullName(parentScope, mName)
-	msgAnchor := descriptor.ScopeAnchor(parentScope, mName)
-	c.layout.forEachChildNodes(body, func(ch cst.Node, chRoot cst.Node, chMaxEnd int) {
-		switch ch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(ch)
-			c.collectOptionDeclRefs(od, chMaxEnd, "google.protobuf.MessageOptions", msgAnchor)
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			c.collectFieldRefs(fd, msgFull, chMaxEnd)
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			c.collectGroupRefs(gd, chRoot, chMaxEnd, msgFull)
-		case cst.KindOneofDecl:
-			od, _ := syntax.CastOneofDecl(ch)
-			var oName string
-			nm, ok := od.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, od.Node(), nm, ok, "{", c.atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				oName = nm.Text()
-			}
-			oAnchor := descriptor.ScopeAnchor(msgFull, oName)
-			c.layout.forEachChildNodes(od.Node(), func(och cst.Node, ochRoot cst.Node, ochMaxEnd int) {
-				switch och.Kind() {
-				case cst.KindOptionDecl:
-					opt, _ := syntax.CastOptionDecl(och)
-					c.collectOptionDeclRefs(opt, ochMaxEnd, "google.protobuf.OneofOptions", oAnchor)
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					c.collectFieldRefs(fd, msgFull, ochMaxEnd)
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					c.collectGroupRefs(gd, ochRoot, ochMaxEnd, msgFull)
-				}
-			})
-		case cst.KindExtensionsDecl:
-			xd, _ := syntax.CastExtensionsDecl(ch)
-			if copts, ok := xd.Options(); ok && copts.Node().Span().End <= chMaxEnd {
-				c.collectCompactOptionRefs(copts, "google.protobuf.ExtensionRangeOptions", msgAnchor, nil)
-			}
-		case cst.KindMessageDecl:
-			nmd, _ := syntax.CastMessageDecl(ch)
-			var nName string
-			nm, ok := nmd.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(chRoot, nmd.Node(), nm, ok, "{", c.atLeast2024); ok && nm.Span().End <= chMaxEnd {
-				nName = nm.Text()
-			}
-			c.collectMessageRefs(nmd.Node(), msgFull, nName)
-		case cst.KindEnumDecl:
-			ned, _ := syntax.CastEnumDecl(ch)
-			c.collectEnumRefs(ned, chRoot, chMaxEnd, msgFull)
-		case cst.KindExtendDecl:
-			xd, _ := syntax.CastExtendDecl(ch)
-			c.collectExtendRefs(xd, chMaxEnd, msgFull)
-		}
-	})
-}
-
-func (c *fileRefCollector) collectServiceRefs(sd syntax.ServiceDecl, sdRoot cst.Node, maxEnd int) {
-	var sName string
-	nm, ok := sd.NameToken()
-	if nm, ok = validBlockOrMethodDeclNameToken(sdRoot, sd.Node(), nm, ok, "{", c.atLeast2024); ok && nm.Span().End <= maxEnd {
-		sName = nm.Text()
-	}
-	svcFull := descriptor.JoinFullName(c.pkg, sName)
-	svcAnchor := descriptor.ScopeAnchor(c.pkg, sName)
-	c.layout.forEachChildNodes(sd.Node(), func(sch cst.Node, schRoot cst.Node, schMaxEnd int) {
-		switch sch.Kind() {
-		case cst.KindOptionDecl:
-			od, _ := syntax.CastOptionDecl(sch)
-			c.collectOptionDeclRefs(od, schMaxEnd, "google.protobuf.ServiceOptions", svcAnchor)
-		case cst.KindMethodDecl:
-			meth, _ := syntax.CastMethodDecl(sch)
-			var mName string
-			nm, ok := meth.NameToken()
-			if nm, ok = validBlockOrMethodDeclNameToken(schRoot, meth.Node(), nm, ok, "(", c.atLeast2024); ok && nm.Span().End <= schMaxEnd {
-				mName = nm.Text()
-			}
-			mAnchor := descriptor.ScopeAnchor(svcFull, mName)
-			if inT, ok := meth.Input(); ok {
-				if tr, tOK := inT.TypeRef(); tOK && tr.Node().Span().End <= schMaxEnd {
-					c.recordTypeRef(tr, mAnchor, compile.LookupAll, compile.SymbolMessage)
-				}
-			}
-			if outT, ok := meth.Output(); ok {
-				if tr, tOK := outT.TypeRef(); tOK && tr.Node().Span().End <= schMaxEnd {
-					c.recordTypeRef(tr, mAnchor, compile.LookupAll, compile.SymbolMessage)
-				}
-			}
-			for opt := range meth.Options() {
-				c.collectOptionDeclRefs(opt, schMaxEnd, "google.protobuf.MethodOptions", mAnchor)
-			}
-		}
-	})
-}
-
-func (c *fileRefCollector) collectOptionDeclRefs(
-	od syntax.OptionDecl,
-	maxEnd int,
-	optionsMsgFull protoreflect.FullName,
-	anchor protoreflect.FullName,
-) {
-	if oname, ok := od.Name(); ok && oname.Node().Span().End <= maxEnd {
-		valEl, hasVal := od.ValueElement()
-		if hasVal && valEl.Span().End > maxEnd {
-			valEl = cst.Element{}
-			hasVal = false
-		}
-		c.collectOptionRefs(oname, valEl, hasVal, optionsMsgFull, anchor, nil)
-	}
-}
-
-func (c *fileRefCollector) collectCompactOptionRefs(
-	copts syntax.CompactOptions,
-	optionsMsgFull protoreflect.FullName,
-	anchor protoreflect.FullName,
-	fld *syntax.FieldDecl,
-) {
-	for entry := range copts.Entries() {
-		oname, ok := entry.Name()
-		if !ok {
-			continue
-		}
-		valEl, hasVal := entry.ValueElement()
-		c.collectOptionRefs(oname, valEl, hasVal, optionsMsgFull, anchor, fld)
-	}
 }
 
 func (c *fileRefCollector) collectOptionRefs(

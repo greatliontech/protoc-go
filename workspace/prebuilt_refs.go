@@ -120,12 +120,12 @@ func (s *Snapshot) prebuiltClosureFiles(df *descriptor.File, allRes *compile.Res
 	traverseDep := func(p string, fd protoreflect.FileDescriptor, mode prebuiltClosureScope) {
 		if s.Exists(p) && !s.isUnshadowedCanonicalWKT(p) {
 			if u, err := s.parsedUnit(p); err == nil && u != nil && u.tree != nil {
-				forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
+				for _, imp := range u.effectiveImports() {
 					if !imp.hasPath || imp.unquotedPath == "" || imp.modifier == syntax.ImportOption {
-						return
+						continue
 					}
 					visitPath(imp.unquotedPath, forwardMode(mode, imp.modifier == syntax.ImportPublic))
-				})
+				}
 			}
 		} else if fd != nil && !fd.IsPlaceholder() {
 			for i, imps := 0, fd.Imports(); i < imps.Len(); i++ {

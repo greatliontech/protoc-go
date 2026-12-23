@@ -695,11 +695,24 @@ func normalizeDocLines(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	lines := strings.Split(trimmed, "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimRight(strings.TrimPrefix(line, " "), "\r\t ")
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	rem := trimmed
+	first := true
+	for {
+		line, rest, hasNL := strings.Cut(rem, "\n")
+		clean := strings.TrimRight(strings.TrimPrefix(line, " "), "\r\t ")
+		if !first {
+			b.WriteByte('\n')
+		}
+		b.WriteString(clean)
+		first = false
+		if !hasNL {
+			break
+		}
+		rem = rest
 	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return strings.TrimSpace(b.String())
 }
 
 func elementText(el cst.Element) string {

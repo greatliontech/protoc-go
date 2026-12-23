@@ -106,15 +106,14 @@ func (s *Snapshot) Locate(path string, offset int) (*CursorTarget, error) {
 		offset = len(u.src)
 	}
 
-	layout := u.cursorLayout()
 	target := &CursorTarget{
 		File:           path,
 		Offset:         offset,
 		Kind:           TargetNone,
-		EnclosingScope: resolveCursorContainmentWithLayout(layout, offset).lexicalScope,
+		EnclosingScope: resolveCursorContainmentWithPkg(u.tree, u.effectivePackage(), offset).lexicalScope,
 	}
 
-	tok, hasTok := cursorTokenAt(layout.treeAtOffset(offset).Root(), offset)
+	tok, hasTok := cursorTokenAt(u.tree.Root(), offset)
 	if !hasTok || tok.Kind() == token.KindEOF {
 		return target, nil
 	}
@@ -124,34 +123,22 @@ func (s *Snapshot) Locate(path string, offset int) (*CursorTarget, error) {
 
 	// 1. Check `import "..."` string literal and `package` declaration name.
 	if tok.Kind() == token.KindString {
-		var matchedImp effectiveImportDecl
-		foundImp := false
-		forEachEffectiveImport(u.tree, func(imp effectiveImportDecl) {
-			if !foundImp && imp.hasPath && containsSpan(imp.pathSpan, tok.Span()) {
-				matchedImp = imp
-				foundImp = true
+		for _, imp := range u.effectiveImports() {
+			if imp.hasPath && containsSpan(imp.pathSpan, tok.Span()) {
+				target.Kind = TargetImport
+				target.ImportPath = imp.unquotedPath
+				target.RefSpan = imp.pathSpan
+				return target, nil
 			}
-		})
-		if foundImp {
-			target.Kind = TargetImport
-			target.ImportPath = matchedImp.unquotedPath
-			target.RefSpan = matchedImp.pathSpan
-			return target, nil
 		}
 	}
-	var matchedPkg effectivePackageDecl
-	foundPkg := false
-	forEachEffectivePackage(u.tree, func(pkg effectivePackageDecl) {
-		if !foundPkg && pkg.hasName && containsSpan(pkg.nameSpan, tok.Span()) {
-			matchedPkg = pkg
-			foundPkg = true
+	for _, pkg := range u.effectivePackages() {
+		if pkg.HasName && containsSpan(pkg.NameSpan, tok.Span()) {
+			target.Kind = TargetPackage
+			target.PackageName = pkg.Name
+			target.RefSpan = pkg.NameSpan
+			return target, nil
 		}
-	})
-	if foundPkg {
-		target.Kind = TargetPackage
-		target.PackageName = matchedPkg.name
-		target.RefSpan = matchedPkg.nameSpan
-		return target, nil
 	}
 
 	// 2. Compile closure in resilient partial mode to obtain the SymbolTable and descriptors.
@@ -244,19 +231,19 @@ func (s *Snapshot) Definition(path string, offset int) ([]Location, error) {
 	case TargetPackage:
 		var out []Location
 		for _, fp := range s.visibleSlice() {
-			t, tErr := s.Tree(fp)
-			if tErr != nil {
+			pkgs, pErr := s.effectivePackages(fp)
+			if pErr != nil {
 				continue
 			}
-			forEachEffectivePackage(t, func(pkgDecl effectivePackageDecl) {
-				if pkgDecl.hasName && pkgDecl.name == loc.PackageName {
+			for _, pkgDecl := range pkgs {
+				if pkgDecl.HasName && pkgDecl.Name == loc.PackageName {
 					out = append(out, Location{
 						File:     fp,
-						Span:     pkgDecl.declSpan,
-						NameSpan: pkgDecl.nameSpan,
+						Span:     pkgDecl.DeclSpan,
+						NameSpan: pkgDecl.NameSpan,
 					})
 				}
-			})
+			}
 		}
 		sortLocations(out)
 		return out, nil
@@ -369,11 +356,11 @@ func (s *Snapshot) referencesToFile(importPath string, includeDeclaration bool) 
 		}
 	}
 	for _, fp := range s.visibleSlice() {
-		t, tErr := s.Tree(fp)
+		imps, tErr := s.effectiveImports(fp)
 		if tErr != nil {
 			continue
 		}
-		forEachEffectiveImport(t, func(impDecl effectiveImportDecl) {
+		for _, impDecl := range imps {
 			if impDecl.hasPath && impDecl.unquotedPath == importPath {
 				pSpan := impDecl.declSpan
 				if impDecl.pathSpan.Len() > 0 {
@@ -385,7 +372,7 @@ func (s *Snapshot) referencesToFile(importPath string, includeDeclaration bool) 
 					NameSpan: pSpan,
 				})
 			}
-		})
+		}
 	}
 	sortLocations(out)
 	return dedupLocations(out)
@@ -396,22 +383,22 @@ func (s *Snapshot) referencesToPackage(pkg protoreflect.FullName, includeDeclara
 	includeWKTs := isGoogleProtobufPkg(pkg)
 	allRes := s.compileAllVisiblePartial(includeWKTs, extraPaths...)
 	for _, fp := range s.scanFilesForTarget(allRes, includeWKTs) {
-		t, tErr := s.Tree(fp)
+		u, tErr := s.parsedUnit(fp)
 		if tErr != nil {
 			continue
 		}
 		if includeDeclaration {
-			forEachEffectivePackage(t, func(pkgDecl effectivePackageDecl) {
-				if pkgDecl.hasName && pkgDecl.name == pkg {
+			for _, pkgDecl := range u.effectivePackages() {
+				if pkgDecl.HasName && pkgDecl.Name == pkg {
 					out = append(out, Location{
 						File:     fp,
-						Span:     pkgDecl.declSpan,
-						NameSpan: pkgDecl.nameSpan,
+						Span:     pkgDecl.DeclSpan,
+						NameSpan: pkgDecl.NameSpan,
 					})
 				}
-			})
+			}
 		}
-		for _, ref := range s.collectFileReferences(fp, t, allRes) {
+		for _, ref := range s.collectFileReferences(fp, u.tree, allRes) {
 			if pkgSp, ok := matchPackagePrefixSpan(ref, pkg); ok {
 				out = append(out, Location{
 					File:     fp,
@@ -548,14 +535,11 @@ func (s *Snapshot) UnusedImports(path string) ([]UnusedImport, error) {
 	}
 	syms := compRes.Symbols()
 	var out []UnusedImport
-	for impDecl := range u.tree.View().Imports() {
-		if impDecl.Modifier() == syntax.ImportPublic {
+	for _, imp := range u.effectiveImports() {
+		if imp.modifier == syntax.ImportPublic || !imp.hasPath || imp.unquotedPath == "" {
 			continue
 		}
-		depPath, ok := impDecl.UnquotedPath()
-		if !ok || depPath == "" {
-			continue
-		}
+		depPath := imp.unquotedPath
 		if !s.Exists(depPath) {
 			if _, ok := s.prebuiltDescriptor(depPath); !ok {
 				continue
@@ -565,13 +549,13 @@ func (s *Snapshot) UnusedImports(path string) ([]UnusedImport, error) {
 			continue
 		}
 		if !syms.IsFileUsed(path, depPath) {
-			pathSpan := impDecl.Node().Span()
-			if pn, pOK := impDecl.Path(); pOK {
-				pathSpan = pn.Node().Span()
+			pathSpan := imp.declSpan
+			if imp.pathSpan != (span.Span{}) {
+				pathSpan = imp.pathSpan
 			}
 			out = append(out, UnusedImport{
 				ImportPath: depPath,
-				Span:       impDecl.Node().Span(),
+				Span:       imp.declSpan,
 				PathSpan:   pathSpan,
 			})
 		}
@@ -580,14 +564,13 @@ func (s *Snapshot) UnusedImports(path string) ([]UnusedImport, error) {
 }
 
 func (s *Snapshot) fileDeclaresPublicImport(depPath string, compRes *compile.Result) bool {
-	if t, err := s.Tree(depPath); err == nil && t != nil {
-		hasPub := false
-		forEachEffectiveImport(t, func(imp effectiveImportDecl) {
+	if imps, err := s.effectiveImports(depPath); err == nil {
+		for _, imp := range imps {
 			if imp.modifier == syntax.ImportPublic {
-				hasPub = true
+				return true
 			}
-		})
-		return hasPub
+		}
+		return false
 	}
 	if df, ok := s.prebuiltDescriptor(depPath); ok {
 		imps := df.Imports()
@@ -619,7 +602,7 @@ func (s *Snapshot) compileFilePartial(path string) (*compile.Result, map[string]
 		entries := insertSortedUnique(s.files, path)
 		if len(entries) == len(s.files) {
 			s.partialOnce.Do(func() {
-				s.partialRes, _, s.partialErr = s.compileIntelInternal(s.files, CompileOptions{
+				s.partialRes, _, s.partialErr = s.compileInternal(s.files, CompileOptions{
 					IncludeImports:      true,
 					RetainSourceOptions: true,
 					Partial:             true,
@@ -627,13 +610,13 @@ func (s *Snapshot) compileFilePartial(path string) (*compile.Result, map[string]
 			})
 			return s.partialRes, nil, s.partialErr
 		}
-		return s.compileIntelInternal(entries, CompileOptions{
+		return s.compileInternal(entries, CompileOptions{
 			IncludeImports:      true,
 			RetainSourceOptions: true,
 			Partial:             true,
 		})
 	}
-	return s.compileIntelInternal([]string{path}, CompileOptions{
+	return s.compileInternal([]string{path}, CompileOptions{
 		IncludeImports:      true,
 		RetainSourceOptions: true,
 		Partial:             true,
@@ -711,7 +694,7 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 		if !includeWKTs {
 			if len(entries) == len(s.files) && len(s.files) > 0 && slices.Equal(entries, s.files) {
 				s.partialOnce.Do(func() {
-					s.partialRes, _, s.partialErr = s.compileIntelInternal(s.files, CompileOptions{
+					s.partialRes, _, s.partialErr = s.compileInternal(s.files, CompileOptions{
 						IncludeImports:      true,
 						RetainSourceOptions: true,
 						Partial:             true,
@@ -720,7 +703,7 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 				return s.partialRes
 			}
 			s.visNoWKTOnce.Do(func() {
-				s.visNoWKTRes, _, _ = s.compileIntelInternal(entries, CompileOptions{
+				s.visNoWKTRes, _, _ = s.compileInternal(entries, CompileOptions{
 					IncludeImports:      true,
 					RetainSourceOptions: true,
 					Partial:             true,
@@ -729,7 +712,7 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 			return s.visNoWKTRes
 		}
 		s.visWithWKTOnce.Do(func() {
-			s.visWithWKTRes, _, _ = s.compileIntelInternal(entries, CompileOptions{
+			s.visWithWKTRes, _, _ = s.compileInternal(entries, CompileOptions{
 				IncludeImports:      true,
 				RetainSourceOptions: true,
 				Partial:             true,
@@ -737,7 +720,7 @@ func (s *Snapshot) compileAllVisiblePartial(includeWKTs bool, extraPaths ...stri
 		})
 		return s.visWithWKTRes
 	}
-	res, _, _ := s.compileIntelInternal(entries, CompileOptions{
+	res, _, _ := s.compileInternal(entries, CompileOptions{
 		IncludeImports:      true,
 		RetainSourceOptions: true,
 		Partial:             true,
@@ -779,11 +762,10 @@ func (s *Snapshot) resolveGroupDualNames(sym *SymbolInfo) (msgFull, fldFull prot
 		}
 		return "", "", false
 	}
-	tree := u.cursorLayout().treeAtOffset(sym.NameSpan.Start)
-	if tree == nil {
+	if u.tree == nil {
 		return "", "", false
 	}
-	tok, ok := tree.Root().TokenAtOffset(sym.NameSpan.Start)
+	tok, ok := u.tree.Root().TokenAtOffset(sym.NameSpan.Start)
 	if !ok || tok.Span() != sym.NameSpan {
 		return "", "", false
 	}
@@ -1096,27 +1078,27 @@ func containsSpan(outer, inner span.Span) bool {
 	return inner.Start >= outer.Start && inner.End <= outer.End
 }
 
-func filePackage(tree *syntax.Tree) protoreflect.FullName {
-	if tree == nil {
-		return ""
+func (s *Snapshot) cachedFilePackage(file string) (protoreflect.FullName, bool) {
+	if s == nil {
+		return "", false
 	}
-	var out protoreflect.FullName
-	found := false
-	forEachEffectivePackage(tree, func(pkg effectivePackageDecl) {
-		if !found && pkg.hasName {
-			out = pkg.name
-			found = true
-		}
-	})
-	return out
+	u, err := s.parsedUnit(file)
+	if err != nil || u == nil {
+		return "", false
+	}
+	return u.effectivePackage(), true
+}
+
+func filePackage(tree *syntax.Tree) protoreflect.FullName {
+	return compile.EffectivePackage(tree)
 }
 
 func (s *Snapshot) definingPackageOfFile(file string, compRes *compile.Result) protoreflect.FullName {
 	if file == "" {
 		return ""
 	}
-	if t, err := s.Tree(file); err == nil {
-		return filePackage(t)
+	if pkg, ok := s.cachedFilePackage(file); ok {
+		return pkg
 	}
 	if compRes != nil && compRes.Set() != nil {
 		if df, ok := compRes.Set().FileByPath(file); ok {
@@ -1134,6 +1116,44 @@ func (s *Snapshot) definingPackageOfFile(file string, compRes *compile.Result) p
 	return ""
 }
 
+func effectiveSyntaxOrEditionSpan(tree *syntax.Tree) (span.Span, bool) {
+	if tree == nil {
+		return span.Span{}, false
+	}
+	var declNode cst.Node
+	hasValue := false
+	if syn, ok := tree.View().Syntax(); ok {
+		declNode = syn.Node()
+		_, hasValue = syn.Value()
+	} else if ed, ok := tree.View().Edition(); ok {
+		declNode = ed.Node()
+		_, hasValue = ed.Value()
+	} else {
+		return span.Span{}, false
+	}
+	if hasValue {
+		return declNode.Span(), true
+	}
+	sp := declNode.Span()
+	var prev cst.Token
+	hasPrev := false
+	for tok := range declNode.Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		if hasPrev && hasNewlineBetweenAdjacentTokens(prev, tok) {
+			break
+		}
+		sp.End = tok.Span().End
+		prev = tok
+		hasPrev = true
+		if tok.Kind() == token.KindSymbol && tok.Text() == ";" {
+			break
+		}
+	}
+	return sp, true
+}
+
 func fileHeaderSpan(tree *syntax.Tree) span.Span {
 	if tree == nil {
 		return span.Span{}
@@ -1143,9 +1163,9 @@ func fileHeaderSpan(tree *syntax.Tree) span.Span {
 	}
 	var pkgSp span.Span
 	foundPkgSp := false
-	forEachEffectivePackage(tree, func(pkg effectivePackageDecl) {
+	compile.ForEachPackage(tree, func(pkg compile.PackageVisit) {
 		if !foundPkgSp {
-			pkgSp = pkg.declSpan
+			pkgSp = pkg.DeclSpan
 			foundPkgSp = true
 		}
 	})

@@ -57,10 +57,10 @@ func ApplyEdits(src []byte, edits []TextEdit) ([]byte, error) {
 	prevEnd := 0
 	for _, ed := range sorted {
 		if ed.Span.Start < 0 || ed.Span.End < ed.Span.Start || ed.Span.End > len(src) {
-			return nil, fmt.Errorf("workspace: edit span %v out of bounds [0, %d]", ed.Span, len(src))
+			return nil, fmt.Errorf("%w: edit span %v out of bounds [0, %d]", ErrInvalidEdit, ed.Span, len(src))
 		}
 		if ed.Span.Start < prevEnd {
-			return nil, fmt.Errorf("workspace: overlapping edits at byte %d", ed.Span.Start)
+			return nil, fmt.Errorf("%w: overlapping edits at byte %d", ErrInvalidEdit, ed.Span.Start)
 		}
 		prevEnd = ed.Span.End
 	}
@@ -238,19 +238,15 @@ func (s *Snapshot) checkPackageRenameable(originPath string, oldPkg protoreflect
 			}
 			continue
 		}
-		t, err := s.Tree(fp)
+		u, err := s.parsedUnit(fp)
 		if err != nil {
 			continue
 		}
-		var roErr *RenameError
-		forEachEffectivePackage(t, func(pkgDecl effectivePackageDecl) {
-			if roErr != nil {
-				return
-			}
-			if pkgDecl.hasName && pkgDecl.name == oldPkg {
+		for _, pkgDecl := range u.effectivePackages() {
+			if pkgDecl.HasName && pkgDecl.Name == oldPkg {
 				sawPkgDecl = true
 				if s.IsReadOnly(fp) {
-					roErr = &RenameError{
+					return &RenameError{
 						Path:   fp,
 						Target: string(oldPkg),
 						Reason: fmt.Sprintf("cannot modify read-only file %s", fp),
@@ -258,12 +254,9 @@ func (s *Snapshot) checkPackageRenameable(originPath string, oldPkg protoreflect
 					}
 				}
 			}
-		})
-		if roErr != nil {
-			return roErr
 		}
 		if s.IsReadOnly(fp) {
-			for _, ref := range s.collectFileReferences(fp, t, allRes) {
+			for _, ref := range s.collectFileReferences(fp, u.tree, allRes) {
 				if ref.definingPkg == oldPkg &&
 					(ref.isLexicalRef || (ref.targetKind != compile.SymbolField && ref.targetKind != compile.SymbolEnumValue)) {
 					return &RenameError{
@@ -553,11 +546,10 @@ func (p *packageRenamePlanner) collectPackageTopology() {
 			}
 			continue
 		}
-		t, err := p.s.Tree(fp)
-		if err != nil {
+		filePkg, ok := p.s.cachedFilePackage(fp)
+		if !ok {
 			continue
 		}
-		filePkg := filePackage(t)
 		if filePkg == p.oldPkg {
 			p.movingFiles[fp] = true
 		} else if filePkg != "" {
@@ -809,22 +801,18 @@ func (ps *packageFilePostScope) formatFullPkgForDecl(
 }
 
 func (p *packageRenamePlanner) planFileEdits(fp string) error {
-	t, err := p.s.Tree(fp)
+	u, err := p.s.parsedUnit(fp)
 	if err != nil {
 		return nil
 	}
-	var editErr error
-	forEachEffectivePackage(t, func(pkgDecl effectivePackageDecl) {
-		if editErr != nil {
-			return
+	t := u.tree
+	for _, pkgDecl := range u.effectivePackages() {
+		if pkgDecl.HasName && pkgDecl.Name == p.oldPkg {
+			p.movingPkgNameSpans[fp] = append(p.movingPkgNameSpans[fp], pkgDecl.NameSpan)
+			if editErr := p.addEdit(fp, pkgDecl.NameSpan, p.newPkg); editErr != nil {
+				return editErr
+			}
 		}
-		if pkgDecl.hasName && pkgDecl.name == p.oldPkg {
-			p.movingPkgNameSpans[fp] = append(p.movingPkgNameSpans[fp], pkgDecl.nameSpan)
-			editErr = p.addEdit(fp, pkgDecl.nameSpan, p.newPkg)
-		}
-	})
-	if editErr != nil {
-		return editErr
 	}
 
 	ps := packageFilePostScope{
@@ -939,7 +927,7 @@ type symbolRenamePlanner struct {
 	sym                 *SymbolInfo
 	newName             string
 	defDecls            []cstDeclEntry
-	defLayout           cursorTreeLayout
+	defTree             *syntax.Tree
 	msgFull             protoreflect.FullName
 	fldFull             protoreflect.FullName
 	isGroupDecl         bool
@@ -1013,7 +1001,7 @@ func (s *Snapshot) planSymbolRename(originPath string, sym *SymbolInfo, newName 
 		sym:                 sym,
 		newName:             newName,
 		defDecls:            defUnit.declarations(),
-		defLayout:           defUnit.cursorLayout(),
+		defTree:             defUnit.tree,
 		msgFull:             msgFull,
 		fldFull:             fldFull,
 		isGroupDecl:         isGroupDecl,
@@ -1035,7 +1023,7 @@ func (p *symbolRenamePlanner) run() (*RenamePlan, error) {
 		return nil, err
 	}
 	if conflictReason := checkCSTEnclosingReservedAndSiblings(
-		p.defLayout,
+		p.defTree,
 		p.defDecls,
 		p.sym,
 		p.newName,
@@ -1095,10 +1083,8 @@ func (p *symbolRenamePlanner) collectExistingPackages() {
 			}
 			continue
 		}
-		if t, tErr := p.s.Tree(fp); tErr == nil {
-			if pkg := filePackage(t); pkg != "" {
-				p.recordExistingPkg(fp, pkg)
-			}
+		if pkg, ok := p.s.cachedFilePackage(fp); ok && pkg != "" {
+			p.recordExistingPkg(fp, pkg)
 		}
 	}
 	if p.s.ws != nil && p.s.ws.includeStd {
@@ -1521,7 +1507,7 @@ func (s *Snapshot) verifyPostRenameSoundness(
 }
 
 func checkCSTEnclosingReservedAndSiblings(
-	layout cursorTreeLayout,
+	tree *syntax.Tree,
 	decls []cstDeclEntry,
 	sym *SymbolInfo,
 	newName string,
@@ -1548,13 +1534,9 @@ func checkCSTEnclosingReservedAndSiblings(
 		}
 	}
 
-	tree := layout.treeAtOffset(sym.NameSpan.Start)
 	if tree == nil {
 		return ""
 	}
-	structRoot := layout.effectiveStructTree().Root()
-
-	// Check reserved field/enum-value names on the enclosing Message or Enum node.
 	tok, ok := tree.Root().TokenAtOffset(sym.NameSpan.Start)
 	if !ok {
 		return ""
@@ -1567,22 +1549,14 @@ func checkCSTEnclosingReservedAndSiblings(
 		switch anc.Kind() {
 		case cst.KindMessageDecl, cst.KindGroupDecl:
 			if sym.Kind == compile.SymbolField || sym.Kind == compile.SymbolOneof || isGroupDecl {
-				targetAnc := anc
-				if sAnc, sOK := findNodeByKindAndStart(structRoot, anc.Kind(), anc.Span().Start); sOK {
-					targetAnc = sAnc
-				}
-				if hasReservedNameInBody(targetAnc, layout, tree.Mode(), checkName) {
+				if hasReservedNameInBody(anc, checkName) {
 					return fmt.Sprintf("field name %q is reserved in %q", checkName, sym.Parent)
 				}
 				return ""
 			}
 		case cst.KindEnumDecl:
 			if sym.Kind == compile.SymbolEnumValue {
-				targetAnc := anc
-				if sAnc, sOK := findNodeByKindAndStart(structRoot, anc.Kind(), anc.Span().Start); sOK {
-					targetAnc = sAnc
-				}
-				if hasReservedNameInBody(targetAnc, layout, tree.Mode(), checkName) {
+				if hasReservedNameInBody(anc, checkName) {
 					return fmt.Sprintf("enum value name %q is reserved in %q", checkName, sym.EnumParent)
 				}
 				return ""
@@ -1592,85 +1566,23 @@ func checkCSTEnclosingReservedAndSiblings(
 	return ""
 }
 
-func hasReservedNameInBody(anc cst.Node, layout cursorTreeLayout, mode syntax.SyntaxMode, name string) bool {
+func hasReservedNameInBody(anc cst.Node, name string) bool {
 	found := false
-	scanErrorTokens := func(errToks []cst.Token) {
-		if found || len(errToks) == 0 {
-			return
+	onReserved := func(rd syntax.ReservedDecl) {
+		if !found && hasReservedName(rd, name) {
+			found = true
 		}
-		forEachRecoveredErrorStatements(errToks, errToks[len(errToks)-1].Span().End, anc.Kind(), mode, func(stmt []cst.Token, _ int, _, hasBraceBlock bool) {
-			if found || hasBraceBlock || len(stmt) < 2 || stmt[0].Kind() != token.KindIdent || stmt[0].Text() != "reserved" {
-				return
-			}
-			if mode.IsEdition() {
-				if stmt[1].Kind() != token.KindIdent {
-					return
-				}
-				for _, t := range stmt[1:] {
-					if t.Kind() == token.KindIdent && t.Text() == name {
-						found = true
-						return
-					}
-				}
-				return
-			}
-			if stmt[1].Kind() != token.KindString {
-				return
-			}
-			var cur []byte
-			hasStr := false
-			flushStr := func() bool {
-				if hasStr && string(cur) == name {
-					found = true
-					return true
-				}
-				cur = cur[:0]
-				hasStr = false
-				return false
-			}
-			for _, t := range stmt[1:] {
-				switch {
-				case t.Kind() == token.KindString:
-					cur = token.AppendUnescapedString(cur, []byte(t.Text()))
-					hasStr = true
-				case t.Kind() == token.KindSymbol && t.Text() == ",":
-					if flushStr() {
-						return
-					}
-				default:
-					flushStr()
-					return
-				}
-			}
-			flushStr()
-		})
 	}
-	walkBodyNodesAndErrorRuns(anc, func(ch cst.Node) {
-		if found || ch.Kind() != cst.KindReservedDecl {
-			return
-		}
-		rd, _ := syntax.CastReservedDecl(ch)
-		if hasReservedName(rd, name) {
-			found = true
-		}
-	}, scanErrorTokens)
-	layout.forEachChildNodes(anc, func(ch cst.Node, _ cst.Node, chMaxEnd int) {
-		if found || ch.Kind() != cst.KindReservedDecl || ch.Span().End > chMaxEnd {
-			return
-		}
-		rd, _ := syntax.CastReservedDecl(ch)
-		if hasReservedName(rd, name) {
-			found = true
-		}
-	})
-	ancStart := anc.Span().Start
-	for _, b := range layout.blanked {
-		if found {
-			break
-		}
-		if b.parentStart == ancStart {
-			scanErrorTokens(b.preHeaderToks)
-		}
+	switch anc.Kind() {
+	case cst.KindMessageDecl, cst.KindGroupDecl:
+		compile.WalkMessageMembers(anc, compile.MessageMemberVisitor{
+			OnReserved: onReserved,
+		})
+	case cst.KindEnumDecl:
+		ed, _ := syntax.CastEnumDecl(anc)
+		compile.WalkEnumMembers(ed, compile.EnumMemberVisitor{
+			OnReserved: onReserved,
+		})
 	}
 	return found
 }

@@ -1302,7 +1302,7 @@ func TestSwallowedTopLevelFeaturesInReadOnlyAndMultiFaultRecovery(t *testing.T) 
 	}
 
 	// Block-level unterminated string before a nested message / service RPC must not fuse the
-	// following block header into the string literal via semicolon insertion in buildIntelTree.
+	// following block header into the string literal during syntax.Parse CST recovery.
 	blkSrc := []byte(`syntax = "proto3";
 package app.v1;
 message Req {}
@@ -1334,7 +1334,7 @@ service Svc {
 		}
 	}
 
-	// Trailing-dot `package app.` before a block declaration must preserve `package app` in buildIntelTree.
+	// Trailing-dot `package app.` before a block declaration must preserve `package app` in syntax.Parse CST recovery.
 	pkgDotSrc := []byte("syntax = \"proto3\";\npackage app.\nmessage Outer {\n  int32 sub_b = 2;\n}\n")
 	wsPkgDot, err := New(Options{
 		Resolver: source.MustNewMap(map[string][]byte{"app/dot.proto": pkgDotSrc}),
@@ -1351,5 +1351,94 @@ service Svc {
 	maxFeatTree := syntax.Parse([]byte("edition = \"MAX\";\noption features.default_symbol_visibility = LOCAL_ALL;\n"), syntax.Options{File: "dep/max.proto"})
 	if treeHasTopLevelFeaturesOption(maxFeatTree) {
 		t.Fatal("treeHasTopLevelFeaturesOption(edition = \"MAX\") = true, want false so non-Editions sentinel skips redundant feature compilation")
+	}
+
+	// Unified snapshot import-closure walker boundaries: cycles, invalid paths, early-stop abort,
+	// prebuilt public + option imports, and standalone nil/detached CST closures.
+	rtNil, optNil := computeCSTImportClosures("solo.proto", nil, nil)
+	if !rtNil["solo.proto"] || len(rtNil) != 1 || len(optNil) != 0 {
+		t.Fatalf("computeCSTImportClosures(nil) = (%v, %v), want ({solo.proto:true}, {})", rtNil, optNil)
+	}
+	wsCycle, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"a.proto":     []byte("edition = \"2024\";\nimport public \"b.proto\";\nimport option \"o1.proto\";\n"),
+			"b.proto":     []byte("edition = \"2024\";\nimport public \"a.proto\";\nimport \"priv.proto\";\nimport \"../bad.proto\";\n"),
+			"priv.proto":  []byte("edition = \"2024\";\n"),
+			"o1.proto":    []byte("edition = \"2024\";\nimport public \"o2.proto\";\nimport \"opriv.proto\";\n"),
+			"o2.proto":    []byte("edition = \"2024\";\nimport public \"o1.proto\";\n"),
+			"opriv.proto": []byte("edition = \"2024\";\n"),
+		}),
+		Files: []string{"a.proto", "b.proto", "priv.proto", "o1.proto", "o2.proto", "opriv.proto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapCycle := wsCycle.Snapshot()
+	aTree, err := snapCycle.Tree("a.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtC, optC := computeCSTImportClosures("a.proto", aTree, snapCycle)
+	if !rtC["a.proto"] || !rtC["b.proto"] || rtC["priv.proto"] || rtC["../bad.proto"] {
+		t.Fatalf("runtime closure = %v, want {a.proto, b.proto}", rtC)
+	}
+	if !optC["o1.proto"] || !optC["o2.proto"] || optC["opriv.proto"] {
+		t.Fatalf("option closure = %v, want {o1.proto, o2.proto}", optC)
+	}
+	visitedCount := 0
+	snapCycle.walkImportClosure(
+		[]string{"a.proto", "b.proto"},
+		func(_ importGraphNode, _ string, _ syntax.ImportModifier) bool { return true },
+		func(_ importGraphNode) bool {
+			visitedCount++
+			return false
+		},
+	)
+	if visitedCount != 1 {
+		t.Fatalf("walkImportClosure early abort visited %d nodes, want 1", visitedCount)
+	}
+
+	preComp, err := compile.Compile([]string{"pre_leaf.proto", "pre_opt.proto", "pre_mid.proto"}, compile.Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"pre_leaf.proto": []byte("edition = \"2024\";\n"),
+			"pre_opt.proto":  []byte("edition = \"2024\";\n"),
+			"pre_mid.proto":  []byte("edition = \"2024\";\nimport public \"pre_leaf.proto\";\nimport option \"pre_opt.proto\";\n"),
+		}),
+	})
+	if err != nil {
+		t.Fatalf("compile prebuilt graph: %v", err)
+	}
+	wsPre, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"main.proto": []byte("edition = \"2024\";\nimport \"pre_mid.proto\";\n"),
+		}),
+		Files:       []string{"main.proto"},
+		Descriptors: preComp.Set(),
+	})
+	if err != nil {
+		t.Fatalf("New(wsPre): %v", err)
+	}
+	snapPre := wsPre.Snapshot()
+	mainTree, err := snapPre.Tree("main.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtPre, optPre := computeCSTImportClosures("main.proto", mainTree, snapPre)
+	if !rtPre["main.proto"] || !rtPre["pre_mid.proto"] || !rtPre["pre_leaf.proto"] || rtPre["pre_opt.proto"] || len(optPre) != 0 {
+		t.Fatalf("prebuilt computeCSTImportClosures = (%v, %v), want ({main, pre_mid, pre_leaf}, {})", rtPre, optPre)
+	}
+	sawPreOptEdge := false
+	snapPre.walkImportClosure(
+		[]string{"pre_mid.proto"},
+		func(_ importGraphNode, depPath string, mod syntax.ImportModifier) bool {
+			if depPath == "pre_opt.proto" && mod == syntax.ImportOption {
+				sawPreOptEdge = true
+			}
+			return true
+		},
+		func(_ importGraphNode) bool { return true },
+	)
+	if !sawPreOptEdge {
+		t.Fatal("prebuilt walkImportClosure did not surface OptionImports edge pre_opt.proto")
 	}
 }
