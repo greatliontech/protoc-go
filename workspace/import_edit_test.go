@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -345,20 +346,130 @@ message Outer {
 	}
 
 	// Rapid property: NextMessageFieldNumberInSource never returns a used, reserved, extension, or 19000..19999 tag.
+	type msgTagBand struct {
+		lo    int32
+		hi    int32
+		isExt bool
+	}
+	bandGen := rapid.Custom(func(rt *rapid.T) msgTagBand {
+		lo := rapid.OneOf(
+			rapid.Int32Range(1, 25),
+			rapid.Int32Range(18990, 20010),
+			rapid.Just(int32(1)),
+		).Draw(rt, "band_lo")
+		width := rapid.OneOf(
+			rapid.Int32Range(0, 6),
+			rapid.Int32Range(18988, 19002),
+		).Draw(rt, "band_width")
+		isExt := rapid.Bool().Draw(rt, "is_ext")
+		return msgTagBand{lo: lo, hi: lo + width, isExt: isExt}
+	})
+	tagCandidateGen := rapid.OneOf(
+		rapid.Int32Range(1, 30),
+		rapid.Int32Range(18990, 18999),
+		rapid.Int32Range(20000, 20015),
+	)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		f1 := rapid.SampledFrom([]int{1, 18998, 18999}).Draw(rt, "f1")
-		resLo := rapid.IntRange(2, 10).Draw(rt, "resLo")
-		resHi := rapid.IntRange(resLo, resLo+5).Draw(rt, "resHi")
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		rawBands := rapid.SliceOfN(bandGen, 0, 6).Draw(rt, "bands")
+		rawTags := rapid.SliceOfNDistinct(tagCandidateGen, 0, 6, rapid.ID[int32]).Draw(rt, "field_tags")
 		kw := rapid.SampledFrom([]string{"", "ma", "oneof", "opt", "res"}).Draw(rt, "kw")
-		protoText := fmt.Sprintf("syntax = \"proto2\";\nmessage M {\n  reserved %d to %d;\n  optional int32 x = %d;\n  %s\n}\n",
-			resLo, resHi, f1, kw)
+
+		slices.SortFunc(rawBands, func(a, b msgTagBand) int {
+			if a.lo != b.lo {
+				if a.lo < b.lo {
+					return -1
+				}
+				return 1
+			}
+			if a.hi < b.hi {
+				return -1
+			}
+			if a.hi > b.hi {
+				return 1
+			}
+			return 0
+		})
+		var bands []msgTagBand
+		for _, bnd := range rawBands {
+			if len(bands) > 0 && bnd.lo <= bands[len(bands)-1].hi+1 {
+				if bnd.hi > bands[len(bands)-1].hi {
+					bands[len(bands)-1].hi = bnd.hi
+				}
+				bands[len(bands)-1].isExt = bands[len(bands)-1].isExt && bnd.isExt
+				continue
+			}
+			bands = append(bands, bnd)
+		}
+
+		inAnyBand := func(tag int32) bool {
+			for _, bnd := range bands {
+				if tag >= bnd.lo && tag <= bnd.hi {
+					return true
+				}
+			}
+			return false
+		}
+
+		var body strings.Builder
+		body.WriteString(level.HeaderLine() + "\n")
+		if level.SupportsVisibility() {
+			body.WriteString("export ")
+		}
+		body.WriteString("message M {\n")
+		for _, bnd := range bands {
+			canEmitExt := bnd.isExt && level != protogen.Proto3 && (bnd.hi < 19000 || bnd.lo > 19999)
+			stmtKw := "reserved"
+			if canEmitExt {
+				stmtKw = "extensions"
+			}
+			if bnd.lo == bnd.hi {
+				fmt.Fprintf(&body, "  %s %d;\n", stmtKw, bnd.lo)
+			} else {
+				fmt.Fprintf(&body, "  %s %d to %d;\n", stmtKw, bnd.lo, bnd.hi)
+			}
+		}
+
+		var maxUsed int32
+		usedTags := make(map[int32]bool, len(rawTags))
+		fieldPrefix := ""
+		if level == protogen.Proto2 {
+			fieldPrefix = "optional "
+		}
+		for idx, ftag := range rawTags {
+			if inAnyBand(ftag) {
+				continue
+			}
+			usedTags[ftag] = true
+			if ftag > maxUsed {
+				maxUsed = ftag
+			}
+			fmt.Fprintf(&body, "  %sint32 f_%d = %d;\n", fieldPrefix, idx, ftag)
+		}
+		fmt.Fprintf(&body, "  %s\n}\n", kw)
+
+		want := maxUsed + 1
+		for {
+			if want >= 19000 && want <= 19999 {
+				want = 20000
+				continue
+			}
+			if usedTags[want] || inAnyBand(want) {
+				want++
+				continue
+			}
+			break
+		}
+
+		protoText := body.String()
 		cursor := strings.LastIndex(protoText, "\n}")
 		got, ok := NextMessageFieldNumberInSource("m.proto", []byte(protoText), cursor)
 		if !ok {
 			rt.Fatalf("NextMessageFieldNumberInSource failed on:\n%s", protoText)
 		}
-		if int(got) == f1 || (int(got) >= resLo && int(got) <= resHi) || (got >= 19000 && got <= 19999) || got < 1 {
-			rt.Fatalf("invalid next tag %d for f1=%d reserved=%d..%d", got, f1, resLo, resHi)
+		if got < 1 || (got >= 19000 && got <= 19999) || usedTags[got] || inAnyBand(got) || got != want {
+			rt.Fatalf("NextMessageFieldNumberInSource = %d, want %d\nsrc:\n%s", got, want, protoText)
 		}
 	})
 
@@ -608,58 +719,126 @@ func TestPlanImportEditAndRoundTripRapid(t *testing.T) {
 	}
 
 	// Rapid property across header combinations, BOMs, trailing comments (including bare '\r'), import option blocks, and LF/CRLF endings!
-	rapid.Check(t, func(rt *rapid.T) {
-		nl := rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(rt, "nl")
-		hasBOM := rapid.Bool().Draw(rt, "hasBOM")
-		headerKind := rapid.IntRange(0, 3).Draw(rt, "headerKind")
-		hasPkg := rapid.Bool().Draw(rt, "hasPkg")
-		hasInlineComment := rapid.Bool().Draw(rt, "hasInlineComment")
-		hasBareCRInComment := hasInlineComment && nl == "\n" && rapid.Bool().Draw(rt, "hasBareCRInComment")
-		hasSameLineDecl := rapid.Bool().Draw(rt, "hasSameLineDecl")
-		regCount := rapid.IntRange(0, 2).Draw(rt, "regCount")
-		optCount := rapid.IntRange(0, 2).Draw(rt, "optCount")
+	type lineAndCommentSpec struct {
+		nl  string
+		cmt string
+	}
+	lfCommentGen := rapid.OneOf(
+		rapid.Just(""),
+		rapid.Just(" // keep comment"),
+		rapid.Just(" // keep\rcomment"),
+		rapid.Just(" /* inline block */"),
+		rapid.Just(" /* multi-line\nblock comment */"),
+	)
+	crlfCommentGen := rapid.OneOf(
+		rapid.Just(""),
+		rapid.Just(" // keep comment"),
+		rapid.Just(" /* inline block */"),
+		rapid.Just(" /* multi-line\r\nblock comment */"),
+	)
+	lineStyleGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) lineAndCommentSpec {
+			return lineAndCommentSpec{
+				nl:  "\n",
+				cmt: lfCommentGen.Draw(rt, "lf_cmt"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) lineAndCommentSpec {
+			return lineAndCommentSpec{
+				nl:  "\r\n",
+				cmt: crlfCommentGen.Draw(rt, "crlf_cmt"),
+			}
+		}),
+	)
 
-		cmt := ""
-		if hasInlineComment {
-			switch rapid.IntRange(0, 2).Draw(rt, "cmtStyle") {
-			case 0:
-				cmt = " // keep comment"
-				if hasBareCRInComment {
-					cmt = " // keep\rcomment"
-				}
-			case 1:
-				cmt = " /* inline block */"
-			case 2:
-				cmt = " /* multi-line" + nl + "block comment */"
+	type headerImportsSpec struct {
+		headerLine     string
+		omitCommentHdr bool
+		isHeaderless   bool
+		regImports     []string
+		optImports     []string
+	}
+	regImpPathGen := rapid.Custom(func(rt *rapid.T) string {
+		return "existing/" + protogen.IdentGen("reg").Draw(rt, "reg_stem") + ".proto"
+	})
+	optImpPathGen := rapid.Custom(func(rt *rapid.T) string {
+		return "existing/" + protogen.IdentGen("opt").Draw(rt, "opt_stem") + ".proto"
+	})
+	regImpSliceGen := rapid.SliceOfNDistinct(regImpPathGen, 0, 3, rapid.ID[string])
+	optImpSliceGen := rapid.SliceOfNDistinct(optImpPathGen, 0, 3, rapid.ID[string])
+
+	headerImportsGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) headerImportsSpec {
+			return headerImportsSpec{
+				headerLine: `syntax = "proto3";`,
+				regImports: regImpSliceGen.Draw(rt, "reg_imports"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) headerImportsSpec {
+			return headerImportsSpec{
+				isHeaderless: true,
+				regImports:   regImpSliceGen.Draw(rt, "reg_imports"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) headerImportsSpec {
+			return headerImportsSpec{
+				headerLine: `edition = "2024";`,
+				regImports: regImpSliceGen.Draw(rt, "reg_imports"),
+				optImports: optImpSliceGen.Draw(rt, "opt_imports"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) headerImportsSpec {
+			return headerImportsSpec{
+				headerLine:     `/* file lead */ edition = "2024";`,
+				omitCommentHdr: true,
+				regImports:     regImpSliceGen.Draw(rt, "reg_imports"),
+				optImports:     optImpSliceGen.Draw(rt, "opt_imports"),
+			}
+		}),
+	)
+
+	type pkgLineSpec struct {
+		present        bool
+		inlineDeclTail bool
+	}
+	pkgSpecGen := rapid.SampledFrom([]pkgLineSpec{
+		{},
+		{present: true},
+		{present: true, inlineDeclTail: true},
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		lc := lineStyleGen.Draw(rt, "line_style")
+		hi := headerImportsGen.Draw(rt, "header_imports")
+		pkgSpec := pkgSpecGen.Draw(rt, "pkg_spec")
+		hasBOM := rapid.Bool().Draw(rt, "has_bom")
+		targetImp := rapid.SampledFrom([]string{"added/v1/new_dep.proto", "café/v1/modèle.proto"}).Draw(rt, "target_imp")
+
+		nl := lc.nl
+		cmt := lc.cmt
+		var lines []string
+		if !hi.isHeaderless {
+			if hi.omitCommentHdr {
+				lines = append(lines, hi.headerLine)
+			} else {
+				lines = append(lines, hi.headerLine+cmt)
 			}
 		}
-
-		var lines []string
-		switch headerKind {
-		case 1:
-			lines = append(lines, `syntax = "proto3";`+cmt)
-		case 2:
-			lines = append(lines, `edition = "2024";`+cmt)
-		case 3:
-			lines = append(lines, `/* file lead */ edition = "2024";`)
-		}
-		if hasPkg {
+		if pkgSpec.present {
 			pkgLine := "package acme.v1;" + cmt
-			if hasSameLineDecl && !hasInlineComment && regCount == 0 && optCount == 0 {
+			if pkgSpec.inlineDeclTail && cmt == "" && len(hi.regImports) == 0 && len(hi.optImports) == 0 {
 				pkgLine = "package acme.v1; message InlineAfterPkg {}"
 			}
 			lines = append(lines, pkgLine)
 		}
-		for i := range regCount {
-			lines = append(lines, fmt.Sprintf("import \"existing/r%d.proto\";%s", i, cmt))
+		for _, regPath := range hi.regImports {
+			lines = append(lines, fmt.Sprintf("import %q;%s", regPath, cmt))
 		}
-		if optCount > 0 && headerKind >= 2 {
-			for i := range optCount {
-				lines = append(lines, fmt.Sprintf("import option \"existing/o%d.proto\";%s", i, cmt))
-			}
+		for _, optPath := range hi.optImports {
+			lines = append(lines, fmt.Sprintf("import option %q;%s", optPath, cmt))
 		}
 		fieldDecl := "int32 id = 1;"
-		if headerKind == 0 {
+		if hi.isHeaderless {
 			fieldDecl = "optional int32 id = 1;"
 		}
 		lines = append(lines, "message Body { "+fieldDecl+" }")
@@ -669,7 +848,6 @@ func TestPlanImportEditAndRoundTripRapid(t *testing.T) {
 		}
 		src := []byte(prefix + strings.Join(lines, nl) + nl)
 
-		targetImp := rapid.SampledFrom([]string{"added/v1/new_dep.proto", "café/v1/modèle.proto"}).Draw(rt, "targetImp")
 		edit, already, ok := PlanImportEditInSource("acme/v1/cur.proto", src, targetImp)
 		if already || !ok {
 			rt.Fatalf("PlanImportEditInSource failed: edit=%+v already=%v ok=%v\nsrc:\n%s", edit, already, ok, src)

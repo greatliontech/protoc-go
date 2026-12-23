@@ -8,6 +8,8 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/syntax"
 	"pgregory.net/rapid"
@@ -543,37 +545,235 @@ extend google.protobuf.MessageOptions {
 }
 `)
 
-	rapid.Check(t, func(rt *rapid.T) {
-		setTitle := rapid.Bool().Draw(rt, "set_title")
-		setOneof := rapid.IntRange(0, 2).Draw(rt, "set_oneof") // 0=none, 1=path_glob, 2=regex
-		unclosed := rapid.Bool().Draw(rt, "unclosed")
+	// 1. Exhaustive deterministic check across the 12-cell static (setTitle x setOneof x unclosed) matrix.
+	for _, setTitle := range []bool{false, true} {
+		for setOneof := range 3 {
+			for _, unclosed := range []bool{false, true} {
+				var b strings.Builder
+				b.WriteString("edition = \"2023\";\npackage app;\nimport \"prop/opt.proto\";\nmessage M {\n  option (prop.opt.rule) = {\n")
+				if setTitle {
+					b.WriteString("    title: \"hello\"\n")
+				}
+				switch setOneof {
+				case 1:
+					b.WriteString("    path_glob: \"*.proto\"\n")
+				case 2:
+					b.WriteString("    regex: \"^a\"\n")
+				}
+				b.WriteString("    ")
+				cursorOff := b.Len()
+				if !unclosed {
+					b.WriteString("\n  };\n}\n")
+				}
+				src := []byte(b.String())
 
-		var b strings.Builder
-		b.WriteString("edition = \"2023\";\npackage app;\nimport \"prop/opt.proto\";\nmessage M {\n  option (prop.opt.rule) = {\n")
-		if setTitle {
-			b.WriteString("    title: \"hello\"\n")
+				ws, err := New(Options{
+					Resolver: source.MustNewMap(map[string][]byte{
+						"prop/opt.proto": schemaProto,
+						"app.proto":      src,
+					}),
+					Files:                  []string{"app.proto"},
+					ReadOnlyFiles:          []string{"prop/opt.proto"},
+					IncludeStandardImports: true,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				snap := ws.Snapshot()
+				items, err := snap.Completions("app.proto", cursorOff)
+				if err != nil {
+					t.Fatalf("Completions at cursorOff=%d: %v", cursorOff, err)
+				}
+
+				labels := make(map[string]CompletionItem, len(items))
+				for _, it := range items {
+					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(src) {
+						t.Fatalf("invalid ReplaceSpan %+v for len=%d", it.ReplaceSpan, len(src))
+					}
+					if cursorOff < it.ReplaceSpan.Start || cursorOff > it.ReplaceSpan.End {
+						t.Fatalf("ReplaceSpan %+v does not contain cursorOff=%d", it.ReplaceSpan, cursorOff)
+					}
+					labels[it.Label] = it
+				}
+
+				if setTitle {
+					if _, bad := labels["title"]; bad {
+						t.Fatalf("singular field 'title' re-suggested when already set: %v", items)
+					}
+				} else if _, ok := labels["title"]; !ok {
+					t.Fatalf("expected 'title' when unset, got %v", items)
+				}
+
+				if setOneof != 0 {
+					if _, bad := labels["path_glob"]; bad {
+						t.Fatalf("oneof member 'path_glob' re-suggested when oneof already set: %v", items)
+					}
+					if _, bad := labels["regex"]; bad {
+						t.Fatalf("oneof member 'regex' re-suggested when oneof already set: %v", items)
+					}
+				} else {
+					if _, ok := labels["path_glob"]; !ok {
+						t.Fatalf("expected 'path_glob' when oneof unset")
+					}
+					if _, ok := labels["regex"]; !ok {
+						t.Fatalf("expected 'regex' when oneof unset")
+					}
+				}
+
+				if _, ok := labels["tags"]; !ok {
+					t.Fatalf("expected repeated field 'tags' to remain available")
+				}
+				if _, ok := labels["subs"]; !ok {
+					t.Fatalf("expected repeated field 'subs' to remain available")
+				}
+			}
 		}
-		switch setOneof {
-		case 1:
-			b.WriteString("    path_glob: \"*.proto\"\n")
-		case 2:
-			b.WriteString("    regex: \"^a\"\n")
+	}
+
+	// 2. Generated custom-option message schema property across editions with
+	// generated singular fields, oneof branches, repeated fields, and populated subsets.
+	type aggTypeKind struct {
+		protoType string
+		litVal    string
+	}
+	aggTypes := []aggTypeKind{
+		{protoType: "string", litVal: `"hello"`},
+		{protoType: "bool", litVal: `true`},
+		{protoType: "int32", litVal: `7`},
+		{protoType: "Mode", litVal: `MODE_FAST`},
+		{protoType: "SubCfg", litVal: `{ label: "sub" }`},
+	}
+
+	type aggSingularSpec struct {
+		name      string
+		kind      aggTypeKind
+		populated bool
+	}
+	type aggRepeatedSpec struct {
+		name     string
+		kind     aggTypeKind
+		popCount int
+	}
+	type aggBranchSpec struct {
+		stem string
+		kind aggTypeKind
+	}
+	type aggOneofSpec struct {
+		branches   []aggBranchSpec
+		hasActive  bool
+		activeSlot int
+	}
+
+	singGen := rapid.Custom(func(rt *rapid.T) aggSingularSpec {
+		return aggSingularSpec{
+			name:      protogen.IdentGen("sing").Draw(rt, "sing_name"),
+			kind:      rapid.SampledFrom(aggTypes).Draw(rt, "sing_type"),
+			populated: rapid.Bool().Draw(rt, "sing_pop"),
 		}
-		b.WriteString("    ")
-		cursorOff := b.Len()
+	})
+	repGen := rapid.Custom(func(rt *rapid.T) aggRepeatedSpec {
+		return aggRepeatedSpec{
+			name:     protogen.IdentGen("rep").Draw(rt, "rep_name"),
+			kind:     rapid.SampledFrom(aggTypes).Draw(rt, "rep_type"),
+			popCount: rapid.IntRange(0, 2).Draw(rt, "rep_pop_count"),
+		}
+	})
+	branchGen := rapid.Custom(func(rt *rapid.T) aggBranchSpec {
+		return aggBranchSpec{
+			stem: protogen.IdentGen("opt").Draw(rt, "br_stem"),
+			kind: rapid.SampledFrom(aggTypes).Draw(rt, "br_type"),
+		}
+	})
+	oneofGen := rapid.Custom(func(rt *rapid.T) aggOneofSpec {
+		return aggOneofSpec{
+			branches:   rapid.SliceOfNDistinct(branchGen, 2, 3, func(b aggBranchSpec) string { return b.stem }).Draw(rt, "branches"),
+			hasActive:  rapid.Bool().Draw(rt, "has_active"),
+			activeSlot: rapid.IntRange(0, 7).Draw(rt, "active_slot"),
+		}
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		level := protogen.SyntaxLevelGen().Draw(rt, "syntax")
+		singulars := rapid.SliceOfNDistinct(singGen, 1, 4, func(s aggSingularSpec) string { return s.name }).Draw(rt, "singulars")
+		oneofs := rapid.SliceOfN(oneofGen, 1, 2).Draw(rt, "oneofs")
+		repeateds := rapid.SliceOfNDistinct(repGen, 1, 3, func(r aggRepeatedSpec) string { return r.name }).Draw(rt, "repeateds")
+		unclosed := rapid.Bool().Draw(rt, "unclosed")
+		probeSlots := rapid.SliceOfN(rapid.IntRange(0, 8192), 1, 4).Draw(rt, "probe_slots")
+
+		visKw := ""
+		if level.SupportsVisibility() {
+			visKw = "export "
+		}
+		singLbl := ""
+		if level == protogen.Proto2 {
+			singLbl = "optional "
+		}
+
+		var optSchema strings.Builder
+		optSchema.WriteString(level.HeaderLine() + "\npackage prop.opt;\nimport \"google/protobuf/descriptor.proto\";\n")
+		fmt.Fprintf(&optSchema, "%senum Mode {\n  MODE_UNSPECIFIED = 0;\n  MODE_FAST = 1;\n}\n", visKw)
+		fmt.Fprintf(&optSchema, "%smessage SubCfg {\n  %sstring label = 1;\n}\n", visKw, singLbl)
+		fmt.Fprintf(&optSchema, "%smessage RuleCfg {\n", visKw)
+
+		tag := 1
+		for _, sf := range singulars {
+			fmt.Fprintf(&optSchema, "  %s%s %s = %d;\n", singLbl, sf.kind.protoType, sf.name, tag)
+			tag++
+		}
+		for _, rf := range repeateds {
+			fmt.Fprintf(&optSchema, "  repeated %s %s = %d;\n", rf.kind.protoType, rf.name, tag)
+			tag++
+		}
+		oneofBranchNames := make([][]string, len(oneofs))
+		for oi, og := range oneofs {
+			ord := string(rune('a' + oi))
+			fmt.Fprintf(&optSchema, "  oneof group_%s {\n", ord)
+			for _, br := range og.branches {
+				bName := fmt.Sprintf("br_%s_%s", ord, br.stem)
+				oneofBranchNames[oi] = append(oneofBranchNames[oi], bName)
+				fmt.Fprintf(&optSchema, "    %s %s = %d;\n", br.kind.protoType, bName, tag)
+				tag++
+			}
+			optSchema.WriteString("  }\n")
+		}
+		optSchema.WriteString("}\n")
+		fmt.Fprintf(&optSchema, "extend google.protobuf.MessageOptions {\n  %sRuleCfg rule = 50001;\n}\n", singLbl)
+
+		var appBuf strings.Builder
+		appBuf.WriteString(level.HeaderLine() + "\npackage app;\nimport \"prop/opt.proto\";\n")
+		fmt.Fprintf(&appBuf, "%smessage M {\n  option (prop.opt.rule) = {\n", visKw)
+		for _, sf := range singulars {
+			if sf.populated {
+				fmt.Fprintf(&appBuf, "    %s: %s\n", sf.name, sf.kind.litVal)
+			}
+		}
+		for oi, og := range oneofs {
+			if og.hasActive {
+				aIdx := og.activeSlot % len(og.branches)
+				fmt.Fprintf(&appBuf, "    %s: %s\n", oneofBranchNames[oi][aIdx], og.branches[aIdx].kind.litVal)
+			}
+		}
+		for _, rf := range repeateds {
+			for range rf.popCount {
+				fmt.Fprintf(&appBuf, "    %s: %s\n", rf.name, rf.kind.litVal)
+			}
+		}
+		appBuf.WriteString("    ")
+		cursorOff := appBuf.Len()
 		if !unclosed {
-			b.WriteString("\n  };\n}\n")
+			appBuf.WriteString("\n  };\n}\n")
 		}
-		src := []byte(b.String())
+		src := []byte(appBuf.String())
 
 		ws, err := New(Options{
 			Resolver: source.MustNewMap(map[string][]byte{
-				"prop/opt.proto": schemaProto,
+				"prop/opt.proto": []byte(optSchema.String()),
 				"app.proto":      src,
 			}),
 			Files:                  []string{"app.proto"},
 			ReadOnlyFiles:          []string{"prop/opt.proto"},
 			IncludeStandardImports: true,
+			AllowUnstable:          true,
 		})
 		if err != nil {
 			rt.Fatalf("New: %v", err)
@@ -595,50 +795,47 @@ extend google.protobuf.MessageOptions {
 			labels[it.Label] = it
 		}
 
-		if setTitle {
-			if _, bad := labels["title"]; bad {
-				rt.Fatalf("singular field 'title' re-suggested when already set: %v", items)
+		for _, sf := range singulars {
+			_, present := labels[sf.name]
+			if sf.populated && present {
+				rt.Fatalf("populated singular field %q re-suggested in %v\nsrc:\n%s", sf.name, items, string(src))
 			}
-		} else if _, ok := labels["title"]; !ok {
-			rt.Fatalf("expected 'title' when unset, got %v", items)
-		}
-
-		if setOneof != 0 {
-			if _, bad := labels["path_glob"]; bad {
-				rt.Fatalf("oneof member 'path_glob' re-suggested when oneof already set: %v", items)
-			}
-			if _, bad := labels["regex"]; bad {
-				rt.Fatalf("oneof member 'regex' re-suggested when oneof already set: %v", items)
-			}
-		} else {
-			if _, ok := labels["path_glob"]; !ok {
-				rt.Fatalf("expected 'path_glob' when oneof unset")
-			}
-			if _, ok := labels["regex"]; !ok {
-				rt.Fatalf("expected 'regex' when oneof unset")
+			if !sf.populated && !present {
+				rt.Fatalf("unset singular field %q missing from %v\nsrc:\n%s", sf.name, items, string(src))
 			}
 		}
 
-		// Repeated fields must always remain available even when singular/oneof fields are set.
-		if _, ok := labels["tags"]; !ok {
-			rt.Fatalf("expected repeated field 'tags' to remain available")
-		}
-		if _, ok := labels["subs"]; !ok {
-			rt.Fatalf("expected repeated field 'subs' to remain available")
+		for oi, og := range oneofs {
+			for _, bName := range oneofBranchNames[oi] {
+				_, present := labels[bName]
+				if og.hasActive && present {
+					rt.Fatalf("oneof branch %q suggested when sibling active in %v\nsrc:\n%s", bName, items, string(src))
+				}
+				if !og.hasActive && !present {
+					rt.Fatalf("unset oneof branch %q missing from %v\nsrc:\n%s", bName, items, string(src))
+				}
+			}
 		}
 
-		// Also probe arbitrary byte offsets across src to prove zero panics and valid spans everywhere.
-		probeOff := rapid.IntRange(0, len(src)).Draw(rt, "probe_off")
-		anyItems, err := snap.Completions("app.proto", probeOff)
-		if err != nil {
-			rt.Fatalf("Completions at probeOff=%d: %v", probeOff, err)
-		}
-		for _, it := range anyItems {
-			if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(src) {
-				rt.Fatalf("invalid ReplaceSpan %+v at probeOff=%d", it.ReplaceSpan, probeOff)
+		for _, rf := range repeateds {
+			if _, present := labels[rf.name]; !present {
+				rt.Fatalf("repeated field %q (popCount=%d) missing from %v\nsrc:\n%s", rf.name, rf.popCount, items, string(src))
 			}
-			if probeOff < it.ReplaceSpan.Start || probeOff > it.ReplaceSpan.End {
-				rt.Fatalf("ReplaceSpan %+v does not contain probeOff=%d", it.ReplaceSpan, probeOff)
+		}
+
+		for _, slot := range probeSlots {
+			probeOff := slot % (len(src) + 1)
+			anyItems, pErr := snap.Completions("app.proto", probeOff)
+			if pErr != nil {
+				rt.Fatalf("Completions at probeOff=%d: %v", probeOff, pErr)
+			}
+			for _, it := range anyItems {
+				if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(src) {
+					rt.Fatalf("invalid ReplaceSpan %+v at probeOff=%d", it.ReplaceSpan, probeOff)
+				}
+				if probeOff < it.ReplaceSpan.Start || probeOff > it.ReplaceSpan.End {
+					rt.Fatalf("ReplaceSpan %+v does not contain probeOff=%d", it.ReplaceSpan, probeOff)
+				}
 			}
 		}
 	})
@@ -1611,18 +1808,23 @@ export message Outer {
 func TestOptionExtensionCompletionsCompileWhenSplicedRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		pkg := rapid.SampledFrom([]string{"", "acme", "acme.sub"}).Draw(rt, "pkg")
-		depMode := rapid.IntRange(0, 2).Draw(rt, "depMode") // 0=regular import, 1=import option, 2=unimported
-		shadowField := rapid.Bool().Draw(rt, "shadowField")
-		shadowPkgMsg := pkg != "" && rapid.Bool().Draw(rt, "shadowPkgMsg")
-		inAggregate := rapid.Bool().Draw(rt, "inAggregate")
-
-		pkgHdr := ""
-		if pkg != "" {
-			pkgHdr = "package " + pkg + ";\n"
-		}
-		depSrc := fmt.Sprintf(`edition = "2024";
+	// 1. Exhaustive deterministic matrix across (pkg x depMode x shadowField x shadowPkgMsg x inAggregate).
+	for _, pkg := range []string{"", "acme", "acme.sub", "acme.acme", "acme.acme.acme"} {
+		for depMode := range 3 {
+			for _, shadowField := range []bool{false, true} {
+				for _, shadowPkgMsg := range []bool{false, true} {
+					if pkg == "" && shadowPkgMsg {
+						continue
+					}
+					for _, inAggregate := range []bool{false, true} {
+						if inAggregate && depMode == 2 {
+							continue
+						}
+						pkgHdr := ""
+						if pkg != "" {
+							pkgHdr = "package " + pkg + ";\n"
+						}
+						depSrc := fmt.Sprintf(`edition = "2024";
 %simport "google/protobuf/descriptor.proto";
 export message Box {
   extensions 100 to 200;
@@ -1642,61 +1844,241 @@ export message Holder {
 }
 `, pkgHdr)
 
-		impLine := ""
-		switch depMode {
-		case 0:
-			impLine = "import \"dep.proto\";\n"
-		case 1:
-			impLine = "import option \"dep.proto\";\n"
+						impLine := ""
+						switch depMode {
+						case 0:
+							impLine = "import \"dep.proto\";\n"
+						case 1:
+							impLine = "import option \"dep.proto\";\n"
+						}
+
+						var body strings.Builder
+						if shadowField {
+							body.WriteString("  string top_tag = 1;\n")
+						}
+						if shadowPkgMsg {
+							firstPkg, _, _ := strings.Cut(pkg, ".")
+							body.WriteString("  export message " + firstPkg + " {}\n")
+						}
+						body.WriteString("  export message Inner {\n")
+						var cursorMarker string
+						if inAggregate {
+							boxRef := "box_opt"
+							if pkg != "" {
+								boxRef = "." + pkg + ".box_opt"
+							}
+							cursorMarker = fmt.Sprintf("    option (%s) = { [", boxRef)
+						} else {
+							cursorMarker = "    option ("
+						}
+						body.WriteString(cursorMarker + "\n  }\n")
+
+						styleOpt := ""
+						if shadowPkgMsg {
+							styleOpt = "option features.enforce_naming_style = STYLE_LEGACY;\n"
+						}
+						mainSrc := fmt.Sprintf("edition = \"2024\";\n%s%simport \"google/protobuf/descriptor.proto\";\n%sexport message Outer {\n%s}\n",
+							pkgHdr, styleOpt, impLine, body.String())
+						off := strings.Index(mainSrc, cursorMarker) + len(cursorMarker)
+
+						ws, err := New(Options{
+							Resolver: source.MustNewMap(map[string][]byte{
+								"dep.proto":  []byte(depSrc),
+								"main.proto": []byte(mainSrc),
+							}),
+							Files:                  []string{"dep.proto", "main.proto"},
+							IncludeStandardImports: true,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						items, err := ws.Snapshot().Completions("main.proto", off)
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						checked := 0
+						sawNested := false
+						for _, it := range items {
+							if !strings.Contains(it.Label, "top_tag") && !strings.Contains(it.Label, "nested_tag") && !strings.Contains(it.Label, "nested_box_tag") {
+								continue
+							}
+							checked++
+							if strings.Contains(it.Label, "nested_tag") || strings.Contains(it.Label, "nested_box_tag") {
+								sawNested = true
+							}
+							var baseSpliced string
+							if inAggregate {
+								tail := ": 1 };"
+								if strings.HasSuffix(it.InsertText, ": ") {
+									tail = "1 };"
+								}
+								baseSpliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + tail + mainSrc[it.ReplaceSpan.End:]
+							} else {
+								baseSpliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + " = 7;" + mainSrc[it.ReplaceSpan.End:]
+							}
+							impVariants := []string{""}
+							if it.ImportPath != "" {
+								impVariants = []string{"import ", "import option "}
+							}
+							for _, kw := range impVariants {
+								spliced := baseSpliced
+								if kw != "" {
+									spliced = strings.Replace(spliced, "import \"google/protobuf/descriptor.proto\";\n",
+										"import \"google/protobuf/descriptor.proto\";\n"+kw+"\""+it.ImportPath+"\";\n", 1)
+								}
+								if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+									Resolver: source.MustNewMap(map[string][]byte{
+										"dep.proto":  []byte(depSrc),
+										"main.proto": []byte(spliced),
+									}),
+									IncludeStandardImports: true,
+								}); cErr != nil {
+									t.Fatalf("spliced completion %+v (kw=%q) failed Compile: %v\nspliced:\n%s", it, kw, cErr, spliced)
+								}
+							}
+						}
+						if checked == 0 || !sawNested {
+							t.Fatalf("expected top and nested custom extension completions (checked=%d sawNested=%v) in %v\nmain:\n%s", checked, sawNested, items, mainSrc)
+						}
+					}
+				}
+			}
 		}
+	}
+
+	// 2. Generated extension schema property with top-level and nested extensions
+	// and PlanImportEdit round-trip compilation.
+	type extPkgScenario struct {
+		pkg          string
+		shadowPkgMsg bool
+	}
+	pkgScenarioGen := rapid.OneOf(
+		rapid.Just(extPkgScenario{}),
+		rapid.Custom(func(rt *rapid.T) extPkgScenario {
+			return extPkgScenario{
+				pkg:          protogen.QualifiedNameGen().Draw(rt, "pkg"),
+				shadowPkgMsg: rapid.Bool().Draw(rt, "shadow_pkg_msg"),
+			}
+		}),
+	)
+
+	type extCursorMode struct {
+		impLine     string
+		inAggregate bool
+	}
+	cursorModeGen := rapid.SampledFrom([]extCursorMode{
+		{impLine: "import \"dep.proto\";\n", inAggregate: false},
+		{impLine: "import option \"dep.proto\";\n", inAggregate: false},
+		{impLine: "", inAggregate: false},
+		{impLine: "import \"dep.proto\";\n", inAggregate: true},
+		{impLine: "import option \"dep.proto\";\n", inAggregate: true},
+	})
+
+	type nestedHolderSpec struct {
+		holderName string
+		msgExts    []string
+		boxExts    []string
+	}
+	holderPool := []string{"HolderAlpha", "HolderBeta", "HolderGamma", "HolderDelta"}
+	holderGen := rapid.Custom(func(rt *rapid.T) nestedHolderSpec {
+		return nestedHolderSpec{
+			holderName: rapid.SampledFrom(holderPool).Draw(rt, "holder_name"),
+			msgExts:    rapid.SliceOfNDistinct(protogen.IdentGen("nest_opt"), 1, 2, rapid.ID[string]).Draw(rt, "nest_msg_exts"),
+			boxExts:    rapid.SliceOfNDistinct(protogen.IdentGen("nest_box"), 1, 2, rapid.ID[string]).Draw(rt, "nest_box_exts"),
+		}
+	})
+	nestedHoldersGen := rapid.OneOf(
+		rapid.Just([]nestedHolderSpec(nil)),
+		rapid.SliceOfNDistinct(holderGen, 1, 2, func(h nestedHolderSpec) string { return h.holderName }),
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		pkgSc := pkgScenarioGen.Draw(rt, "pkg_scenario")
+		curMode := cursorModeGen.Draw(rt, "cursor_mode")
+		shadowField := rapid.Bool().Draw(rt, "shadow_field")
+		topMsgExts := rapid.SliceOfNDistinct(protogen.IdentGen("top_ext"), 1, 3, rapid.ID[string]).Draw(rt, "top_msg_exts")
+		topBoxExts := rapid.SliceOfNDistinct(protogen.IdentGen("top_box"), 1, 2, rapid.ID[string]).Draw(rt, "top_box_exts")
+		holders := nestedHoldersGen.Draw(rt, "holders")
+
+		pkgHdr := ""
+		if pkgSc.pkg != "" {
+			pkgHdr = "package " + pkgSc.pkg + ";\n"
+		}
+
+		var depBuf strings.Builder
+		depBuf.WriteString("edition = \"2024\";\n" + pkgHdr + "import \"google/protobuf/descriptor.proto\";\n")
+		depBuf.WriteString("export message Box {\n  extensions 100 to 500;\n}\n")
+		depBuf.WriteString("extend google.protobuf.MessageOptions {\n  Box box_opt = 50050;\n")
+		msgTag := 50100
+		boxTag := 100
+		expectedStems := make([]string, 0, len(topMsgExts)+len(topBoxExts)+4)
+		for _, extName := range topMsgExts {
+			fmt.Fprintf(&depBuf, "  int32 %s = %d;\n", extName, msgTag)
+			msgTag++
+			if !curMode.inAggregate {
+				expectedStems = append(expectedStems, extName)
+			}
+		}
+		depBuf.WriteString("}\n")
+		depBuf.WriteString("extend Box {\n")
+		for _, extName := range topBoxExts {
+			fmt.Fprintf(&depBuf, "  int32 %s = %d;\n", extName, boxTag)
+			boxTag++
+			if curMode.inAggregate {
+				expectedStems = append(expectedStems, extName)
+			}
+		}
+		depBuf.WriteString("}\n")
+
+		for _, h := range holders {
+			fmt.Fprintf(&depBuf, "export message %s {\n  int32 id = 1;\n  extend google.protobuf.MessageOptions {\n", h.holderName)
+			for _, extName := range h.msgExts {
+				fmt.Fprintf(&depBuf, "    int32 %s = %d;\n", extName, msgTag)
+				msgTag++
+				if !curMode.inAggregate {
+					expectedStems = append(expectedStems, extName)
+				}
+			}
+			depBuf.WriteString("  }\n  extend Box {\n")
+			for _, extName := range h.boxExts {
+				fmt.Fprintf(&depBuf, "    int32 %s = %d;\n", extName, boxTag)
+				boxTag++
+				if curMode.inAggregate {
+					expectedStems = append(expectedStems, extName)
+				}
+			}
+			depBuf.WriteString("  }\n}\n")
+		}
+		depSrc := depBuf.String()
 
 		var body strings.Builder
 		if shadowField {
-			body.WriteString("  string top_tag = 1;\n")
+			fmt.Fprintf(&body, "  string %s = 1;\n", topMsgExts[0])
 		}
-		if shadowPkgMsg {
-			firstPkg, _, _ := strings.Cut(pkg, ".")
+		if pkgSc.shadowPkgMsg {
+			firstPkg, _, _ := strings.Cut(pkgSc.pkg, ".")
 			body.WriteString("  export message " + firstPkg + " {}\n")
 		}
 		body.WriteString("  export message Inner {\n")
 		var cursorMarker string
-		if inAggregate {
+		if curMode.inAggregate {
 			boxRef := "box_opt"
-			if pkg != "" && shadowPkgMsg {
-				boxRef = "." + pkg + ".box_opt"
-			} else if pkg != "" {
-				boxRef = "." + pkg + ".box_opt"
+			if pkgSc.pkg != "" {
+				boxRef = "." + pkgSc.pkg + ".box_opt"
 			}
-			// Always import dep_box if depMode == 2 so enclosing Box aggregate resolves.
 			cursorMarker = fmt.Sprintf("    option (%s) = { [", boxRef)
 		} else {
 			cursorMarker = "    option ("
 		}
 		body.WriteString(cursorMarker + "\n  }\n")
 
-		extraBoxImp := ""
-		if inAggregate && depMode == 2 {
-			// Keep dep.proto unimported -> Box isn't resolved unless imported; test non-aggregate when depMode == 2.
-			inAggregate = false
-			body.Reset()
-			if shadowField {
-				body.WriteString("  string top_tag = 1;\n")
-			}
-			if shadowPkgMsg {
-				firstPkg, _, _ := strings.Cut(pkg, ".")
-				body.WriteString("  export message " + firstPkg + " {}\n")
-			}
-			cursorMarker = "    option ("
-			body.WriteString("  export message Inner {\n" + cursorMarker + "\n  }\n")
-		}
-		_ = extraBoxImp
-
 		styleOpt := ""
-		if shadowPkgMsg {
+		if pkgSc.shadowPkgMsg {
 			styleOpt = "option features.enforce_naming_style = STYLE_LEGACY;\n"
 		}
 		mainSrc := fmt.Sprintf("edition = \"2024\";\n%s%simport \"google/protobuf/descriptor.proto\";\n%sexport message Outer {\n%s}\n",
-			pkgHdr, styleOpt, impLine, body.String())
+			pkgHdr, styleOpt, curMode.impLine, body.String())
 		off := strings.Index(mainSrc, cursorMarker) + len(cursorMarker)
 
 		ws, err := New(Options{
@@ -1710,53 +2092,61 @@ export message Holder {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		items, err := ws.Snapshot().Completions("main.proto", off)
+		snap := ws.Snapshot()
+		items, err := snap.Completions("main.proto", off)
 		if err != nil {
 			rt.Fatal(err)
 		}
 
+		matchesGeneratedExt := func(label string) bool {
+			for _, stem := range expectedStems {
+				if strings.Contains(label, stem) {
+					return true
+				}
+			}
+			return false
+		}
+
 		checked := 0
 		for _, it := range items {
-			if !strings.Contains(it.Detail, "500") && !strings.Contains(it.Label, "tag") {
-				continue
-			}
-			if !strings.Contains(it.Label, "top_tag") && !strings.Contains(it.Label, "nested_tag") && !strings.Contains(it.Label, "nested_box_tag") {
+			if !matchesGeneratedExt(it.Label) {
 				continue
 			}
 			checked++
-			var spliced string
-			if inAggregate {
-				tail := "1 };"
+			newText := it.InsertText + " = 7;"
+			if curMode.inAggregate {
 				if strings.HasSuffix(it.InsertText, ": ") {
-					tail = "1 };"
+					newText = it.InsertText + "1 };"
 				} else {
-					tail = ": 1 };"
+					newText = it.InsertText + ": 1 };"
 				}
-				spliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + tail + mainSrc[it.ReplaceSpan.End:]
-			} else {
-				spliced = mainSrc[:it.ReplaceSpan.Start] + it.InsertText + " = 7;" + mainSrc[it.ReplaceSpan.End:]
 			}
+			edits := []TextEdit{{Span: it.ReplaceSpan, NewText: newText}}
 			if it.ImportPath != "" {
-				useOptImp := rapid.Bool().Draw(rt, "useOptImp")
-				kw := "import "
-				if useOptImp {
-					kw = "import option "
+				impEdit, already, okImp, pErr := snap.PlanImportEdit("main.proto", it.ImportPath)
+				if pErr != nil || !okImp || already {
+					rt.Fatalf("PlanImportEdit(%q) = (%+v, %v, %v, %v)", it.ImportPath, impEdit, already, okImp, pErr)
 				}
-				spliced = strings.Replace(spliced, "import \"google/protobuf/descriptor.proto\";\n",
-					"import \"google/protobuf/descriptor.proto\";\n"+kw+"\""+it.ImportPath+"\";\n", 1)
+				edits = append(edits, impEdit)
+			}
+			spliced, aErr := ApplyEdits([]byte(mainSrc), edits)
+			if aErr != nil {
+				rt.Fatalf("ApplyEdits(%+v): %v", edits, aErr)
 			}
 			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver: source.MustNewMap(map[string][]byte{
 					"dep.proto":  []byte(depSrc),
-					"main.proto": []byte(spliced),
+					"main.proto": spliced,
 				}),
 				IncludeStandardImports: true,
 			}); cErr != nil {
-				rt.Fatalf("spliced completion %+v failed Compile: %v\nspliced:\n%s", it, cErr, spliced)
+				rt.Fatalf("spliced completion %+v failed Compile: %v\nspliced:\n%s\ndep:\n%s",
+					it, cErr, string(spliced), depSrc)
 			}
 		}
-		if !inAggregate && !(shadowPkgMsg && inAggregate) && checked == 0 {
-			rt.Fatalf("expected custom extension completions, got 0 in %v\nmain:\n%s", items, mainSrc)
+		if checked == 0 {
+			rt.Fatalf("expected generated extension completions from %v, got 0 in %v\nmain:\n%s",
+				expectedStems, items, mainSrc)
 		}
 	})
 }
@@ -2372,5 +2762,2966 @@ extend google.protobuf.ExtensionRangeOptions {
 	}
 	if got, cErr := newSnap(unclosedCompactSemiAngle).Completions("app.proto", unclosedCompactSemiOff); cErr != nil || len(got) != 0 {
 		t.Fatalf("Completions(unclosed `= < count: 1; items: 2, |`) = (%+v, %v), want empty", got, cErr)
+	}
+}
+
+func TestOptionAndBracketScopedPrefixOutwardQualification(t *testing.T) {
+	t.Parallel()
+
+	collectLabels := func(items []CompletionItem) []string {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+
+	assertCompletionsAndCompile := func(
+		name string,
+		files map[string][]byte,
+		fileOrder []string,
+		mainPath string,
+		cursorAfter string,
+		tail string,
+		wantPresent []string,
+		wantAbsent []string,
+	) {
+		t.Helper()
+		mainBytes := files[mainPath]
+		mainSrc := string(mainBytes)
+		idx := strings.Index(mainSrc, cursorAfter)
+		if idx < 0 {
+			t.Fatalf("%s: marker %q not found in %s", name, cursorAfter, mainSrc)
+		}
+		off := idx + len(cursorAfter)
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(files),
+			Files:                  fileOrder,
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: New: %v", name, err)
+		}
+		items, err := ws.Snapshot().Completions(mainPath, off)
+		if err != nil {
+			t.Fatalf("%s: Completions: %v", name, err)
+		}
+		labels := collectLabels(items)
+		for _, want := range wantPresent {
+			if !slices.Contains(labels, want) {
+				t.Fatalf("%s: missing expected completion %q in %v", name, want, labels)
+			}
+		}
+		for _, bad := range wantAbsent {
+			if slices.Contains(labels, bad) {
+				t.Fatalf("%s: unexpected completion %q in %v", name, bad, labels)
+			}
+		}
+		for _, it := range items {
+			if !slices.Contains(wantPresent, it.Label) {
+				continue
+			}
+			spliced := mainSrc[:it.ReplaceSpan.Start] + it.InsertText + tail + mainSrc[it.ReplaceSpan.End:]
+			resMap := make(map[string][]byte, len(files))
+			for k, v := range files {
+				resMap[k] = v
+			}
+			resMap[mainPath] = []byte(spliced)
+			if _, cErr := compile.Compile([]string{mainPath}, compile.Options{
+				Resolver:               source.MustNewMap(resMap),
+				IncludeStandardImports: true,
+			}); cErr != nil {
+				t.Fatalf("%s: spliced %q failed Compile: %v\nspliced:\n%s", name, it.Label, cErr, spliced)
+			}
+		}
+	}
+
+	// 1. Two-segment repeated package `acme.acme` dotted-prefix positive and negative controls
+	// across bracketed aggregate extensions and parenthesized options (with and without inner `message acme {}`).
+	depAcme2 := []byte(`edition = "2024";
+package acme.acme;
+import "google/protobuf/descriptor.proto";
+export message Box {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  Box box_opt = 50000;
+  int32 alpha_opt = 50001;
+  int32 beta_opt = 50002;
+}
+extend Box {
+  int32 alpha_ext = 101;
+  int32 beta_ext = 102;
+}
+export message Holder {
+  extend google.protobuf.MessageOptions {
+    int32 nested_tag = 50003;
+  }
+}
+`)
+
+	assertCompletionsAndCompile(
+		"bracket_acme2_prefix_acme_dot_a",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme2),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+import "dep.proto";
+export message Use {
+  option (.acme.acme.box_opt) = { [acme.a
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"[acme.a",
+		"1 };\n",
+		[]string{"[acme.alpha_ext]"},
+		[]string{"[beta_ext]", "[acme.beta_ext]", "[alpha_ext]", "[acme.acme.alpha_ext]"},
+	)
+
+	assertCompletionsAndCompile(
+		"paren_acme2_prefix_acme_dot_a",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme2),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+import "dep.proto";
+export message Use {
+  option (acme.a
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(acme.a",
+		" = 7;",
+		[]string{"(acme.alpha_opt)"},
+		[]string{"(beta_opt)", "(.acme.acme.beta_opt)", "(acme.beta_opt)", "(alpha_opt)", "(acme.acme.alpha_opt)"},
+	)
+
+	assertCompletionsAndCompile(
+		"paren_acme2_prefix_acme_dot_acme_dot_b",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme2),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+import "dep.proto";
+export message Use {
+  option (acme.acme.b
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(acme.acme.b",
+		" = 7;",
+		[]string{"(.acme.acme.beta_opt)"},
+		[]string{"(alpha_opt)", "(acme.alpha_opt)", "(.acme.acme.alpha_opt)", "(beta_opt)", "(acme.acme.beta_opt)"},
+	)
+
+	assertCompletionsAndCompile(
+		"paren_acme2_shadowed_by_outer_msg_acme_dot_b",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme2),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "dep.proto";
+export message Outer {
+  export message acme {}
+  export message Inner {
+    option (acme.b
+  }
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(acme.b",
+		" = 7;",
+		[]string{"(.acme.acme.beta_opt)"},
+		[]string{"(beta_opt)", "(acme.beta_opt)", "(alpha_opt)", "(acme.alpha_opt)", "(.acme.acme.alpha_opt)"},
+	)
+
+	assertCompletionsAndCompile(
+		"paren_acme2_import_option_short_name_rooted_fallback",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme2),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import option "dep.proto";
+export message Outer {
+  export message acme {}
+  export message Inner {
+    option (nest
+  }
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(nest",
+		" = 7;",
+		[]string{"(.acme.acme.Holder.nested_tag)"},
+		[]string{"(Holder.nested_tag)", "(acme.Holder.nested_tag)", "(acme.acme.Holder.nested_tag)"},
+	)
+
+	// 2. Three-segment repeated package `acme.acme.acme` dotted-prefix positive and negative controls.
+	depAcme3 := []byte(`edition = "2024";
+package acme.acme.acme;
+import "google/protobuf/descriptor.proto";
+export message Box {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  Box box_opt = 50000;
+  int32 alpha_opt = 50001;
+  int32 beta_opt = 50002;
+}
+extend Box {
+  int32 alpha_ext = 101;
+  int32 beta_ext = 102;
+}
+`)
+
+	assertCompletionsAndCompile(
+		"bracket_acme3_empty_prefix_picks_most_qualified_valid_suffix",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme3),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme.acme;
+import "dep.proto";
+export message Use {
+  option (.acme.acme.acme.box_opt) = { [
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"= { [",
+		"1 };\n",
+		[]string{"[acme.alpha_ext]", "[acme.beta_ext]"},
+		[]string{"[acme.acme.alpha_ext]", "[acme.acme.acme.alpha_ext]"},
+	)
+
+	assertCompletionsAndCompile(
+		"bracket_acme3_self_shadowed_two_seg_prefix_does_not_strip_inward",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme3),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme.acme;
+import "dep.proto";
+export message Use {
+  option (.acme.acme.acme.box_opt) = { [acme.acme.a
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"[acme.acme.a",
+		"1 };\n",
+		nil,
+		[]string{"[alpha_ext]", "[acme.alpha_ext]", "[beta_ext]", "[acme.beta_ext]", "[acme.acme.alpha_ext]"},
+	)
+
+	assertCompletionsAndCompile(
+		"paren_acme3_prefix_acme_dot_acme_dot_a",
+		map[string][]byte{
+			"dep.proto": []byte(depAcme3),
+			"main.proto": []byte(`edition = "2024";
+package acme.acme.acme;
+import "dep.proto";
+export message Use {
+  option (acme.acme.a
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(acme.acme.a",
+		" = 7;",
+		[]string{"(.acme.acme.acme.alpha_opt)"},
+		[]string{"(beta_opt)", "(acme.beta_opt)", "(.acme.acme.acme.beta_opt)", "(alpha_opt)", "(acme.alpha_opt)"},
+	)
+
+	// 3. Intermediate nested-message relative option suffixes (`(Mid.` and `(Outer.Mid.`).
+	nestedOptProto := `edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message Outer {
+  export message Mid {
+    extend google.protobuf.MessageOptions {
+      int32 my_opt = 50011;
+    }
+    export message LeafA {
+      option (Mid.
+    }
+  }
+}
+`
+	assertCompletionsAndCompile(
+		"nested_msg_intermediate_Mid_dot",
+		map[string][]byte{"main.proto": []byte(nestedOptProto)},
+		[]string{"main.proto"},
+		"main.proto",
+		"(Mid.",
+		" = 7;",
+		[]string{"(Mid.my_opt)"},
+		[]string{"(my_opt)", "(Outer.Mid.my_opt)", "(acme.Outer.Mid.my_opt)"},
+	)
+
+	nestedOuterMidProto := `edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message Outer {
+  export message Mid {
+    extend google.protobuf.MessageOptions {
+      int32 my_opt = 50011;
+    }
+    export message LeafB {
+      option (Outer.Mid.
+    }
+  }
+}
+`
+	assertCompletionsAndCompile(
+		"nested_msg_intermediate_Outer_dot_Mid_dot",
+		map[string][]byte{"main.proto": []byte(nestedOuterMidProto)},
+		[]string{"main.proto"},
+		"main.proto",
+		"(Outer.Mid.",
+		" = 7;",
+		[]string{"(Outer.Mid.my_opt)"},
+		[]string{"(my_opt)", "(Mid.my_opt)", "(acme.Outer.Mid.my_opt)"},
+	)
+
+	// 4. Outward qualification under `import option` in `package acme.sub` and `package acme.acme.acme`:
+	// `(Holder.` and `[Holder.` qualify outward to full package `(acme.sub.Holder.nested_tag)` / `[acme.sub.Holder.nested_box_tag]`,
+	// and in `package acme.acme.acme` skip self-shadowed suffixes to `(acme.Holder.nested_tag)`.
+	depSub := []byte(`edition = "2024";
+package acme.sub;
+import "google/protobuf/descriptor.proto";
+export message Box {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  Box box_opt = 50000;
+}
+export message Holder {
+  extend google.protobuf.MessageOptions {
+    int32 nested_tag = 50053;
+  }
+  extend Box {
+    int32 nested_box_tag = 101;
+  }
+}
+`)
+	assertCompletionsAndCompile(
+		"import_option_paren_Holder_dot_qualifies_outward_to_package",
+		map[string][]byte{
+			"dep.proto": []byte(depSub),
+			"main.proto": []byte(`edition = "2024";
+package acme.sub;
+import option "dep.proto";
+export message Use {
+  option (Holder.
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"(Holder.",
+		" = 7;",
+		[]string{"(acme.sub.Holder.nested_tag)"},
+		[]string{"(Holder.nested_tag)", "(sub.Holder.nested_tag)"},
+	)
+
+	assertCompletionsAndCompile(
+		"import_option_bracket_Holder_dot_picks_most_qualified_outward",
+		map[string][]byte{
+			"dep.proto": []byte(depSub),
+			"main.proto": []byte(`edition = "2024";
+package acme.sub;
+import option "dep.proto";
+export message Use {
+  option (box_opt) = { [Holder.
+}
+`),
+		},
+		[]string{"dep.proto", "main.proto"},
+		"main.proto",
+		"[Holder.",
+		"1 };\n",
+		[]string{"[acme.sub.Holder.nested_box_tag]"},
+		[]string{"[Holder.nested_box_tag]", "[sub.Holder.nested_box_tag]"},
+	)
+
+	// 5. Three-segment `package acme.acme.acme` under `import option` at `(Holder.` skips self-shadowed
+	// `acme.acme.acme.Holder.nested_tag` and `acme.acme.Holder.nested_tag` down to `tail[0]` `(acme.Holder.nested_tag)`.
+	boxAcme3 := []byte(`edition = "2024";
+package acme.acme.acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message OuterBox {
+  export message acme {}
+  export message Box {
+    extensions 100 to 200;
+  }
+}
+extend google.protobuf.MessageOptions {
+  OuterBox.Box box_opt = 50000;
+}
+`)
+	depAcme3Holder := []byte(`edition = "2024";
+package acme.acme.acme;
+import "google/protobuf/descriptor.proto";
+import "box.proto";
+export message Holder {
+  extend google.protobuf.MessageOptions {
+    int32 nested_tag = 50053;
+  }
+  extend OuterBox.Box {
+    int32 nested_box_tag = 101;
+  }
+}
+`)
+	assertCompletionsAndCompile(
+		"import_option_acme3_paren_Holder_dot_reaches_tail_zero",
+		map[string][]byte{
+			"box.proto":  boxAcme3,
+			"dep.proto":  depAcme3Holder,
+			"main.proto": []byte("edition = \"2024\";\npackage acme.acme.acme;\nimport \"box.proto\";\nimport option \"dep.proto\";\nexport message Use {\n  option (Holder.\n}\n"),
+		},
+		[]string{"box.proto", "dep.proto", "main.proto"},
+		"main.proto",
+		"(Holder.",
+		" = 7;",
+		[]string{"(acme.Holder.nested_tag)"},
+		[]string{"(Holder.nested_tag)", "(acme.acme.Holder.nested_tag)", "(acme.acme.acme.Holder.nested_tag)"},
+	)
+
+	// When all non-rooted bracket candidates are shadowed (`OuterBox.acme` in runtime-imported `box.proto`
+	// shadows `acme.*` and `import option "dep.proto"` forbids `Holder.*`), bracket mode must never emit
+	// illegal leading-dot `[.acme...]` across empty, dotted, or short-name prefixes.
+	for _, brackPrefix := range []string{"[", "[Holder.", "[nested_box"} {
+		mainBrackShadow := fmt.Sprintf(`edition = "2024";
+package acme.acme.acme;
+import "box.proto";
+import option "dep.proto";
+export message Use {
+  option (.acme.acme.acme.box_opt) = { %s
+}
+`, brackPrefix)
+		wsBS, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"box.proto":  boxAcme3,
+				"dep.proto":  depAcme3Holder,
+				"main.proto": []byte(mainBrackShadow),
+			}),
+			Files:                  []string{"box.proto", "dep.proto", "main.proto"},
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		offBS := strings.Index(mainBrackShadow, "{ "+brackPrefix) + len("{ "+brackPrefix)
+		itemsBS, err := wsBS.Snapshot().Completions("main.proto", offBS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range itemsBS {
+			if strings.HasPrefix(it.Label, "[.") || strings.Contains(it.Label, "nested_box_tag") {
+				t.Fatalf("bracket prefix %q leaked invalid or shadowed candidate %+v", brackPrefix, it)
+			}
+		}
+	}
+
+	// 6. Cross-kind imported collision (`enum holder_opt` in `a.proto` + `extend MessageOptions { int32 holder_opt }` in `b.proto`)
+	// rejects shadowed `(acme.v1.holder_opt)` at `option (acme.v1.` while keeping non-colliding `(acme.v1.clean_opt)`.
+	wsCrossExt, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"acme/a.proto": []byte("edition = \"2024\";\npackage acme.v1;\noption features.enforce_naming_style = STYLE_LEGACY;\nexport enum holder_opt { HZ = 0; }\n"),
+			"acme/b.proto": []byte("edition = \"2024\";\npackage acme.v1;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions {\n  int32 holder_opt = 50001;\n  int32 clean_opt = 50002;\n}\n"),
+			"acme/u.proto": []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/a.proto\";\nimport \"acme/b.proto\";\nexport message Svc {\n  option (acme.v1.\n}\n"),
+		}),
+		Files:                  []string{"acme/a.proto", "acme/b.proto", "acme/u.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossOff := strings.Index("edition = \"2024\";\npackage acme.app;\nimport \"acme/a.proto\";\nimport \"acme/b.proto\";\nexport message Svc {\n  option (acme.v1.\n}\n", "(acme.v1.") + len("(acme.v1.")
+	crossItems, err := wsCrossExt.Snapshot().Completions("acme/u.proto", crossOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossLabels := collectLabels(crossItems)
+	if slices.Contains(crossLabels, "(acme.v1.holder_opt)") || slices.Contains(crossLabels, "(.acme.v1.holder_opt)") {
+		t.Fatalf("Completions(cross-kind imported holder_opt) leaked shadowed holder_opt: %v", crossLabels)
+	}
+	if !slices.Contains(crossLabels, "(acme.v1.clean_opt)") {
+		t.Fatalf("Completions(cross-kind imported clean_opt) = %v, want (acme.v1.clean_opt)", crossLabels)
+	}
+
+	// 7. First-matching-scope `qualDot` filtering and outward qualification across `package acme.other`,
+	// `package acme.acme` nested `Outer`, and `package app.v1` nested `Outer.Mid` shadowing `Outer`.
+	assertCompletionsAndCompile(
+		"cross_pkg_acme_other_paren_acme_dot_a_does_not_leak_acme_acme_beta_opt",
+		map[string][]byte{
+			"alpha.proto": []byte(`edition = "2024";
+package acme.alpha;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 alpha_opt = 50011;
+}
+`),
+			"beta.proto": []byte(`edition = "2024";
+package acme.acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 beta_opt = 50012;
+}
+`),
+			"gamma.proto": []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 acme_beta_opt = 50015;
+}
+`),
+			"main.proto": []byte(`edition = "2024";
+package acme.other;
+import "alpha.proto";
+import "beta.proto";
+import "gamma.proto";
+export message Use {
+  option (acme.a
+}
+`),
+		},
+		[]string{"alpha.proto", "beta.proto", "gamma.proto", "main.proto"},
+		"main.proto",
+		"(acme.a",
+		" = 7;",
+		[]string{"(.acme.alpha.alpha_opt)", "(.acme.acme_beta_opt)"},
+		[]string{"(acme.alpha.alpha_opt)", "(acme.acme_beta_opt)", "(beta_opt)", "(acme.beta_opt)", "(acme.acme.beta_opt)", "(.acme.acme.beta_opt)"},
+	)
+
+	assertCompletionsAndCompile(
+		"repeated_pkg_nested_Outer_paren_acme_dot_acme_dot_O_qualifies_to_rooted",
+		map[string][]byte{
+			"main.proto": []byte(`edition = "2024";
+package acme.acme;
+import "google/protobuf/descriptor.proto";
+export message Outer {
+  extend google.protobuf.MessageOptions {
+    int32 nested_opt = 50013;
+  }
+  export message Inner {
+    option (acme.acme.O
+  }
+}
+`),
+		},
+		[]string{"main.proto"},
+		"main.proto",
+		"(acme.acme.O",
+		" = 7;",
+		[]string{"(.acme.acme.Outer.nested_opt)"},
+		[]string{"(acme.acme.Outer.nested_opt)", "(acme.Outer.nested_opt)", "(Outer.nested_opt)", "(nested_opt)"},
+	)
+
+	assertCompletionsAndCompile(
+		"nested_Mid_shadowing_Outer_paren_Outer_dot_M_qualifies_outward_to_package",
+		map[string][]byte{
+			"main.proto": []byte(`edition = "2024";
+package app.v1;
+import "google/protobuf/descriptor.proto";
+export message Outer {
+  export message Mid {
+    export message Outer {}
+    extend google.protobuf.MessageOptions {
+      int32 mid_opt = 50014;
+    }
+    export message Inner {
+      option (Outer.M
+    }
+  }
+}
+`),
+		},
+		[]string{"main.proto"},
+		"main.proto",
+		"(Outer.M",
+		" = 7;",
+		[]string{"(app.v1.Outer.Mid.mid_opt)"},
+		[]string{"(Outer.Mid.mid_opt)", "(v1.Outer.Mid.mid_opt)", "(Mid.mid_opt)", "(mid_opt)"},
+	)
+
+	// Unimported option in `package foo.bar` must not be suggested when `main.proto` in `package foo`
+	// declares colliding `export message bar {}`.
+	collideOptMain := "edition = \"2024\";\npackage foo;\noption features.enforce_naming_style = STYLE_LEGACY;\nexport message bar {}\nexport message Use {\n  option (colliding_\n}\n"
+	wsCollideOpt, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dep/opt.proto": []byte("edition = \"2024\";\npackage foo.bar;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions {\n  int32 colliding_opt = 50099;\n}\n"),
+			"main.proto":    []byte(collideOptMain),
+		}),
+		Files:                  []string{"dep/opt.proto", "main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collideOptItems, err := wsCollideOpt.Snapshot().Completions("main.proto", strings.Index(collideOptMain, "(colliding_")+len("(colliding_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range collideOptItems {
+		if strings.Contains(it.Label, "colliding_opt") {
+			t.Fatalf("unimported colliding-package option leaked: %+v", it)
+		}
+	}
+}
+
+func TestOptionAndAnyPayloadCollisionAndNonAggregateSelfNameResolution(t *testing.T) {
+	t.Parallel()
+
+	collectLabels := func(items []CompletionItem) []string {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+
+	compileSet := func(files map[string][]byte, entries ...string) *descriptor.Set {
+		t.Helper()
+		res, err := compile.Compile(entries, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+		})
+		if err != nil {
+			t.Fatalf("compileSet(%v): %v", entries, err)
+		}
+		return res.Set()
+	}
+
+	type sourceTier int
+	const (
+		tierFiles sourceTier = iota
+		tierReadOnly
+		tierDescriptors
+	)
+	tierLabel := func(tr sourceTier) string {
+		switch tr {
+		case tierFiles:
+			return "files"
+		case tierReadOnly:
+			return "readonly"
+		case tierDescriptors:
+			return "descriptors"
+		default:
+			return "unknown"
+		}
+	}
+
+	// 1. Symmetric package-vs-enclosing-message collision for custom option extensions:
+	// main.proto declares `package foo.bar` while unimported dep/msg.proto declares `package foo`
+	// with nested `colliding_opt` inside `export message bar`.
+	depMsgOptProto := []byte(`edition = "2024";
+package foo;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message bar {
+  extend google.protobuf.MessageOptions {
+    int32 colliding_opt = 50099;
+  }
+}
+`)
+	depMsgOptSet := compileSet(map[string][]byte{"dep/msg.proto": depMsgOptProto}, "dep/msg.proto")
+
+	buildSymOptWS := func(tr sourceTier, mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+		t.Helper()
+		resFiles := map[string][]byte{"main.proto": []byte(mainSrc)}
+		opts := Options{
+			Files:                  []string{"main.proto"},
+			IncludeStandardImports: true,
+		}
+		var descSet *descriptor.Set
+		switch tr {
+		case tierFiles:
+			resFiles["dep/msg.proto"] = depMsgOptProto
+			opts.Files = []string{"dep/msg.proto", "main.proto"}
+		case tierReadOnly:
+			resFiles["dep/msg.proto"] = depMsgOptProto
+			opts.ReadOnlyFiles = []string{"dep/msg.proto"}
+		case tierDescriptors:
+			descSet = depMsgOptSet
+			opts.Descriptors = descSet
+		}
+		opts.Resolver = source.MustNewMap(resFiles)
+		ws, err := New(opts)
+		if err != nil {
+			t.Fatalf("%s: New: %v", tierLabel(tr), err)
+		}
+		return ws, resFiles, descSet
+	}
+
+	for _, tr := range []sourceTier{tierFiles, tierReadOnly, tierDescriptors} {
+		for _, optProbe := range []string{"(colliding_", "(bar.colliding_", "(foo.bar.colliding_", "(.foo.bar.colliding_"} {
+			mainCollide := "edition = \"2024\";\npackage foo.bar;\nexport message Use {\n  option " + optProbe + "\n}\n"
+			ws, _, _ := buildSymOptWS(tr, mainCollide)
+			items, err := ws.Snapshot().Completions("main.proto", strings.Index(mainCollide, optProbe)+len(optProbe))
+			if err != nil {
+				t.Fatalf("%s %s: Completions: %v", tierLabel(tr), optProbe, err)
+			}
+			for _, it := range items {
+				if strings.Contains(it.Label, "colliding_opt") {
+					t.Fatalf("%s %s leaked colliding nested extension: %+v", tierLabel(tr), optProbe, it)
+				}
+			}
+		}
+
+		for _, optRef := range []string{"(colliding_opt)", "(bar.colliding_opt)", "(foo.bar.colliding_opt)", "(.foo.bar.colliding_opt)"} {
+			mainSug := "edition = \"2024\";\npackage foo.bar;\nexport message Use {\n  option " + optRef + " = 1;\n}\n"
+			ws, _, _ := buildSymOptWS(tr, mainSug)
+			imps, err := ws.Snapshot().SuggestedImports("main.proto", strings.Index(mainSug, "colliding_opt")+2)
+			if err != nil {
+				t.Fatalf("%s SuggestedImports(%s): %v", tierLabel(tr), optRef, err)
+			}
+			if len(imps) != 0 {
+				t.Fatalf("%s SuggestedImports(%s) = %v, want empty", tierLabel(tr), optRef, imps)
+			}
+		}
+
+		// Paired positive control: `package foo.baz` shares subpackage `foo` without colliding with `foo.bar`.
+		mainOK := "edition = \"2024\";\npackage foo.baz;\nexport message Use {\n  option (colliding_\n}\n"
+		wsOK, resFiles, descSet := buildSymOptWS(tr, mainOK)
+		snapOK := wsOK.Snapshot()
+		itemsOK, err := snapOK.Completions("main.proto", strings.Index(mainOK, "(colliding_")+len("(colliding_"))
+		if err != nil {
+			t.Fatalf("%s positive Completions: %v", tierLabel(tr), err)
+		}
+		var chosen *CompletionItem
+		for i := range itemsOK {
+			if itemsOK[i].Label == "(foo.bar.colliding_opt)" {
+				chosen = &itemsOK[i]
+				break
+			}
+		}
+		if chosen == nil || chosen.ImportPath != "dep/msg.proto" {
+			t.Fatalf("%s positive control missing (foo.bar.colliding_opt) from dep/msg.proto: %v", tierLabel(tr), collectLabels(itemsOK))
+		}
+		impEdit, already, okImp, pErr := snapOK.PlanImportEdit("main.proto", chosen.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s PlanImportEdit: (%+v, %v, %v, %v)", tierLabel(tr), impEdit, already, okImp, pErr)
+		}
+		spliced, aErr := ApplyEdits([]byte(mainOK), []TextEdit{
+			{Span: chosen.ReplaceSpan, NewText: chosen.InsertText + " = 7;"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatalf("%s ApplyEdits: %v", tierLabel(tr), aErr)
+		}
+		compileFiles := make(map[string][]byte, len(resFiles))
+		for k, v := range resFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = spliced
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s positive option splice failed Compile: %v\n%s", tierLabel(tr), cErr, string(spliced))
+		}
+
+		mainSugOK := "edition = \"2024\";\npackage foo.baz;\nexport message Use {\n  option (foo.bar.colliding_opt) = 7;\n}\n"
+		wsSugOK, _, _ := buildSymOptWS(tr, mainSugOK)
+		sugOK, err := wsSugOK.Snapshot().SuggestedImports("main.proto", strings.Index(mainSugOK, "colliding_opt")+2)
+		if err != nil {
+			t.Fatalf("%s positive SuggestedImports: %v", tierLabel(tr), err)
+		}
+		if !slices.Equal(sugOK, []string{"dep/msg.proto"}) {
+			t.Fatalf("%s positive SuggestedImports = %v, want [dep/msg.proto]", tierLabel(tr), sugOK)
+		}
+	}
+
+	// 2. Non-aggregate extension `acme` targeting `MessageOptions` inside `package acme`:
+	// Because `SymbolExtension` is non-aggregate (`ScopeSymbolValue`), dotted `(acme.acme)` skips
+	// `acme.acme` at scope `acme` and resolves cleanly at root without requiring a leading dot.
+	depSelfExtProto := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 acme = 50001;
+}
+`)
+	depSelfExtSet := compileSet(map[string][]byte{"dep/ext.proto": depSelfExtProto}, "dep/ext.proto")
+
+	for _, tr := range []sourceTier{tierFiles, tierReadOnly, tierDescriptors} {
+		buildExtWS := func(mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+			resFiles := map[string][]byte{"main.proto": []byte(mainSrc)}
+			opts := Options{
+				Files:                  []string{"main.proto"},
+				IncludeStandardImports: true,
+			}
+			var descSet *descriptor.Set
+			switch tr {
+			case tierFiles:
+				resFiles["dep/ext.proto"] = depSelfExtProto
+				opts.Files = []string{"dep/ext.proto", "main.proto"}
+			case tierReadOnly:
+				resFiles["dep/ext.proto"] = depSelfExtProto
+				opts.ReadOnlyFiles = []string{"dep/ext.proto"}
+			case tierDescriptors:
+				descSet = depSelfExtSet
+				opts.Descriptors = descSet
+			}
+			opts.Resolver = source.MustNewMap(resFiles)
+			ws, wErr := New(opts)
+			if wErr != nil {
+				t.Fatalf("%s: New: %v", tierLabel(tr), wErr)
+			}
+			return ws, resFiles, descSet
+		}
+
+		for _, tc := range []struct {
+			probe string
+			want  string
+		}{
+			{"(acme.a", "(acme.acme)"},
+			{"(ac", "(acme)"},
+		} {
+			mainExt := "edition = \"2024\";\npackage acme;\nexport message Use {\n  option " + tc.probe + "\n}\n"
+			wsExt, resFiles, descSet := buildExtWS(mainExt)
+			snapExt := wsExt.Snapshot()
+			itemsExt, cErr := snapExt.Completions("main.proto", strings.Index(mainExt, tc.probe)+len(tc.probe))
+			if cErr != nil {
+				t.Fatalf("%s %s: Completions: %v", tierLabel(tr), tc.probe, cErr)
+			}
+			var chosen *CompletionItem
+			for i := range itemsExt {
+				if itemsExt[i].Label == tc.want {
+					chosen = &itemsExt[i]
+					break
+				}
+			}
+			if chosen == nil || chosen.ImportPath != "dep/ext.proto" {
+				t.Fatalf("%s %s: got %v, want %s from dep/ext.proto", tierLabel(tr), tc.probe, collectLabels(itemsExt), tc.want)
+			}
+			impEdit, already, okImp, pErr := snapExt.PlanImportEdit("main.proto", chosen.ImportPath)
+			if pErr != nil || !okImp || already {
+				t.Fatalf("%s %s PlanImportEdit: (%+v, %v, %v, %v)", tierLabel(tr), tc.probe, impEdit, already, okImp, pErr)
+			}
+			spliced, aErr := ApplyEdits([]byte(mainExt), []TextEdit{
+				{Span: chosen.ReplaceSpan, NewText: chosen.InsertText + " = 9;"},
+				impEdit,
+			})
+			if aErr != nil {
+				t.Fatalf("%s %s ApplyEdits: %v", tierLabel(tr), tc.probe, aErr)
+			}
+			compileFiles := make(map[string][]byte, len(resFiles))
+			for k, v := range resFiles {
+				compileFiles[k] = v
+			}
+			compileFiles["main.proto"] = spliced
+			if _, compErr := compile.Compile([]string{"main.proto"}, compile.Options{
+				Resolver:               source.MustNewMap(compileFiles),
+				Descriptors:            descSet,
+				IncludeStandardImports: true,
+			}); compErr != nil {
+				t.Fatalf("%s %s spliced Compile failed: %v\n%s", tierLabel(tr), tc.probe, compErr, string(spliced))
+			}
+		}
+
+		for _, validOpt := range []string{"(acme.acme)", "(acme)"} {
+			mainSug := "edition = \"2024\";\npackage acme;\nexport message Use {\n  option " + validOpt + " = 9;\n}\n"
+			wsSug, _, _ := buildExtWS(mainSug)
+			imps, sErr := wsSug.Snapshot().SuggestedImports("main.proto", strings.Index(mainSug, validOpt)+2)
+			if sErr != nil {
+				t.Fatalf("%s SuggestedImports(%s): %v", tierLabel(tr), validOpt, sErr)
+			}
+			if !slices.Equal(imps, []string{"dep/ext.proto"}) {
+				t.Fatalf("%s SuggestedImports(%s) = %v, want [dep/ext.proto]", tierLabel(tr), validOpt, imps)
+			}
+		}
+	}
+
+	// 3. `completeAnyTypeURLKeys` gates unimported `[type.googleapis.com/...]` payloads against
+	// both package-vs-message ancestor collisions and direct symbol collisions (`foo.Dup`),
+	// while keeping non-colliding unimported and already-imported payloads across all tiers
+	// (including CST-only declarations).
+	anyOptProto := []byte(`edition = "2024";
+package acme.anyopt;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any payload = 50077;
+}
+`)
+	depSubPayload := []byte("edition = \"2024\";\npackage foo.bar;\nexport message CollidingPayload {\n  int32 x = 1;\n}\n")
+	depDupPayload := []byte("edition = \"2024\";\npackage foo;\nexport message Dup {\n  int32 x = 1;\n}\n")
+	depValidPayload := []byte("edition = \"2024\";\npackage foo;\nexport message ValidPayload {\n  int32 x = 1;\n}\n")
+	depMsgSymmetricPayload := []byte("edition = \"2024\";\npackage foo;\noption features.enforce_naming_style = STYLE_LEGACY;\nexport message bar {\n  export message CollidingPayload {\n    int32 x = 1;\n  }\n}\n")
+	depOtherPkgValidPayload := []byte("edition = \"2024\";\npackage foo.other;\nexport message ValidOtherPkgPayload {\n  int32 x = 1;\n}\n")
+	depSamePkgValidPayload := []byte("edition = \"2024\";\npackage foo.bar;\nexport message ValidSamePkgPayload {\n  int32 x = 1;\n}\n")
+
+	// Broken CST-only files (referencing missing field type `MissingType` so lowering omits the descriptor
+	// or incomplete sibling, forcing `addCSTAnyDecls` path when paired with unlowered CST message).
+	depSubCSTPayload := []byte("edition = \"2024\";\npackage foo.bar;\nimport \"nonexistent_dep.proto\";\nexport message CollidingCSTPayload {\n  MissingType bad = 1;\n}\n")
+	depDupCSTPayload := []byte("edition = \"2024\";\npackage foo;\nimport \"nonexistent_dep.proto\";\nexport message Dup {\n  MissingType bad = 1;\n}\n")
+	depSymCSTPayload := []byte("edition = \"2024\";\npackage foo;\noption features.enforce_naming_style = STYLE_LEGACY;\nimport \"nonexistent_dep.proto\";\nexport message bar {\n  export message CollidingCSTPayload {\n    MissingType bad = 1;\n  }\n}\n")
+	depValidCSTPayload := []byte("edition = \"2024\";\npackage foo;\nimport \"nonexistent_dep.proto\";\nexport message ValidCSTPayload {\n  MissingType bad = 1;\n}\n")
+
+	anyDescSetA := compileSet(map[string][]byte{
+		"dep/sub.proto":   depSubPayload,
+		"dep/dup.proto":   depDupPayload,
+		"dep/valid.proto": depValidPayload,
+	}, "dep/sub.proto", "dep/dup.proto", "dep/valid.proto")
+
+	for _, tr := range []sourceTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainAnyA := `edition = "2024";
+package foo;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "anyopt.proto";
+export message bar {
+  int32 local_x = 1;
+}
+export enum Dup {
+  DUP_ZERO = 0;
+}
+export message Use {
+  option (acme.anyopt.payload) = { [type.googleapis.com/foo.
+}
+`
+		resFiles := map[string][]byte{
+			"anyopt.proto": []byte(anyOptProto),
+			"main.proto":   []byte(mainAnyA),
+		}
+		opts := Options{
+			Files:                  []string{"anyopt.proto", "main.proto"},
+			IncludeStandardImports: true,
+		}
+		var descSet *descriptor.Set
+		switch tr {
+		case tierFiles:
+			resFiles["dep/sub.proto"] = depSubPayload
+			resFiles["dep/dup.proto"] = depDupPayload
+			resFiles["dep/valid.proto"] = depValidPayload
+			resFiles["dep/sub_cst.proto"] = depSubCSTPayload
+			resFiles["dep/dup_cst.proto"] = depDupCSTPayload
+			resFiles["dep/valid_cst.proto"] = depValidCSTPayload
+			opts.Files = []string{
+				"anyopt.proto", "dep/sub.proto", "dep/dup.proto", "dep/valid.proto",
+				"dep/sub_cst.proto", "dep/dup_cst.proto", "dep/valid_cst.proto", "main.proto",
+			}
+		case tierReadOnly:
+			resFiles["dep/sub.proto"] = depSubPayload
+			resFiles["dep/dup.proto"] = depDupPayload
+			resFiles["dep/valid.proto"] = depValidPayload
+			resFiles["dep/sub_cst.proto"] = depSubCSTPayload
+			resFiles["dep/dup_cst.proto"] = depDupCSTPayload
+			resFiles["dep/valid_cst.proto"] = depValidCSTPayload
+			opts.ReadOnlyFiles = []string{
+				"dep/sub.proto", "dep/dup.proto", "dep/valid.proto",
+				"dep/sub_cst.proto", "dep/dup_cst.proto", "dep/valid_cst.proto",
+			}
+		case tierDescriptors:
+			descSet = anyDescSetA
+			opts.Descriptors = descSet
+		}
+		opts.Resolver = source.MustNewMap(resFiles)
+		ws, err := New(opts)
+		if err != nil {
+			t.Fatalf("%s Any case A New: %v", tierLabel(tr), err)
+		}
+		snap := ws.Snapshot()
+		off := strings.Index(mainAnyA, "[type.googleapis.com/foo.") + len("[type.googleapis.com/foo.")
+		items, err := snap.Completions("main.proto", off)
+		if err != nil {
+			t.Fatalf("%s Any case A Completions: %v", tierLabel(tr), err)
+		}
+		labels := collectLabels(items)
+		for _, forbidden := range []string{
+			"[type.googleapis.com/foo.bar.CollidingPayload]",
+			"[type.googleapis.com/foo.bar.CollidingCSTPayload]",
+			"[type.googleapis.com/foo.Dup]",
+		} {
+			if slices.Contains(labels, forbidden) {
+				t.Fatalf("%s Any case A leaked colliding payload %q in %v", tierLabel(tr), forbidden, labels)
+			}
+		}
+		if !slices.Contains(labels, "[type.googleapis.com/foo.bar]") {
+			t.Fatalf("%s Any case A missing same-file [type.googleapis.com/foo.bar] in %v", tierLabel(tr), labels)
+		}
+		if tr != tierDescriptors && !slices.Contains(labels, "[type.googleapis.com/foo.ValidCSTPayload]") {
+			t.Fatalf("%s Any case A missing non-colliding CST [type.googleapis.com/foo.ValidCSTPayload] in %v", tierLabel(tr), labels)
+		}
+		var validItem *CompletionItem
+		for i := range items {
+			if items[i].Label == "[type.googleapis.com/foo.ValidPayload]" {
+				validItem = &items[i]
+				break
+			}
+		}
+		if validItem == nil || validItem.ImportPath != "dep/valid.proto" {
+			t.Fatalf("%s Any case A missing [type.googleapis.com/foo.ValidPayload] from dep/valid.proto: %v", tierLabel(tr), labels)
+		}
+		impEdit, already, okImp, pErr := snap.PlanImportEdit("main.proto", validItem.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s Any case A PlanImportEdit: (%+v, %v, %v, %v)", tierLabel(tr), impEdit, already, okImp, pErr)
+		}
+		spliced, aErr := ApplyEdits([]byte(mainAnyA), []TextEdit{
+			{Span: validItem.ReplaceSpan, NewText: validItem.InsertText + "{ x: 1 } };"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatalf("%s Any case A ApplyEdits: %v", tierLabel(tr), aErr)
+		}
+		compileFiles := map[string][]byte{
+			"anyopt.proto": anyOptProto,
+			"main.proto":   spliced,
+		}
+		if tr != tierDescriptors {
+			compileFiles["dep/valid.proto"] = depValidPayload
+		}
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s Any case A spliced Compile failed: %v\n%s", tierLabel(tr), cErr, string(spliced))
+		}
+	}
+
+	// Symmetric Any case B: `main.proto` in `package foo.bar` must reject unimported
+	// `[type.googleapis.com/foo.bar.CollidingPayload]` from `dep/msg.proto` (`package foo`, `message bar`),
+	// while keeping `[type.googleapis.com/foo.other.ValidOtherPkgPayload]` (and `[type.googleapis.com/foo.bar.ValidSamePkgPayload]`).
+	anyDescSetB := compileSet(map[string][]byte{
+		"dep/msg.proto":      depMsgSymmetricPayload,
+		"dep/otherpkg.proto": depOtherPkgValidPayload,
+	}, "dep/msg.proto", "dep/otherpkg.proto")
+
+	for _, tr := range []sourceTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainAnyB := `edition = "2024";
+package foo.bar;
+import "anyopt.proto";
+export message Use {
+  option (acme.anyopt.payload) = { [type.googleapis.com/foo.
+}
+`
+		resFiles := map[string][]byte{
+			"anyopt.proto": []byte(anyOptProto),
+			"main.proto":   []byte(mainAnyB),
+		}
+		opts := Options{
+			Files:                  []string{"anyopt.proto", "main.proto"},
+			IncludeStandardImports: true,
+		}
+		var descSet *descriptor.Set
+		switch tr {
+		case tierFiles:
+			resFiles["dep/msg.proto"] = depMsgSymmetricPayload
+			resFiles["dep/msg_cst.proto"] = depSymCSTPayload
+			resFiles["dep/otherpkg.proto"] = depOtherPkgValidPayload
+			resFiles["dep/samepkg.proto"] = depSamePkgValidPayload
+			opts.Files = []string{"anyopt.proto", "dep/msg.proto", "dep/msg_cst.proto", "dep/otherpkg.proto", "dep/samepkg.proto", "main.proto"}
+		case tierReadOnly:
+			resFiles["dep/msg.proto"] = depMsgSymmetricPayload
+			resFiles["dep/msg_cst.proto"] = depSymCSTPayload
+			resFiles["dep/otherpkg.proto"] = depOtherPkgValidPayload
+			resFiles["dep/samepkg.proto"] = depSamePkgValidPayload
+			opts.ReadOnlyFiles = []string{"dep/msg.proto", "dep/msg_cst.proto", "dep/otherpkg.proto", "dep/samepkg.proto"}
+		case tierDescriptors:
+			descSet = anyDescSetB
+			opts.Descriptors = descSet
+		}
+		opts.Resolver = source.MustNewMap(resFiles)
+		ws, err := New(opts)
+		if err != nil {
+			t.Fatalf("%s Any case B New: %v", tierLabel(tr), err)
+		}
+		snap := ws.Snapshot()
+		off := strings.Index(mainAnyB, "[type.googleapis.com/foo.") + len("[type.googleapis.com/foo.")
+		items, err := snap.Completions("main.proto", off)
+		if err != nil {
+			t.Fatalf("%s Any case B Completions: %v", tierLabel(tr), err)
+		}
+		labels := collectLabels(items)
+		for _, forbidden := range []string{
+			"[type.googleapis.com/foo.bar.CollidingPayload]",
+			"[type.googleapis.com/foo.bar.CollidingCSTPayload]",
+		} {
+			if slices.Contains(labels, forbidden) {
+				t.Fatalf("%s Any case B leaked symmetric colliding payload %q in %v", tierLabel(tr), forbidden, labels)
+			}
+		}
+		if tr != tierDescriptors && !slices.Contains(labels, "[type.googleapis.com/foo.bar.ValidSamePkgPayload]") {
+			t.Fatalf("%s Any case B missing [type.googleapis.com/foo.bar.ValidSamePkgPayload]: %v", tierLabel(tr), labels)
+		}
+		var validOtherPkg *CompletionItem
+		for i := range items {
+			if items[i].Label == "[type.googleapis.com/foo.other.ValidOtherPkgPayload]" {
+				validOtherPkg = &items[i]
+				break
+			}
+		}
+		if validOtherPkg == nil || validOtherPkg.ImportPath != "dep/otherpkg.proto" {
+			t.Fatalf("%s Any case B missing [type.googleapis.com/foo.other.ValidOtherPkgPayload]: %v", tierLabel(tr), labels)
+		}
+		impEdit, already, okImp, pErr := snap.PlanImportEdit("main.proto", validOtherPkg.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s Any case B PlanImportEdit: (%+v, %v, %v, %v)", tierLabel(tr), impEdit, already, okImp, pErr)
+		}
+		spliced, aErr := ApplyEdits([]byte(mainAnyB), []TextEdit{
+			{Span: validOtherPkg.ReplaceSpan, NewText: validOtherPkg.InsertText + "{ x: 1 } };"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatalf("%s Any case B ApplyEdits: %v", tierLabel(tr), aErr)
+		}
+		compileFiles := map[string][]byte{
+			"anyopt.proto": anyOptProto,
+			"main.proto":   spliced,
+		}
+		if tr != tierDescriptors {
+			compileFiles["dep/otherpkg.proto"] = depOtherPkgValidPayload
+		}
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s Any case B spliced Compile failed: %v\n%s", tierLabel(tr), cErr, string(spliced))
+		}
+	}
+}
+
+func TestMessageSetImportOptionShadowingAndDuplicateSymbolGating(t *testing.T) {
+	t.Parallel()
+
+	collectLabels := func(items []CompletionItem) []string {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+	compileSet := func(files map[string][]byte, entries ...string) *descriptor.Set {
+		t.Helper()
+		res, err := compile.Compile(entries, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+		})
+		if err != nil {
+			t.Fatalf("compileSet(%v): %v", entries, err)
+		}
+		return res.Set()
+	}
+
+	// 1. MessageSet `[WireItem]` under `import option`:
+	// (a) Direct collision: `opt_collide.proto` in `optDeps` defines `outer.WireItem` option extension,
+	// colliding with unimported `outer.WireItem` MessageSet message across Files, ReadOnlyFiles, and Descriptors.
+	wireBaseProto := []byte(`edition = "2024";
+package outer.inner;
+import "google/protobuf/descriptor.proto";
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+extend google.protobuf.MessageOptions {
+  WireSet mset_opt = 50001;
+}
+`)
+	optCollideProto := []byte(`edition = "2024";
+package outer;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 WireItem = 50002;
+}
+`)
+	unimpMsetProto := []byte(`edition = "2024";
+package outer;
+import "wire_base.proto";
+export message WireItem {
+  string payload_f = 1;
+  extend outer.inner.WireSet {
+    WireItem ext = 100;
+  }
+}
+export message CleanWireItem {
+  string clean_f = 1;
+  extend outer.inner.WireSet {
+    CleanWireItem ext = 101;
+  }
+}
+`)
+	msetDescSet := compileSet(map[string][]byte{
+		"wire_base.proto":  wireBaseProto,
+		"unimp_mset.proto": unimpMsetProto,
+	}, "unimp_mset.proto")
+
+	type msetTier int
+	const (
+		msetFiles msetTier = iota
+		msetReadOnly
+		msetDescriptors
+	)
+	msetTierName := func(tr msetTier) string {
+		switch tr {
+		case msetFiles:
+			return "files"
+		case msetReadOnly:
+			return "readonly"
+		case msetDescriptors:
+			return "descriptors"
+		default:
+			return "unknown"
+		}
+	}
+
+	buildDirectCollideWS := func(tr msetTier, mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+		t.Helper()
+		resFiles := map[string][]byte{
+			"wire_base.proto":   wireBaseProto,
+			"opt_collide.proto": optCollideProto,
+			"main.proto":        []byte(mainSrc),
+		}
+		opts := Options{
+			Files:                  []string{"wire_base.proto", "opt_collide.proto", "main.proto"},
+			IncludeStandardImports: true,
+		}
+		var descSet *descriptor.Set
+		switch tr {
+		case msetFiles:
+			resFiles["unimp_mset.proto"] = unimpMsetProto
+			opts.Files = []string{"wire_base.proto", "opt_collide.proto", "unimp_mset.proto", "main.proto"}
+		case msetReadOnly:
+			resFiles["unimp_mset.proto"] = unimpMsetProto
+			opts.ReadOnlyFiles = []string{"unimp_mset.proto"}
+		case msetDescriptors:
+			descSet = msetDescSet
+			opts.Descriptors = descSet
+		}
+		opts.Resolver = source.MustNewMap(resFiles)
+		ws, err := New(opts)
+		if err != nil {
+			t.Fatalf("%s: New: %v", msetTierName(tr), err)
+		}
+		return ws, resFiles, descSet
+	}
+
+	for _, tr := range []msetTier{msetFiles, msetReadOnly, msetDescriptors} {
+		for _, bracketKey := range []string{"[WireItem]", "[outer.WireItem]", "[.outer.WireItem]"} {
+			mainCollide := "edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport option \"opt_collide.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { " + bracketKey + ": {} };\n}\n"
+			ws, _, _ := buildDirectCollideWS(tr, mainCollide)
+			imps, err := ws.Snapshot().SuggestedImports("main.proto", strings.Index(mainCollide, "WireItem")+2)
+			if err != nil {
+				t.Fatalf("%s SuggestedImports(%s): %v", msetTierName(tr), bracketKey, err)
+			}
+			if len(imps) != 0 {
+				t.Fatalf("%s SuggestedImports(%s) = %v, want empty", msetTierName(tr), bracketKey, imps)
+			}
+		}
+
+		// Positive control: `CleanWireItem` does not collide with `outer.WireItem` in `optDeps`.
+		mainClean := "edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport option \"opt_collide.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [CleanWireItem]: { clean_f: \"ok\" } };\n}\n"
+		wsClean, resFiles, descSet := buildDirectCollideWS(tr, mainClean)
+		snapClean := wsClean.Snapshot()
+		impsClean, err := snapClean.SuggestedImports("main.proto", strings.Index(mainClean, "CleanWireItem")+2)
+		if err != nil {
+			t.Fatalf("%s SuggestedImports(CleanWireItem): %v", msetTierName(tr), err)
+		}
+		if !slices.Equal(impsClean, []string{"unimp_mset.proto"}) {
+			t.Fatalf("%s SuggestedImports(CleanWireItem) = %v, want [unimp_mset.proto]", msetTierName(tr), impsClean)
+		}
+		// Negative control: importing `unimp_mset.proto` fails compilation due to `outer.WireItem` collision!
+		// (Wait: `unimp_mset.proto` also declares `outer.WireItem`, so verify with a dedicated non-colliding MessageSet file too.)
+		cleanOnlyProto := []byte("edition = \"2024\";\npackage outer;\nimport \"wire_base.proto\";\nexport message OnlyCleanItem {\n  string clean_f = 1;\n  extend outer.inner.WireSet {\n    OnlyCleanItem ext = 102;\n  }\n}\n")
+		compileFiles := make(map[string][]byte, len(resFiles)+1)
+		for k, v := range resFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["clean_only.proto"] = cleanOnlyProto
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"clean_only.proto\";\nimport option \"opt_collide.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [OnlyCleanItem]: { clean_f: \"ok\" } };\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s clean MessageSet control failed Compile: %v", msetTierName(tr), cErr)
+		}
+		// And prove importing `unimp_mset.proto` next to `import option "opt_collide.proto"` fails Compile!
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_collide.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [outer.WireItem]: {} };\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr == nil {
+			t.Fatalf("%s expected outer.WireItem collision with optDeps to fail Compile", msetTierName(tr))
+		}
+	}
+
+	// (b) Inner-scope shadowing: `outer.inner.WireItem` option extension in `optDeps` shadows
+	// `outer.WireItem` MessageSet message on `outer.inner.WireSet` for `[WireItem]` (both unimported
+	// SuggestedImports and resolveAggregateFieldTarget subfield completions inside `[WireItem]: { <cursor> }`),
+	// while qualified `[outer.WireItem]` resolves cleanly.
+	optInnerShadowProto := []byte(`edition = "2024";
+package outer.inner;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 WireItem = 50003;
+}
+`)
+	for _, tr := range []msetTier{msetFiles, msetReadOnly, msetDescriptors} {
+		buildShadowWS := func(mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+			resFiles := map[string][]byte{
+				"wire_base.proto":        wireBaseProto,
+				"opt_inner_shadow.proto": optInnerShadowProto,
+				"main.proto":             []byte(mainSrc),
+			}
+			opts := Options{
+				Files:                  []string{"wire_base.proto", "opt_inner_shadow.proto", "main.proto"},
+				IncludeStandardImports: true,
+			}
+			var descSet *descriptor.Set
+			switch tr {
+			case msetFiles:
+				resFiles["unimp_mset.proto"] = unimpMsetProto
+				opts.Files = []string{"wire_base.proto", "opt_inner_shadow.proto", "unimp_mset.proto", "main.proto"}
+			case msetReadOnly:
+				resFiles["unimp_mset.proto"] = unimpMsetProto
+				opts.ReadOnlyFiles = []string{"unimp_mset.proto"}
+			case msetDescriptors:
+				descSet = msetDescSet
+				opts.Descriptors = descSet
+			}
+			opts.Resolver = source.MustNewMap(resFiles)
+			ws, wErr := New(opts)
+			if wErr != nil {
+				t.Fatalf("%s shadow New: %v", msetTierName(tr), wErr)
+			}
+			return ws, resFiles, descSet
+		}
+
+		unimpShadowMain := `edition = "2024";
+package app;
+import "wire_base.proto";
+import option "opt_inner_shadow.proto";
+export message Use {
+  option (outer.inner.mset_opt) = {
+    [WireItem]: {  },
+    [outer.WireItem]: {  }
+  };
+}
+`
+		wsUnimp, resFiles, descSet := buildShadowWS(unimpShadowMain)
+		snapUnimp := wsUnimp.Snapshot()
+
+		badImps, err := snapUnimp.SuggestedImports("main.proto", strings.Index(unimpShadowMain, "[WireItem]")+2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(badImps) != 0 {
+			t.Fatalf("%s SuggestedImports(shadowed [WireItem]) = %v, want empty", msetTierName(tr), badImps)
+		}
+
+		okImps, err := snapUnimp.SuggestedImports("main.proto", strings.Index(unimpShadowMain, "[outer.WireItem]")+len("[outer.Wi"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(okImps, []string{"unimp_mset.proto"}) {
+			t.Fatalf("%s SuggestedImports([outer.WireItem]) = %v, want [unimp_mset.proto]", msetTierName(tr), okImps)
+		}
+
+		shadowSubItems, err := snapUnimp.Completions("main.proto", strings.Index(unimpShadowMain, "[WireItem]: { ")+len("[WireItem]: { "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(collectLabels(shadowSubItems), "payload_f") {
+			t.Fatalf("%s Completions(shadowed [WireItem]: { <cursor> }) leaked payload_f: %v", msetTierName(tr), collectLabels(shadowSubItems))
+		}
+
+		qualSubItems, err := snapUnimp.Completions("main.proto", strings.Index(unimpShadowMain, "[outer.WireItem]: { ")+len("[outer.WireItem]: { "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(collectLabels(qualSubItems), "payload_f") {
+			t.Fatalf("%s Completions([outer.WireItem]: { <cursor> }) missing payload_f: %v", msetTierName(tr), collectLabels(qualSubItems))
+		}
+
+		// Also verify when `unimp_mset.proto` IS runtime-imported: `[WireItem]` remains shadowed by `optDeps`
+		// (failing Compile and offering zero `payload_f`), while `[outer.WireItem]` compiles cleanly and offers `payload_f`.
+		impShadowMain := `edition = "2024";
+package app;
+import "wire_base.proto";
+import "unimp_mset.proto";
+import option "opt_inner_shadow.proto";
+export message Use {
+  option (outer.inner.mset_opt) = {
+    [WireItem]: {  },
+    [outer.WireItem]: {  }
+  };
+}
+`
+		wsImp, _, _ := buildShadowWS(impShadowMain)
+		snapImp := wsImp.Snapshot()
+		impShadowItems, err := snapImp.Completions("main.proto", strings.Index(impShadowMain, "[WireItem]: { ")+len("[WireItem]: { "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(collectLabels(impShadowItems), "payload_f") {
+			t.Fatalf("%s imported Completions(shadowed [WireItem]: { <cursor> }) leaked payload_f: %v", msetTierName(tr), collectLabels(impShadowItems))
+		}
+		impQualItems, err := snapImp.Completions("main.proto", strings.Index(impShadowMain, "[outer.WireItem]: { ")+len("[outer.WireItem]: { "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(collectLabels(impQualItems), "payload_f") {
+			t.Fatalf("%s imported Completions([outer.WireItem]: { <cursor> }) missing payload_f: %v", msetTierName(tr), collectLabels(impQualItems))
+		}
+
+		compileFiles := make(map[string][]byte, len(resFiles))
+		for k, v := range resFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_inner_shadow.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [WireItem]: { payload_f: \"x\" } };\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr == nil {
+			t.Fatalf("%s expected shadowed [WireItem] to fail Compile", msetTierName(tr))
+		}
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_inner_shadow.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [outer.WireItem]: { payload_f: \"x\" } };\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            descSet,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s qualified [outer.WireItem] failed Compile: %v", msetTierName(tr), cErr)
+		}
+	}
+
+	// (c) Three-scope MessageSet probe (`a.b` unimported extension + `a` option-imported shadowing extension
+	// + root runtime-imported MessageSet message): `suggestImportsAtTokens` MessageSet `Resolve(..., true)`
+	// must NOT treat `[WireItem]` as already resolved by root `rt_mset.proto` because `a.WireItem` in `optDeps`
+	// shadows root `WireItem`, and must suggest `["unimp_inner.proto"]` at innermost scope `a.b`.
+	wire3Proto := []byte(`edition = "2024";
+package a.b;
+import "google/protobuf/descriptor.proto";
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+extend google.protobuf.MessageOptions {
+  WireSet mset_opt = 50011;
+}
+`)
+	rtRootMsetProto := []byte(`edition = "2024";
+import "wire3.proto";
+export message WireItem {
+  extend a.b.WireSet {
+    WireItem ext = 100;
+  }
+}
+`)
+	optMidProto := []byte(`edition = "2024";
+package a;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 WireItem = 50012;
+}
+`)
+	unimpInnerExtProto := []byte(`edition = "2024";
+package a.b;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "wire3.proto";
+export message InnerPayload {
+  string s = 1;
+}
+extend WireSet {
+  InnerPayload WireItem = 101;
+}
+`)
+	main3Scope := `edition = "2024";
+package app;
+import "wire3.proto";
+import "rt_mset.proto";
+import option "opt_mid.proto";
+export message Use {
+  option (a.b.mset_opt) = { [WireItem]: {} };
+}
+`
+	files3Scope := map[string][]byte{
+		"wire3.proto":       wire3Proto,
+		"rt_mset.proto":     rtRootMsetProto,
+		"opt_mid.proto":     optMidProto,
+		"unimp_inner.proto": unimpInnerExtProto,
+		"main.proto":        []byte(main3Scope),
+	}
+	if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		Resolver:               source.MustNewMap(files3Scope),
+		IncludeStandardImports: true,
+	}); cErr == nil {
+		t.Fatal("expected 3-scope main.proto without unimp_inner.proto to fail Compile because opt_mid.proto shadows root rt_mset.proto")
+	}
+	ws3Scope, err := New(Options{
+		Resolver:               source.MustNewMap(files3Scope),
+		Files:                  []string{"wire3.proto", "rt_mset.proto", "opt_mid.proto", "unimp_inner.proto", "main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap3Scope := ws3Scope.Snapshot()
+	imps3Scope, err := snap3Scope.SuggestedImports("main.proto", strings.Index(main3Scope, "[WireItem]")+3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(imps3Scope, []string{"unimp_inner.proto"}) {
+		t.Fatalf("3-scope SuggestedImports([WireItem]) = %v, want [unimp_inner.proto]", imps3Scope)
+	}
+	impEdit3, already3, okImp3, err := snap3Scope.PlanImportEdit("main.proto", "unimp_inner.proto")
+	if err != nil || !okImp3 || already3 {
+		t.Fatalf("3-scope PlanImportEdit: (%+v, %v, %v, %v)", impEdit3, already3, okImp3, err)
+	}
+	spliced3, err := ApplyEdits([]byte(main3Scope), []TextEdit{impEdit3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files3Scope["main.proto"] = spliced3
+	if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		Resolver:               source.MustNewMap(files3Scope),
+		IncludeStandardImports: true,
+	}); cErr != nil {
+		t.Fatalf("3-scope spliced main.proto failed Compile: %v\n%s", cErr, string(spliced3))
+	}
+
+	// 2. Unconditional `willResolveCandidate` gating in `completeAnyTypeURLKeys` (for both
+	// imported descriptor-backed `addMsgFile` and imported CST-only `addCSTAnyDecls`) and
+	// intra-file duplicate `message my_opt {}` before `extend MessageOptions { int32 my_opt = 50001; }`.
+	anyOptProto := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any any_payload = 50070;
+}
+`)
+	aEnumAnyProto := []byte(`edition = "2024";
+package acme;
+export enum Status {
+  Foo = 0;
+  CstFoo = 1;
+}
+`)
+	bMsgAnyProto := []byte(`edition = "2024";
+package acme;
+export message Foo {
+  string x = 1;
+}
+export message CleanAnyMsg {
+  string x = 1;
+}
+`)
+	cCstAnyProto := []byte("edition = \"2024\";\npackage acme;\nexport message CstFoo\nexport message CleanAnyCstMsg\n")
+	aLocalAnyProto := []byte(`edition = "2024";
+package acme;
+local message LocalDup {
+  string x = 1;
+}
+local message LocalCstDup {
+  string x = 1;
+}
+`)
+	bExportAnyProto := []byte(`edition = "2024";
+package acme;
+export message LocalDup {
+  string x = 1;
+}
+export message CleanExportAnyMsg {
+  string x = 1;
+}
+`)
+	cExportCstAnyProto := []byte("edition = \"2024\";\npackage acme;\nexport message LocalCstDup\n")
+
+	mainAnyImported := `edition = "2024";
+package acme.consumer;
+import "anyopt.proto";
+import "a_enum.proto";
+import "b_msg.proto";
+import "c_cst.proto";
+import "a_local.proto";
+import "b_export.proto";
+import "c_export_cst.proto";
+export message Use {
+  option (acme.any_payload) = { [type.googleapis.com/acme.
+}
+`
+	wsAnyImp, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"anyopt.proto":       anyOptProto,
+			"a_enum.proto":       aEnumAnyProto,
+			"b_msg.proto":        bMsgAnyProto,
+			"c_cst.proto":        cCstAnyProto,
+			"a_local.proto":      aLocalAnyProto,
+			"b_export.proto":     bExportAnyProto,
+			"c_export_cst.proto": cExportCstAnyProto,
+			"main.proto":         []byte(mainAnyImported),
+		}),
+		Files: []string{
+			"anyopt.proto", "a_enum.proto", "b_msg.proto", "c_cst.proto",
+			"a_local.proto", "b_export.proto", "c_export_cst.proto", "main.proto",
+		},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyImpItems, err := wsAnyImp.Snapshot().Completions(
+		"main.proto",
+		strings.Index(mainAnyImported, "[type.googleapis.com/acme.")+len("[type.googleapis.com/acme."),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyImpLabels := collectLabels(anyImpItems)
+	for _, forbidden := range []string{
+		"[type.googleapis.com/acme.Foo]",
+		"[type.googleapis.com/acme.CstFoo]",
+		"[type.googleapis.com/acme.LocalDup]",
+		"[type.googleapis.com/acme.LocalCstDup]",
+	} {
+		if slices.Contains(anyImpLabels, forbidden) {
+			t.Fatalf("completeAnyTypeURLKeys(imported) leaked shadowed/colliding %q in %v", forbidden, anyImpLabels)
+		}
+	}
+	for _, want := range []string{
+		"[type.googleapis.com/acme.CleanAnyMsg]",
+		"[type.googleapis.com/acme.CleanAnyCstMsg]",
+		"[type.googleapis.com/acme.CleanExportAnyMsg]",
+	} {
+		if !slices.Contains(anyImpLabels, want) {
+			t.Fatalf("completeAnyTypeURLKeys(imported) missing %q in %v", want, anyImpLabels)
+		}
+	}
+
+	// Imported truly CST-only message beyond the 31-level lowering recursion limit (`optional group M1..M4`
+	// plus `message M5..M31` so `syntax.Parse` succeeds while `M32` at depth 33 in `a_deep_msg.proto` is
+	// omitted from `compRes.Set()`, exercising `addCSTAnyDecls(..., unimported=false)`) colliding with
+	// `z_pkg_enum.proto`'s lowered enum value `M32` at `acme.M0...M31.M32`.
+	anyOptP2Proto := []byte("syntax = \"proto2\";\npackage acme;\nimport \"google/protobuf/any.proto\";\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions {\n  optional google.protobuf.Any any_p2 = 50071;\n}\n")
+	var aDeepMsg, deepPrefix strings.Builder
+	aDeepMsg.WriteString("syntax = \"proto2\";\npackage acme;\nmessage M0 {\n")
+	deepPrefix.WriteString("acme.M0")
+	for i := 1; i <= 4; i++ {
+		fmt.Fprintf(&aDeepMsg, "optional group M%d = 1 {\n", i)
+		fmt.Fprintf(&deepPrefix, ".M%d", i)
+	}
+	for i := 5; i <= 31; i++ {
+		fmt.Fprintf(&aDeepMsg, "message M%d {\n", i)
+		fmt.Fprintf(&deepPrefix, ".M%d", i)
+	}
+	aDeepMsg.WriteString("message M32 {}\nmessage CleanM32 {}\n")
+	for range 32 {
+		aDeepMsg.WriteString("}\n")
+	}
+	zPkgEnum := "syntax = \"proto2\";\npackage " + deepPrefix.String() + ";\nenum S { M32 = 0; }\n"
+	mainDeepAny := "syntax = \"proto2\";\npackage acme.consumer;\nimport \"anyopt_p2.proto\";\nimport \"a_deep_msg.proto\";\nimport \"z_pkg_enum.proto\";\nmessage Use {\n  option (acme.any_p2) = { [type.googleapis.com/" + deepPrefix.String() + ".\n}\n"
+	wsDeepAny, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"anyopt_p2.proto":  anyOptP2Proto,
+			"a_deep_msg.proto": []byte(aDeepMsg.String()),
+			"z_pkg_enum.proto": []byte(zPkgEnum),
+			"main.proto":       []byte(mainDeepAny),
+		}),
+		Files:                  []string{"a_deep_msg.proto", "anyopt_p2.proto", "main.proto", "z_pkg_enum.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepAnyItems, err := wsDeepAny.Snapshot().Completions(
+		"main.proto",
+		strings.Index(mainDeepAny, "[type.googleapis.com/")+len("[type.googleapis.com/")+deepPrefix.Len()+1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepAnyLabels := collectLabels(deepAnyItems)
+	forbidDeep := "[type.googleapis.com/" + deepPrefix.String() + ".M32]"
+	wantDeep := "[type.googleapis.com/" + deepPrefix.String() + ".CleanM32]"
+	if slices.Contains(deepAnyLabels, forbidDeep) {
+		t.Fatalf("completeAnyTypeURLKeys(imported CST-only) leaked colliding %q in %v", forbidDeep, deepAnyLabels)
+	}
+	if !slices.Contains(deepAnyLabels, wantDeep) {
+		t.Fatalf("completeAnyTypeURLKeys(imported CST-only) missing %q in %v", wantDeep, deepAnyLabels)
+	}
+
+	// Intra-file duplicate `message my_opt {}` before `extend MessageOptions { int32 my_opt = 50001; }`,
+	// tested when imported AND when unimported.
+	dupOptProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message my_opt {}
+extend google.protobuf.MessageOptions {
+  int32 my_opt = 50001;
+  int32 clean_opt = 50002;
+}
+`)
+	for _, imported := range []bool{true, false} {
+		impLine := ""
+		if imported {
+			impLine = "import \"dup_opt.proto\";\n"
+		}
+		mainDupOpt := "edition = \"2024\";\npackage acme;\n" + impLine + "export message Use {\n  option (\n}\n"
+		wsDupOpt, wErr := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"dup_opt.proto": dupOptProto,
+				"main.proto":    []byte(mainDupOpt),
+			}),
+			Files:                  []string{"dup_opt.proto", "main.proto"},
+			IncludeStandardImports: true,
+		})
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		itemsDupOpt, cErr := wsDupOpt.Snapshot().Completions("main.proto", strings.Index(mainDupOpt, "option (")+len("option ("))
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		dupOptLabels := collectLabels(itemsDupOpt)
+		for _, lbl := range dupOptLabels {
+			if strings.Contains(lbl, "my_opt") {
+				t.Fatalf("imported=%v Completions(option () leaked intra-file shadowed my_opt: %v", imported, dupOptLabels)
+			}
+		}
+		if !slices.Contains(dupOptLabels, "(clean_opt)") {
+			t.Fatalf("imported=%v Completions(option () missing (clean_opt): %v", imported, dupOptLabels)
+		}
+	}
+
+	mainUnimpDupSug := `edition = "2024";
+package acme;
+export message Use {
+  option (acme.my_opt) = 1;
+  option (acme.clean_opt) = 2;
+}
+`
+	wsUnimpDupSug, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"dup_opt.proto": dupOptProto,
+			"main.proto":    []byte(mainUnimpDupSug),
+		}),
+		Files:                  []string{"dup_opt.proto", "main.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapUnimpDupSug := wsUnimpDupSug.Snapshot()
+	badDupOptSug, err := snapUnimpDupSug.SuggestedImports("main.proto", strings.Index(mainUnimpDupSug, "my_opt")+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(badDupOptSug) != 0 {
+		t.Fatalf("SuggestedImports(intra-file shadowed my_opt) = %v, want empty", badDupOptSug)
+	}
+	okDupOptSug, err := snapUnimpDupSug.SuggestedImports("main.proto", strings.Index(mainUnimpDupSug, "clean_opt")+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(okDupOptSug, []string{"dup_opt.proto"}) {
+		t.Fatalf("SuggestedImports(clean_opt) = %v, want [dup_opt.proto]", okDupOptSug)
+	}
+}
+
+func TestOptionCompletionPublicImportClosureAndGroupMapEntryParity(t *testing.T) {
+	t.Parallel()
+
+	type optTier int
+	const (
+		tierFiles optTier = iota
+		tierReadOnly
+		tierDescriptors
+	)
+	tierName := func(tr optTier) string {
+		switch tr {
+		case tierFiles:
+			return "files"
+		case tierReadOnly:
+			return "readonly"
+		case tierDescriptors:
+			return "descriptors"
+		default:
+			return "unknown"
+		}
+	}
+	compileSet := func(files map[string][]byte, partial bool, entries ...string) *descriptor.Set {
+		t.Helper()
+		res, err := compile.Compile(entries, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+			Partial:                partial,
+		})
+		if err != nil && !partial {
+			t.Fatalf("compileSet(%v): %v", entries, err)
+		}
+		if res == nil || res.Set() == nil {
+			t.Fatalf("compileSet(%v) returned nil set (err=%v)", entries, err)
+		}
+		return res.Set()
+	}
+	buildWS := func(
+		tr optTier,
+		baseFiles map[string][]byte,
+		baseEditable []string,
+		depFiles map[string][]byte,
+		descSet *descriptor.Set,
+	) (*Workspace, map[string][]byte, *descriptor.Set) {
+		t.Helper()
+		resFiles := make(map[string][]byte, len(baseFiles)+len(depFiles))
+		for k, v := range baseFiles {
+			resFiles[k] = v
+		}
+		editable := slices.Clone(baseEditable)
+		var ro []string
+		var activeDesc *descriptor.Set
+		switch tr {
+		case tierFiles:
+			for k, v := range depFiles {
+				resFiles[k] = v
+				editable = append(editable, k)
+			}
+		case tierReadOnly:
+			for k, v := range depFiles {
+				resFiles[k] = v
+				ro = append(ro, k)
+			}
+		case tierDescriptors:
+			activeDesc = descSet
+		}
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(resFiles),
+			Files:                  editable,
+			ReadOnlyFiles:          ro,
+			Descriptors:            activeDesc,
+			IncludeStandardImports: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: New: %v", tierName(tr), err)
+		}
+		return ws, resFiles, activeDesc
+	}
+	collectOptionLabels := func(items []CompletionItem) []string {
+		var out []string
+		for _, it := range items {
+			if it.Kind == CompletionOption {
+				out = append(out, it.Label)
+			}
+		}
+		return out
+	}
+
+	// 1. Cross-package `facade.proto` (`package acme` publicly importing `pub.proto` in `package acme.sub`)
+	// custom option completion from `main.proto` (`package acme.sub`): `facade.proto`'s `route_opt`
+	// qualifies as `(acme.route_opt)` (never bare `(route_opt)` for `facade.proto`).
+	pubRouteOpt := []byte(`edition = "2024";
+package acme.sub;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  int32 route_opt = 50041;
+}
+`)
+	facadeRouteOpt := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+import public "pub_route.proto";
+extend google.protobuf.MessageOptions {
+  string route_opt = 50042;
+}
+`)
+	facadeRouteDesc := compileSet(map[string][]byte{
+		"pub_route.proto":    pubRouteOpt,
+		"facade_route.proto": facadeRouteOpt,
+	}, false, "facade_route.proto")
+
+	for _, tr := range []optTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainOpt := "edition = \"2024\";\npackage acme.sub;\nexport message Use {\n  option (route_o\n}\n"
+		ws, resFiles, activeDesc := buildWS(
+			tr,
+			map[string][]byte{"main.proto": []byte(mainOpt)},
+			[]string{"main.proto"},
+			map[string][]byte{"pub_route.proto": pubRouteOpt, "facade_route.proto": facadeRouteOpt},
+			facadeRouteDesc,
+		)
+		snap := ws.Snapshot()
+		items, err := snap.Completions("main.proto", strings.Index(mainOpt, "(route_o")+len("(route_o"))
+		if err != nil {
+			t.Fatalf("%s Completions((route_o): %v", tierName(tr), err)
+		}
+		var chosen *CompletionItem
+		for i := range items {
+			it := &items[i]
+			if it.ImportPath == "facade_route.proto" {
+				if it.Label == "(route_opt)" {
+					t.Fatalf("%s emitted shadowed bare (route_opt) for facade_route.proto: %+v", tierName(tr), *it)
+				}
+				if it.Label == "(acme.route_opt)" {
+					chosen = it
+				}
+			}
+		}
+		if chosen == nil {
+			t.Fatalf("%s missing (acme.route_opt) from facade_route.proto in %+v", tierName(tr), collectOptionLabels(items))
+		}
+		impEdit, already, okImp, pErr := snap.PlanImportEdit("main.proto", chosen.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s PlanImportEdit: (%+v, %v, %v, %v)", tierName(tr), impEdit, already, okImp, pErr)
+		}
+		spliced, aErr := ApplyEdits([]byte(mainOpt), []TextEdit{
+			{Span: chosen.ReplaceSpan, NewText: chosen.InsertText + " = \"ok\";"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileFiles := make(map[string][]byte, len(resFiles))
+		for k, v := range resFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = spliced
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            activeDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced (acme.route_opt) failed Compile: %v\n%s", tierName(tr), cErr, string(spliced))
+		}
+	}
+
+	// 2. Same-package `import public` aggregate self-shadowing (`pub.proto` `package acme` with
+	// `export message acme {}`, `facade.proto` `package acme` publicly importing `pub.proto`)
+	// on custom options `(acme.target_o` -> `(.acme.target_opt)` and aggregate `[` -> `[ext_field]`.
+	boxProto := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/descriptor.proto";
+export message Container {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  Container box = 50050;
+}
+`)
+	pubSelfProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+export message acme {}
+`)
+	facadeSelfOptProto := []byte(`edition = "2024";
+package acme;
+import "box.proto";
+import "google/protobuf/descriptor.proto";
+import public "pub_self.proto";
+extend google.protobuf.MessageOptions {
+  string target_opt = 50051;
+}
+extend Container {
+  string ext_field = 100;
+}
+`)
+	facadeSelfOptDesc := compileSet(map[string][]byte{
+		"box.proto":             boxProto,
+		"pub_self.proto":        pubSelfProto,
+		"facade_self_opt.proto": facadeSelfOptProto,
+	}, false, "facade_self_opt.proto")
+
+	for _, tr := range []optTier{tierFiles, tierReadOnly, tierDescriptors} {
+		// (a) Parenthesized `option (acme.target_o` -> `(.acme.target_opt)`.
+		mainParen := "edition = \"2024\";\npackage acme;\nexport message Use {\n  option (acme.target_o\n}\n"
+		wsP, pFiles, pDesc := buildWS(
+			tr,
+			map[string][]byte{"box.proto": boxProto, "main.proto": []byte(mainParen)},
+			[]string{"box.proto", "main.proto"},
+			map[string][]byte{"pub_self.proto": pubSelfProto, "facade_self_opt.proto": facadeSelfOptProto},
+			facadeSelfOptDesc,
+		)
+		snapP := wsP.Snapshot()
+		pItems, err := snapP.Completions("main.proto", strings.Index(mainParen, "(acme.target_o")+len("(acme.target_o"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pLabels := collectOptionLabels(pItems)
+		if !slices.Contains(pLabels, "(.acme.target_opt)") || slices.Contains(pLabels, "(acme.target_opt)") {
+			t.Fatalf("%s Completions((acme.target_o) = %v, want (.acme.target_opt) without (acme.target_opt)", tierName(tr), pLabels)
+		}
+		var rootedOpt CompletionItem
+		for _, it := range pItems {
+			if it.Label == "(.acme.target_opt)" {
+				rootedOpt = it
+				break
+			}
+		}
+		impEdit, already, okImp, pErr := snapP.PlanImportEdit("main.proto", rootedOpt.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s PlanImportEdit: (%+v, %v, %v, %v)", tierName(tr), impEdit, already, okImp, pErr)
+		}
+		splicedOpt, aErr := ApplyEdits([]byte(mainParen), []TextEdit{
+			{Span: rootedOpt.ReplaceSpan, NewText: rootedOpt.InsertText + " = \"v\";"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileFiles := make(map[string][]byte, len(pFiles))
+		for k, v := range pFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = splicedOpt
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            pDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced (.acme.target_opt) failed Compile: %v\n%s", tierName(tr), cErr, string(splicedOpt))
+		}
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme;\nimport \"facade_self_opt.proto\";\nexport message Use {\n  option (acme.target_opt) = \"v\";\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            pDesc,
+			IncludeStandardImports: true,
+		}); cErr == nil {
+			t.Fatalf("%s expected unrooted (acme.target_opt) to fail Compile", tierName(tr))
+		}
+
+		// (b) Bracketed `option (box) = { [ }` -> `[ext_field]` without `[acme.ext_field]`.
+		mainBrack := "edition = \"2024\";\npackage acme;\nimport \"box.proto\";\nexport message Use {\n  option (box) = { [ };\n}\n"
+		wsB, bFiles, bDesc := buildWS(
+			tr,
+			map[string][]byte{"box.proto": boxProto, "main.proto": []byte(mainBrack)},
+			[]string{"box.proto", "main.proto"},
+			map[string][]byte{"pub_self.proto": pubSelfProto, "facade_self_opt.proto": facadeSelfOptProto},
+			facadeSelfOptDesc,
+		)
+		snapB := wsB.Snapshot()
+		bItems, err := snapB.Completions("main.proto", strings.Index(mainBrack, "{ [")+len("{ ["))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bLabels := collectOptionLabels(bItems)
+		if !slices.Contains(bLabels, "[ext_field]") || slices.Contains(bLabels, "[acme.ext_field]") {
+			t.Fatalf("%s bracket Completions = %v, want [ext_field] without [acme.ext_field]", tierName(tr), bLabels)
+		}
+		var extItem CompletionItem
+		for _, it := range bItems {
+			if it.Label == "[ext_field]" {
+				extItem = it
+				break
+			}
+		}
+		impEditB, alreadyB, okImpB, pErr := snapB.PlanImportEdit("main.proto", extItem.ImportPath)
+		if pErr != nil || !okImpB || alreadyB {
+			t.Fatalf("%s bracket PlanImportEdit: (%+v, %v, %v, %v)", tierName(tr), impEditB, alreadyB, okImpB, pErr)
+		}
+		splicedBrack, aErr := ApplyEdits([]byte(mainBrack), []TextEdit{
+			{Span: extItem.ReplaceSpan, NewText: extItem.InsertText + "\"v\""},
+			impEditB,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileFilesB := make(map[string][]byte, len(bFiles))
+		for k, v := range bFiles {
+			compileFilesB[k] = v
+		}
+		compileFilesB["main.proto"] = splicedBrack
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFilesB),
+			Descriptors:            bDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced [ext_field] failed Compile: %v\n%s", tierName(tr), cErr, string(splicedBrack))
+		}
+
+		for _, tc := range []struct {
+			src    string
+			marker string
+			want   []string
+		}{
+			{"edition = \"2024\";\npackage acme;\nexport message Use {\n  option (acme.target_opt) = \"v\";\n}\n", "target_opt", nil},
+			{"edition = \"2024\";\npackage acme;\nexport message Use {\n  option (.acme.target_opt) = \"v\";\n}\n", "target_opt", []string{"facade_self_opt.proto"}},
+			{"edition = \"2024\";\npackage acme;\nimport \"box.proto\";\nexport message Use {\n  option (box) = { [acme.ext_field]: \"v\" };\n}\n", "ext_field", nil},
+			{"edition = \"2024\";\npackage acme;\nimport \"box.proto\";\nexport message Use {\n  option (box) = { [ext_field]: \"v\" };\n}\n", "ext_field", []string{"facade_self_opt.proto"}},
+		} {
+			wsSug, _, _ := buildWS(
+				tr,
+				map[string][]byte{"box.proto": boxProto, "main.proto": []byte(tc.src)},
+				[]string{"box.proto", "main.proto"},
+				map[string][]byte{"pub_self.proto": pubSelfProto, "facade_self_opt.proto": facadeSelfOptProto},
+				facadeSelfOptDesc,
+			)
+			gotImps, sErr := wsSug.Snapshot().SuggestedImports("main.proto", strings.Index(tc.src, tc.marker)+2)
+			if sErr != nil {
+				t.Fatal(sErr)
+			}
+			if !slices.Equal(gotImps, tc.want) {
+				t.Fatalf("%s SuggestedImports(%s) = %v, want %v", tierName(tr), tc.src, gotImps, tc.want)
+			}
+		}
+	}
+
+	// 3. Topological collision with `pubClosure \ {defFile}` on `Any` type URLs and custom options.
+	anyHostProto := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any any_box = 50060;
+}
+`)
+	pubColOptProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+export enum E {
+  CollideAny = 0;
+}
+export message collide_opt {}
+`)
+	facadeColOptProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+import public "pub_col_opt.proto";
+export message CollideAny {
+  string x = 1;
+}
+export message CleanFacadeAny {
+  string x = 1;
+}
+extend google.protobuf.MessageOptions {
+  int32 collide_opt = 50061;
+  int32 clean_facade_opt = 50062;
+}
+`)
+	facadeColOptDesc := compileSet(map[string][]byte{
+		"pub_col_opt.proto":    pubColOptProto,
+		"facade_col_opt.proto": facadeColOptProto,
+	}, true, "facade_col_opt.proto")
+
+	for _, tr := range []optTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainAnyCol := `edition = "2024";
+package app;
+import "any_host.proto";
+export message Use {
+  option (acme.any_box) = { [type.googleapis.com/acme.
+}
+export message OptUse {
+  option (acme.
+}
+`
+		wsCol, _, _ := buildWS(
+			tr,
+			map[string][]byte{"any_host.proto": anyHostProto, "main.proto": []byte(mainAnyCol)},
+			[]string{"any_host.proto", "main.proto"},
+			map[string][]byte{"pub_col_opt.proto": pubColOptProto, "facade_col_opt.proto": facadeColOptProto},
+			facadeColOptDesc,
+		)
+		snapCol := wsCol.Snapshot()
+		anyItems, err := snapCol.Completions("main.proto", strings.Index(mainAnyCol, "[type.googleapis.com/acme.")+len("[type.googleapis.com/acme."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		anyLabels := collectOptionLabels(anyItems)
+		if slices.Contains(anyLabels, "[type.googleapis.com/acme.CollideAny]") || !slices.Contains(anyLabels, "[type.googleapis.com/acme.CleanFacadeAny]") {
+			t.Fatalf("%s Any collision completions = %v, want CleanFacadeAny without CollideAny", tierName(tr), anyLabels)
+		}
+
+		optItems, err := snapCol.Completions("main.proto", strings.Index(mainAnyCol, "option (acme.")+len("option (acme."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		optLabels := collectOptionLabels(optItems)
+		if slices.Contains(optLabels, "(acme.collide_opt)") || !slices.Contains(optLabels, "(acme.clean_facade_opt)") {
+			t.Fatalf("%s custom option collision completions = %v, want (acme.clean_facade_opt) without (acme.collide_opt)", tierName(tr), optLabels)
+		}
+	}
+
+	// 4. Proto2 lowercase group (`extend Box { optional group acme = 100 {} }`) and synthetic
+	// `MapEntry` (`message b` with `map<string, int32> foo = 1`) parity on bracketed aggregate
+	// extension completions and `SuggestedImports` across `Files`, `ReadOnlyFiles`, and `Descriptors`.
+	p2OptBoxProto := []byte(`syntax = "proto2";
+package acme;
+import "google/protobuf/descriptor.proto";
+message Box {
+  extensions 100 to 200;
+}
+extend google.protobuf.MessageOptions {
+  optional Box box = 50070;
+}
+`)
+	p2PubGroupOpt := []byte(`syntax = "proto2";
+package acme;
+import "p2_box.proto";
+extend Box {
+  optional group acme = 100 {}
+}
+`)
+	p2FacadeGroupOpt := []byte(`syntax = "proto2";
+package acme;
+import "p2_box.proto";
+import public "p2_pub_group.proto";
+extend Box {
+  optional string grp_ext = 101;
+}
+`)
+	p2FacadeGroupDesc := compileSet(map[string][]byte{
+		"p2_box.proto":          p2OptBoxProto,
+		"p2_pub_group.proto":    p2PubGroupOpt,
+		"p2_facade_group.proto": p2FacadeGroupOpt,
+	}, true, "p2_facade_group.proto")
+
+	for _, tr := range []optTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainP2Brack := "syntax = \"proto2\";\npackage acme;\nimport \"p2_box.proto\";\nmessage Use {\n  option (box) = { [ };\n}\n"
+		wsP2, _, _ := buildWS(
+			tr,
+			map[string][]byte{"p2_box.proto": p2OptBoxProto, "main.proto": []byte(mainP2Brack)},
+			[]string{"p2_box.proto", "main.proto"},
+			map[string][]byte{"p2_pub_group.proto": p2PubGroupOpt, "p2_facade_group.proto": p2FacadeGroupOpt},
+			p2FacadeGroupDesc,
+		)
+		p2Items, err := wsP2.Snapshot().Completions("main.proto", strings.Index(mainP2Brack, "{ [")+len("{ ["))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2Labels := collectOptionLabels(p2Items)
+		if !slices.Contains(p2Labels, "[grp_ext]") || slices.Contains(p2Labels, "[acme.grp_ext]") {
+			t.Fatalf("%s proto2 lowercase group bracket completions = %v, want [grp_ext] without [acme.grp_ext]", tierName(tr), p2Labels)
+		}
+	}
+
+	// Synthetic `MapEntry` (`message b` with `map<string, int32> foo = 1` and nested `Child`)
+	// shadowing `[FooEntry.ext]` inside `option (a.child_opt) = { [Foo` while emitting `[a.FooEntry.ext]`.
+	mapExtPubProto := []byte(`edition = "2024";
+package a;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message b {
+  map<string, int32> foo = 1;
+  export message Child {
+    extensions 100 to 200;
+  }
+}
+extend google.protobuf.MessageOptions {
+  b.Child child_opt = 50080;
+}
+`)
+	mapExtFacadeProto := []byte(`edition = "2024";
+package a;
+import public "map_ext_pub.proto";
+export message FooEntry {
+  extend b.Child {
+    string ext = 100;
+  }
+}
+`)
+	mapExtDesc := compileSet(map[string][]byte{
+		"map_ext_pub.proto":    mapExtPubProto,
+		"map_ext_facade.proto": mapExtFacadeProto,
+	}, false, "map_ext_facade.proto")
+
+	for _, tr := range []optTier{tierFiles, tierReadOnly, tierDescriptors} {
+		mainMapBrack := "edition = \"2024\";\npackage app;\nexport message Use {\n  option (a.child_opt) = { [Foo };\n}\n"
+		wsMap, mapFiles, mapDesc := buildWS(
+			tr,
+			map[string][]byte{"main.proto": []byte(mainMapBrack)},
+			[]string{"main.proto"},
+			map[string][]byte{"map_ext_pub.proto": mapExtPubProto, "map_ext_facade.proto": mapExtFacadeProto},
+			mapExtDesc,
+		)
+		snapMap := wsMap.Snapshot()
+		mItems, err := snapMap.Completions("main.proto", strings.Index(mainMapBrack, "[Foo")+len("[Foo"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mLabels := collectOptionLabels(mItems)
+		if !slices.Contains(mLabels, "[a.FooEntry.ext]") || slices.Contains(mLabels, "[FooEntry.ext]") {
+			t.Fatalf("%s MapEntry bracket completions = %v, want [a.FooEntry.ext] without [FooEntry.ext]", tierName(tr), mLabels)
+		}
+		var mapChosen CompletionItem
+		for _, it := range mItems {
+			if it.Label == "[a.FooEntry.ext]" {
+				mapChosen = it
+				break
+			}
+		}
+		impEdit, already, okImp, pErr := snapMap.PlanImportEdit("main.proto", mapChosen.ImportPath)
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s MapEntry PlanImportEdit: (%+v, %v, %v, %v)", tierName(tr), impEdit, already, okImp, pErr)
+		}
+		splicedMap, aErr := ApplyEdits([]byte(mainMapBrack), []TextEdit{
+			{Span: mapChosen.ReplaceSpan, NewText: mapChosen.InsertText + "\"ok\""},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileFiles := make(map[string][]byte, len(mapFiles))
+		for k, v := range mapFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = splicedMap
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            mapDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced [a.FooEntry.ext] failed Compile: %v\n%s", tierName(tr), cErr, string(splicedMap))
+		}
+		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"map_ext_facade.proto\";\nexport message Use {\n  option (a.child_opt) = { [FooEntry.ext]: \"bad\" };\n}\n")
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            mapDesc,
+			IncludeStandardImports: true,
+		}); cErr == nil {
+			t.Fatalf("%s expected [FooEntry.ext] to fail Compile due to synthetic a.b.FooEntry shadowing", tierName(tr))
+		}
+
+		badSugSrc := "edition = \"2024\";\npackage app;\nexport message Use {\n  option (a.child_opt) = { [FooEntry.ext]: \"bad\" };\n}\n"
+		wsBadSug, _, _ := buildWS(
+			tr,
+			map[string][]byte{"main.proto": []byte(badSugSrc)},
+			[]string{"main.proto"},
+			map[string][]byte{"map_ext_pub.proto": mapExtPubProto, "map_ext_facade.proto": mapExtFacadeProto},
+			mapExtDesc,
+		)
+		badImps, err := wsBadSug.Snapshot().SuggestedImports("main.proto", strings.Index(badSugSrc, "FooEntry.ext")+2)
+		if err != nil || len(badImps) != 0 {
+			t.Fatalf("%s SuggestedImports([FooEntry.ext]) = (%v, %v), want empty", tierName(tr), badImps, err)
+		}
+
+		okSugSrc := "edition = \"2024\";\npackage app;\nexport message Use {\n  option (a.child_opt) = { [a.FooEntry.ext]: \"ok\" };\n}\n"
+		wsOKSug, _, _ := buildWS(
+			tr,
+			map[string][]byte{"main.proto": []byte(okSugSrc)},
+			[]string{"main.proto"},
+			map[string][]byte{"map_ext_pub.proto": mapExtPubProto, "map_ext_facade.proto": mapExtFacadeProto},
+			mapExtDesc,
+		)
+		okImps, err := wsOKSug.Snapshot().SuggestedImports("main.proto", strings.Index(okSugSrc, "FooEntry.ext")+2)
+		if err != nil || !slices.Equal(okImps, []string{"map_ext_facade.proto"}) {
+			t.Fatalf("%s SuggestedImports([a.FooEntry.ext]) = (%v, %v), want [map_ext_facade.proto]", tierName(tr), okImps, err)
+		}
+	}
+}
+
+func TestOptionImportCollisionsTransitivePromotionAndMapEntryParity(t *testing.T) {
+	t.Parallel()
+
+	type optTier int
+	const (
+		tierFilesBeforeOpt optTier = iota
+		tierFilesAfterOpt
+		tierReadOnly
+		tierDescriptors
+	)
+	tierName := func(tr optTier) string {
+		switch tr {
+		case tierFilesBeforeOpt:
+			return "files_before_opt"
+		case tierFilesAfterOpt:
+			return "files_after_opt"
+		case tierReadOnly:
+			return "readonly"
+		case tierDescriptors:
+			return "descriptors"
+		default:
+			return "unknown"
+		}
+	}
+	compileSet := func(files map[string][]byte, partial bool, entries ...string) *descriptor.Set {
+		t.Helper()
+		res, err := compile.Compile(entries, compile.Options{
+			Resolver:               source.MustNewMap(files),
+			IncludeStandardImports: true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+			Partial:                partial,
+		})
+		if err != nil && !partial {
+			t.Fatalf("compileSet(%v): %v", entries, err)
+		}
+		if res == nil || res.Set() == nil {
+			t.Fatalf("compileSet(%v) returned nil set (err=%v)", entries, err)
+		}
+		return res.Set()
+	}
+	collectOptionLabels := func(items []CompletionItem) []string {
+		var out []string
+		for _, it := range items {
+			if it.Kind == CompletionOption {
+				out = append(out, it.Label)
+			}
+		}
+		return out
+	}
+
+	hostProto := []byte(`edition = "2024";
+package acme;
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+export message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+extend google.protobuf.MessageOptions {
+  google.protobuf.Any any_box = 50220;
+  WireSet mset_box = 50221;
+}
+`)
+	optCollideProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export message CollideAnyMsg {}
+export enum CollideAnyEnum {
+  COLLIDE_ANY_VAL = 0;
+}
+export message collide_msg_opt {}
+export enum collide_enum_opt {
+  COLLIDE_ENUM_OPT_Z = 0;
+}
+export message CollideMsetMsg {}
+export message OptAncBox {}
+extend google.protobuf.MessageOptions {
+  bool opt_marker = 50222;
+}
+`)
+	depCollideBody := `edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "host.proto";
+import "google/protobuf/descriptor.proto";
+export message CollideAnyMsg {
+  string x = 1;
+}
+export message COLLIDE_ANY_VAL {
+  string x = 1;
+}
+export message CleanAnyMsg {
+  string x = 1;
+}
+export message CollideMsetMsg {
+  extend WireSet {
+    CollideMsetMsg ext = 100;
+  }
+}
+export message CleanMsetMsg {
+  extend WireSet {
+    CleanMsetMsg ext = 101;
+  }
+}
+export message OptAncBox {
+  export message NestedAnyUnderOptAnc {
+    string x = 1;
+  }
+  export message NestedMsetUnderOptAnc {
+    extend WireSet {
+      NestedMsetUnderOptAnc ext = 102;
+    }
+  }
+  extend google.protobuf.MessageOptions {
+    int32 nested_opt_under_anc = 50225;
+  }
+}
+extend google.protobuf.MessageOptions {
+  int32 collide_msg_opt = 50223;
+  int32 collide_enum_opt = 50224;
+  int32 clean_custom_opt = 50226;
+}
+`
+
+	// 1. `import option "m_opt.proto"` pre-lowering collisions across `allowOpt == false` (`completeAnyTypeURLKeys`,
+	// Any `SuggestedImports`) and `allowOpt == true` (`completeCustomOptionExtensions`, custom option & `MessageSet` `SuggestedImports`).
+	for _, tr := range []optTier{tierFilesBeforeOpt, tierFilesAfterOpt, tierReadOnly, tierDescriptors} {
+		depPath := "a_opt_dep.proto"
+		if tr == tierFilesAfterOpt {
+			depPath = "z_opt_dep.proto"
+		}
+		depDesc := compileSet(map[string][]byte{
+			"host.proto": hostProto,
+			depPath:      []byte(depCollideBody),
+		}, false, depPath)
+
+		buildWS := func(mainSrc string, extraFiles map[string][]byte) (*Workspace, map[string][]byte, *descriptor.Set) {
+			t.Helper()
+			resFiles := map[string][]byte{
+				"host.proto":  hostProto,
+				"m_opt.proto": optCollideProto,
+				"main.proto":  []byte(mainSrc),
+			}
+			editable := []string{"host.proto", "m_opt.proto", "main.proto"}
+			for k, v := range extraFiles {
+				resFiles[k] = v
+				editable = append(editable, k)
+			}
+			var ro []string
+			var activeDesc *descriptor.Set
+			switch tr {
+			case tierFilesBeforeOpt, tierFilesAfterOpt:
+				resFiles[depPath] = []byte(depCollideBody)
+				editable = append(editable, depPath)
+			case tierReadOnly:
+				resFiles[depPath] = []byte(depCollideBody)
+				ro = []string{depPath}
+			case tierDescriptors:
+				activeDesc = depDesc
+			}
+			slices.Sort(editable)
+			ws, err := New(Options{
+				Resolver:               source.MustNewMap(resFiles),
+				Files:                  editable,
+				ReadOnlyFiles:          ro,
+				Descriptors:            activeDesc,
+				IncludeStandardImports: true,
+			})
+			if err != nil {
+				t.Fatalf("%s New: %v", tierName(tr), err)
+			}
+			return ws, resFiles, activeDesc
+		}
+
+		mainComp := `edition = "2024";
+package app;
+import "host.proto";
+import option "m_opt.proto";
+export message AnyUse {
+  option (acme.any_box) = {
+    [type.googleapis.com/acme.
+  };
+}
+export message OptUse {
+  option (acme.
+}
+`
+		ws, _, _ := buildWS(mainComp, nil)
+		snap := ws.Snapshot()
+
+		anyItems, err := snap.Completions("main.proto", strings.Index(mainComp, "[type.googleapis.com/acme.")+len("[type.googleapis.com/acme."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		anyLabels := collectOptionLabels(anyItems)
+		for _, forbidAny := range []string{
+			"[type.googleapis.com/acme.CollideAnyMsg]",
+			"[type.googleapis.com/acme.COLLIDE_ANY_VAL]",
+			"[type.googleapis.com/acme.OptAncBox.NestedAnyUnderOptAnc]",
+		} {
+			if slices.Contains(anyLabels, forbidAny) {
+				t.Fatalf("%s Any completions leaked optDeps-colliding %s in %v", tierName(tr), forbidAny, anyLabels)
+			}
+		}
+		if !slices.Contains(anyLabels, "[type.googleapis.com/acme.CleanAnyMsg]") {
+			t.Fatalf("%s Any completions missing CleanAnyMsg in %v", tierName(tr), anyLabels)
+		}
+
+		optItems, err := snap.Completions("main.proto", strings.Index(mainComp, "option (acme.")+len("option (acme."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		optLabels := collectOptionLabels(optItems)
+		for _, forbidOpt := range []string{
+			"(acme.collide_msg_opt)",
+			"(acme.collide_enum_opt)",
+			"(acme.OptAncBox.nested_opt_under_anc)",
+		} {
+			if slices.Contains(optLabels, forbidOpt) {
+				t.Fatalf("%s custom option completions leaked optDeps-colliding %s in %v", tierName(tr), forbidOpt, optLabels)
+			}
+		}
+		if !slices.Contains(optLabels, "(acme.clean_custom_opt)") {
+			t.Fatalf("%s custom option completions missing (acme.clean_custom_opt) in %v", tierName(tr), optLabels)
+		}
+
+		for _, sugTC := range []struct {
+			src    string
+			marker string
+			want   []string
+		}{
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.any_box) = { [type.googleapis.com/acme.CollideAnyMsg]: {} };\n}\n",
+				"CollideAnyMsg",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.any_box) = { [type.googleapis.com/acme.OptAncBox.NestedAnyUnderOptAnc]: {} };\n}\n",
+				"NestedAnyUnderOptAnc",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.any_box) = { [type.googleapis.com/acme.CleanAnyMsg]: {} };\n}\n",
+				"CleanAnyMsg",
+				[]string{depPath},
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.collide_msg_opt) = 1;\n}\n",
+				"collide_msg_opt",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.collide_enum_opt) = 1;\n}\n",
+				"collide_enum_opt",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.OptAncBox.nested_opt_under_anc) = 1;\n}\n",
+				"nested_opt_under_anc",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.clean_custom_opt) = 1;\n}\n",
+				"clean_custom_opt",
+				[]string{depPath},
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.mset_box) = { [acme.CollideMsetMsg]: {} };\n}\n",
+				"CollideMsetMsg",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.mset_box) = { [acme.OptAncBox.NestedMsetUnderOptAnc]: {} };\n}\n",
+				"NestedMsetUnderOptAnc",
+				nil,
+			},
+			{
+				"edition = \"2024\";\npackage app;\nimport \"host.proto\";\nimport option \"m_opt.proto\";\nexport message Use {\n  option (acme.mset_box) = { [acme.CleanMsetMsg]: {} };\n}\n",
+				"CleanMsetMsg",
+				[]string{depPath},
+			},
+		} {
+			wsSug, _, _ := buildWS(sugTC.src, nil)
+			gotImps, sErr := wsSug.Snapshot().SuggestedImports("main.proto", strings.Index(sugTC.src, sugTC.marker)+2)
+			if sErr != nil {
+				t.Fatal(sErr)
+			}
+			if !slices.Equal(gotImps, sugTC.want) {
+				t.Fatalf("%s SuggestedImports(%s) = %v, want %v", tierName(tr), sugTC.marker, gotImps, sugTC.want)
+			}
+		}
+	}
+
+	// `ReadOnlyFiles` intra-file `enum E { ro_intra_opt = 0; } extend MessageOptions { int32 ro_intra_opt = 50229; }`
+	// must reject `(acme.ro_intra_opt)` via `willResolveInScope` while offering `(acme.ro_clean_opt)`.
+	roIntraOptProto := []byte(`edition = "2024";
+package acme;
+option features.enforce_naming_style = STYLE_LEGACY;
+import "google/protobuf/descriptor.proto";
+export enum E {
+  ro_intra_opt = 0;
+}
+extend google.protobuf.MessageOptions {
+  int32 ro_intra_opt = 50229;
+  int32 ro_clean_opt = 50230;
+}
+`)
+	roIntraOptMain := "edition = \"2024\";\npackage app;\nexport message Use {\n  option (acme.ro_\n}\n"
+	wsRoIntraOpt, err := New(Options{
+		Resolver: source.MustNewMap(map[string][]byte{
+			"ro_intra_opt.proto": roIntraOptProto,
+			"main.proto":         []byte(roIntraOptMain),
+		}),
+		Files:                  []string{"main.proto"},
+		ReadOnlyFiles:          []string{"ro_intra_opt.proto"},
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roOptItems, err := wsRoIntraOpt.Snapshot().Completions("main.proto", strings.Index(roIntraOptMain, "(acme.ro_")+len("(acme.ro_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roOptLabels := collectOptionLabels(roOptItems)
+	if slices.Contains(roOptLabels, "(acme.ro_intra_opt)") || !slices.Contains(roOptLabels, "(acme.ro_clean_opt)") {
+		t.Fatalf("ReadOnlyFiles intra-file cross-kind option completions = %v, want (acme.ro_clean_opt) without (acme.ro_intra_opt)", roOptLabels)
+	}
+
+	// 2. Positive transitive `import public` promotion (`defFile == "opt_trans.proto"`) for
+	// `Any` type URL completions and `MessageSet` `SuggestedImports` + `PlanImportEdit` + `compile.Compile`.
+	optTransProto := []byte(`edition = "2024";
+package acme;
+import "host.proto";
+import "google/protobuf/descriptor.proto";
+export message TransAnyPayload {
+  string tag = 1;
+}
+export message TransMsetPayload {
+  string tag = 1;
+  extend WireSet {
+    TransMsetPayload ext = 150;
+  }
+}
+extend google.protobuf.MessageOptions {
+  string trans_custom_opt = 50231;
+}
+`)
+	optFacadeProto := []byte(`edition = "2024";
+package acme;
+import public "opt_trans.proto";
+`)
+	optFacadeDesc := compileSet(map[string][]byte{
+		"host.proto":       hostProto,
+		"opt_trans.proto":  optTransProto,
+		"opt_facade.proto": optFacadeProto,
+	}, false, "opt_facade.proto")
+
+	for _, tr := range []optTier{tierFilesBeforeOpt, tierReadOnly, tierDescriptors} {
+		buildTransWS := func(mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+			t.Helper()
+			resFiles := map[string][]byte{
+				"host.proto": hostProto,
+				"main.proto": []byte(mainSrc),
+			}
+			editable := []string{"host.proto", "main.proto"}
+			var ro []string
+			var activeDesc *descriptor.Set
+			switch tr {
+			case tierFilesBeforeOpt:
+				resFiles["opt_trans.proto"] = optTransProto
+				resFiles["opt_facade.proto"] = optFacadeProto
+				editable = append(editable, "opt_facade.proto", "opt_trans.proto")
+			case tierReadOnly:
+				resFiles["opt_trans.proto"] = optTransProto
+				resFiles["opt_facade.proto"] = optFacadeProto
+				ro = []string{"opt_facade.proto", "opt_trans.proto"}
+			case tierDescriptors:
+				activeDesc = optFacadeDesc
+			}
+			ws, wErr := New(Options{
+				Resolver:               source.MustNewMap(resFiles),
+				Files:                  editable,
+				ReadOnlyFiles:          ro,
+				Descriptors:            activeDesc,
+				IncludeStandardImports: true,
+			})
+			if wErr != nil {
+				t.Fatalf("%s New: %v", tierName(tr), wErr)
+			}
+			return ws, resFiles, activeDesc
+		}
+
+		mainAnyTrans := `edition = "2024";
+package app;
+import "host.proto";
+import option "opt_facade.proto";
+export message Use {
+  option (acme.trans_custom_opt) = "ok";
+  option (acme.any_box) = {
+    [type.googleapis.com/acme.TransAny
+  };
+}
+`
+		wsAny, anyFiles, anyDesc := buildTransWS(mainAnyTrans)
+		snapAny := wsAny.Snapshot()
+		anyOff := strings.Index(mainAnyTrans, "[type.googleapis.com/acme.TransAny") + len("[type.googleapis.com/acme.TransAny")
+		anyItems, err := snapAny.Completions("main.proto", anyOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chosenAny *CompletionItem
+		for i := range anyItems {
+			if anyItems[i].Label == "[type.googleapis.com/acme.TransAnyPayload]" && anyItems[i].ImportPath == "opt_trans.proto" {
+				chosenAny = &anyItems[i]
+				break
+			}
+		}
+		if chosenAny == nil {
+			t.Fatalf("%s missing promoted Any payload from opt_trans.proto: %+v", tierName(tr), anyItems)
+		}
+		impEdit, already, okImp, pErr := snapAny.PlanImportEdit("main.proto", "opt_trans.proto")
+		if pErr != nil || !okImp || already {
+			t.Fatalf("%s PlanImportEdit(opt_trans.proto): (%+v, %v, %v, %v)", tierName(tr), impEdit, already, okImp, pErr)
+		}
+		splicedAny, aErr := ApplyEdits([]byte(mainAnyTrans), []TextEdit{
+			{Span: chosenAny.ReplaceSpan, NewText: chosenAny.InsertText + "{ tag: \"v\" }"},
+			impEdit,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileFiles := make(map[string][]byte, len(anyFiles))
+		for k, v := range anyFiles {
+			compileFiles[k] = v
+		}
+		compileFiles["main.proto"] = splicedAny
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileFiles),
+			Descriptors:            anyDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced promoted Any payload failed Compile: %v\n%s", tierName(tr), cErr, string(splicedAny))
+		}
+
+		mainMsetTrans := `edition = "2024";
+package app;
+import "host.proto";
+import option "opt_facade.proto";
+export message Use {
+  option (acme.mset_box) = { [acme.TransMsetPayload]: { tag: "m" } };
+}
+`
+		wsMset, msetFiles, msetDesc := buildTransWS(mainMsetTrans)
+		snapMset := wsMset.Snapshot()
+		msetImps, err := snapMset.SuggestedImports("main.proto", strings.Index(mainMsetTrans, "TransMsetPayload")+2)
+		if err != nil || !slices.Equal(msetImps, []string{"opt_trans.proto"}) {
+			t.Fatalf("%s SuggestedImports(TransMsetPayload) = (%v, %v), want [opt_trans.proto]", tierName(tr), msetImps, err)
+		}
+		impEditM, alreadyM, okImpM, pErr := snapMset.PlanImportEdit("main.proto", "opt_trans.proto")
+		if pErr != nil || !okImpM || alreadyM {
+			t.Fatalf("%s PlanImportEdit(opt_trans.proto) for MessageSet: (%+v, %v, %v, %v)", tierName(tr), impEditM, alreadyM, okImpM, pErr)
+		}
+		splicedMset, aErr := ApplyEdits([]byte(mainMsetTrans), []TextEdit{impEditM})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		compileMset := make(map[string][]byte, len(msetFiles))
+		for k, v := range msetFiles {
+			compileMset[k] = v
+		}
+		compileMset["main.proto"] = splicedMset
+		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			Resolver:               source.MustNewMap(compileMset),
+			Descriptors:            msetDesc,
+			IncludeStandardImports: true,
+		}); cErr != nil {
+			t.Fatalf("%s spliced promoted MessageSet payload failed Compile: %v\n%s", tierName(tr), cErr, string(splicedMset))
+		}
+	}
+
+	// 3. `map<string, int32> foo = 1; export message FooEntry {}` (rejected in Any completions & SuggestedImports)
+	// vs `export message FooEntry {}; map<string, int32> foo = 1;` (accepted)
+	// vs `int32 foo = 1; map<string, int32> foo = 2; export message FooEntry {}` (accepted)
+	// across imported and unimported `Options.Files` and `ReadOnlyFiles`.
+	anyMapFirst := []byte(`edition = "2024";
+package acme;
+export message Box {
+  map<string, int32> foo = 1;
+  export message FooEntry {}
+  export message CleanAnySibling {}
+}
+`)
+	anyAuthoredFirst := []byte(`edition = "2024";
+package acme;
+export message Box {
+  export message FooEntry {}
+  map<string, int32> foo = 1;
+}
+`)
+	anyDupFieldNoMap := []byte(`edition = "2024";
+package acme;
+export message Box {
+  int32 foo = 1;
+  map<string, int32> foo = 2;
+  export message FooEntry {}
+}
+`)
+
+	for _, mode := range []struct {
+		name     string
+		readOnly bool
+		imported bool
+	}{
+		{"files_imported", false, true},
+		{"files_unimported", false, false},
+		{"readonly_imported", true, true},
+		{"readonly_unimported", true, false},
+	} {
+		checkAnyMapCase := func(depName string, depSrc []byte, wantAccepted bool) {
+			t.Helper()
+			impLine := ""
+			if mode.imported {
+				impLine = "import \"" + depName + "\";\n"
+			}
+			mainSrc := "edition = \"2024\";\npackage app;\nimport \"host.proto\";\n" + impLine +
+				"export message Use {\n  option (acme.any_box) = {\n    [type.googleapis.com/acme.Box.\n  };\n}\n"
+			editable := []string{"host.proto", "main.proto"}
+			var ro []string
+			if mode.readOnly {
+				ro = []string{depName}
+			} else {
+				editable = []string{depName, "host.proto", "main.proto"}
+			}
+			ws, wErr := New(Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"host.proto": hostProto,
+					depName:      depSrc,
+					"main.proto": []byte(mainSrc),
+				}),
+				Files:                  editable,
+				ReadOnlyFiles:          ro,
+				IncludeStandardImports: true,
+			})
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			off := strings.Index(mainSrc, "[type.googleapis.com/acme.Box.") + len("[type.googleapis.com/acme.Box.")
+			items, cErr := ws.Snapshot().Completions("main.proto", off)
+			if cErr != nil {
+				t.Fatal(cErr)
+			}
+			labels := collectOptionLabels(items)
+			gotFoo := slices.Contains(labels, "[type.googleapis.com/acme.Box.FooEntry]")
+			if gotFoo != wantAccepted {
+				t.Fatalf("%s/%s Any Completions has FooEntry = %v, want %v (labels=%v)", mode.name, depName, gotFoo, wantAccepted, labels)
+			}
+			if !wantAccepted && !slices.Contains(labels, "[type.googleapis.com/acme.Box.CleanAnySibling]") {
+				t.Fatalf("%s/%s Any Completions missing CleanAnySibling in %v", mode.name, depName, labels)
+			}
+
+			if !mode.imported {
+				sugSrc := "edition = \"2024\";\npackage app;\nimport \"host.proto\";\nexport message Use {\n  option (acme.any_box) = { [type.googleapis.com/acme.Box.FooEntry]: {} };\n}\n"
+				wsSug, sErr := New(Options{
+					Resolver: source.MustNewMap(map[string][]byte{
+						"host.proto": hostProto,
+						depName:      depSrc,
+						"main.proto": []byte(sugSrc),
+					}),
+					Files:                  editable,
+					ReadOnlyFiles:          ro,
+					IncludeStandardImports: true,
+				})
+				if sErr != nil {
+					t.Fatal(sErr)
+				}
+				imps, sErr := wsSug.Snapshot().SuggestedImports("main.proto", strings.Index(sugSrc, "FooEntry")+2)
+				if sErr != nil {
+					t.Fatal(sErr)
+				}
+				var wantImps []string
+				if wantAccepted {
+					wantImps = []string{depName}
+				}
+				if !slices.Equal(imps, wantImps) {
+					t.Fatalf("%s/%s Any SuggestedImports(FooEntry) = %v, want %v", mode.name, depName, imps, wantImps)
+				}
+			}
+		}
+
+		checkAnyMapCase("any_map_first.proto", anyMapFirst, false)
+		checkAnyMapCase("any_authored_first.proto", anyAuthoredFirst, true)
+		checkAnyMapCase("any_dup_field.proto", anyDupFieldNoMap, true)
 	}
 }

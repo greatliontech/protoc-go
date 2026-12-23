@@ -441,7 +441,7 @@ func (s *Snapshot) completeSpecialTypeContext(
 				return nil, true
 			}
 			items := buildScalarCompletions(syntax.ScalarTypeNames(), prefix, repSpan)
-			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, forbidScalarOnly, compRes)...)
+			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, compile.LookupTypes, forbidScalarOnly, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
@@ -454,7 +454,7 @@ func (s *Snapshot) completeSpecialTypeContext(
 		if !ok {
 			return nil, true
 		}
-		items := s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, false, true, forbidScalarOnly, compRes)
+		items := s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, false, true, compile.LookupAll, forbidScalarOnly, compRes)
 		sortCompletionItems(items)
 		return items, true
 	}
@@ -498,7 +498,11 @@ func (s *Snapshot) completeSpecialTypeContext(
 				}
 				return isScalarOrGroupToken(mode, first)
 			}
-			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, false, false, forbidMethodType, compRes)...)
+			rpcScope := enclosingScope
+			if ctx.hasServiceScope {
+				rpcScope = ctx.serviceScope
+			}
+			items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, rpcScope, prefix, repSpan, false, false, compile.LookupAll, forbidMethodType, compRes)...)
 			sortCompletionItems(items)
 			return items, true
 		}
@@ -628,7 +632,7 @@ func (s *Snapshot) completeMessageOrOneofBody(
 		}
 	}
 
-	items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, forbidBare, compRes)...)
+	items = append(items, s.visibleTypeCompletions(filePath, ctx.tree, enclosingScope, prefix, repSpan, true, false, compile.LookupTypes, forbidBare, compRes)...)
 	sortCompletionItems(items)
 	return items
 }
@@ -759,15 +763,25 @@ func (s *Snapshot) visibleTypeCompletions(
 	repSpan span.Span,
 	includeEnums bool,
 	isExtendee bool,
+	lookupMode compile.ResolveMode,
 	forbidBare func(string) bool,
 	compRes *compile.Result,
 ) []CompletionItem {
-	rtDeps, _ := computeCSTImportClosures(filePath, tree, s)
+	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
+	anchor := descriptor.ScopeAnchor(enclosingScope, "")
 	directOptDeps := s.directOptionImports(filePath, tree)
 	visiblePaths := s.visibleSlice()
 	isVisiblePath := func(p string) bool {
 		_, ok := slices.BinarySearch(visiblePaths, p)
 		return ok
+	}
+	forbidType := func(defPkg, symFull protoreflect.FullName, symKind compile.SymbolKind, defFile string, unimported bool) func(string) bool {
+		return func(cand string) bool {
+			if forbidBare != nil && forbidBare(cand) {
+				return true
+			}
+			return !s.willResolveCandidate(defFile, defPkg, symFull, symKind, unimported, anchor, enclosingScope, cand, lookupMode, compRes, filePath, rtDeps, optDeps, false)
+		}
 	}
 	seen := make(map[protoreflect.FullName]bool)
 	fileDescByPath := make(map[string]protoreflect.FileDescriptor)
@@ -794,7 +808,7 @@ func (s *Snapshot) visibleTypeCompletions(
 		if seen[d.FullName()] || !s.isTypeDescriptorVisibleToCaller(filePath, defFile, d, symKind) {
 			return
 		}
-		cand, ok := matchScopedSymbolCandidate(d.FullName(), enclosingScope, typedPrefix, scopedCandidateRelative, forbidBare)
+		cand, ok := matchScopedSymbolCandidate(d.FullName(), enclosingScope, typedPrefix, scopedCandidateRelative, forbidType(d.ParentFile().Package(), d.FullName(), symKind, defFile, unimported))
 		if !ok {
 			return
 		}
@@ -843,7 +857,7 @@ func (s *Snapshot) visibleTypeCompletions(
 		})
 	}
 
-	addCSTDeclsFromFile := func(depPath string, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
+	addCSTDeclsFromFile := func(depPath string, defPkg protoreflect.FullName, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
 		if depPath != filePath && fileDescByPath[depPath] == nil {
 			if fd := s.compiledFeaturesDescriptor(depPath, depTree); fd != nil {
 				walkFile(fd, unimported)
@@ -874,7 +888,7 @@ func (s *Snapshot) visibleTypeCompletions(
 			default:
 				continue
 			}
-			cand, ok := matchScopedSymbolCandidate(d.fullName, enclosingScope, typedPrefix, scopedCandidateRelative, forbidBare)
+			cand, ok := matchScopedSymbolCandidate(d.fullName, enclosingScope, typedPrefix, scopedCandidateRelative, forbidType(defPkg, d.fullName, d.kind, depPath, unimported))
 			if !ok || fileDescriptorHasType(fd, d.fullName, true) {
 				continue
 			}
@@ -910,11 +924,11 @@ func (s *Snapshot) visibleTypeCompletions(
 		}
 	}
 	for _, depPath := range slices.Sorted(maps.Keys(rtDeps)) {
-		decls, depTree, err := s.fileDeclarations(depPath)
+		depU, err := s.parsedUnit(depPath)
 		if err != nil {
 			continue
 		}
-		addCSTDeclsFromFile(depPath, decls, depTree, false)
+		addCSTDeclsFromFile(depPath, depU.effectivePackage(), depU.declarations(), depU.tree, false)
 	}
 
 	// Pass 2: unimported visible files (`ImportPath == definingFile`), excluding
@@ -932,8 +946,8 @@ func (s *Snapshot) visibleTypeCompletions(
 		if rtDeps[wsPath] || directOptDeps[wsPath] || (!allowInternalWKT && isInternalMetadataWKT(wsPath)) {
 			continue
 		}
-		if decls, depTree, err := s.fileDeclarations(wsPath); err == nil {
-			addCSTDeclsFromFile(wsPath, decls, depTree, true)
+		if wsU, err := s.parsedUnit(wsPath); err == nil {
+			addCSTDeclsFromFile(wsPath, wsU.effectivePackage(), wsU.declarations(), wsU.tree, true)
 		}
 	}
 	if s.ws != nil {
@@ -947,7 +961,7 @@ func (s *Snapshot) visibleTypeCompletions(
 			if rtDeps[roU.path] || directOptDeps[roU.path] || !s.Exists(roU.path) || (!allowInternalWKT && isInternalMetadataWKT(roU.path)) {
 				continue
 			}
-			addCSTDeclsFromFile(roU.path, roU.declarations(), roU.tree, true)
+			addCSTDeclsFromFile(roU.path, roU.effectivePackage(), roU.declarations(), roU.tree, true)
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
@@ -1049,13 +1063,15 @@ func matchScopedSymbolCandidate(
 	mode scopedCandidateMode,
 	forbid func(string) bool,
 ) (string, bool) {
+	if fullName == "" {
+		return "", false
+	}
 	isRejected := func(c string) bool {
 		return forbid != nil && forbid(c)
 	}
 	rawFull := string(fullName)
-	allowRooted := mode == scopedCandidateRelative
 	if strings.HasPrefix(typedPrefix, ".") {
-		if !allowRooted {
+		if mode != scopedCandidateRelative {
 			return "", false
 		}
 		rooted := "." + rawFull
@@ -1065,49 +1081,79 @@ func matchScopedSymbolCandidate(
 		return "", false
 	}
 
-	rawRel := formatRelativeSymbolName(fullName, enclosingScope)
-	primary, secondary := rawRel, rawFull
+	var outward []string
+	for cur := enclosingScope; cur != ""; cur = cur.Parent() {
+		pref := string(cur) + "."
+		if strings.HasPrefix(rawFull, pref) {
+			outward = append(outward, strings.TrimPrefix(rawFull, pref))
+		}
+	}
+	outward = append(outward, rawFull)
+
+	prefOrder := make([]string, 0, len(outward))
 	if mode == scopedCandidateBracket {
-		primary, secondary = rawFull, rawRel
+		for i := len(outward) - 1; i >= 0; i-- {
+			prefOrder = append(prefOrder, outward[i])
+		}
+	} else {
+		prefOrder = append(prefOrder, outward[0])
+		for i := len(outward) - 1; i >= 1; i-- {
+			prefOrder = append(prefOrder, outward[i])
+		}
 	}
 
-	var cand string
-	switch {
-	case strings.HasPrefix(primary, typedPrefix):
-		cand = primary
-	case typedPrefix != "" && strings.HasPrefix(secondary, typedPrefix):
-		cand = secondary
-	case typedPrefix != "" && !strings.Contains(typedPrefix, ".") && strings.HasPrefix(string(fullName.Name()), typedPrefix):
-		cand = primary
-	default:
+	for _, c := range prefOrder {
+		if strings.HasPrefix(c, typedPrefix) && !isRejected(c) {
+			return c, true
+		}
+	}
+	if typedPrefix == "" {
+		if mode == scopedCandidateRelative {
+			if rooted := "." + rawFull; !isRejected(rooted) {
+				return rooted, true
+			}
+		}
 		return "", false
 	}
 
-	if !isRejected(cand) {
-		return cand, true
+	qualDot := ""
+	if lastDot := strings.LastIndexByte(typedPrefix, '.'); lastDot >= 0 {
+		qualDot = typedPrefix[:lastDot+1]
 	}
-	if cand != rawFull && !isRejected(rawFull) {
-		return rawFull, true
+	for i, c := range outward {
+		if !strings.HasPrefix(c, qualDot) {
+			continue
+		}
+		if strings.HasPrefix(c, typedPrefix) {
+			tail := outward[i+1:]
+			for k := len(tail) - 1; k >= 0; k-- {
+				if !isRejected(tail[k]) {
+					return tail[k], true
+				}
+			}
+			if mode == scopedCandidateRelative {
+				if rooted := "." + rawFull; !isRejected(rooted) {
+					return rooted, true
+				}
+			}
+			return "", false
+		}
+		break
 	}
-	if allowRooted {
-		rooted := "." + rawFull
-		if !isRejected(rooted) {
-			return rooted, true
+
+	if strings.HasPrefix(string(fullName.Name()), typedPrefix) {
+		for _, c := range prefOrder {
+			if !isRejected(c) {
+				return c, true
+			}
+		}
+		if mode == scopedCandidateRelative {
+			if rooted := "." + rawFull; !isRejected(rooted) {
+				return rooted, true
+			}
 		}
 	}
 	return "", false
-}
-
-func formatRelativeSymbolName(fullName, scope protoreflect.FullName) string {
-	cur := scope
-	for cur != "" {
-		pref := string(cur) + "."
-		if strings.HasPrefix(string(fullName), pref) {
-			return strings.TrimPrefix(string(fullName), pref)
-		}
-		cur = cur.Parent()
-	}
-	return string(fullName)
 }
 
 func buildScalarCompletions(names []string, prefix string, repSpan span.Span) []CompletionItem {
@@ -1259,7 +1305,7 @@ func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst
 				s.isTypeDescriptorVisibleToCaller(path, defFile, targetMD, compile.SymbolMessage) {
 				if fd := s.resolveParenthesizedOptionPart(path, u.tree, anchor, targetMD, targetExtendee, part.Text(), true, compRes); fd != nil &&
 					!fd.IsExtension() &&
-					willResolveAfterRuntimeImport(defFile, fd.FullName(), anchor, anchorScope, part.Text(), compile.LookupAll, compRes, path, rtDeps, optDeps, true) {
+					s.willResolveAfterRuntimeImport(defFile, fd.ParentFile().Package(), fd.FullName(), compile.SymbolField, anchor, anchorScope, part.Text(), compile.LookupAll, compRes, path, rtDeps, optDeps, true) {
 					imps = append(imps, defFile)
 					slices.Sort(imps)
 					imps = slices.Compact(imps)
@@ -1303,6 +1349,28 @@ func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst
 	visited := make(map[visitedNodeKey]bool)
 	var combined []string
 
+	resolveVisibleType := func(
+		rawRef string,
+		anchor protoreflect.FullName,
+		lookupMode compile.ResolveMode,
+		allowEnums bool,
+		allowOpt bool,
+		enforceVisibility bool,
+	) (*compile.Symbol, bool) {
+		if compRes == nil || compRes.Symbols() == nil {
+			return nil, false
+		}
+		res := compRes.Symbols().Resolve(path, rtDeps, optDeps, rawRef, anchor, lookupMode, allowOpt)
+		if res.Status == compile.LookupOK &&
+			res.Symbol != nil &&
+			!res.Symbol.IsMapEntry &&
+			(res.Symbol.Kind == compile.SymbolMessage || (allowEnums && res.Symbol.Kind == compile.SymbolEnum)) &&
+			s.fileHasVisibleKind(path, res.Symbol.File, res.Symbol.FullName, res.Symbol.Kind, enforceVisibility, compRes) {
+			return res.Symbol, true
+		}
+		return nil, false
+	}
+
 	suggestForToken := func(tok cst.Token) []string {
 		for anc := range tokAncestorChain(tok) {
 			vk := visitedNodeKey{kind: anc.Kind(), span: anc.Span()}
@@ -1337,12 +1405,8 @@ func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst
 						}
 					}
 				}
-				if compRes != nil && compRes.Symbols() != nil {
-					res := compRes.Symbols().Resolve(path, rtDeps, optDeps, rawRef, descriptor.ScopeAnchor(enclosingScope, ""), lookupMode, false)
-					if res.Status == compile.LookupOK && res.Symbol != nil &&
-						(res.Symbol.Kind == compile.SymbolMessage || (allowEnums && res.Symbol.Kind == compile.SymbolEnum)) {
-						return nil
-					}
+				if _, ok := resolveVisibleType(rawRef, descriptor.ScopeAnchor(enclosingScope, ""), lookupMode, allowEnums, false, true); ok {
+					return nil
 				}
 				return s.collectMatchingRuntimeTypeImports(path, rawRef, enclosingScope, allowEnums, lookupMode, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)
 
@@ -1413,11 +1477,8 @@ func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst
 					if cleanType == "" {
 						return nil
 					}
-					if compRes != nil && compRes.Symbols() != nil {
-						res := compRes.Symbols().Resolve(path, rtDeps, optDeps, "."+cleanType, "", compile.LookupAll, false)
-						if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
-							return nil
-						}
+					if _, ok := resolveVisibleType("."+cleanType, "", compile.LookupAll, false, false, false); ok {
+						return nil
 					}
 					return s.collectMatchingRuntimeTypeImports(path, "."+cleanType, "", false, compile.LookupAll, rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)
 				}
@@ -1429,13 +1490,9 @@ func (s *Snapshot) suggestImportsAtTokens(path string, u *parsedUnit, toks []cst
 				}
 				cands := s.collectMatchingExtensionImports(path, fullType, curMD.FullName(), curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)
 				if descriptor.IsMessageSetDescriptor(curMD) {
-					if compRes != nil && compRes.Symbols() != nil {
-						res := compRes.Symbols().Resolve(path, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
-						if res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.Kind == compile.SymbolMessage {
-							if isMessageSetExtensionMessage(s.findMessageDescriptorInFile(res.Symbol.File, res.Symbol.FullName, compRes), curMD.FullName()) {
-								return nil
-							}
-						}
+					if sym, ok := resolveVisibleType(fullType, curMD.FullName(), compile.LookupAll, false, true, false); ok &&
+						isMessageSetExtensionMessage(s.findMessageDescriptorInFile(sym.File, sym.FullName, compRes), curMD.FullName()) {
+						return nil
 					}
 					cands = append(cands, s.collectMatchingMessageSetImports(path, fullType, curMD.FullName().Parent(), curMD.FullName(), rtDeps, optDeps, directOptDeps, isVisiblePath, compRes)...)
 				}
@@ -1565,16 +1622,312 @@ func (s *Snapshot) resolveEnclosingAggregateDescriptor(
 	return curMD
 }
 
-func willResolveInScope(
+type pubClosureFile struct {
+	path string
+	pkg  protoreflect.FullName
+}
+
+func (s *Snapshot) publicImportClosure(defFile string, defPkg protoreflect.FullName) []pubClosureFile {
+	nodes := make(map[string]importGraphNode)
+	pubChildren := make(map[string][]string)
+	s.walkImportClosure(
+		[]string{defFile},
+		func(parent importGraphNode, depPath string, mod syntax.ImportModifier) bool {
+			if mod != syntax.ImportPublic {
+				return false
+			}
+			pubChildren[parent.path] = append(pubChildren[parent.path], depPath)
+			return true
+		},
+		func(node importGraphNode) bool {
+			nodes[node.path] = node
+			return true
+		},
+	)
+	out := make([]pubClosureFile, 0, len(nodes))
+	emitted := make(map[string]bool, len(nodes))
+	var emit func(p string)
+	emit = func(p string) {
+		if emitted[p] {
+			return
+		}
+		emitted[p] = true
+		for _, depPath := range pubChildren[p] {
+			emit(depPath)
+		}
+		n := nodes[p]
+		switch {
+		case n.unit != nil:
+			out = append(out, pubClosureFile{path: p, pkg: n.unit.effectivePackage()})
+		case n.prebuilt != nil:
+			out = append(out, pubClosureFile{path: p, pkg: n.prebuilt.Package()})
+		case p == defFile:
+			out = append(out, pubClosureFile{path: p, pkg: defPkg})
+		}
+	}
+	emit(defFile)
+	return out
+}
+
+func earliestCSTMapEntryStart(u *parsedUnit, parent protoreflect.FullName, entryName string) (int, bool) {
+	pDecls, pIndices := u.declarationIndices(parent)
+	for _, pIdx := range pIndices {
+		pd := pDecls[pIdx]
+		if pd.kind != compile.SymbolMessage {
+			continue
+		}
+		hasMap := false
+		mapSpanStart := 0
+		compile.WalkMessageMembers(pd.node, compile.MessageMemberVisitor{
+			OnField: func(fd syntax.FieldDecl, _ *compile.OneofMemberContext) {
+				if hasMap {
+					return
+				}
+				if _, isMap := fd.MapType(); !isMap {
+					return
+				}
+				if nm, hasName := fd.NameToken(); hasName && descriptor.MapEntryName(nm.Text()) == entryName {
+					fieldFull := descriptor.JoinFullName(parent, nm.Text())
+					if fDecls, fIndices := u.declarationIndices(fieldFull); len(fIndices) > 0 && fDecls[fIndices[0]].node == fd.Node() {
+						hasMap = true
+						mapSpanStart = fd.Node().Span().Start
+					}
+				}
+			},
+		})
+		if hasMap {
+			return mapSpanStart, true
+		}
+	}
+	return 0, false
+}
+
+func lookupCSTSymbolInUnit(u *parsedUnit, fn protoreflect.FullName) (compile.SymbolKind, bool, bool) {
+	decls, indices := u.declarationIndices(fn)
+	entryName := string(fn.Name())
+	if parent := fn.Parent(); parent != "" && strings.HasSuffix(entryName, "Entry") {
+		if mapSpanStart, hasMap := earliestCSTMapEntryStart(u, parent, entryName); hasMap &&
+			(len(indices) == 0 || mapSpanStart < decls[indices[0]].node.Span().Start) {
+			return compile.SymbolMessage, true, true
+		}
+	}
+	if len(indices) > 0 {
+		d0 := decls[indices[0]]
+		if d0.node.Kind() == cst.KindGroupDecl {
+			for _, idx := range indices {
+				if decls[idx].node == d0.node && decls[idx].kind == compile.SymbolMessage {
+					return compile.SymbolMessage, false, true
+				}
+			}
+		}
+		return d0.kind, false, true
+	}
+	return 0, false, false
+}
+
+func (s *Snapshot) lookupNonSymsSymbolInFile(filePath string, fn protoreflect.FullName) (compile.SymbolKind, bool, bool) {
+	if s == nil || filePath == "" || fn == "" {
+		return 0, false, false
+	}
+	if u, err := s.parsedUnit(filePath); err == nil {
+		return lookupCSTSymbolInUnit(u, fn)
+	}
+	if fd, ok := s.prebuiltDescriptor(filePath); ok {
+		if cands := descriptor.ResolveDescriptorsInFiles([]protoreflect.FileDescriptor{fd}, fn); len(cands) > 0 {
+			md, isMD := cands[0].(protoreflect.MessageDescriptor)
+			return descriptorToSymbolKind(cands[0], 0), isMD && md.IsMapEntry(), true
+		}
+	}
+	return 0, false, false
+}
+
+func isDefPackageAncestor(anc, defPkg protoreflect.FullName) bool {
+	return defPkg != "" && (anc == defPkg || strings.HasPrefix(string(defPkg), string(anc)+"."))
+}
+
+func canContainSymbolFromFile(sym *compile.Symbol, anc, defPkg protoreflect.FullName, defFile string) bool {
+	if sym == nil {
+		return true
+	}
+	if isDefPackageAncestor(anc, defPkg) {
+		return sym.Kind.IsPackage()
+	}
+	return sym.Kind == compile.SymbolMessage && defFile != "" && sym.File == defFile
+}
+
+func (s *Snapshot) isOccupiedInClosure(
 	symFull protoreflect.FullName,
+	defFile string,
+	pubClosure []pubClosureFile,
+) bool {
+	for _, pf := range pubClosure {
+		if pf.path == defFile {
+			continue
+		}
+		if isDefPackageAncestor(symFull, pf.pkg) {
+			return true
+		}
+		if _, _, ok := s.lookupNonSymsSymbolInFile(pf.path, symFull); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) hasConflictingAncestor(
+	syms *compile.SymbolTable,
+	callerFile, defFile string,
+	defPkg, symFull protoreflect.FullName,
+	rtDeps, optDeps map[string]bool,
+	allowOpt bool,
+	pubClosure []pubClosureFile,
+) bool {
+	for anc := symFull.Parent(); anc != ""; anc = anc.Parent() {
+		if syms != nil {
+			if res := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(anc), "", compile.LookupAll, allowOpt); res.Status == compile.LookupOK && !canContainSymbolFromFile(res.Symbol, anc, defPkg, defFile) {
+				return true
+			}
+		}
+		isPkgAnc := isDefPackageAncestor(anc, defPkg)
+		for _, pf := range pubClosure {
+			if pf.path != defFile {
+				if _, _, ok := s.lookupNonSymsSymbolInFile(pf.path, anc); ok {
+					return true
+				}
+				if !isPkgAnc && isDefPackageAncestor(anc, pf.pkg) {
+					return true
+				}
+			} else if !isPkgAnc {
+				if kind, isMap, ok := s.lookupNonSymsSymbolInFile(defFile, anc); ok && (kind != compile.SymbolMessage || isMap) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesResolvedSymbol(
+	res compile.LookupResult,
+	symFull protoreflect.FullName,
+	symKind compile.SymbolKind,
+	defFile string,
+) bool {
+	return res.Status == compile.LookupOK &&
+		res.Symbol != nil &&
+		!res.Symbol.IsMapEntry &&
+		res.Symbol.FullName == symFull &&
+		res.Symbol.Kind == symKind &&
+		res.Symbol.File == defFile
+}
+
+func isOccupiedByOtherFile(occupied compile.LookupResult, defFile string) bool {
+	return occupied.Status == compile.LookupOK &&
+		occupied.Symbol != nil &&
+		(defFile == "" || occupied.Symbol.File != defFile)
+}
+
+func addOptDepsExcept(dst, optDeps map[string]bool, defFile string) {
+	for k, v := range optDeps {
+		if v && k != defFile {
+			dst[k] = true
+		}
+	}
+}
+
+func (s *Snapshot) willResolveCandidate(
+	defFile string,
+	defPkg protoreflect.FullName,
+	symFull protoreflect.FullName,
+	symKind compile.SymbolKind,
+	unimported bool,
+	anchor protoreflect.FullName,
 	enclosingScope protoreflect.FullName,
-	rawRef string,
+	cand string,
 	lookupMode compile.ResolveMode,
 	compRes *compile.Result,
 	callerFile string,
 	rtDeps map[string]bool,
 	optDeps map[string]bool,
 	allowOpt bool,
+) bool {
+	if unimported {
+		return s.willResolveAfterRuntimeImport(defFile, defPkg, symFull, symKind, anchor, enclosingScope, cand, lookupMode, compRes, callerFile, rtDeps, optDeps, allowOpt)
+	}
+	preRtDeps := rtDeps
+	if len(optDeps) > 0 {
+		preRtDeps = make(map[string]bool, len(rtDeps)+len(optDeps))
+		for k, v := range rtDeps {
+			if v {
+				preRtDeps[k] = true
+			}
+		}
+		addOptDepsExcept(preRtDeps, optDeps, defFile)
+	}
+	syms := compRes.Symbols()
+	if _, inSyms := syms.LookupInFile(defFile, symFull); inSyms {
+		if occupied := syms.Resolve(callerFile, preRtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); isOccupiedByOtherFile(occupied, defFile) {
+			return false
+		}
+		res := syms.Resolve(callerFile, rtDeps, optDeps, cand, anchor, lookupMode, allowOpt)
+		if !matchesResolvedSymbol(res, symFull, symKind, defFile) {
+			return false
+		}
+		return !s.hasConflictingAncestor(syms, callerFile, defFile, defPkg, symFull, preRtDeps, optDeps, allowOpt, []pubClosureFile{{path: defFile, pkg: defPkg}})
+	}
+	return s.willResolveInScope(defFile, defPkg, symFull, symKind, enclosingScope, cand, lookupMode, compRes, callerFile, preRtDeps, rtDeps, optDeps, allowOpt, s.publicImportClosure(defFile, defPkg))
+}
+
+func (s *Snapshot) classifyCandidateScopeSymbol(
+	fn protoreflect.FullName,
+	defPkg protoreflect.FullName,
+	symFull protoreflect.FullName,
+	symKind compile.SymbolKind,
+	syms *compile.SymbolTable,
+	callerFile string,
+	rtDeps, optDeps map[string]bool,
+	allowOpt bool,
+	pubClosure []pubClosureFile,
+) descriptor.ScopeSymbolClass {
+	if syms != nil {
+		if res := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(fn), "", compile.LookupAll, allowOpt); res.Status == compile.LookupOK && res.Symbol != nil {
+			return kindScopeClass(res.Symbol.Kind)
+		}
+	}
+	if fn == symFull {
+		return kindScopeClass(symKind)
+	}
+	for _, pf := range pubClosure {
+		if kind, _, ok := s.lookupNonSymsSymbolInFile(pf.path, fn); ok {
+			return kindScopeClass(kind)
+		}
+	}
+	if strings.HasPrefix(string(symFull), string(fn)+".") && !isDefPackageAncestor(fn, defPkg) {
+		return descriptor.ScopeSymbolType
+	}
+	for _, pf := range pubClosure {
+		if isDefPackageAncestor(fn, pf.pkg) {
+			return descriptor.ScopeSymbolAggregate
+		}
+	}
+	return descriptor.ScopeSymbolNone
+}
+
+func (s *Snapshot) willResolveInScope(
+	defFile string,
+	defPkg protoreflect.FullName,
+	symFull protoreflect.FullName,
+	symKind compile.SymbolKind,
+	enclosingScope protoreflect.FullName,
+	rawRef string,
+	lookupMode compile.ResolveMode,
+	compRes *compile.Result,
+	callerFile string,
+	preRtDeps map[string]bool,
+	simRtDeps map[string]bool,
+	optDeps map[string]bool,
+	allowOpt bool,
+	pubClosure []pubClosureFile,
 ) bool {
 	if rawRef == "" || symFull == "" {
 		return false
@@ -1584,49 +1937,23 @@ func willResolveInScope(
 		syms = compRes.Symbols()
 	}
 	if syms != nil {
-		if occupied := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); occupied.Status == compile.LookupOK {
+		if occupied := syms.Resolve(callerFile, preRtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); isOccupiedByOtherFile(occupied, defFile) {
 			return false
 		}
 	}
-	if strings.HasPrefix(rawRef, ".") {
-		trimmed := rawRef[1:]
-		if trimmed != string(symFull) {
-			return false
-		}
-		if syms != nil {
-			if firstSeg, _, hasRest := strings.Cut(trimmed, "."); hasRest {
-				if resFirst := syms.Resolve(callerFile, rtDeps, optDeps, "."+firstSeg, "", compile.LookupAll, allowOpt); resFirst.Status == compile.LookupOK && resFirst.Symbol != nil && !resFirst.Symbol.Kind.IsPackage() {
-					return false
-				}
-			}
-		}
-		return true
+	if s.isOccupiedInClosure(symFull, defFile, pubClosure) {
+		return false
 	}
-	firstSeg, _, hasRest := strings.Cut(rawRef, ".")
-	for cur := enclosingScope; ; cur = cur.Parent() {
-		if descriptor.JoinFullName(cur, rawRef) == symFull {
-			if hasRest && syms != nil {
-				firstFull := descriptor.JoinFullName(cur, firstSeg)
-				if resFirst := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(firstFull), "", compile.LookupAll, allowOpt); resFirst.Status == compile.LookupOK && resFirst.Symbol != nil && !resFirst.Symbol.Kind.IsPackage() {
-					return false
-				}
-			}
-			return true
-		}
-		if cur != "" && syms != nil {
-			probe := descriptor.JoinFullName(cur, firstSeg)
-			if resProbe := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(probe), "", compile.LookupAll, allowOpt); resProbe.Status == compile.LookupOK && resProbe.Symbol != nil {
-				k := resProbe.Symbol.Kind
-				if (hasRest && k.IsAggregate()) || (!hasRest && (lookupMode == compile.LookupAll || k.IsType())) {
-					return false
-				}
-			}
-		}
-		if cur == "" {
-			break
-		}
+	if kind, isMap, ok := s.lookupNonSymsSymbolInFile(defFile, symFull); ok && (kind != symKind || isMap) {
+		return false
 	}
-	return false
+	if s.hasConflictingAncestor(syms, callerFile, defFile, defPkg, symFull, preRtDeps, optDeps, allowOpt, pubClosure) {
+		return false
+	}
+	cand, _, _ := descriptor.ResolveScopedName(rawRef, descriptor.ScopeAnchor(enclosingScope, ""), lookupMode == compile.LookupTypes, func(fn protoreflect.FullName) descriptor.ScopeSymbolClass {
+		return s.classifyCandidateScopeSymbol(fn, defPkg, symFull, symKind, syms, callerFile, simRtDeps, optDeps, allowOpt, pubClosure)
+	})
+	return cand == symFull
 }
 
 func (s *Snapshot) collectMatchingRuntimeTypeImports(
@@ -1642,6 +1969,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 	compRes *compile.Result,
 ) []string {
 	var out []string
+	anchor := descriptor.ScopeAnchor(enclosingScope, "")
 	fileDescByPath := make(map[string]protoreflect.FileDescriptor)
 	descKind := func(d protoreflect.Descriptor) (compile.SymbolKind, bool) {
 		switch x := d.(type) {
@@ -1663,7 +1991,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 		if !s.isTypeDescriptorVisibleToCaller(callerFile, defFile, d, symKind) {
 			return
 		}
-		if willResolveInScope(d.FullName(), enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
+		if s.willResolveAfterRuntimeImport(defFile, d.ParentFile().Package(), d.FullName(), symKind, anchor, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
 			out = append(out, defFile)
 		}
 	}
@@ -1697,7 +2025,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 		})
 	}
 
-	checkCSTDecls := func(depPath string, decls []cstDeclEntry, depTree *syntax.Tree) {
+	checkCSTDecls := func(depPath string, defPkg protoreflect.FullName, decls []cstDeclEntry, depTree *syntax.Tree) {
 		if depPath != callerFile && fileDescByPath[depPath] == nil {
 			if fd := s.compiledFeaturesDescriptor(depPath, depTree); fd != nil {
 				walkFile(fd)
@@ -1722,7 +2050,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 			if !isCSTCrossFileVisibleWithDesc(d.node, depTree, fd) {
 				continue
 			}
-			if willResolveInScope(d.fullName, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
+			if s.willResolveAfterRuntimeImport(depPath, defPkg, d.fullName, d.kind, anchor, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, false) {
 				out = append(out, depPath)
 			}
 		}
@@ -1739,11 +2067,11 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 		if wsPath == callerFile || rtDeps[wsPath] || directOptDeps[wsPath] {
 			continue
 		}
-		decls, depTree, err := s.fileDeclarations(wsPath)
+		wsU, err := s.parsedUnit(wsPath)
 		if err != nil {
 			continue
 		}
-		checkCSTDecls(wsPath, decls, depTree)
+		checkCSTDecls(wsPath, wsU.effectivePackage(), wsU.declarations(), wsU.tree)
 	}
 	if s.ws != nil {
 		for _, fd := range s.readOnlyExtensionFiles() {
@@ -1755,7 +2083,7 @@ func (s *Snapshot) collectMatchingRuntimeTypeImports(
 			if roU.path == callerFile || rtDeps[roU.path] || directOptDeps[roU.path] || !s.Exists(roU.path) {
 				continue
 			}
-			checkCSTDecls(roU.path, roU.declarations(), roU.tree)
+			checkCSTDecls(roU.path, roU.effectivePackage(), roU.declarations(), roU.tree)
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
@@ -1785,13 +2113,14 @@ func (s *Snapshot) collectMatchingMessageSetImports(
 		if p == callerFile || rtDeps[p] || directOptDeps[p] {
 			return
 		}
+		defPkg := fd.Package()
 		claimedInFile := make(map[protoreflect.FullName]bool)
 		descriptor.ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
 			if !claimedInFile[md.FullName()] {
 				claimedInFile[md.FullName()] = true
 				if !md.IsMapEntry() && s.isTypeDescriptorVisibleToCaller(callerFile, p, md, compile.SymbolMessage) &&
 					isMessageSetExtensionMessage(md, targetSet) &&
-					willResolveInScope(md.FullName(), anchorScope, rawRef, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, false) {
+					s.willResolveAfterRuntimeImport(p, defPkg, md.FullName(), compile.SymbolMessage, targetSet, anchorScope, rawRef, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, true) {
 					out = append(out, p)
 				}
 			}
@@ -1819,9 +2148,11 @@ func (s *Snapshot) collectMatchingMessageSetImports(
 	return slices.Compact(out)
 }
 
-func willResolveAfterRuntimeImport(
+func (s *Snapshot) willResolveAfterRuntimeImport(
 	defFile string,
+	defPkg protoreflect.FullName,
 	symFull protoreflect.FullName,
+	symKind compile.SymbolKind,
 	anchor protoreflect.FullName,
 	enclosingScope protoreflect.FullName,
 	rawRef string,
@@ -1832,24 +2163,38 @@ func willResolveAfterRuntimeImport(
 	optDeps map[string]bool,
 	allowOpt bool,
 ) bool {
+	pubClosure := s.publicImportClosure(defFile, defPkg)
+	preRtDeps := make(map[string]bool, len(rtDeps)+len(optDeps)+len(pubClosure))
+	simRtDeps := make(map[string]bool, len(rtDeps)+len(pubClosure))
+	for k, v := range rtDeps {
+		if v {
+			preRtDeps[k] = true
+			simRtDeps[k] = true
+		}
+	}
+	addOptDepsExcept(preRtDeps, optDeps, defFile)
+	for _, pf := range pubClosure {
+		if pf.path != "" {
+			simRtDeps[pf.path] = true
+			if pf.path != defFile {
+				preRtDeps[pf.path] = true
+			}
+		}
+	}
 	if compRes != nil && compRes.Symbols() != nil && defFile != "" {
 		syms := compRes.Symbols()
 		if _, inSyms := syms.LookupInFile(defFile, symFull); inSyms {
-			if occupied := syms.Resolve(callerFile, rtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); occupied.Status == compile.LookupOK && occupied.Symbol != nil && occupied.Symbol.File != defFile {
+			if occupied := syms.Resolve(callerFile, preRtDeps, optDeps, "."+string(symFull), "", compile.LookupAll, allowOpt); isOccupiedByOtherFile(occupied, defFile) {
 				return false
 			}
-			simRtDeps := make(map[string]bool, len(rtDeps)+1)
-			for k, v := range rtDeps {
-				if v {
-					simRtDeps[k] = true
-				}
+			if s.hasConflictingAncestor(syms, callerFile, defFile, defPkg, symFull, preRtDeps, optDeps, allowOpt, pubClosure) {
+				return false
 			}
-			simRtDeps[defFile] = true
 			res := syms.Resolve(callerFile, simRtDeps, optDeps, rawRef, anchor, lookupMode, allowOpt)
-			return res.Status == compile.LookupOK && res.Symbol != nil && res.Symbol.FullName == symFull
+			return matchesResolvedSymbol(res, symFull, symKind, defFile)
 		}
 	}
-	return willResolveInScope(symFull, enclosingScope, rawRef, lookupMode, compRes, callerFile, rtDeps, optDeps, allowOpt)
+	return s.willResolveInScope(defFile, defPkg, symFull, symKind, enclosingScope, rawRef, lookupMode, compRes, callerFile, preRtDeps, simRtDeps, optDeps, allowOpt, pubClosure)
 }
 
 func (s *Snapshot) collectMatchingExtensionImports(
@@ -1870,6 +2215,7 @@ func (s *Snapshot) collectMatchingExtensionImports(
 		if defFile == callerFile || rtDeps[defFile] || directOptDeps[defFile] {
 			return
 		}
+		defPkg := fd.Package()
 		descriptor.ForEachExtensionInFile(fd, func(xd protoreflect.ExtensionDescriptor) bool {
 			if xd == nil || xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != extendeeFull {
 				return true
@@ -1877,7 +2223,7 @@ func (s *Snapshot) collectMatchingExtensionImports(
 			if !s.isCrossFileVisibleExtension(xd, defFile, callerFile) {
 				return true
 			}
-			if willResolveAfterRuntimeImport(defFile, xd.FullName(), anchor, anchorScope, rawExt, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, true) {
+			if s.willResolveAfterRuntimeImport(defFile, defPkg, xd.FullName(), compile.SymbolExtension, anchor, anchorScope, rawExt, compile.LookupAll, compRes, callerFile, rtDeps, optDeps, true) {
 				out = append(out, defFile)
 			}
 			return true

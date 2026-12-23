@@ -2,9 +2,13 @@ package workspace
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -45,46 +49,242 @@ func TestFieldNumberSlotMonotonicityAndAllocationRapid(t *testing.T) {
 		" \n    ",
 	}
 
-	rapid.Check(t, func(rt *rapid.T) {
-		isEd2024 := rapid.Bool().Draw(rt, "is_ed2024")
+	// 1. Exhaustive deterministic matrix across (isEd2024 x nonFieldContinuations/visibility x trailings x closed).
+	ed2024Continuations := slices.Concat(
+		nonFieldContinuations,
+		[]string{"export", "export ", "local", "local "},
+	)
+	for _, isEd2024 := range []bool{false, true} {
 		hdr := "syntax = \"proto2\";\n"
+		stmts := nonFieldContinuations
 		if isEd2024 {
 			hdr = "edition = \"2024\";\n"
+			stmts = ed2024Continuations
 		}
-		stmt := rapid.SampledFrom(nonFieldContinuations).Draw(rt, "stmt")
-		if isEd2024 && rapid.Bool().Draw(rt, "vis_stmt") {
-			stmt = rapid.SampledFrom([]string{"export", "export ", "local", "local "}).Draw(rt, "vis")
-		}
-		trail := rapid.SampledFrom(trailings).Draw(rt, "trail")
-		closed := rapid.Bool().Draw(rt, "closed")
+		for _, stmt := range stmts {
+			for _, trail := range trailings {
+				for _, closed := range []bool{false, true} {
+					var b strings.Builder
+					b.WriteString(hdr)
+					b.WriteString("message Outer {\n  int32 a = 1;\n  ")
+					stmtStart := b.Len()
+					b.WriteString(stmt)
+					b.WriteString(trail)
+					stmtEnd := b.Len()
+					if closed {
+						b.WriteString("\n}\n")
+					}
+					src := []byte(b.String())
 
-		var b strings.Builder
-		b.WriteString(hdr)
-		b.WriteString("message Outer {\n  int32 a = 1;\n  ")
-		stmtStart := b.Len()
-		b.WriteString(stmt)
-		b.WriteString(trail)
-		stmtEnd := b.Len()
-		if closed {
-			b.WriteString("\n}\n")
-		}
-		src := []byte(b.String())
-
-		// Every cursor offset from stmtStart through stmtEnd (including trailing spaces and continuation newlines)
-		// must reject field-number allocation without true/false oscillation.
-		for off := stmtStart; off <= stmtEnd; off++ {
-			if stmt == "oneof " && off <= stmtStart+len("oneof") {
-				// Bare `oneof` keyword prefix (`o`..`oneof`) before trailing space/name is a valid field/oneof snippet slot.
-				if got, ok := NextMessageFieldNumberInSource("m.proto", src, off); !ok || got != 2 {
-					rt.Fatalf("expected (2, true) on bare oneof prefix at off=%d in:\n%s\ngot (%d, %v)", off, string(src), got, ok)
+					// Every cursor offset from stmtStart through stmtEnd (including trailing spaces and continuation newlines)
+					// must reject field-number allocation without true/false oscillation.
+					for off := stmtStart; off <= stmtEnd; off++ {
+						if stmt == "oneof " && off <= stmtStart+len("oneof") {
+							// Bare `oneof` keyword prefix (`o`..`oneof`) before trailing space/name is a valid field/oneof snippet slot.
+							if got, ok := NextMessageFieldNumberInSource("m.proto", src, off); !ok || got != 2 {
+								t.Fatalf("expected (2, true) on bare oneof prefix at off=%d in:\n%s\ngot (%d, %v)", off, string(src), got, ok)
+							}
+							continue
+						}
+						if got, ok := NextMessageFieldNumberInSource("m.proto", src, off); ok {
+							t.Fatalf("oscillation / false-positive NextMessageFieldNumberInSource=%d at off=%d (stmt=%q trail=%q) in:\n%s",
+								got, off, stmt, trail, string(src))
+						}
+					}
 				}
+			}
+		}
+	}
+
+	// 2. Universal rapid property over generated FileASTGen schemas across all supported syntax and edition levels.
+	astCfg := protogen.DefaultASTConfig()
+	astCfg.MinMessages = 1
+	astCfg.MaxMessages = 3
+	astCfg.MinFieldsPerMessage = 1
+	astCfg.MaxFieldsPerMessage = 5
+	astCfg.MaxOneofs = 1
+	astCfg.MaxMaps = 1
+	astCfg.MaxGroups = 1
+	astCfg.MaxNestedMessages = 2
+	astCfg.MaxDepth = 2
+	astCfg.AllowReserved = true
+	astCfg.AllowExtensions = true
+	astCfg.IncludeComments = true
+	fileGen := protogen.FileASTGen(astCfg)
+
+	isBlockedInSpec := func(tag int32, spec protogen.MessageSpec) bool {
+		if tag < 1 || tag > 536870911 || (tag >= 19000 && tag <= 19999) {
+			return true
+		}
+		for _, f := range spec.Fields {
+			if f.Number == tag {
+				return true
+			}
+		}
+		for _, oo := range spec.Oneofs {
+			for _, bf := range oo.Fields {
+				if bf.Number == tag {
+					return true
+				}
+			}
+		}
+		for _, mp := range spec.Maps {
+			if mp.Number == tag {
+				return true
+			}
+		}
+		for _, gp := range spec.Groups {
+			if gp.Number == tag {
+				return true
+			}
+		}
+		for _, rr := range spec.ReservedRanges {
+			hi := rr.End
+			if rr.ToMax {
+				hi = 536870911
+			}
+			if tag >= rr.Start && tag <= hi {
+				return true
+			}
+		}
+		for _, er := range spec.ExtensionRanges {
+			hi := er.End
+			if er.ToMax {
+				hi = 536870911
+			}
+			if tag >= er.Start && tag <= hi {
+				return true
+			}
+		}
+		return false
+	}
+
+	oracleNextTag := func(spec protogen.MessageSpec) int32 {
+		var maxUsed int32
+		recordUsed := func(n int32) {
+			if n > maxUsed {
+				maxUsed = n
+			}
+		}
+		for _, f := range spec.Fields {
+			recordUsed(f.Number)
+		}
+		for _, oo := range spec.Oneofs {
+			for _, bf := range oo.Fields {
+				recordUsed(bf.Number)
+			}
+		}
+		for _, mp := range spec.Maps {
+			recordUsed(mp.Number)
+		}
+		for _, gp := range spec.Groups {
+			recordUsed(gp.Number)
+		}
+		for cand := int64(maxUsed) + 1; cand <= 536870911; cand++ {
+			if cand >= 19000 && cand <= 19999 {
+				cand = 19999
 				continue
 			}
-			if got, ok := NextMessageFieldNumberInSource("m.proto", src, off); ok {
-				rt.Fatalf("oscillation / false-positive NextMessageFieldNumberInSource=%d at off=%d (stmt=%q trail=%q) in:\n%s",
-					got, off, stmt, trail, string(src))
+			if !isBlockedInSpec(int32(cand), spec) {
+				return int32(cand)
 			}
 		}
+		for cand := int64(1); cand <= int64(maxUsed); cand++ {
+			if cand >= 19000 && cand <= 19999 {
+				cand = 19999
+				continue
+			}
+			if !isBlockedInSpec(int32(cand), spec) {
+				return int32(cand)
+			}
+		}
+		return 0
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		gf := fileGen.Draw(rt, "file")
+		untaggedType := rapid.SampledFrom([]string{"string", "int32", "bool", "bytes"}).Draw(rt, "untagged_type")
+		src := []byte(gf.Source)
+		tree := syntax.Parse(src, syntax.Options{File: gf.Path})
+
+		specByQual := make(map[string]protogen.MessageSpec)
+		var indexSpecs func(prefix string, list []protogen.MessageSpec)
+		indexSpecs = func(prefix string, list []protogen.MessageSpec) {
+			for _, ms := range list {
+				q := prefix + ms.Name
+				specByQual[q] = ms
+				indexSpecs(q+".", ms.NestedMessages)
+			}
+		}
+		indexSpecs("", gf.Messages)
+
+		var walkCSTMessages func(prefix string, parent cst.Node)
+		walkCSTMessages = func(prefix string, parent cst.Node) {
+			for ch := range parent.ChildNodes() {
+				if ch.Kind() != cst.KindMessageDecl {
+					continue
+				}
+				md, ok := syntax.CastMessageDecl(ch)
+				if !ok {
+					continue
+				}
+				nameTok, hasName := md.NameToken()
+				if !hasName {
+					continue
+				}
+				qual := prefix + nameTok.Text()
+				spec, hasSpec := specByQual[qual]
+				if !hasSpec {
+					rt.Fatalf("missing MessageSpec for CST MessageDecl %q", qual)
+				}
+				rb, hasRB := findLastChildSymbol(ch, "}")
+				if !hasRB {
+					rt.Fatalf("missing '}' on CST MessageDecl %q", qual)
+				}
+
+				insAt := rb.Span().Start
+				wantTag := oracleNextTag(spec)
+				gotTag, okTag := NextMessageFieldNumberInSource(gf.Path, src, insAt)
+				if !okTag {
+					rt.Fatalf("NextMessageFieldNumberInSource(%q) returned false at off=%d\nsrc:\n%s",
+						qual, insAt, gf.Source)
+				}
+				if isBlockedInSpec(gotTag, spec) || gotTag != wantTag {
+					rt.Fatalf("NextMessageFieldNumberInSource(%q) = %d, want %d\nsrc:\n%s",
+						qual, gotTag, wantTag, gf.Source)
+				}
+
+				// Splice an untagged field into this message and verify SuggestFieldNumberInSource
+				// produces a valid non-colliding quick-fix TextEdit that compiles cleanly.
+				lbl := ""
+				if gf.Syntax == protogen.Proto2 {
+					lbl = "optional "
+				}
+				untaggedLine := fmt.Sprintf("  %s%s draft_qf_field\n", lbl, untaggedType)
+				draftSrc := slices.Concat(src[:insAt], []byte("\n"+untaggedLine), src[insAt:])
+				draftOff := insAt + 1 + len(untaggedLine) - 1
+				sug, okSug := SuggestFieldNumberInSource(gf.Path, draftSrc, draftOff)
+				if !okSug || !sug.NeedsQuickFix || sug.Number != wantTag || isBlockedInSpec(sug.Number, spec) {
+					rt.Fatalf("SuggestFieldNumberInSource(%q) = (%+v, %v), want Number=%d NeedsQuickFix=true\ndraft:\n%s",
+						qual, sug, okSug, wantTag, string(draftSrc))
+				}
+				patched, aErr := ApplyEdits(draftSrc, []TextEdit{sug.Edit})
+				if aErr != nil {
+					rt.Fatalf("ApplyEdits(SuggestFieldNumberInSource %q): %v", qual, aErr)
+				}
+				res, cErr := compile.Compile([]string{gf.Path}, compile.Options{
+					Resolver:      source.MustNewMap(map[string][]byte{gf.Path: patched}),
+					AllowUnstable: true,
+				})
+				if cErr != nil || res.HasErrors() {
+					rt.Fatalf("patched SuggestFieldNumberInSource(%q) failed compile: err=%v diags=%v\npatched:\n%s",
+						qual, cErr, res.Diagnostics(), string(patched))
+				}
+
+				walkCSTMessages(qual+".", ch)
+			}
+		}
+		walkCSTMessages("", tree.Root())
 	})
 }
 

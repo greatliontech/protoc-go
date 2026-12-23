@@ -7,6 +7,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -222,31 +223,79 @@ message Holder {
 func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
 	t.Parallel()
 
-	src := []byte("edition = \"2026\";\npackage acme.v1;\n// Doc\nexport message Node {\n  string label = 1;\n}\n")
-	ws, err := New(Options{
-		Resolver:               source.MustNewMap(map[string][]byte{"node.proto": src}),
-		Files:                  []string{"node.proto"},
-		IncludeStandardImports: true,
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	snap := ws.Snapshot()
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 3
+	dagCfg.MaxImportsPerFile = 2
+	dagCfg.AllowOptionImports = true
+	dagCfg.IncludeComments = true
+	dagCfg.AST.IncludeComments = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		off := rapid.IntRange(-2, len(src)+2).Draw(rt, "off")
-		h, err := snap.Hover("node.proto", off)
+		dag := dagGen.Draw(rt, "dag")
+		fileSlot := rapid.IntRange(0, 15).Draw(rt, "file_slot")
+		rawProbes := rapid.SliceOfN(rapid.IntRange(-2, 8192), 1, 24).Draw(rt, "offsets")
+
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(dag.SourceMap()),
+			Files:                  dag.EntryPaths,
+			IncludeStandardImports: true,
+			AllowUnstable:          true,
+		})
 		if err != nil {
-			rt.Fatalf("Hover(%d) returned error: %v", off, err)
+			rt.Fatalf("New: %v", err)
 		}
-		if h != nil {
-			if h.Signature == "" || h.Markdown() == "" {
-				rt.Fatalf("non-nil HoverInfo(%d) has empty Signature/Markdown: %+v", off, h)
+		snap := ws.Snapshot()
+		tf := dag.Files[fileSlot%len(dag.Files)]
+		srcLen := len(tf.Source)
+
+		checkOffset := func(off int, mustResolve bool, symName string) {
+			h, hErr := snap.Hover(tf.Path, off)
+			if hErr != nil {
+				rt.Fatalf("Hover(%s, %d) returned error: %v", tf.Path, off, hErr)
 			}
-			if h.Span.Start < 0 || h.Span.End > len(src) {
-				rt.Fatalf("HoverInfo(%d) invalid Span %v", off, h.Span)
+			if mustResolve && h == nil {
+				rt.Fatalf("Hover(%s, %d) returned nil on declaration identifier %q\nsrc:\n%s",
+					tf.Path, off, symName, tf.Source)
+			}
+			if h != nil {
+				md := h.Markdown()
+				if h.Signature == "" || md == "" || !strings.Contains(md, h.Signature) {
+					rt.Fatalf("HoverInfo(%s, %d) missing Signature/Markdown: sig=%q md=%q",
+						tf.Path, off, h.Signature, md)
+				}
+				if h.Span.Start < 0 || h.Span.End < h.Span.Start || h.Span.End > srcLen {
+					rt.Fatalf("HoverInfo(%s, %d) invalid Span %v (len=%d)", tf.Path, off, h.Span, srcLen)
+				}
 			}
 		}
+
+		for _, boundOff := range []int{-2, -1, 0, srcLen, srcLen + 1, srcLen + 2} {
+			checkOffset(boundOff, false, "")
+		}
+		for _, rawOff := range rawProbes {
+			off := rawOff
+			if off >= 0 {
+				off = rawOff % (srcLen + 3)
+			}
+			checkOffset(off, false, "")
+		}
+
+		docSyms, err := snap.DocumentSymbols(tf.Path)
+		if err != nil {
+			rt.Fatalf("DocumentSymbols(%s): %v", tf.Path, err)
+		}
+		var walkDecls func(syms []DocumentSymbol)
+		walkDecls = func(syms []DocumentSymbol) {
+			for _, sym := range syms {
+				if sym.Kind != compile.SymbolPackage {
+					checkOffset(sym.SelectionSpan.Start, true, sym.Name)
+				}
+				walkDecls(sym.Children)
+			}
+		}
+		walkDecls(docSyms)
 	})
 }
 

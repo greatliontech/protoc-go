@@ -493,6 +493,41 @@ func (s *Snapshot) fileDeclaresVisibleKind(
 	return s.forEachVisibleCSTDeclaration(callerFile, defFile, fullName, wantKind, "", compRes, nil)
 }
 
+func (s *Snapshot) fileHasVisibleKind(
+	callerFile, defFile string,
+	candFull protoreflect.FullName,
+	wantKind compile.SymbolKind,
+	enforceVisibility bool,
+	compRes *compile.Result,
+) bool {
+	if s == nil || defFile == "" || candFull == "" || wantKind == 0 {
+		return false
+	}
+	visCaller := ""
+	if enforceVisibility {
+		visCaller = callerFile
+	}
+	if s.Exists(defFile) {
+		return s.fileDeclaresVisibleKind(visCaller, defFile, candFull, wantKind, compRes)
+	}
+	fd := s.importedFileDescriptorForCompletion(defFile, compRes)
+	if fd == nil {
+		return false
+	}
+	switch wantKind {
+	case compile.SymbolMessage:
+		md := descriptor.FindMessageInFile(fd, candFull)
+		return md != nil && !md.IsMapEntry() && (!enforceVisibility || s.isTypeDescriptorVisibleToCaller(callerFile, defFile, md, compile.SymbolMessage))
+	case compile.SymbolEnum:
+		ed := descriptor.FindEnumInFile(fd, candFull)
+		return ed != nil && (!enforceVisibility || s.isTypeDescriptorVisibleToCaller(callerFile, defFile, ed, compile.SymbolEnum))
+	case compile.SymbolExtension:
+		return descriptor.FindExtensionInFile(fd, candFull) != nil
+	default:
+		return false
+	}
+}
+
 func (s *Snapshot) findVisibleKindInClosure(
 	callerFile, preferred string,
 	candFull protoreflect.FullName,
@@ -516,41 +551,16 @@ func (s *Snapshot) findKindInClosure(
 	if s == nil || candFull == "" || wantKind == 0 {
 		return "", false
 	}
-	visCaller := ""
-	if enforceVisibility {
-		visCaller = callerFile
-	}
 	inClosure := func(p string) bool {
 		if p == "" {
 			return false
 		}
 		return p == callerFile || rtDeps[p] || (allowOptionClosure && optDeps[p])
 	}
-	fileHasVisibleKind := func(p string) bool {
-		if s.Exists(p) {
-			return s.fileDeclaresVisibleKind(visCaller, p, candFull, wantKind, compRes)
-		}
-		fd := s.importedFileDescriptorForCompletion(p, compRes)
-		if fd == nil {
-			return false
-		}
-		switch wantKind {
-		case compile.SymbolMessage:
-			md := descriptor.FindMessageInFile(fd, candFull)
-			return md != nil && !md.IsMapEntry() && (!enforceVisibility || s.isTypeDescriptorVisibleToCaller(callerFile, p, md, compile.SymbolMessage))
-		case compile.SymbolEnum:
-			ed := descriptor.FindEnumInFile(fd, candFull)
-			return ed != nil && (!enforceVisibility || s.isTypeDescriptorVisibleToCaller(callerFile, p, ed, compile.SymbolEnum))
-		case compile.SymbolExtension:
-			return descriptor.FindExtensionInFile(fd, candFull) != nil
-		default:
-			return false
-		}
-	}
-	if inClosure(preferred) && fileHasVisibleKind(preferred) {
+	if inClosure(preferred) && s.fileHasVisibleKind(callerFile, preferred, candFull, wantKind, enforceVisibility, compRes) {
 		return preferred, true
 	}
-	if callerFile != "" && callerFile != preferred && fileHasVisibleKind(callerFile) {
+	if callerFile != "" && callerFile != preferred && s.fileHasVisibleKind(callerFile, callerFile, candFull, wantKind, enforceVisibility, compRes) {
 		return callerFile, true
 	}
 	var closurePaths []string
@@ -560,7 +570,7 @@ func (s *Snapshot) findKindInClosure(
 		closurePaths = sortedImportedClosurePaths(callerFile, rtDeps, nil)
 	}
 	for _, p := range closurePaths {
-		if p != preferred && fileHasVisibleKind(p) {
+		if p != preferred && s.fileHasVisibleKind(callerFile, p, candFull, wantKind, enforceVisibility, compRes) {
 			return p, true
 		}
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -65,77 +66,156 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 		"repeated string\n  export message Nested {\n    int32 x = 2;\n  }",
 	}
 
+	type cursorContainerSpec struct {
+		label        string
+		kind         cst.NodeKind
+		scopeSuffix  string
+		openPrefix   string
+		closedSuffix string
+		allowsNested bool
+		allowsOneof  bool
+	}
+
+	containerGen := rapid.OneOf(
+		rapid.Just(cursorContainerSpec{
+			label:        "file",
+			kind:         cst.KindFile,
+			allowsNested: true,
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "message",
+			kind:         cst.KindMessageDecl,
+			scopeSuffix:  "Box",
+			openPrefix:   "message Box {\n  ",
+			closedSuffix: "}\n",
+			allowsNested: true,
+			allowsOneof:  true,
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "group",
+			kind:         cst.KindGroupDecl,
+			scopeSuffix:  "Box.Grp",
+			openPrefix:   "message Box {\n  optional group Grp = 1 {\n    ",
+			closedSuffix: "  }\n}\n",
+			allowsNested: true,
+			allowsOneof:  true,
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "oneof",
+			kind:         cst.KindOneofDecl,
+			scopeSuffix:  "Box",
+			openPrefix:   "message Box {\n  oneof choice {\n    ",
+			closedSuffix: "  }\n}\n",
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "extend",
+			kind:         cst.KindExtendDecl,
+			openPrefix:   "extend Target {\n  ",
+			closedSuffix: "}\n",
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "enum",
+			kind:         cst.KindEnumDecl,
+			openPrefix:   "enum Kind {\n  KIND_ZERO = 0;\n  ",
+			closedSuffix: "}\n",
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "service",
+			kind:         cst.KindServiceDecl,
+			openPrefix:   "service Api {\n  ",
+			closedSuffix: "}\n",
+		}),
+		rapid.Just(cursorContainerSpec{
+			label:        "method",
+			kind:         cst.KindMethodDecl,
+			openPrefix:   "service Api {\n  rpc Ping(Target) returns (Target) {\n    ",
+			closedSuffix: "  }\n}\n",
+		}),
+	)
+
+	assertCursorAndCompletionInvariants := func(
+		rt *rapid.T,
+		tree *syntax.Tree,
+		snap *Snapshot,
+		path string,
+		src []byte,
+		off int,
+	) cursorContext {
+		ctx := analyzeCursor(tree, off)
+		for _, ct := range ctx.completedToks {
+			if ct.Kind() == token.KindSymbol {
+				if ct.Span().End > off {
+					rt.Fatalf("completed symbol token %q (%+v) ends past off=%d", ct.Text(), ct.Span(), off)
+				}
+			} else if ct.Span().End >= off {
+				rt.Fatalf("completed non-symbol token %q (%+v) not strictly before off=%d", ct.Text(), ct.Span(), off)
+			}
+		}
+		if ctx.hasActiveTok {
+			if !(ctx.activeTok.Span().Start < off && off <= ctx.activeTok.Span().End) {
+				rt.Fatalf("activeTok %q (%+v) does not straddle/end at off=%d", ctx.activeTok.Text(), ctx.activeTok.Span(), off)
+			}
+			if len(ctx.stmtToks) != len(ctx.completedToks)+1 {
+				rt.Fatalf("len(stmtToks)=%d != len(completedToks)+1=%d", len(ctx.stmtToks), len(ctx.completedToks)+1)
+			}
+		} else if len(ctx.stmtToks) != len(ctx.completedToks) {
+			rt.Fatalf("len(stmtToks)=%d != len(completedToks)=%d", len(ctx.stmtToks), len(ctx.completedToks))
+		}
+
+		items, cErr := snap.Completions(path, off)
+		if cErr != nil {
+			rt.Fatalf("Completions(%d): %v", off, cErr)
+		}
+		if ctx.blockKind == cst.KindError && len(items) != 0 {
+			rt.Fatalf("Completions inside illegal cst.KindError block must be empty at off=%d, got %+v\nsrc:\n%s",
+				off, items, string(src))
+		}
+		for _, it := range items {
+			if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(src) {
+				rt.Fatalf("invalid ReplaceSpan %+v at off=%d (len=%d)", it.ReplaceSpan, off, len(src))
+			}
+			if off < it.ReplaceSpan.Start || off > it.ReplaceSpan.End {
+				rt.Fatalf("ReplaceSpan %+v does not contain off=%d for item %+v", it.ReplaceSpan, off, it)
+			}
+			if (it.Kind == CompletionKeyword) != (it.KeywordRole != KeywordNone) {
+				rt.Fatalf("KeywordRole invariant violated on %+v at off=%d", it, off)
+			}
+			if ctx.hasActiveTok && ctx.activeTok.Kind() == token.KindIdent &&
+				(it.ReplaceSpan.Start > ctx.activeTok.Span().Start || it.ReplaceSpan.End < ctx.activeTok.Span().End) {
+				rt.Fatalf("active-ident truncated ReplaceSpan %+v on active ident %q (%+v) at off=%d for item %+v\nsrc:\n%s",
+					it.ReplaceSpan, ctx.activeTok.Text(), ctx.activeTok.Span(), off, it, string(src))
+			}
+			if !ctx.allowsVisibility && (it.KeywordRole == KeywordVisibilityDeclaration || it.KeywordRole == KeywordDeclaration) {
+				rt.Fatalf("visibility declaration role %v leaked when allowsVisibility=false (mode=%v block=%v) at off=%d",
+					it.KeywordRole, tree.Mode(), ctx.blockKind, off)
+			}
+			if !ctx.allowsVisibility && it.Kind == CompletionKeyword && (it.Label == "export" || it.Label == "local") {
+				rt.Fatalf("visibility keyword %q leaked when allowsVisibility=false (mode=%v block=%v) at off=%d",
+					it.Label, tree.Mode(), ctx.blockKind, off)
+			}
+		}
+		return ctx
+	}
+
+	// 1. Composable container x stub cursor containment and visibility property.
 	rapid.Check(t, func(rt *rapid.T) {
 		hdr := rapid.SampledFrom(headers).Draw(rt, "hdr")
 		pkg := rapid.SampledFrom(pkgs).Draw(rt, "pkg")
-		container := rapid.IntRange(0, 7).Draw(rt, "container")
+		cont := containerGen.Draw(rt, "container")
 		unclosed := rapid.Bool().Draw(rt, "unclosed")
 		stub := rapid.SampledFrom(stubs).Draw(rt, "stub")
+		extraSlots := rapid.SliceOfN(rapid.IntRange(0, 8192), 0, 8).Draw(rt, "extra_slots")
 
 		var b strings.Builder
 		b.WriteString(hdr)
 		b.WriteString(pkg)
 		b.WriteString("message Target {\n  optional int32 id = 1;\n}\n")
-
-		closeTail := "}\n"
-		if unclosed {
-			closeTail = ""
-		}
-
-		var stubIdx int
-		switch container {
-		case 0: // top-level file
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-		case 1: // message body
-			b.WriteString("message Box {\n  ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			b.WriteString(closeTail)
-		case 2: // proto2 group body
-			b.WriteString("message Box {\n  optional group Grp = 1 {\n    ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			if !unclosed {
-				b.WriteString("  }\n}\n")
-			}
-		case 3: // oneof body
-			b.WriteString("message Box {\n  oneof choice {\n    ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			if !unclosed {
-				b.WriteString("  }\n}\n")
-			}
-		case 4: // extend body
-			b.WriteString("extend Target {\n  ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			b.WriteString(closeTail)
-		case 5: // enum body
-			b.WriteString("enum Kind {\n  KIND_ZERO = 0;\n  ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			b.WriteString(closeTail)
-		case 6: // service body
-			b.WriteString("service Api {\n  ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			b.WriteString(closeTail)
-		case 7: // rpc method body
-			b.WriteString("service Api {\n  rpc Ping(Target) returns (Target) {\n    ")
-			stubIdx = b.Len()
-			b.WriteString(stub)
-			b.WriteByte('\n')
-			if !unclosed {
-				b.WriteString("  }\n}\n")
-			}
+		b.WriteString(cont.openPrefix)
+		stubIdx := b.Len()
+		b.WriteString(stub)
+		b.WriteByte('\n')
+		if !unclosed {
+			b.WriteString(cont.closedSuffix)
 		}
 
 		src := []byte(b.String())
@@ -144,22 +224,21 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 			Resolver:               source.MustNewMap(map[string][]byte{"rapid.proto": src, "other.proto": []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Remote {}\n")}),
 			Files:                  []string{"rapid.proto", "other.proto"},
 			IncludeStandardImports: true,
+			AllowUnstable:          true,
 		})
 		if err != nil {
 			rt.Fatalf("New: %v", err)
 		}
 		snap := ws.Snapshot()
 
-		// Check cursorContext invariants across a dense sample plus every offset in the stub window.
 		var offsets []int
 		for off := max(0, stubIdx-2); off <= min(len(src), stubIdx+len(stub)+2); off++ {
 			offsets = append(offsets, off)
 		}
-		for range 8 {
-			offsets = append(offsets, rapid.IntRange(0, len(src)).Draw(rt, "extra_off"))
+		for _, slot := range extraSlots {
+			offsets = append(offsets, slot%(len(src)+1))
 		}
 
-		// Compute independent ground-truth containment for any `{ ... }` block inside `stub`.
 		atLeast2024 := hdr == "edition = \"2024\";\n" || hdr == "edition = \"2026\";\n"
 		hasStubBrace := strings.Contains(stub, "{")
 		stubLBrace := -1
@@ -168,67 +247,31 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 			stubLBrace = stubIdx + strings.Index(stub, "{") + 1
 			stubRBrace = stubIdx + strings.LastIndex(stub, "}")
 		}
-		expectedContainerKind := [8]cst.NodeKind{
-			cst.KindFile,
-			cst.KindMessageDecl,
-			cst.KindGroupDecl,
-			cst.KindOneofDecl,
-			cst.KindExtendDecl,
-			cst.KindEnumDecl,
-			cst.KindServiceDecl,
-			cst.KindMethodDecl,
-		}[container]
 		baseScope := ""
 		if pkg != "" {
 			baseScope = "acme.v1"
 		}
-		if container == 1 || container == 3 {
+		if cont.scopeSuffix != "" {
 			if baseScope != "" {
-				baseScope += ".Box"
+				baseScope += "." + cont.scopeSuffix
 			} else {
-				baseScope = "Box"
-			}
-		} else if container == 2 {
-			if baseScope != "" {
-				baseScope += ".Box.Grp"
-			} else {
-				baseScope = "Box.Grp"
+				baseScope = cont.scopeSuffix
 			}
 		}
 
 		for _, off := range offsets {
-			ctx := analyzeCursor(tree, off)
-			for _, ct := range ctx.completedToks {
-				if ct.Kind() == token.KindSymbol {
-					if ct.Span().End > off {
-						rt.Fatalf("completed symbol token %q (%+v) ends past off=%d", ct.Text(), ct.Span(), off)
-					}
-				} else if ct.Span().End >= off {
-					rt.Fatalf("completed non-symbol token %q (%+v) not strictly before off=%d", ct.Text(), ct.Span(), off)
-				}
-			}
-			if ctx.hasActiveTok {
-				if !(ctx.activeTok.Span().Start < off && off <= ctx.activeTok.Span().End) {
-					rt.Fatalf("activeTok %q (%+v) does not straddle/end at off=%d", ctx.activeTok.Text(), ctx.activeTok.Span(), off)
-				}
-				if len(ctx.stmtToks) != len(ctx.completedToks)+1 {
-					rt.Fatalf("len(stmtToks)=%d != len(completedToks)+1=%d", len(ctx.stmtToks), len(ctx.completedToks)+1)
-				}
-			} else if len(ctx.stmtToks) != len(ctx.completedToks) {
-				rt.Fatalf("len(stmtToks)=%d != len(completedToks)=%d", len(ctx.stmtToks), len(ctx.completedToks))
-			}
+			ctx := assertCursorAndCompletionInvariants(rt, tree, snap, "rapid.proto", src, off)
 
-			// Independent (non-tautological) containment, lexicalScope, and allowsVisibility verification!
 			if hasStubBrace && off >= stubLBrace && off <= stubRBrace {
 				wantStubKind := cst.KindError
 				wantStubScope := baseScope
 				switch {
 				case strings.Contains(stub, "oneof choice"):
-					if container == 1 || container == 2 {
+					if cont.allowsOneof {
 						wantStubKind = cst.KindOneofDecl
 					}
 				case strings.Contains(stub, "export message Nested"):
-					if atLeast2024 && (container == 0 || container == 1 || container == 2) {
+					if atLeast2024 && cont.allowsNested {
 						wantStubKind = cst.KindMessageDecl
 						if wantStubScope != "" {
 							wantStubScope += ".Nested"
@@ -237,7 +280,7 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 						}
 					}
 				case strings.Contains(stub, "message Nested"):
-					if container == 0 || container == 1 || container == 2 {
+					if cont.allowsNested {
 						wantStubKind = cst.KindMessageDecl
 						if wantStubScope != "" {
 							wantStubScope += ".Nested"
@@ -247,60 +290,63 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 					}
 				}
 				if ctx.blockKind != wantStubKind {
-					rt.Fatalf("inside stub block (%q in container=%d hdr=%q) at off=%d: blockKind=%v, want %v\nsrc:\n%s",
-						stub, container, hdr, off, ctx.blockKind, wantStubKind, string(src))
+					rt.Fatalf("inside stub block (%q in container=%s hdr=%q) at off=%d: blockKind=%v, want %v\nsrc:\n%s",
+						stub, cont.label, hdr, off, ctx.blockKind, wantStubKind, string(src))
 				}
 				if string(ctx.lexicalScope) != wantStubScope {
-					rt.Fatalf("inside stub block (%q in container=%d hdr=%q) at off=%d: lexicalScope=%q, want %q",
-						stub, container, hdr, off, ctx.lexicalScope, wantStubScope)
+					rt.Fatalf("inside stub block (%q in container=%s hdr=%q) at off=%d: lexicalScope=%q, want %q",
+						stub, cont.label, hdr, off, ctx.lexicalScope, wantStubScope)
 				}
 				wantStubVis := atLeast2024 && (wantStubKind == cst.KindFile || wantStubKind == cst.KindMessageDecl || wantStubKind == cst.KindGroupDecl)
 				if ctx.allowsVisibility != wantStubVis {
 					rt.Fatalf("allowsVisibility=%v, want %v", ctx.allowsVisibility, wantStubVis)
 				}
 			} else if off >= stubIdx && off <= stubIdx+len(stub) && !hasStubBrace {
-				if ctx.blockKind != expectedContainerKind {
-					rt.Fatalf("in container=%d stub=%q at off=%d: blockKind=%v, want %v",
-						container, stub, off, ctx.blockKind, expectedContainerKind)
+				if ctx.blockKind != cont.kind {
+					rt.Fatalf("in container=%s stub=%q at off=%d: blockKind=%v, want %v",
+						cont.label, stub, off, ctx.blockKind, cont.kind)
 				}
-				wantBaseVis := atLeast2024 && (expectedContainerKind == cst.KindFile || expectedContainerKind == cst.KindMessageDecl || expectedContainerKind == cst.KindGroupDecl)
+				wantBaseVis := atLeast2024 && (cont.kind == cst.KindFile || cont.kind == cst.KindMessageDecl || cont.kind == cst.KindGroupDecl)
 				if ctx.allowsVisibility != wantBaseVis {
 					rt.Fatalf("allowsVisibility=%v, want %v", ctx.allowsVisibility, wantBaseVis)
 				}
 			}
+		}
+	})
 
-			items, cErr := snap.Completions("rapid.proto", off)
-			if cErr != nil {
-				rt.Fatalf("Completions(%d): %v", off, cErr)
+	// 2. Generated multi-fault AST recovery probes via protogen.SpliceDraftFaults.
+	draftCfg := protogen.DefaultDraftConfig()
+	draftCfg.AST.Path = "rapid_draft.proto"
+	draftCfg.AST.AllowStandaloneImports = false
+	draftCfg.AST.MaxImports = 0
+	draftGen := protogen.SpliceDraftFaults(draftCfg)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		df := draftGen.Draw(rt, "draft")
+		extraSlots := rapid.SliceOfN(rapid.IntRange(0, 16384), 0, 8).Draw(rt, "extra_slots")
+
+		src := []byte(df.BrokenSource)
+		tree := syntax.Parse(src, syntax.Options{File: "rapid_draft.proto"})
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(map[string][]byte{"rapid_draft.proto": src}),
+			Files:                  []string{"rapid_draft.proto"},
+			IncludeStandardImports: true,
+			AllowUnstable:          true,
+		})
+		if err != nil {
+			rt.Fatalf("New(draft): %v", err)
+		}
+		snap := ws.Snapshot()
+
+		for _, flt := range df.Faults {
+			lo := max(0, flt.ByteOffset-2)
+			hi := min(len(src), flt.ByteOffset+len(flt.Snippet)+2)
+			for off := lo; off <= hi; off++ {
+				assertCursorAndCompletionInvariants(rt, tree, snap, "rapid_draft.proto", src, off)
 			}
-			if ctx.blockKind == cst.KindError && len(items) != 0 {
-				rt.Fatalf("Completions inside illegal cst.KindError block must be empty at off=%d, got %+v\nsrc:\n%s",
-					off, items, string(src))
-			}
-			for _, it := range items {
-				if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(src) {
-					rt.Fatalf("invalid ReplaceSpan %+v at off=%d (len=%d)", it.ReplaceSpan, off, len(src))
-				}
-				if off < it.ReplaceSpan.Start || off > it.ReplaceSpan.End {
-					rt.Fatalf("ReplaceSpan %+v does not contain off=%d for item %+v", it.ReplaceSpan, off, it)
-				}
-				if (it.Kind == CompletionKeyword) != (it.KeywordRole != KeywordNone) {
-					rt.Fatalf("KeywordRole invariant violated on %+v at off=%d", it, off)
-				}
-				if ctx.hasActiveTok && ctx.activeTok.Kind() == token.KindIdent &&
-					(it.ReplaceSpan.Start > ctx.activeTok.Span().Start || it.ReplaceSpan.End < ctx.activeTok.Span().End) {
-					rt.Fatalf("active-ident truncated ReplaceSpan %+v on active ident %q (%+v) at off=%d for item %+v\nsrc:\n%s",
-						it.ReplaceSpan, ctx.activeTok.Text(), ctx.activeTok.Span(), off, it, string(src))
-				}
-				if !ctx.allowsVisibility && (it.KeywordRole == KeywordVisibilityDeclaration || it.KeywordRole == KeywordDeclaration) {
-					rt.Fatalf("visibility declaration role %v leaked when allowsVisibility=false (mode=%v block=%v) at off=%d",
-						it.KeywordRole, tree.Mode(), ctx.blockKind, off)
-				}
-				if !ctx.allowsVisibility && it.Kind == CompletionKeyword && (it.Label == "export" || it.Label == "local") {
-					rt.Fatalf("visibility keyword %q leaked when allowsVisibility=false (mode=%v block=%v) at off=%d",
-						it.Label, tree.Mode(), ctx.blockKind, off)
-				}
-			}
+		}
+		for _, slot := range extraSlots {
+			assertCursorAndCompletionInvariants(rt, tree, snap, "rapid_draft.proto", src, slot%(len(src)+1))
 		}
 	})
 }
@@ -1462,17 +1508,17 @@ export enum NegEnum {
 		return false
 	}
 
-	assertCleanCompile := func(rt *rapid.T, ws *Workspace, snap *Snapshot, label string, src []byte) {
+	assertCleanCompile := func(fatalf func(string, ...any), snap *Snapshot, label string, src []byte) {
 		sTest, err := snap.Update("app/main.proto", src)
 		if err != nil {
-			rt.Fatalf("%s: Update: %v", label, err)
+			fatalf("%s: Update: %v", label, err)
 		}
 		res, err := sTest.Compile([]string{"app/main.proto"}, CompileOptions{})
 		if err != nil {
-			rt.Fatalf("%s: Compile error: %v\nsrc:\n%s", label, err, string(src))
+			fatalf("%s: Compile error: %v\nsrc:\n%s", label, err, string(src))
 		}
 		if res.HasErrors() {
-			rt.Fatalf("%s: unexpected compile diagnostics: %+v\nsrc:\n%s", label, res.Diagnostics(), string(src))
+			fatalf("%s: unexpected compile diagnostics: %+v\nsrc:\n%s", label, res.Diagnostics(), string(src))
 		}
 	}
 
@@ -1486,115 +1532,7 @@ export enum NegEnum {
 		"msgpkg/item.proto",
 		"grppkg/team.proto",
 	}
-	origSnaps := make(map[string]*Snapshot, len(templates))
-	for _, tmpl := range templates {
-		wsOrig, err := New(Options{
-			Resolver: source.MustNewMap(map[string][]byte{
-				"dep/opts.proto":          depOptsProto,
-				"dep/extra.proto":         extraProto,
-				"dep/legacy_local.proto":  legacyLocalProto,
-				"dep/legacy_cross.proto":  legacyCrossProto,
-				"google/rpc/status.proto": googleRpcStatusProto,
-				"service/ep.proto":        serviceEpProto,
-				"msgpkg/item.proto":       msgPkgItemProto,
-				"grppkg/team.proto":       groupPkgTeamProto,
-				"app/main.proto":          []byte(tmpl.src),
-			}),
-			Files:                  []string{"app/main.proto"},
-			ReadOnlyFiles:          readOnlyDeps,
-			IncludeStandardImports: true,
-		})
-		if err != nil {
-			t.Fatalf("New(orig %s): %v", tmpl.name, err)
-		}
-		origSnaps[tmpl.name] = wsOrig.Snapshot()
-	}
-
-	rapid.Check(t, func(rt *rapid.T) {
-		tmpl := rapid.SampledFrom(templates).Draw(rt, "tmpl")
-
-		// Lex the template and inject arbitrary legal trivia (spaces, CRLF/LF newlines, inline/multiline block & line comments).
-		lx := token.NewLexer([]byte(tmpl.src), token.DefaultOptions())
-		var origToks []liveTok
-		for {
-			tk := lx.Next()
-			if tk.Kind == token.KindEOF {
-				break
-			}
-			origToks = append(origToks, liveTok{
-				kind: tk.Kind,
-				text: tmpl.src[tk.Span.Start:tk.Span.End],
-				sp:   tk.Span,
-			})
-		}
-
-		var buf strings.Builder
-		var mutToks []liveTok
-		var commentInteriorSpans []span.Span
-
-		appendTrivia := func(tr string) {
-			base := buf.Len()
-			buf.WriteString(tr)
-			if idx := strings.Index(tr, "/*"); idx >= 0 {
-				endIdx := strings.Index(tr[idx+2:], "*/")
-				if endIdx >= 0 {
-					cStart := base + idx + 1
-					cEnd := base + idx + 2 + endIdx + 1 // strictly before final '/'
-					if cEnd > cStart {
-						commentInteriorSpans = append(commentInteriorSpans, span.Span{Start: cStart, End: cEnd})
-					}
-				}
-			} else if idx := strings.Index(tr, "//"); idx >= 0 {
-				nlIdx := strings.IndexByte(tr[idx:], '\n')
-				cStart := base + idx + 1
-				cEnd := base + len(tr)
-				if nlIdx >= 0 {
-					cEnd = base + idx + nlIdx
-				}
-				if cEnd >= cStart {
-					commentInteriorSpans = append(commentInteriorSpans, span.Span{Start: cStart, End: cEnd})
-				}
-			}
-		}
-
-		// Notice `[type.googleapis.com/dep.v1.Payload]` uses `/` in `syntax/aggregate.go` (`parseMessageFieldName` lexes URL domain tokens;
-		// protobuf textformat allows whitespace around `[` and `]`, while `type.googleapis.com/dep.v1.Payload` inside `[...]` is a type URL).
-		inTypeURL := false
-		for i, tk := range origToks {
-			if i > 0 {
-				prev := origToks[i-1]
-				if prev.text == "[" && i+2 < len(origToks) && origToks[i].text == "type" {
-					inTypeURL = true
-				}
-				if tk.text == "]" {
-					inTypeURL = false
-				}
-				// Keep `type.googleapis.com/dep.v1.Payload` contiguous when `inTypeURL` (protoc textformat type URL token rule),
-				// while freely mutating trivia everywhere else (including immediately after `[` and before `]`, inside `( ... )`, across `= 1;`, etc.)!
-				keepContiguousURL := inTypeURL && prev.text != "["
-				if !keepContiguousURL {
-					if rapid.IntRange(0, 3).Draw(rt, "inject") == 0 {
-						appendTrivia(rapid.SampledFrom(triviaChoices).Draw(rt, "triv"))
-					} else if needsSpaceBetween(prev.kind, prev.text, tk.kind, tk.text) || origToks[i].sp.Start > prev.sp.End {
-						buf.WriteByte(' ')
-					}
-				}
-			}
-			start := buf.Len()
-			buf.WriteString(tk.text)
-			mutToks = append(mutToks, liveTok{
-				kind: tk.kind,
-				text: tk.text,
-				sp:   span.Span{Start: start, End: buf.Len()},
-			})
-		}
-		if rapid.Bool().Draw(rt, "eof_comment") {
-			appendTrivia("\n// trailing eof comment option message = 1;")
-		} else {
-			buf.WriteByte('\n')
-		}
-
-		mutSrc := []byte(buf.String())
+	newAppSnapshot := func(fatalf func(string, ...any), src []byte) *Snapshot {
 		ws, err := New(Options{
 			Resolver: source.MustNewMap(map[string][]byte{
 				"dep/opts.proto":          depOptsProto,
@@ -1605,204 +1543,318 @@ export enum NegEnum {
 				"service/ep.proto":        serviceEpProto,
 				"msgpkg/item.proto":       msgPkgItemProto,
 				"grppkg/team.proto":       groupPkgTeamProto,
-				"app/main.proto":          mutSrc,
+				"app/main.proto":          src,
 			}),
 			Files:                  []string{"app/main.proto"},
 			ReadOnlyFiles:          readOnlyDeps,
 			IncludeStandardImports: true,
+			AllowUnstable:          true,
 		})
 		if err != nil {
-			rt.Fatalf("New: %v", err)
+			fatalf("New: %v", err)
 		}
-		snap := ws.Snapshot()
+		return ws.Snapshot()
+	}
 
-		// Oracle 1: Trivia-injected source must compile cleanly with zero errors.
-		assertCleanCompile(rt, ws, snap, "baseline_trivia_mutated", mutSrc)
+	lexLiveTokens := func(src string) []liveTok {
+		lx := token.NewLexer([]byte(src), token.DefaultOptions())
+		var toks []liveTok
+		for {
+			tk := lx.Next()
+			if tk.Kind == token.KindEOF {
+				break
+			}
+			toks = append(toks, liveTok{
+				kind: tk.Kind,
+				text: src[tk.Span.Start:tk.Span.End],
+				sp:   tk.Span,
+			})
+		}
+		return toks
+	}
 
-		// Oracle 2: Every offset strictly inside any comment MUST suppress Completions, NextMessageFieldNumber, and SuggestFieldNumber.
-		for _, csp := range commentInteriorSpans {
-			probe := rapid.IntRange(csp.Start, csp.End).Draw(rt, "cmt_off")
+	collectCommentInteriors := func(src string) []span.Span {
+		var spans []span.Span
+		pos := 0
+		for _, seg := range protogen.ScanSurface(src) {
+			segLen := len(seg.Text)
+			if seg.Kind == protogen.SegmentComment {
+				if strings.HasPrefix(seg.Text, "/*") && strings.HasSuffix(seg.Text, "*/") && segLen >= 4 {
+					cStart := pos + 1
+					cEnd := pos + segLen - 1
+					if cEnd > cStart {
+						spans = append(spans, span.Span{Start: cStart, End: cEnd})
+					}
+				} else if strings.HasPrefix(seg.Text, "//") && segLen >= 2 {
+					spans = append(spans, span.Span{Start: pos + 1, End: pos + segLen})
+				}
+			}
+			pos += segLen
+		}
+		return spans
+	}
+
+	type tokProbeSpec struct {
+		idx  int
+		frac int
+	}
+
+	applyGapTrivia := func(stage1 string, gapCycle []string, gapOverrides map[int]string, eofTail string) (string, []liveTok) {
+		s1Toks := lexLiveTokens(stage1)
+		if len(s1Toks) == 0 {
+			return stage1 + eofTail, nil
+		}
+		var buf strings.Builder
+		buf.Grow(len(stage1) + 64)
+		buf.WriteString(stage1[:s1Toks[0].sp.Start])
+
+		mutToks := make([]liveTok, 0, len(s1Toks))
+		inTypeURL := false
+		for i, tk := range s1Toks {
+			if i > 0 {
+				prev := s1Toks[i-1]
+				if prev.text == "[" && i+2 < len(s1Toks) && tk.text == "type" {
+					inTypeURL = true
+				}
+				if tk.text == "]" {
+					inTypeURL = false
+				}
+				existingGap := stage1[prev.sp.End:tk.sp.Start]
+				extraGap, hasExtra := gapOverrides[i]
+				if !hasExtra && len(gapCycle) > 0 {
+					extraGap = gapCycle[i%len(gapCycle)]
+				}
+				keepContiguousURL := inTypeURL && prev.text != "["
+				if !keepContiguousURL && extraGap != "" {
+					if existingGap == "" && needsSpaceBetween(prev.kind, prev.text, tk.kind, tk.text) {
+						buf.WriteByte(' ')
+					}
+					buf.WriteString(existingGap)
+					buf.WriteString(extraGap)
+				} else {
+					buf.WriteString(existingGap)
+				}
+			}
+			start := buf.Len()
+			buf.WriteString(tk.text)
+			mutToks = append(mutToks, liveTok{
+				kind: tk.kind,
+				text: tk.text,
+				sp:   span.Span{Start: start, End: buf.Len()},
+			})
+		}
+		buf.WriteString(stage1[s1Toks[len(s1Toks)-1].sp.End:])
+		buf.WriteString(eofTail)
+		return buf.String(), mutToks
+	}
+
+	verifyMetamorphicOracles := func(
+		fatalf func(string, ...any),
+		origSrc string,
+		snapOrig *Snapshot,
+		wantNextOverride int32,
+		mutText string,
+		mutToks []liveTok,
+		cmtFracs []int,
+		sugProbes []int,
+		tokProbes []tokProbeSpec,
+		gapFracs []int,
+		metaIdxs []int,
+	) {
+		origToks := lexLiveTokens(origSrc)
+		if len(origToks) != len(mutToks) {
+			fatalf("token count drift after trivia perturbation: orig=%d mut=%d\nmut:\n%s",
+				len(origToks), len(mutToks), mutText)
+		}
+		mutSrc := []byte(mutText)
+		snap := newAppSnapshot(fatalf, mutSrc)
+		commentInteriorSpans := collectCommentInteriors(mutText)
+
+		// Oracle 1: Trivia-perturbed source must compile cleanly with zero errors.
+		assertCleanCompile(fatalf, snap, "baseline_trivia_mutated", mutSrc)
+
+		// Oracle 2: Offsets strictly inside any comment MUST suppress Completions, NextMessageFieldNumber, and SuggestFieldNumber.
+		for ci, csp := range commentInteriorSpans {
+			frac := cmtFracs[ci%len(cmtFracs)]
+			probe := csp.Start + (csp.End-csp.Start)*frac/1024
 			if items, err := snap.Completions("app/main.proto", probe); err != nil || len(items) != 0 {
-				rt.Fatalf("Completions inside comment at %d (%+v) = (%+v, %v), want empty\nsrc:\n%s",
-					probe, csp, items, err, string(mutSrc))
+				fatalf("Completions inside comment at %d (%+v) = (%+v, %v), want empty\nsrc:\n%s",
+					probe, csp, items, err, mutText)
 			}
 			if tag, ok, err := snap.NextMessageFieldNumber("app/main.proto", probe); err != nil || ok {
-				rt.Fatalf("NextMessageFieldNumber inside comment at %d (%+v) = (%d, %v, %v), want false",
+				fatalf("NextMessageFieldNumber inside comment at %d (%+v) = (%d, %v, %v), want false",
 					probe, csp, tag, ok, err)
 			}
 			if sug, ok, err := snap.SuggestFieldNumber("app/main.proto", probe); err != nil || ok {
-				rt.Fatalf("SuggestFieldNumber inside comment at %d (%+v) = (%+v, %v, %v), want false",
+				fatalf("SuggestFieldNumber inside comment at %d (%+v) = (%+v, %v, %v), want false",
 					probe, csp, sug, ok, err)
 			}
 		}
 
 		// Oracle 3: SuggestFieldNumber on any non-comment offset of a valid file MUST NEVER report NeedsQuickFix=true,
 		// and applying its renumbering edit MUST compile with zero errors!
-		for range 10 {
-			off := rapid.IntRange(0, len(mutSrc)).Draw(rt, "sug_off")
+		for _, rawOff := range sugProbes {
+			off := rawOff % (len(mutSrc) + 1)
 			sug, ok, err := snap.SuggestFieldNumber("app/main.proto", off)
 			if err != nil {
-				rt.Fatalf("SuggestFieldNumber(%d): %v", off, err)
+				fatalf("SuggestFieldNumber(%d): %v", off, err)
 			}
 			if !ok {
 				continue
 			}
 			if sug.NeedsQuickFix {
-				rt.Fatalf("SuggestFieldNumber(%d) reported NeedsQuickFix=true (%+v) on already-valid file:\n%s",
-					off, sug, string(mutSrc))
+				fatalf("SuggestFieldNumber(%d) reported NeedsQuickFix=true (%+v) on already-valid file:\n%s",
+					off, sug, mutText)
 			}
 			patched, err := ApplyEdits(mutSrc, []TextEdit{sug.Edit})
 			if err != nil {
-				rt.Fatalf("ApplyEdits(SuggestFieldNumber %+v): %v", sug, err)
+				fatalf("ApplyEdits(SuggestFieldNumber %+v): %v", sug, err)
 			}
-			assertCleanCompile(rt, ws, snap, fmt.Sprintf("suggest_field_number_off_%d", off), patched)
+			assertCleanCompile(fatalf, snap, fmt.Sprintf("suggest_field_number_off_%d", off), patched)
 		}
 
-		// Oracle 4: Non-circular CST-ground-truth Completions & ApplyEdits -> Compile round-trip:
-		//   - ReplaceSpan bounds & full active-ident coverage
-		//   - Derive the ground-truth expected candidate directly from the enclosing CST node at `tk`
-		//     (`KindTypeRef`, `KindOptionNamePart`, `KindMessageFieldName`, `KindImportDecl` string),
-		//     asserting that the ground-truth candidate IS emitted and that `ApplyEdits` using its
-		//     `ReplaceSpan` compiles with zero errors (catching any mid-chain or boundary truncation)!
+		// Oracle 4: Non-circular CST-ground-truth Completions & ApplyEdits -> Compile round-trip.
 		tree := syntax.Parse(mutSrc, syntax.Options{File: "app/main.proto"})
-		for range 20 {
-			tk := mutToks[rapid.IntRange(0, len(mutToks)-1).Draw(rt, "tok_idx")]
-			probeOff := rapid.IntRange(tk.sp.Start, tk.sp.End).Draw(rt, "in_tok_off")
-			items, err := snap.Completions("app/main.proto", probeOff)
-			if err != nil {
-				rt.Fatalf("Completions(%d): %v", probeOff, err)
-			}
-			ctx := analyzeCursor(tree, probeOff)
-			for _, it := range items {
-				if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(mutSrc) ||
-					probeOff < it.ReplaceSpan.Start || probeOff > it.ReplaceSpan.End {
-					rt.Fatalf("invalid ReplaceSpan %+v at off=%d", it.ReplaceSpan, probeOff)
+		if len(mutToks) > 0 {
+			for _, tp := range tokProbes {
+				tk := mutToks[tp.idx%len(mutToks)]
+				probeOff := tk.sp.Start + (tk.sp.End-tk.sp.Start)*tp.frac/1024
+				items, err := snap.Completions("app/main.proto", probeOff)
+				if err != nil {
+					fatalf("Completions(%d): %v", probeOff, err)
 				}
-				if (it.Kind == CompletionKeyword) != (it.KeywordRole != KeywordNone) {
-					rt.Fatalf("KeywordRole invariant violated on %+v", it)
-				}
-				if ctx.hasActiveTok && ctx.activeTok.Kind() == token.KindIdent &&
-					(it.ReplaceSpan.Start > ctx.activeTok.Span().Start || it.ReplaceSpan.End < ctx.activeTok.Span().End) {
-					rt.Fatalf("truncated active-ident ReplaceSpan %+v for activeTok=%q (%+v) at off=%d item=%+v\nsrc:\n%s",
-						it.ReplaceSpan, ctx.activeTok.Text(), ctx.activeTok.Span(), probeOff, it, string(mutSrc))
-				}
-			}
-
-			if cstTok, hasCSTTok := cursorTokenAt(tree.Root(), probeOff); hasCSTTok {
-				cstKind := cstTok.Kind()
-				cstText := cstTok.Text()
-				cstSpan := cstTok.Span()
-				verifyGroundTruthRoundTrip := func(slotKind string, pred func(CompletionItem) bool) {
-					idx := slices.IndexFunc(items, func(it CompletionItem) bool {
-						return it.ImportPath == "" && pred(it)
-					})
-					if idx < 0 {
-						rt.Fatalf("%s at off=%d (tok=%q %+v): missing ground-truth candidate in %+v\nsrc:\n%s",
-							slotKind, probeOff, cstText, cstSpan, items, string(mutSrc))
+				ctx := analyzeCursor(tree, probeOff)
+				for _, it := range items {
+					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(mutSrc) ||
+						probeOff < it.ReplaceSpan.Start || probeOff > it.ReplaceSpan.End {
+						fatalf("invalid ReplaceSpan %+v at off=%d", it.ReplaceSpan, probeOff)
 					}
-					chosen := items[idx]
-					patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
-					if aErr != nil {
-						rt.Fatalf("%s ApplyEdits(%+v) error: %v", slotKind, chosen, aErr)
+					if (it.Kind == CompletionKeyword) != (it.KeywordRole != KeywordNone) {
+						fatalf("KeywordRole invariant violated on %+v", it)
 					}
-					assertCleanCompile(rt, ws, snap, fmt.Sprintf("%s_%s_at_%d", slotKind, chosen.Label, probeOff), patched)
+					if ctx.hasActiveTok && ctx.activeTok.Kind() == token.KindIdent &&
+						(it.ReplaceSpan.Start > ctx.activeTok.Span().Start || it.ReplaceSpan.End < ctx.activeTok.Span().End) {
+						fatalf("truncated active-ident ReplaceSpan %+v for activeTok=%q (%+v) at off=%d item=%+v\nsrc:\n%s",
+							it.ReplaceSpan, ctx.activeTok.Text(), ctx.activeTok.Span(), probeOff, it, mutText)
+					}
 				}
 
-				for anc := range tokAncestorChain(cstTok) {
-					switch anc.Kind() {
-					case cst.KindTypeRef:
-						trView, _ := syntax.CastTypeRef(anc)
-						wantType := trView.Text()
-						verifyGroundTruthRoundTrip("TypeRef", func(it CompletionItem) bool {
-							return it.InsertText == wantType || "."+it.InsertText == wantType
+				if cstTok, hasCSTTok := cursorTokenAt(tree.Root(), probeOff); hasCSTTok {
+					cstKind := cstTok.Kind()
+					cstText := cstTok.Text()
+					cstSpan := cstTok.Span()
+					verifyGroundTruthRoundTrip := func(slotKind string, pred func(CompletionItem) bool) {
+						idx := slices.IndexFunc(items, func(it CompletionItem) bool {
+							return it.ImportPath == "" && pred(it)
 						})
-					case cst.KindOptionNamePart:
-						part, _ := syntax.CastOptionNamePart(anc)
-						if part.IsExtension() {
-							lp, hasLP := part.LParen()
-							rp, hasRP := part.RParen()
-							if hasLP && hasRP && probeOff >= lp.Span().Start && probeOff <= rp.Span().Start {
-								wantParen := "(" + part.Text() + ")"
-								verifyGroundTruthRoundTrip("OptionExtPart", func(it CompletionItem) bool {
-									return it.Label == wantParen
+						if idx < 0 {
+							fatalf("%s at off=%d (tok=%q %+v): missing ground-truth candidate in %+v\nsrc:\n%s",
+								slotKind, probeOff, cstText, cstSpan, items, mutText)
+						}
+						chosen := items[idx]
+						patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
+						if aErr != nil {
+							fatalf("%s ApplyEdits(%+v) error: %v", slotKind, chosen, aErr)
+						}
+						assertCleanCompile(fatalf, snap, fmt.Sprintf("%s_%s_at_%d", slotKind, chosen.Label, probeOff), patched)
+					}
+
+					for anc := range tokAncestorChain(cstTok) {
+						switch anc.Kind() {
+						case cst.KindTypeRef:
+							trView, _ := syntax.CastTypeRef(anc)
+							wantType := trView.Text()
+							if wantType != "group" {
+								verifyGroundTruthRoundTrip("TypeRef", func(it CompletionItem) bool {
+									return it.InsertText == wantType || "."+it.InsertText == wantType
 								})
 							}
-						} else if cstKind == token.KindIdent {
-							wantStep := part.Text()
-							verifyGroundTruthRoundTrip("OptionStepPart", func(it CompletionItem) bool {
-								return it.Label == wantStep
-							})
-						}
-					case cst.KindMessageFieldName:
-						fn, _ := syntax.CastMessageFieldName(anc)
-						if fn.IsBracketed() {
-							lb, hasLB := fn.LBrack()
-							rb, hasRB := fn.RBrack()
-							if hasLB && hasRB && probeOff >= lb.Span().Start && probeOff <= rb.Span().Start {
-								var inner strings.Builder
-								for t := range fn.Node().Tokens() {
-									if t.Kind() == token.KindEOF {
-										break
-									}
-									if t.Span().End <= lb.Span().End || t.Span().Start >= rb.Span().Start {
-										continue
-									}
-									inner.WriteString(t.Text())
+						case cst.KindOptionNamePart:
+							part, _ := syntax.CastOptionNamePart(anc)
+							if part.IsExtension() {
+								lp, hasLP := part.LParen()
+								rp, hasRP := part.RParen()
+								if hasLP && hasRP && probeOff >= lp.Span().Start && probeOff <= rp.Span().Start {
+									wantParen := "(" + part.Text() + ")"
+									verifyGroundTruthRoundTrip("OptionExtPart", func(it CompletionItem) bool {
+										return it.Label == wantParen
+									})
 								}
-								wantBrack := "[" + inner.String() + "]"
-								verifyGroundTruthRoundTrip("BracketFieldName", func(it CompletionItem) bool {
-									return it.Label == wantBrack
+							} else if cstKind == token.KindIdent {
+								wantStep := part.Text()
+								verifyGroundTruthRoundTrip("OptionStepPart", func(it CompletionItem) bool {
+									return it.Label == wantStep
 								})
 							}
-						} else if idTok, hasID := fn.IdentToken(); hasID && cstKind == token.KindIdent {
-							wantKey := idTok.Text()
-							verifyGroundTruthRoundTrip("MessageFieldName", func(it CompletionItem) bool {
-								return it.Label == wantKey
-							})
-						}
-					case cst.KindImportDecl:
-						if cstKind == token.KindString && probeOff > cstSpan.Start && probeOff < cstSpan.End {
-							wantImp := strings.Trim(cstText, "\"")
-							verifyGroundTruthRoundTrip("ImportPath", func(it CompletionItem) bool {
-								return it.Kind == CompletionImportPath && it.Label == wantImp
-							})
+						case cst.KindMessageFieldName:
+							fn, _ := syntax.CastMessageFieldName(anc)
+							if fn.IsBracketed() {
+								lb, hasLB := fn.LBrack()
+								rb, hasRB := fn.RBrack()
+								if hasLB && hasRB && probeOff >= lb.Span().Start && probeOff <= rb.Span().Start {
+									var inner strings.Builder
+									for t := range fn.Node().Tokens() {
+										if t.Kind() == token.KindEOF {
+											break
+										}
+										if t.Span().End <= lb.Span().End || t.Span().Start >= rb.Span().Start {
+											continue
+										}
+										inner.WriteString(t.Text())
+									}
+									wantBrack := "[" + inner.String() + "]"
+									verifyGroundTruthRoundTrip("BracketFieldName", func(it CompletionItem) bool {
+										return it.Label == wantBrack
+									})
+								}
+							} else if idTok, hasID := fn.IdentToken(); hasID && cstKind == token.KindIdent {
+								wantKey := idTok.Text()
+								verifyGroundTruthRoundTrip("MessageFieldName", func(it CompletionItem) bool {
+									return it.Label == wantKey
+								})
+							}
+						case cst.KindImportDecl:
+							if cstKind == token.KindString && probeOff > cstSpan.Start && probeOff < cstSpan.End {
+								wantImp := strings.Trim(cstText, "\"")
+								verifyGroundTruthRoundTrip("ImportPath", func(it CompletionItem) bool {
+									return it.Kind == CompletionImportPath && it.Label == wantImp
+								})
+							}
 						}
 					}
 				}
-			}
 
-			// Also round-trip any exact single-token enum/bool value or non-brace keyword candidate matching `tk.text`.
-			for _, it := range items {
-				if it.ImportPath == "" && it.Label == tk.text &&
-					(it.Kind == CompletionEnumValue || it.KeywordRole == KeywordBoolLiteral || it.KeywordRole == KeywordStreamModifier) {
-					patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: it.ReplaceSpan, NewText: it.InsertText}})
-					if aErr != nil {
-						rt.Fatalf("ApplyEdits(%+v) error: %v", it, aErr)
+				for _, it := range items {
+					if it.ImportPath == "" && it.Label == tk.text &&
+						(it.Kind == CompletionEnumValue || it.KeywordRole == KeywordBoolLiteral || it.KeywordRole == KeywordStreamModifier) {
+						patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: it.ReplaceSpan, NewText: it.InsertText}})
+						if aErr != nil {
+							fatalf("ApplyEdits(%+v) error: %v", it, aErr)
+						}
+						assertCleanCompile(fatalf, snap, fmt.Sprintf("value_or_kw_%s_at_%d", it.Label, probeOff), patched)
 					}
-					assertCleanCompile(rt, ws, snap, fmt.Sprintf("value_or_kw_%s_at_%d", it.Label, probeOff), patched)
 				}
-			}
 
-			// Oracle 5: Truncated prefix at `probeOff` (`mutSrc[:probeOff]`) never panics or violates ReplaceSpan bounds.
-			truncSrc := mutSrc[:probeOff]
-			sTrunc, uErr := snap.Update("app/main.proto", truncSrc)
-			if uErr != nil {
-				rt.Fatalf("Update(trunc): %v", uErr)
-			}
-			tItems, cErr := sTrunc.Completions("app/main.proto", len(truncSrc))
-			if cErr != nil {
-				rt.Fatalf("Completions(trunc %d): %v", probeOff, cErr)
-			}
-			for _, it := range tItems {
-				if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(truncSrc) ||
-					len(truncSrc) < it.ReplaceSpan.Start || len(truncSrc) > it.ReplaceSpan.End {
-					rt.Fatalf("trunc invalid ReplaceSpan %+v at len=%d", it.ReplaceSpan, len(truncSrc))
+				// Oracle 5: Truncated prefix at `probeOff` (`mutSrc[:probeOff]`) never panics or violates ReplaceSpan bounds.
+				truncSrc := mutSrc[:probeOff]
+				sTrunc, uErr := snap.Update("app/main.proto", truncSrc)
+				if uErr != nil {
+					fatalf("Update(trunc): %v", uErr)
+				}
+				tItems, cErr := sTrunc.Completions("app/main.proto", len(truncSrc))
+				if cErr != nil {
+					fatalf("Completions(trunc %d): %v", probeOff, cErr)
+				}
+				for _, it := range tItems {
+					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(truncSrc) ||
+						len(truncSrc) < it.ReplaceSpan.Start || len(truncSrc) > it.ReplaceSpan.End {
+						fatalf("trunc invalid ReplaceSpan %+v at len=%d", it.ReplaceSpan, len(truncSrc))
+					}
 				}
 			}
 		}
 
-		// Oracle 4b: Whole-node non-comment span sweep (including whitespace & newline gaps between tokens)
-		// across KindTypeRef, KindOptionNamePart, KindMessageFieldName, and KindSignedNumber (`NEG_B = -29;`).
+		// Oracle 4b: Whole-node non-comment span sweep across KindTypeRef, KindOptionNamePart, KindMessageFieldName, and KindSignedNumber.
 		isInsideMutatedComment := func(off int) bool {
 			for _, csp := range commentInteriorSpans {
 				if csp.Start <= off && off <= csp.End {
@@ -1901,82 +1953,99 @@ export enum NegEnum {
 			}
 		}
 		collectSpanOracles(tree.Root())
-		for _, so := range spanOracles {
-			gapOff := rapid.IntRange(so.sp.Start, so.sp.End).Draw(rt, "gap_off")
+		for si, so := range spanOracles {
+			frac := gapFracs[si%len(gapFracs)]
+			gapOff := so.sp.Start + (so.sp.End-so.sp.Start)*frac/1024
 			if isInsideMutatedComment(gapOff) {
 				continue
 			}
 			gItems, gErr := snap.Completions("app/main.proto", gapOff)
 			if gErr != nil {
-				rt.Fatalf("%s Completions(%d): %v", so.kind, gapOff, gErr)
+				fatalf("%s Completions(%d): %v", so.kind, gapOff, gErr)
 			}
 			gIdx := slices.IndexFunc(gItems, func(it CompletionItem) bool {
 				return it.ImportPath == "" && so.match(it)
 			})
 			if gIdx < 0 {
-				rt.Fatalf("%s at off=%d (%+v): missing ground-truth candidate in %+v\nsrc:\n%s",
-					so.kind, gapOff, so.sp, gItems, string(mutSrc))
+				fatalf("%s at off=%d (%+v): missing ground-truth candidate in %+v\nsrc:\n%s",
+					so.kind, gapOff, so.sp, gItems, mutText)
 			}
 			chosen := gItems[gIdx]
 			patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
 			if aErr != nil {
-				rt.Fatalf("%s ApplyEdits(%+v): %v", so.kind, chosen, aErr)
+				fatalf("%s ApplyEdits(%+v): %v", so.kind, chosen, aErr)
 			}
-			assertCleanCompile(rt, ws, snap, fmt.Sprintf("%s_%s_at_%d", so.kind, chosen.Label, gapOff), patched)
+			assertCleanCompile(fatalf, snap, fmt.Sprintf("%s_%s_at_%d", so.kind, chosen.Label, gapOff), patched)
 		}
 
-		// Oracle 6: Metamorphic `Locate` & `Hover` invariance across `origToks[k] <-> mutToks[k]`,
-		// plus `NextMessageFieldNumber` invariance inside the primary top-level message body!
-		snapOrig := origSnaps[tmpl.name]
-		for range 10 {
-			k := rapid.IntRange(0, len(origToks)-1).Draw(rt, "meta_idx")
-			if origToks[k].kind != token.KindIdent {
-				continue
-			}
-			origLoc, err := snapOrig.Locate("app/main.proto", origToks[k].sp.Start)
-			if err != nil {
-				rt.Fatalf("orig Locate(%d): %v", origToks[k].sp.Start, err)
-			}
-			mutLoc, err := snap.Locate("app/main.proto", mutToks[k].sp.Start)
-			if err != nil {
-				rt.Fatalf("mut Locate(%d): %v", mutToks[k].sp.Start, err)
-			}
-			if origLoc.Kind != mutLoc.Kind || origLoc.EnclosingScope != mutLoc.EnclosingScope {
-				rt.Fatalf("Locate metamorphic drift on %q: orig=(%v, %s) mut=(%v, %s)",
-					origToks[k].text, origLoc.Kind, origLoc.EnclosingScope, mutLoc.Kind, mutLoc.EnclosingScope)
-			}
-			if (origLoc.Symbol == nil) != (mutLoc.Symbol == nil) ||
-				(origLoc.Symbol != nil && (origLoc.Symbol.FullName != mutLoc.Symbol.FullName || origLoc.Symbol.Kind != mutLoc.Symbol.Kind || origLoc.Symbol.File != mutLoc.Symbol.File)) {
-				rt.Fatalf("Locate Symbol metamorphic drift on %q: orig=%+v mut=%+v", origToks[k].text, origLoc.Symbol, mutLoc.Symbol)
-			}
-
-			origHov, err := snapOrig.Hover("app/main.proto", origToks[k].sp.Start)
-			if err != nil {
-				rt.Fatalf("orig Hover(%d): %v", origToks[k].sp.Start, err)
-			}
-			mutHov, err := snap.Hover("app/main.proto", mutToks[k].sp.Start)
-			if err != nil {
-				rt.Fatalf("mut Hover(%d): %v", mutToks[k].sp.Start, err)
-			}
-			if (origHov == nil) != (mutHov == nil) {
-				rt.Fatalf("Hover nil drift on %q: orig=%+v mut=%+v", origToks[k].text, origHov, mutHov)
-			}
-			if origHov != nil {
-				origFeatMD := formatHoverFeaturesMarkdown(origHov.Features, origHov.Kind, origHov.Descriptor)
-				mutFeatMD := formatHoverFeaturesMarkdown(mutHov.Features, mutHov.Kind, mutHov.Descriptor)
-				if origHov.FullName != mutHov.FullName || origHov.Kind != mutHov.Kind ||
-					origHov.Signature != mutHov.Signature || origHov.WireInfo != mutHov.WireInfo ||
-					!proto.Equal(origHov.Features, mutHov.Features) || origFeatMD != mutFeatMD {
-					rt.Fatalf("Hover metadata drift on %q:\norig=%+v\nmut=%+v", origToks[k].text, origHov, mutHov)
+		// Oracle 6: Metamorphic `Locate` & `Hover` invariance across `origToks[k] <-> mutToks[k]`.
+		if len(origToks) > 0 {
+			for _, rawIdx := range metaIdxs {
+				k := rawIdx % len(origToks)
+				if origToks[k].kind != token.KindIdent {
+					continue
 				}
-				if md := mutHov.Markdown(); md == "" || !strings.Contains(md, mutHov.Signature) {
-					rt.Fatalf("Hover Markdown missing signature %q: %q", mutHov.Signature, md)
+				origLoc, err := snapOrig.Locate("app/main.proto", origToks[k].sp.Start)
+				if err != nil {
+					fatalf("orig Locate(%d): %v", origToks[k].sp.Start, err)
+				}
+				mutLoc, err := snap.Locate("app/main.proto", mutToks[k].sp.Start)
+				if err != nil {
+					fatalf("mut Locate(%d): %v", mutToks[k].sp.Start, err)
+				}
+				if origLoc.Kind != mutLoc.Kind || origLoc.EnclosingScope != mutLoc.EnclosingScope {
+					fatalf("Locate metamorphic drift on %q: orig=(%v, %s) mut=(%v, %s)",
+						origToks[k].text, origLoc.Kind, origLoc.EnclosingScope, mutLoc.Kind, mutLoc.EnclosingScope)
+				}
+				if (origLoc.Symbol == nil) != (mutLoc.Symbol == nil) ||
+					(origLoc.Symbol != nil && (origLoc.Symbol.FullName != mutLoc.Symbol.FullName || origLoc.Symbol.Kind != mutLoc.Symbol.Kind || origLoc.Symbol.File != mutLoc.Symbol.File)) {
+					fatalf("Locate Symbol metamorphic drift on %q: orig=%+v mut=%+v", origToks[k].text, origLoc.Symbol, mutLoc.Symbol)
+				}
+
+				origHov, err := snapOrig.Hover("app/main.proto", origToks[k].sp.Start)
+				if err != nil {
+					fatalf("orig Hover(%d): %v", origToks[k].sp.Start, err)
+				}
+				mutHov, err := snap.Hover("app/main.proto", mutToks[k].sp.Start)
+				if err != nil {
+					fatalf("mut Hover(%d): %v", mutToks[k].sp.Start, err)
+				}
+				if (origHov == nil) != (mutHov == nil) {
+					fatalf("Hover nil drift on %q: orig=%+v mut=%+v", origToks[k].text, origHov, mutHov)
+				}
+				if origHov != nil {
+					origFeatMD := formatHoverFeaturesMarkdown(origHov.Features, origHov.Kind, origHov.Descriptor)
+					mutFeatMD := formatHoverFeaturesMarkdown(mutHov.Features, mutHov.Kind, mutHov.Descriptor)
+					if origHov.FullName != mutHov.FullName || origHov.Kind != mutHov.Kind ||
+						origHov.Signature != mutHov.Signature || origHov.WireInfo != mutHov.WireInfo ||
+						!proto.Equal(origHov.Features, mutHov.Features) || origFeatMD != mutFeatMD {
+						fatalf("Hover metadata drift on %q:\norig=%+v\nmut=%+v", origToks[k].text, origHov, mutHov)
+					}
+					if md := mutHov.Markdown(); md == "" || !strings.Contains(md, mutHov.Signature) {
+						fatalf("Hover Markdown missing signature %q: %q", mutHov.Signature, md)
+					}
 				}
 			}
 		}
 
-		// Oracle 7: Unimported completion + PlanImportEdit AND SuggestedImports + PlanImportEdit round-trip -> Compile!
-		for _, ch := range slices.Collect(tree.Root().ChildNodes()) {
+		// Oracle 7: NextMessageFieldNumber invariance + unimported completion + PlanImportEdit AND SuggestedImports + PlanImportEdit -> Compile!
+		origTree := syntax.Parse([]byte(origSrc), syntax.Options{File: "app/main.proto"})
+		wantNext := wantNextOverride
+		if wantNext == 0 {
+			for ch := range origTree.Root().ChildNodes() {
+				if ch.Kind() == cst.KindMessageDecl {
+					if rbOrig, okRB := findLastChildSymbol(ch, "}"); okRB {
+						origTag, okOrig, oErr := snapOrig.NextMessageFieldNumber("app/main.proto", rbOrig.Span().Start)
+						if oErr != nil || !okOrig {
+							fatalf("orig NextMessageFieldNumber = (%d, %v, %v)", origTag, okOrig, oErr)
+						}
+						wantNext = origTag
+					}
+					break
+				}
+			}
+		}
+		for ch := range tree.Root().ChildNodes() {
 			if ch.Kind() != cst.KindMessageDecl {
 				continue
 			}
@@ -1986,64 +2055,180 @@ export enum NegEnum {
 			}
 			insAt := rb.Span().Start
 			nextTag, okTag, tErr := snap.NextMessageFieldNumber("app/main.proto", insAt)
-			if tErr != nil || !okTag || nextTag != tmpl.wantNext {
-				rt.Fatalf("NextMessageFieldNumber at message close = (%d, %v, %v), want (%d, true, nil)",
-					nextTag, okTag, tErr, tmpl.wantNext)
+			if tErr != nil || !okTag || nextTag != wantNext {
+				fatalf("NextMessageFieldNumber at message close = (%d, %v, %v), want (%d, true, nil)",
+					nextTag, okTag, tErr, wantNext)
 			}
 
-			// 7a. Unimported custom option completion `(extra.v1.extra_msg` + PlanImportEdit -> Compile!
 			stubOpt := "  option (extra.v1.extra_msg"
 			optBuf := slices.Concat(mutSrc[:insAt], []byte("\n"+stubOpt+" = \"ok\";\n"), mutSrc[insAt:])
 			optCursor := insAt + 1 + len(stubOpt)
 			sOpt, err := snap.Update("app/main.proto", optBuf)
 			if err != nil {
-				rt.Fatalf("Update(optBuf): %v", err)
+				fatalf("Update(optBuf): %v", err)
 			}
 			optItems, err := sOpt.Completions("app/main.proto", optCursor)
 			if err != nil {
-				rt.Fatalf("Completions(optBuf): %v", err)
+				fatalf("Completions(optBuf): %v", err)
 			}
 			extraOptIdx := slices.IndexFunc(optItems, func(it CompletionItem) bool { return it.Label == "(extra.v1.extra_msg_note)" })
 			if extraOptIdx < 0 || optItems[extraOptIdx].ImportPath != "dep/extra.proto" {
-				rt.Fatalf("missing unimported (extra.v1.extra_msg_note) completion: %+v", optItems)
+				fatalf("missing unimported (extra.v1.extra_msg_note) completion: %+v", optItems)
 			}
 			extraOptItem := optItems[extraOptIdx]
 			impEdit, already, okImp, err := sOpt.PlanImportEdit("app/main.proto", extraOptItem.ImportPath)
 			if err != nil || !okImp || already {
-				rt.Fatalf("PlanImportEdit(%q) = (%+v, %v, %v, %v)", extraOptItem.ImportPath, impEdit, already, okImp, err)
+				fatalf("PlanImportEdit(%q) = (%+v, %v, %v, %v)", extraOptItem.ImportPath, impEdit, already, okImp, err)
 			}
 			patchedOpt, err := ApplyEdits(optBuf, []TextEdit{
 				impEdit,
 				{Span: extraOptItem.ReplaceSpan, NewText: extraOptItem.InsertText},
 			})
 			if err != nil {
-				rt.Fatalf("ApplyEdits(unimported option + import): %v", err)
+				fatalf("ApplyEdits(unimported option + import): %v", err)
 			}
-			assertCleanCompile(rt, ws, snap, "unimported_option_plus_plan_import_edit", patchedOpt)
+			assertCleanCompile(fatalf, snap, "unimported_option_plus_plan_import_edit", patchedOpt)
 
-			// 7b. SuggestedImports at leading `(` on unimported `(extra.v1.extra_msg_note) = "ok";` + PlanImportEdit -> Compile!
 			fullUnimpOpt := "\n  option (extra.v1.extra_msg_note) = \"ok\";\n"
 			unimpBuf := slices.Concat(mutSrc[:insAt], []byte(fullUnimpOpt), mutSrc[insAt:])
 			openParenOff := insAt + strings.Index(fullUnimpOpt, "(")
 			sUnimp, err := snap.Update("app/main.proto", unimpBuf)
 			if err != nil {
-				rt.Fatalf("Update(unimpBuf): %v", err)
+				fatalf("Update(unimpBuf): %v", err)
 			}
 			sugImps, err := sUnimp.SuggestedImports("app/main.proto", openParenOff)
 			if err != nil || !slices.Contains(sugImps, "dep/extra.proto") {
-				rt.Fatalf("SuggestedImports at '(' = (%v, %v), want dep/extra.proto", sugImps, err)
+				fatalf("SuggestedImports at '(' = (%v, %v), want dep/extra.proto", sugImps, err)
 			}
 			impEdit2, already2, okImp2, err := sUnimp.PlanImportEdit("app/main.proto", "dep/extra.proto")
 			if err != nil || !okImp2 || already2 {
-				rt.Fatalf("PlanImportEdit(SuggestedImports) = (%+v, %v, %v, %v)", impEdit2, already2, okImp2, err)
+				fatalf("PlanImportEdit(SuggestedImports) = (%+v, %v, %v, %v)", impEdit2, already2, okImp2, err)
 			}
 			patchedSuggested, err := ApplyEdits(unimpBuf, []TextEdit{impEdit2})
 			if err != nil {
-				rt.Fatalf("ApplyEdits(SuggestedImports): %v", err)
+				fatalf("ApplyEdits(SuggestedImports): %v", err)
 			}
-			assertCleanCompile(rt, ws, snap, "suggested_imports_plus_plan_import_edit", patchedSuggested)
+			assertCleanCompile(fatalf, snap, "suggested_imports_plus_plan_import_edit", patchedSuggested)
 			break
 		}
+	}
+
+	origSnaps := make(map[string]*Snapshot, len(templates))
+	for _, tmpl := range templates {
+		origSnaps[tmpl.name] = newAppSnapshot(t.Fatalf, []byte(tmpl.src))
+	}
+
+	// 1. Deterministic Any-URL & multi-edition template pass exercising inter-token
+	// comment injection around `[type.googleapis.com/dep.v1.Payload]` brackets,
+	// parenthesized custom options, negative enum values, and keyword packages.
+	detCycle := []string{
+		"",
+		" /* option string fake = 1; */ ",
+		"",
+		"\r\n  ",
+		" // line comment option map<string, int32> fake = 2;\n  ",
+	}
+	detTokProbes := make([]tokProbeSpec, 16)
+	detMetaIdxs := make([]int, 16)
+	for i := range 16 {
+		detTokProbes[i] = tokProbeSpec{idx: i * 7, frac: (i * 257) % 1025}
+		detMetaIdxs[i] = i * 5
+	}
+	for _, tmpl := range templates {
+		mutText, mutToks := applyGapTrivia(tmpl.src, detCycle, nil, "\n// trailing eof comment option message = 1;\n")
+		verifyMetamorphicOracles(
+			t.Fatalf,
+			tmpl.src,
+			origSnaps[tmpl.name],
+			tmpl.wantNext,
+			mutText,
+			mutToks,
+			[]int{0, 512, 1024},
+			[]int{0, 31, 97, 211},
+			detTokProbes,
+			[]int{0, 512, 1024},
+			detMetaIdxs,
+		)
+	}
+
+	// 2. Composable shrink-monotonic rapid property over generated FileASTGen
+	// schemas (index 0) and Any-URL / custom-option templates (index 1), using
+	// protogen.PerturbTrivia + pre-drawn SliceOfN/MapOfN trivia slots with empty
+	// default at index 0.
+	astCfg := protogen.DefaultASTConfig()
+	astCfg.Path = "app/main.proto"
+	astCfg.AllowStandaloneImports = false
+	astCfg.MaxImports = 0
+	astCfg.MinMessages = 1
+	astCfg.MaxMessages = 2
+	astCfg.IncludeComments = true
+	astFileGen := protogen.FileASTGen(astCfg)
+
+	type triviaTargetDoc struct {
+		name     string
+		src      string
+		wantNext int32
+	}
+	docGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) triviaTargetDoc {
+			gf := astFileGen.Draw(rt, "ast_file")
+			return triviaTargetDoc{src: gf.Source}
+		}),
+		rapid.Custom(func(rt *rapid.T) triviaTargetDoc {
+			tmpl := rapid.SampledFrom(templates).Draw(rt, "tmpl")
+			return triviaTargetDoc{
+				name:     tmpl.name,
+				src:      tmpl.src,
+				wantNext: tmpl.wantNext,
+			}
+		}),
+	)
+
+	gapSlotGen := rapid.OneOf(
+		rapid.Just(""),
+		rapid.SampledFrom(triviaChoices),
+	)
+	eofTailGen := rapid.OneOf(
+		rapid.Just(""),
+		rapid.Just("\n// trailing eof comment option message = 1;\n"),
+	)
+	tokProbeGen := rapid.Custom(func(rt *rapid.T) tokProbeSpec {
+		return tokProbeSpec{
+			idx:  rapid.IntRange(0, 4095).Draw(rt, "tok_idx"),
+			frac: rapid.IntRange(0, 1024).Draw(rt, "tok_frac"),
+		}
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		doc := docGen.Draw(rt, "doc")
+		stage1 := protogen.PerturbTrivia(rt, doc.src, protogen.DefaultTriviaOptions())
+		gapCycle := rapid.SliceOfN(gapSlotGen, 0, 16).Draw(rt, "gap_cycle")
+		gapOverrides := rapid.MapOfN(rapid.IntRange(1, 512), gapSlotGen, 0, 8).Draw(rt, "gap_overrides")
+		eofTail := eofTailGen.Draw(rt, "eof_tail")
+		cmtFracs := rapid.SliceOfN(rapid.IntRange(0, 1024), 1, 6).Draw(rt, "cmt_fracs")
+		sugProbes := rapid.SliceOfN(rapid.IntRange(0, 65535), 1, 8).Draw(rt, "sug_probes")
+		tokProbes := rapid.SliceOfN(tokProbeGen, 1, 12).Draw(rt, "tok_probes")
+		gapFracs := rapid.SliceOfN(rapid.IntRange(0, 1024), 1, 6).Draw(rt, "gap_fracs")
+		metaIdxs := rapid.SliceOfN(rapid.IntRange(0, 4095), 1, 10).Draw(rt, "meta_idxs")
+
+		snapOrig := origSnaps[doc.name]
+		if snapOrig == nil {
+			snapOrig = newAppSnapshot(rt.Fatalf, []byte(doc.src))
+		}
+		mutText, mutToks := applyGapTrivia(stage1, gapCycle, gapOverrides, eofTail)
+		verifyMetamorphicOracles(
+			rt.Fatalf,
+			doc.src,
+			snapOrig,
+			doc.wantNext,
+			mutText,
+			mutToks,
+			cmtFracs,
+			sugProbes,
+			tokProbes,
+			gapFracs,
+			metaIdxs,
+		)
 	})
 }
 
@@ -4014,55 +4199,93 @@ extend google.protobuf.MessageOptions {
 		return prefix, true
 	}
 
-	rapid.Check(t, func(rt *rapid.T) {
-		modeIdx := rapid.IntRange(0, 3).Draw(rt, "mode")
-		var hdr, vis string
-		switch modeIdx {
-		case 0:
-			hdr = "syntax = \"proto2\";\n"
-		case 1:
-			hdr = "syntax = \"proto3\";\n"
-		case 2:
-			hdr = "edition = \"2023\";\n"
-		case 3:
-			hdr = "edition = \"2024\";\n"
-			vis = "export "
-		}
-
-		decl := rapid.SampledFrom(truncatableMsgDecls).Draw(rt, "decl")
+	proto3Decls := make([]string, 0, len(truncatableMsgDecls))
+	ed2023Decls := make([]string, 0, len(truncatableMsgDecls))
+	ed2024Decls := make([]string, 0, len(truncatableMsgDecls)+2)
+	for _, d := range truncatableMsgDecls {
 		switch {
-		case modeIdx == 1 && strings.HasPrefix(decl, "extensions"):
-			decl = "reserved 84 to 86;"
-		case modeIdx == 1 && strings.HasPrefix(decl, "optional"):
-			decl = "dep.v1.Payload pre_item = 80;"
-		case modeIdx >= 2 && strings.HasPrefix(decl, "optional"):
-			decl = "dep.v1.Payload pre_item = 80;"
-		case modeIdx >= 2 && decl == "reserved \"legacy_name\";":
-			decl = "reserved legacy_name;"
-		case modeIdx >= 2 && strings.HasPrefix(decl, "extend "):
-			decl = "extend .dep.v1.SubOpt { int32 ext_x = 109; }"
-		case modeIdx == 3 && decl == "message Inner {}" && rapid.Bool().Draw(rt, "vis_inner_msg"):
-			decl = "export message Inner {}"
-		case modeIdx == 3 && decl == "enum SubE { Z = 0; }" && rapid.Bool().Draw(rt, "vis_inner_enum"):
-			decl = "local enum SubE { Z = 0; }"
+		case strings.HasPrefix(d, "extensions"):
+			proto3Decls = append(proto3Decls, "reserved 84 to 86;")
+			ed2023Decls = append(ed2023Decls, d)
+			ed2024Decls = append(ed2024Decls, d)
+		case strings.HasPrefix(d, "optional"):
+			proto3Decls = append(proto3Decls, "dep.v1.Payload pre_item = 80;")
+			ed2023Decls = append(ed2023Decls, "dep.v1.Payload pre_item = 80;")
+			ed2024Decls = append(ed2024Decls, "dep.v1.Payload pre_item = 80;")
+		case d == "reserved \"legacy_name\";":
+			proto3Decls = append(proto3Decls, d)
+			ed2023Decls = append(ed2023Decls, "reserved legacy_name;")
+			ed2024Decls = append(ed2024Decls, "reserved legacy_name;")
+		case strings.HasPrefix(d, "extend "):
+			proto3Decls = append(proto3Decls, d)
+			ed2023Decls = append(ed2023Decls, "extend .dep.v1.SubOpt { int32 ext_x = 109; }")
+			ed2024Decls = append(ed2024Decls, "extend .dep.v1.SubOpt { int32 ext_x = 109; }")
+		default:
+			proto3Decls = append(proto3Decls, d)
+			ed2023Decls = append(ed2023Decls, d)
+			ed2024Decls = append(ed2024Decls, d)
 		}
+	}
+	ed2024Decls = append(ed2024Decls,
+		"export message Inner {}",
+		"local enum SubE { Z = 0; }",
+	)
+
+	editionsFollowers := make([]msgFollower, 0, len(followers))
+	for _, f := range followers {
+		if strings.HasPrefix(f.text, "optional ") {
+			if f.text == "optional " {
+				editionsFollowers = append(editionsFollowers, msgFollower{
+					text:          "repeated ",
+					syntaxChecks:  []string{"repeated string x = 2;", "repeated ;"},
+					probeDelta:    len("repeated "),
+					sweepFieldTag: f.sweepFieldTag,
+				})
+			} else {
+				editionsFollowers = append(editionsFollowers, msgFollower{
+					text:          "string keep = 2;",
+					syntaxChecks:  []string{"string keep = 2;"},
+					probeDelta:    len("string keep = "),
+					sweepFieldTag: f.sweepFieldTag,
+				})
+			}
+		} else {
+			editionsFollowers = append(editionsFollowers, f)
+		}
+	}
+
+	type truncScenario struct {
+		hdr  string
+		vis  string
+		decl string
+		fol  msgFollower
+	}
+	makeTruncScenarioGen := func(hdr, vis string, declPool []string, folPool []msgFollower) *rapid.Generator[truncScenario] {
+		return rapid.Custom(func(rt *rapid.T) truncScenario {
+			return truncScenario{
+				hdr:  hdr,
+				vis:  vis,
+				decl: rapid.SampledFrom(declPool).Draw(rt, "decl"),
+				fol:  rapid.SampledFrom(folPool).Draw(rt, "follower"),
+			}
+		})
+	}
+	scenarioGen := rapid.OneOf(
+		makeTruncScenarioGen("syntax = \"proto3\";\n", "", proto3Decls, followers),
+		makeTruncScenarioGen("syntax = \"proto2\";\n", "", truncatableMsgDecls, followers),
+		makeTruncScenarioGen("edition = \"2023\";\n", "", ed2023Decls, editionsFollowers),
+		makeTruncScenarioGen("edition = \"2024\";\n", "export ", ed2024Decls, editionsFollowers),
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		sc := scenarioGen.Draw(rt, "scenario")
 		tokCut := rapid.IntRange(1, 14).Draw(rt, "tok_cut")
-		stub, ok := extractDeclPrefix(hdr, vis, decl, tokCut)
+		hdr := sc.hdr
+		vis := sc.vis
+		fol := sc.fol
+		stub, ok := extractDeclPrefix(hdr, vis, sc.decl, tokCut)
 		if !ok {
 			return
-		}
-
-		fol := rapid.SampledFrom(followers).Draw(rt, "follower")
-		if modeIdx >= 2 && strings.HasPrefix(fol.text, "optional ") {
-			if fol.text == "optional " {
-				fol.text = "repeated "
-				fol.syntaxChecks = []string{"repeated string x = 2;", "repeated ;"}
-				fol.probeDelta = len("repeated ")
-			} else {
-				fol.text = "string keep = 2;"
-				fol.syntaxChecks = []string{"string keep = 2;"}
-				fol.probeDelta = len("string keep = ")
-			}
 		}
 
 		// Ground-truth grammar check: if `stub + "\n  " + chk` parses with ZERO syntax

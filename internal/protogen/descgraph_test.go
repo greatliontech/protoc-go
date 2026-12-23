@@ -45,59 +45,49 @@ func TestMultigraphNilSafety(t *testing.T) {
 func TestMultigraphGenDifferentialAgainstDescriptorSetAndTopologicalClosure(t *testing.T) {
 	t.Parallel()
 
-	cfg := protogen.DefaultMultigraphConfig()
-	cfg.MinNodes = 1
-	cfg.MaxNodes = 6
-	cfg.MaxEdges = 12
-	gen := protogen.MultigraphGen(cfg)
+	type fatalTB interface {
+		Helper()
+		Fatalf(string, ...any)
+	}
 
-	sawPublic := false
-	sawWeak := false
-	sawOption := false
-
-	rapid.Check(t, func(rt *rapid.T) {
-		g := gen.Draw(rt, "graph")
+	checkAcyclicMultigraph := func(tb fatalTB, g *protogen.GeneratedMultigraph) {
+		tb.Helper()
 		oracle := protogen.ComputeMultigraphOracle(g)
 		if oracle.HasCycle {
-			rt.Fatalf("acyclic MultigraphConfig produced cycle: %v", oracle.CycleNodes)
+			tb.Fatalf("acyclic MultigraphConfig produced cycle: %v", oracle.CycleNodes)
 		}
 		for _, e := range g.Edges {
 			if (e.IsPublic && e.IsWeak) || (e.IsPublic && e.IsOption) || (e.IsWeak && e.IsOption) {
-				rt.Fatalf("non-exclusive edge modifiers: %+v", e)
+				tb.Fatalf("non-exclusive edge modifiers: %+v", e)
 			}
 			fromSyntax := g.ByPath[e.From].Syntax
 			if e.IsOption && !fromSyntax.SupportsOptionImport() {
-				rt.Fatalf("IsOption edge emitted from %s (%s)", e.From, fromSyntax)
+				tb.Fatalf("IsOption edge emitted from %s (%s)", e.From, fromSyntax)
 			}
 			if e.IsWeak && !fromSyntax.SupportsWeakImport() {
-				rt.Fatalf("IsWeak edge emitted from %s (%s)", e.From, fromSyntax)
+				tb.Fatalf("IsWeak edge emitted from %s (%s)", e.From, fromSyntax)
 			}
-			sawPublic = sawPublic || e.IsPublic
-			sawWeak = sawWeak || e.IsWeak
-			sawOption = sawOption || e.IsOption
 		}
 
 		fds := g.FileDescriptorSet(false)
 		set, err := descriptor.BuildFileDescriptorSet(fds, descriptor.DefaultBuildOptions())
 		if err != nil {
-			rt.Fatalf("BuildFileDescriptorSet failed on acyclic multigraph: %v", err)
+			tb.Fatalf("BuildFileDescriptorSet failed on acyclic multigraph: %v", err)
 		}
 
 		allOrder := make([]string, 0, len(set.Files()))
-		allEntries := make([]protoreflect.FileDescriptor, 0, len(set.Files()))
 		for _, f := range set.Files() {
 			allOrder = append(allOrder, f.Path())
-			allEntries = append(allEntries, f)
 		}
 		if err := oracle.ValidatePostOrder(oracle.Paths, allOrder); err != nil {
-			rt.Fatalf("Set.Files() violated oracle post-order: %v", err)
+			tb.Fatalf("Set.Files() violated oracle post-order: %v", err)
 		}
 
 		// Differential check of TopologicalClosure and VisibleImportedFiles on every node.
 		for _, nd := range g.Nodes {
 			f, ok := set.FileByPath(nd.Path)
 			if !ok {
-				rt.Fatalf("missing built file %q", nd.Path)
+				tb.Fatalf("missing built file %q", nd.Path)
 			}
 			closure := descriptor.TopologicalClosure([]protoreflect.FileDescriptor{f}, nil)
 			closurePaths := make([]string, 0, len(closure))
@@ -105,7 +95,7 @@ func TestMultigraphGenDifferentialAgainstDescriptorSetAndTopologicalClosure(t *t
 				closurePaths = append(closurePaths, cf.Path())
 			}
 			if err := oracle.ValidatePostOrder([]string{nd.Path}, closurePaths); err != nil {
-				rt.Fatalf("TopologicalClosure(%s) violated oracle post-order: %v", nd.Path, err)
+				tb.Fatalf("TopologicalClosure(%s) violated oracle post-order: %v", nd.Path, err)
 			}
 
 			var regImps []protoreflect.FileImport
@@ -125,15 +115,71 @@ func TestMultigraphGenDifferentialAgainstDescriptorSetAndTopologicalClosure(t *t
 			slices.Sort(gotVis)
 			wantVis := oracle.VisibleImports(nd.Path)
 			if !slices.Equal(gotVis, wantVis) {
-				rt.Fatalf("VisibleImportedFiles(%s) = %v, want oracle %v", nd.Path, gotVis, wantVis)
+				tb.Fatalf("VisibleImportedFiles(%s) = %v, want oracle %v", nd.Path, gotVis, wantVis)
 			}
 		}
-		_ = allEntries
-	})
-	if !sawPublic || !sawWeak || !sawOption {
-		t.Fatalf("expected coverage of public (%v), weak (%v), and option (%v) edges",
-			sawPublic, sawWeak, sawOption)
 	}
+
+	cfg := protogen.DefaultMultigraphConfig()
+	cfg.MinNodes = 1
+	cfg.MaxNodes = 6
+	cfg.MaxEdges = 12
+	gen := protogen.MultigraphGen(cfg)
+
+	// Deterministic edge-modifier witness verification across public, weak
+	// (Proto2/Proto3/Edition2023), and option (Edition2024/Edition2026) imports.
+	var (
+		detPublic       bool
+		detWeak         bool
+		detOption       bool
+		detWeakSyntaxes = make(map[protogen.SyntaxLevel]bool)
+		detOptSyntaxes  = make(map[protogen.SyntaxLevel]bool)
+	)
+	witnessGen := protogen.MultigraphGen(protogen.MultigraphConfig{
+		MinNodes:    4,
+		MaxNodes:    6,
+		MaxEdges:    16,
+		AllowPublic: true,
+		AllowWeak:   true,
+		AllowOption: true,
+	})
+	for seed := 1; seed <= 32; seed++ {
+		g := witnessGen.Example(seed)
+		checkAcyclicMultigraph(t, g)
+		for _, e := range g.Edges {
+			fromSyn := g.ByPath[e.From].Syntax
+			if e.IsPublic {
+				detPublic = true
+			}
+			if e.IsWeak {
+				detWeak = true
+				detWeakSyntaxes[fromSyn] = true
+			}
+			if e.IsOption {
+				detOption = true
+				detOptSyntaxes[fromSyn] = true
+			}
+		}
+	}
+	if !detPublic || !detWeak || !detOption {
+		t.Fatalf("deterministic multigraph witnesses missing modifier: public=%v weak=%v option=%v",
+			detPublic, detWeak, detOption)
+	}
+	for _, wantWeakSyn := range []protogen.SyntaxLevel{protogen.Proto2, protogen.Proto3, protogen.Edition2023} {
+		if !detWeakSyntaxes[wantWeakSyn] {
+			t.Fatalf("deterministic multigraph witnesses did not exercise weak import from %s (got %v)", wantWeakSyn, detWeakSyntaxes)
+		}
+	}
+	for _, wantOptSyn := range []protogen.SyntaxLevel{protogen.Edition2024, protogen.Edition2026} {
+		if !detOptSyntaxes[wantOptSyn] {
+			t.Fatalf("deterministic multigraph witnesses did not exercise option import from %s (got %v)", wantOptSyn, detOptSyntaxes)
+		}
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		g := gen.Draw(rt, "graph")
+		checkAcyclicMultigraph(rt, g)
+	})
 }
 
 func TestMultigraphGenCyclesParallelUnresolvedAndConflicts(t *testing.T) {

@@ -1537,7 +1537,7 @@ func (s *Snapshot) resolveAggregateFieldTarget(
 		}
 		if descriptor.IsMessageSetDescriptor(curMD) && fullType != "" {
 			if compRes != nil && compRes.Symbols() != nil {
-				res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, false)
+				res := compRes.Symbols().Resolve(filePath, rtDeps, optDeps, fullType, curMD.FullName(), compile.LookupAll, true)
 				if res.Status == compile.LookupOK && res.Symbol != nil {
 					defFile := ""
 					if res.Symbol.Kind == compile.SymbolMessage {
@@ -1842,7 +1842,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		return !hasSlash && !strings.Contains(typePrefix, ".") && strings.HasPrefix(string(full.Name()), typePrefix)
 	}
 
-	rtDeps, _ := computeCSTImportClosures(filePath, tree, s)
+	rtDeps, optDeps := computeCSTImportClosures(filePath, tree, s)
 	directOptDeps := s.directOptionImports(filePath, tree)
 	visiblePaths := s.visibleSlice()
 	isVisiblePath := func(p string) bool {
@@ -1866,10 +1866,12 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		fileDescByPath[defFile] = fd
 		descriptor.ForEachMessageInFile(fd, func(md protoreflect.MessageDescriptor) bool {
 			if !md.IsMapEntry() {
+				fullName := md.FullName()
 				if s.isTypeDescriptorVisibleToCaller(filePath, defFile, md, compile.SymbolMessage) &&
-					!seen[md.FullName()] && matchesAnyMsg(md.FullName()) {
-					seen[md.FullName()] = true
-					label := "[" + urlDomain + string(md.FullName()) + "]"
+					!seen[fullName] && matchesAnyMsg(fullName) &&
+					s.willResolveCandidate(defFile, fd.Package(), fullName, compile.SymbolMessage, unimported, "", "", "."+string(fullName), compile.LookupAll, compRes, filePath, rtDeps, optDeps, false) {
+					seen[fullName] = true
+					label := "[" + urlDomain + string(fullName) + "]"
 					detail, imp := formatAutoImportDetail("google.protobuf.Any payload", filePath, defFile, unimported)
 					out = append(out, CompletionItem{
 						Label:         label,
@@ -1887,7 +1889,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		})
 	}
 
-	addCSTAnyDecls := func(p string, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
+	addCSTAnyDecls := func(p string, defPkg protoreflect.FullName, decls []cstDeclEntry, depTree *syntax.Tree, unimported bool) {
 		if p != filePath && fileDescByPath[p] == nil {
 			if fd := s.compiledFeaturesDescriptor(p, depTree); fd != nil {
 				addMsgFile(fd, unimported)
@@ -1907,6 +1909,9 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 				continue
 			}
 			if p != filePath && !isCSTCrossFileVisibleWithDesc(d.node, depTree, fd) {
+				continue
+			}
+			if !s.willResolveCandidate(p, defPkg, d.fullName, compile.SymbolMessage, unimported, "", "", "."+string(d.fullName), compile.LookupAll, compRes, filePath, rtDeps, optDeps, false) {
 				continue
 			}
 			seen[d.fullName] = true
@@ -1938,8 +1943,8 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		}
 	}
 	for _, depPath := range slices.Sorted(maps.Keys(rtDeps)) {
-		if decls, depTree, err := s.fileDeclarations(depPath); err == nil {
-			addCSTAnyDecls(depPath, decls, depTree, false)
+		if depU, err := s.parsedUnit(depPath); err == nil {
+			addCSTAnyDecls(depPath, depU.effectivePackage(), depU.declarations(), depU.tree, false)
 		}
 	}
 	if compRes != nil && compRes.Set() != nil {
@@ -1954,8 +1959,8 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 		if isImported(wsPath) || directOptDeps[wsPath] || (!allowInternalWKT && isInternalMetadataWKT(wsPath)) {
 			continue
 		}
-		if decls, depTree, err := s.fileDeclarations(wsPath); err == nil {
-			addCSTAnyDecls(wsPath, decls, depTree, true)
+		if wsU, err := s.parsedUnit(wsPath); err == nil {
+			addCSTAnyDecls(wsPath, wsU.effectivePackage(), wsU.declarations(), wsU.tree, true)
 		}
 	}
 	if s.ws != nil {
@@ -1969,7 +1974,7 @@ func (s *Snapshot) completeAnyTypeURLKeys(
 			if isImported(roU.path) || directOptDeps[roU.path] || !s.Exists(roU.path) || (!allowInternalWKT && isInternalMetadataWKT(roU.path)) {
 				continue
 			}
-			addCSTAnyDecls(roU.path, roU.declarations(), roU.tree, true)
+			addCSTAnyDecls(roU.path, roU.effectivePackage(), roU.declarations(), roU.tree, true)
 		}
 	}
 	for _, fd := range s.activeFallbackFileDescriptors() {
@@ -2228,20 +2233,10 @@ func (s *Snapshot) completeCustomOptionExtensions(
 			(optDeps[definingFile] || (unimported && tree != nil && tree.Mode().AtLeastEdition2024()))
 
 		forbidExt := func(cand string) bool {
-			if cand == "" {
-				return true
-			}
 			if !strings.HasPrefix(cand, ".") && needsPkgPrefix && len(cand) <= len(msgRel) {
 				return true
 			}
-			if !unimported && compRes != nil && compRes.Symbols() != nil {
-				syms := compRes.Symbols()
-				if len(syms.SymbolsAt(xd.FullName())) > 0 {
-					res := syms.Resolve(filePath, rtDeps, optDeps, cand, anchor, compile.LookupAll, true)
-					return res.Status != compile.LookupOK || res.Symbol == nil || res.Symbol.FullName != xd.FullName()
-				}
-			}
-			return !willResolveInScope(xd.FullName(), scope, cand, compile.LookupAll, compRes, filePath, rtDeps, optDeps, true)
+			return !s.willResolveCandidate(definingFile, defPkg, xd.FullName(), compile.SymbolExtension, unimported, anchor, scope, cand, compile.LookupAll, compRes, filePath, rtDeps, optDeps, true)
 		}
 		candMode := scopedCandidateRelative
 		if isBracketWrap {

@@ -58,26 +58,33 @@ func TestSyntaxLevelPropertiesAndNilDAG(t *testing.T) {
 		}
 	}
 
-	wantEditions := map[descriptorpb.Edition]bool{
-		descriptorpb.Edition_EDITION_PROTO2: false,
-		descriptorpb.Edition_EDITION_PROTO3: false,
-		descriptorpb.Edition_EDITION_2023:   false,
-		descriptorpb.Edition_EDITION_2024:   false,
-		descriptorpb.Edition_EDITION_2026:   false,
+	supportedEditions := map[descriptorpb.Edition]bool{
+		descriptorpb.Edition_EDITION_PROTO2: true,
+		descriptorpb.Edition_EDITION_PROTO3: true,
+		descriptorpb.Edition_EDITION_2023:   true,
+		descriptorpb.Edition_EDITION_2024:   true,
+		descriptorpb.Edition(1002):          true,
 	}
 	edGen := protogen.EditionGen()
-	rapid.Check(t, func(rt *rapid.T) {
-		ed := edGen.Draw(rt, "edition")
-		if _, ok := wantEditions[ed]; !ok {
-			rt.Fatalf("EditionGen() emitted unsupported edition %v", ed)
+	seenEditions := make(map[descriptorpb.Edition]bool, len(supportedEditions))
+	for seed := 1; seed <= 32; seed++ {
+		ed := edGen.Example(seed)
+		if !supportedEditions[ed] {
+			t.Fatalf("EditionGen().Example(%d) emitted unsupported edition %v", seed, ed)
 		}
-		wantEditions[ed] = true
-	})
-	for ed, seen := range wantEditions {
-		if !seen {
-			t.Fatalf("EditionGen() never emitted %v", ed)
+		seenEditions[ed] = true
+	}
+	for ed := range supportedEditions {
+		if !seenEditions[ed] {
+			t.Fatalf("EditionGen() deterministic seeds 1..32 never emitted %v", ed)
 		}
 	}
+	rapid.Check(t, func(rt *rapid.T) {
+		ed := edGen.Draw(rt, "edition")
+		if !supportedEditions[ed] {
+			rt.Fatalf("EditionGen() emitted unsupported edition %v", ed)
+		}
+	})
 }
 
 func TestIdentAndQualifiedNameGenerators(t *testing.T) {
@@ -120,17 +127,72 @@ func TestIdentAndQualifiedNameGenerators(t *testing.T) {
 		{"Release_", "p_release_"},
 	}
 
+	// Exhaustively verify every explicit prefix regime deterministically and compile
+	// all resulting Edition 2026 field identifiers in one message.
+	var detFields strings.Builder
+	detSeen := make(map[string]bool, len(explicitPrefixMatrix)*2)
+	detTag := 1
+	for _, tc := range explicitPrefixMatrix {
+		for _, seed := range []int{1, 2} {
+			val := protogen.IdentGen(tc.raw).Example(seed)
+			if tc.wantPrefix != "" && !strings.HasPrefix(val, tc.wantPrefix) {
+				t.Fatalf("IdentGen(%q).Example(%d) = %q, want prefix %q", tc.raw, seed, val, tc.wantPrefix)
+			}
+			for _, bad := range forbiddenPrefixes {
+				if strings.HasPrefix(val, bad) {
+					t.Fatalf("IdentGen(%q).Example(%d) = %q starts with forbidden accessor prefix %q", tc.raw, seed, val, bad)
+				}
+			}
+			if !detSeen[val] {
+				detSeen[val] = true
+				fmt.Fprintf(&detFields, "  string %s = %d;\n", val, detTag)
+				detTag++
+			}
+		}
+	}
+	detSrc := "edition = \"2026\";\npackage acme.v1;\nexport message DetCheck {\n" + detFields.String() + "}\n"
+	detResolver, err := source.NewMap(map[string][]byte{"det_id.proto": []byte(detSrc)})
+	if err != nil {
+		t.Fatalf("source.NewMap: %v", err)
+	}
+	if detRes, err := compile.Compile([]string{"det_id.proto"}, compile.Options{Resolver: detResolver}); err != nil || len(detRes.Diagnostics()) != 0 {
+		t.Fatalf("deterministic explicit prefix matrix failed Edition 2026 compile: err=%v diags=%v\n%s", err, detRes.Diagnostics(), detSrc)
+	}
+
+	explicitPrefixGen := rapid.Custom(func(rt *rapid.T) struct {
+		raw        string
+		wantPrefix string
+		val        string
+	} {
+		tc := rapid.SampledFrom(explicitPrefixMatrix).Draw(rt, "explicit_case")
+		val := protogen.IdentGen(tc.raw).Draw(rt, "explicit_val")
+		return struct {
+			raw        string
+			wantPrefix string
+			val        string
+		}{
+			raw:        tc.raw,
+			wantPrefix: tc.wantPrefix,
+			val:        val,
+		}
+	})
+
 	rapid.Check(t, func(rt *rapid.T) {
 		id := protogen.IdentGen("").Draw(rt, "id")
 		arbRaw := rapid.StringN(0, 12, 12).Draw(rt, "arb_prefix")
 		arbPrefixed := protogen.IdentGen(arbRaw).Draw(rt, "arb_prefixed")
+		expDraw := explicitPrefixGen.Draw(rt, "explicit_draw")
 		pkg := protogen.QualifiedNameGen().Draw(rt, "pkg")
-		if id == "" || arbPrefixed == "" || pkg == "" {
-			rt.Fatalf("empty identifier generated: id=%q arb=%q pkg=%q", id, arbPrefixed, pkg)
+		if id == "" || arbPrefixed == "" || expDraw.val == "" || pkg == "" {
+			rt.Fatalf("empty identifier generated: id=%q arb=%q exp=%q pkg=%q", id, arbPrefixed, expDraw.val, pkg)
+		}
+		if expDraw.wantPrefix != "" && !strings.HasPrefix(expDraw.val, expDraw.wantPrefix) {
+			rt.Fatalf("IdentGen(%q) = %q, want prefix %q", expDraw.raw, expDraw.val, expDraw.wantPrefix)
 		}
 		for _, bad := range forbiddenPrefixes {
-			if strings.HasPrefix(id, bad) || strings.HasPrefix(arbPrefixed, bad) {
-				rt.Fatalf("IdentGen emitted forbidden accessor prefix %q: id=%q arb=%q (raw=%q)", bad, id, arbPrefixed, arbRaw)
+			if strings.HasPrefix(id, bad) || strings.HasPrefix(arbPrefixed, bad) || strings.HasPrefix(expDraw.val, bad) {
+				rt.Fatalf("IdentGen emitted forbidden accessor prefix %q: id=%q arb=%q (raw=%q) exp=%q",
+					bad, id, arbPrefixed, arbRaw, expDraw.val)
 			}
 		}
 
@@ -146,24 +208,10 @@ func TestIdentAndQualifiedNameGenerators(t *testing.T) {
 			fmt.Fprintf(&fields, "  int32 alpha = %d;\n", tag)
 			tag++
 		}
-		if !seenNames[arbPrefixed] {
-			seenNames[arbPrefixed] = true
-			fmt.Fprintf(&fields, "  string %s = %d;\n", arbPrefixed, tag)
-			tag++
-		}
-		for _, tc := range explicitPrefixMatrix {
-			val := protogen.IdentGen(tc.raw).Draw(rt, "explicit_"+tc.raw)
-			if tc.wantPrefix != "" && !strings.HasPrefix(val, tc.wantPrefix) {
-				rt.Fatalf("IdentGen(%q) = %q, want prefix %q", tc.raw, val, tc.wantPrefix)
-			}
-			for _, bad := range forbiddenPrefixes {
-				if strings.HasPrefix(val, bad) {
-					rt.Fatalf("IdentGen(%q) = %q starts with forbidden accessor prefix %q", tc.raw, val, bad)
-				}
-			}
-			if !seenNames[val] {
-				seenNames[val] = true
-				fmt.Fprintf(&fields, "  string %s = %d;\n", val, tag)
+		for _, cand := range []string{arbPrefixed, expDraw.val} {
+			if !seenNames[cand] {
+				seenNames[cand] = true
+				fmt.Fprintf(&fields, "  string %s = %d;\n", cand, tag)
 				tag++
 			}
 		}
@@ -399,12 +447,7 @@ func TestLargeMessagesAndDiamondPublicImportDAGCompileCleanly(t *testing.T) {
 			}
 		}
 
-		// Deterministic seed check plus full rapid property sweep.
-		checkDAG(t, dagGen.Example(1), 12)
-		sawTransitivePublicRef := false
-		rapid.Check(t, func(rt *rapid.T) {
-			dag := dagGen.Draw(rt, "diamond_dag")
-			checkDAG(rt, dag, 12)
+		hasTransitivePublicRef := func(dag *protogen.GeneratedDAG) bool {
 			for _, f := range dag.Files {
 				directPkgs := make(map[string]bool, len(f.Imports))
 				for _, imp := range f.Imports {
@@ -424,16 +467,34 @@ func TestLargeMessagesAndDiamondPublicImportDAGCompileCleanly(t *testing.T) {
 						}
 					}
 					if !isDirect {
-						sawTransitivePublicRef = true
+						return true
 					}
 				}
 			}
-		})
-		if !sawTransitivePublicRef {
-			t.Fatalf("expected 12-file SchemaDAGGen to exercise transitive import public type forwarding")
+			return false
 		}
 
-		// Dense 16-file Edition 2026 diamond DAG guaranteeing >= 19 cross-file
+		// Deterministic witness verification for transitive `import public` forwarding.
+		foundTransitiveWitness := false
+		for seed := 1; seed <= 32; seed++ {
+			dag := dagGen.Example(seed)
+			checkDAG(t, dag, 12)
+			if hasTransitivePublicRef(dag) {
+				foundTransitiveWitness = true
+				break
+			}
+		}
+		if !foundTransitiveWitness {
+			t.Fatalf("deterministic 12-file SchemaDAGGen seeds 1..32 did not produce transitive import public type forwarding")
+		}
+
+		// Universal compilation property over arbitrary 12-file DAG draws.
+		rapid.Check(t, func(rt *rapid.T) {
+			dag := dagGen.Draw(rt, "diamond_dag")
+			checkDAG(rt, dag, 12)
+		})
+
+		// Dense 16-file Edition 2026 diamond DAG exercising >= 19 cross-file
 		// references (exceeding the 18-word identWords pool) and transitive
 		// `import public` diamond fan-in.
 		denseCfg := dagCfg
@@ -443,10 +504,7 @@ func TestLargeMessagesAndDiamondPublicImportDAGCompileCleanly(t *testing.T) {
 		denseCfg.MaxImportsPerFile = 14
 		denseGen := protogen.SchemaDAGGen(denseCfg)
 
-		sawOverPoolXrefs := false
-		rapid.Check(t, func(rt *rapid.T) {
-			dag := denseGen.Draw(rt, "dense_dag")
-			checkDAG(rt, dag, 16)
+		hasOverPoolXrefs := func(dag *protogen.GeneratedDAG) bool {
 			for _, f := range dag.Files {
 				xrefs := 0
 				for _, fld := range f.Messages[0].Fields {
@@ -455,106 +513,152 @@ func TestLargeMessagesAndDiamondPublicImportDAGCompileCleanly(t *testing.T) {
 					}
 				}
 				if xrefs >= 19 {
-					sawOverPoolXrefs = true
+					return true
 				}
 			}
-		})
-		if !sawOverPoolXrefs {
-			t.Fatalf("expected dense 16-file Edition 2026 DAG to exercise >= 19 cross-file reference fields")
+			return false
 		}
+
+		// Deterministic witness verification for >= 19 cross-file references.
+		foundDenseWitness := false
+		for seed := 1; seed <= 32; seed++ {
+			dag := denseGen.Example(seed)
+			checkDAG(t, dag, 16)
+			if hasOverPoolXrefs(dag) {
+				foundDenseWitness = true
+				break
+			}
+		}
+		if !foundDenseWitness {
+			t.Fatalf("deterministic dense 16-file Edition 2026 DAG seeds 1..32 did not produce >= 19 cross-file reference fields")
+		}
+
+		// Universal compilation property over arbitrary 16-file dense DAG draws.
+		rapid.Check(t, func(rt *rapid.T) {
+			dag := denseGen.Draw(rt, "dense_dag")
+			checkDAG(rt, dag, 16)
+		})
 	})
 }
 
 func TestFileASTGenParsesFormatsAndCompilesAcrossAllEditions(t *testing.T) {
 	t.Parallel()
 
+	type fatalTB interface {
+		Helper()
+		Fatalf(string, ...any)
+	}
+
 	cfg := protogen.DefaultASTConfig()
 	cfg.IncludeComments = true
 	cfg.AllowEmptyPackage = true
 	gen := protogen.FileASTGen(cfg)
 
-	var (
-		sawEnumPosRes  bool
-		sawEnumNegRes  bool
-		sawEnumResName bool
-		sawEnumAlias   bool
-		sawMsgBoundRes bool
-		sawMsgToMaxRes bool
-		sawMsgResName  bool
-		sawMsgExtOnly  bool
-		sawMsgNestExt  bool
-	)
-
-	rapid.Check(t, func(rt *rapid.T) {
-		gf := gen.Draw(rt, "file")
+	checkFileParsesFormatsAndCompiles := func(tb fatalTB, gf *protogen.GeneratedFile) {
+		tb.Helper()
 		raw := []byte(gf.Source)
-
-		for _, en := range gf.Enums {
-			if en.AllowAlias {
-				sawEnumAlias = true
-			}
-			if len(en.ReservedNames) > 0 {
-				sawEnumResName = true
-			}
-			for _, rr := range en.ReservedRanges {
-				if rr.Start < 0 {
-					sawEnumNegRes = true
-				} else {
-					sawEnumPosRes = true
-				}
-			}
-		}
-		for _, m := range gf.Messages {
-			if len(m.ReservedNames) > 0 {
-				sawMsgResName = true
-			}
-			for _, rr := range m.ReservedRanges {
-				if rr.ToMax {
-					sawMsgToMaxRes = true
-				} else {
-					sawMsgBoundRes = true
-				}
-			}
-			if len(m.ExtensionRanges) > 0 {
-				if len(m.NestedExtends) > 0 {
-					sawMsgNestExt = true
-				} else {
-					sawMsgExtOnly = true
-				}
-			}
-		}
-
 		tr := syntax.Parse(raw, syntax.Options{File: gf.Path})
 		if tr.HasErrors() {
-			rt.Fatalf("FileASTGen produced syntax errors: %v\n%s", tr.Diagnostics(), gf.Source)
+			tb.Fatalf("FileASTGen produced syntax errors: %v\n%s", tr.Diagnostics(), gf.Source)
 		}
 
 		formatted, err := format.FormatWithOptions(raw, format.Options{File: gf.Path})
 		if err != nil {
-			rt.Fatalf("Format failed on FileASTGen output: %v\n%s", err, gf.Source)
+			tb.Fatalf("Format failed on FileASTGen output: %v\n%s", err, gf.Source)
 		}
 
 		resolver, err := source.NewMap(map[string][]byte{gf.Path: formatted})
 		if err != nil {
-			rt.Fatalf("source.NewMap: %v", err)
+			tb.Fatalf("source.NewMap: %v", err)
 		}
 		res, err := compile.Compile([]string{gf.Path}, compile.Options{
 			Resolver:          resolver,
 			IncludeSourceInfo: true,
 		})
 		if err != nil {
-			rt.Fatalf("compile.Compile failed on FileASTGen output (%s): %v\n%s", gf.Syntax, err, formatted)
+			tb.Fatalf("compile.Compile failed on FileASTGen output (%s): %v\n%s", gf.Syntax, err, formatted)
 		}
 		for _, d := range res.Diagnostics() {
-			rt.Fatalf("unexpected diagnostic compiling FileASTGen output: %v\n%s", d, formatted)
+			tb.Fatalf("unexpected diagnostic compiling FileASTGen output: %v\n%s", d, formatted)
 		}
-	})
-	if !sawEnumPosRes || !sawEnumNegRes || !sawEnumResName || !sawEnumAlias ||
-		!sawMsgBoundRes || !sawMsgToMaxRes || !sawMsgResName || !sawMsgExtOnly || !sawMsgNestExt {
-		t.Fatalf("incomplete AST feature coverage: enum(pos=%v neg=%v name=%v alias=%v) msg(bound=%v max=%v name=%v ext=%v nestExt=%v)",
-			sawEnumPosRes, sawEnumNegRes, sawEnumResName, sawEnumAlias,
-			sawMsgBoundRes, sawMsgToMaxRes, sawMsgResName, sawMsgExtOnly, sawMsgNestExt)
 	}
+
+	// Deterministic witness verification across all 9 enum/message reserved,
+	// alias, and extension AST regimes using fixed deterministic seeds.
+	var (
+		detEnumPosRes  bool
+		detEnumNegRes  bool
+		detEnumResName bool
+		detEnumAlias   bool
+		detMsgBoundRes bool
+		detMsgToMaxRes bool
+		detMsgResName  bool
+		detMsgExtOnly  bool
+		detMsgNestExt  bool
+	)
+	for seed := 1; seed <= 64; seed++ {
+		gf := gen.Example(seed)
+		beforeMask := [9]bool{
+			detEnumPosRes, detEnumNegRes, detEnumResName, detEnumAlias,
+			detMsgBoundRes, detMsgToMaxRes, detMsgResName, detMsgExtOnly, detMsgNestExt,
+		}
+		for _, en := range gf.Enums {
+			if en.AllowAlias {
+				detEnumAlias = true
+			}
+			if len(en.ReservedNames) > 0 {
+				detEnumResName = true
+			}
+			for _, rr := range en.ReservedRanges {
+				if rr.Start < 0 {
+					detEnumNegRes = true
+				} else {
+					detEnumPosRes = true
+				}
+			}
+		}
+		for _, m := range gf.Messages {
+			if len(m.ReservedNames) > 0 {
+				detMsgResName = true
+			}
+			for _, rr := range m.ReservedRanges {
+				if rr.ToMax {
+					detMsgToMaxRes = true
+				} else {
+					detMsgBoundRes = true
+				}
+			}
+			if len(m.ExtensionRanges) > 0 {
+				if len(m.NestedExtends) > 0 {
+					detMsgNestExt = true
+				} else {
+					detMsgExtOnly = true
+				}
+			}
+		}
+		afterMask := [9]bool{
+			detEnumPosRes, detEnumNegRes, detEnumResName, detEnumAlias,
+			detMsgBoundRes, detMsgToMaxRes, detMsgResName, detMsgExtOnly, detMsgNestExt,
+		}
+		if afterMask != beforeMask {
+			checkFileParsesFormatsAndCompiles(t, gf)
+		}
+		if detEnumPosRes && detEnumNegRes && detEnumResName && detEnumAlias &&
+			detMsgBoundRes && detMsgToMaxRes && detMsgResName && detMsgExtOnly && detMsgNestExt {
+			break
+		}
+	}
+	if !detEnumPosRes || !detEnumNegRes || !detEnumResName || !detEnumAlias ||
+		!detMsgBoundRes || !detMsgToMaxRes || !detMsgResName || !detMsgExtOnly || !detMsgNestExt {
+		t.Fatalf("deterministic AST feature witnesses incomplete: enum(pos=%v neg=%v name=%v alias=%v) msg(bound=%v max=%v name=%v ext=%v nestExt=%v)",
+			detEnumPosRes, detEnumNegRes, detEnumResName, detEnumAlias,
+			detMsgBoundRes, detMsgToMaxRes, detMsgResName, detMsgExtOnly, detMsgNestExt)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		gf := gen.Draw(rt, "file")
+		checkFileParsesFormatsAndCompiles(rt, gf)
+	})
 
 	disabledCfg := protogen.DefaultASTConfig()
 	disabledCfg.AllowReserved = false
