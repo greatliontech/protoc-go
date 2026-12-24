@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"google.golang.org/protobuf/proto"
@@ -557,55 +560,124 @@ func mustReadBytes(t *testing.T, s *Snapshot, path string) []byte {
 func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		includeGlobal := rapid.Bool().Draw(rt, "includeGlobal")
-		callerReadOnly := rapid.Bool().Draw(rt, "callerReadOnly")
-		pkgA := rapid.SampledFrom([]string{"acme", "acme.v1", "other"}).Draw(rt, "pkgA")
-		pkgB := rapid.SampledFrom([]string{"acme.v2", "acme.common", "vendor.v1"}).Draw(rt, "pkgB")
-		pkgC := rapid.SampledFrom([]string{"app", "acme", "acme.v1", "acme.sub"}).Draw(rt, "pkgC")
-		shadowKind := rapid.IntRange(0, 3).Draw(rt, "shadowKind") // 0=none, 1=nested message, 2=nested enum, 3=top service
-		shadowName := rapid.SampledFrom([]string{"beta", "gamma", "other", "common", "v2", "v3", "Global"}).Draw(rt, "shadowName")
+	type renameRoundTripScenario struct {
+		ws          *Workspace
+		allPaths    []string
+		hasReadOnly bool
+		allowLegacy bool
+	}
 
-		refStyleA := rapid.IntRange(0, 2).Draw(rt, "refStyleA")
-		refStyleB := rapid.IntRange(0, 2).Draw(rt, "refStyleB")
-		tagBracketFull := rapid.Bool().Draw(rt, "tagBracketFull")
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 3
+	dagCfg.MaxImportsPerFile = 2
+	dagCfg.IncludeComments = true
+	dagCfg.AST.IncludeComments = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
 
-		formatTypeRef := func(fromPkg, targetPkg, sym string, style int) string {
-			if style == 2 {
-				return "." + targetPkg + "." + sym
-			}
-			if fromPkg == targetPkg {
-				if style == 0 {
-					return sym
-				}
-				return targetPkg + "." + sym
-			}
-			if style == 0 {
-				if strings.HasPrefix(fromPkg, targetPkg+".") {
-					return sym
-				}
-				if dot := strings.IndexByte(targetPkg, '.'); dot > 0 {
-					prefix := targetPkg[:dot]
-					if fromPkg == prefix || strings.HasPrefix(fromPkg, prefix+".") {
-						return targetPkg[dot+1:] + "." + sym
-					}
-				}
+	dagScenGen := rapid.Custom(func(rt *rapid.T) renameRoundTripScenario {
+		dag := dagGen.Draw(rt, "dag")
+		leafReadOnly := rapid.Bool().Draw(rt, "leaf_ro")
+		allPaths := slices.Clone(dag.EntryPaths)
+		editFiles := slices.Clone(dag.EntryPaths)
+		var roFiles []string
+		if leafReadOnly && len(editFiles) > 1 {
+			last := editFiles[len(editFiles)-1]
+			editFiles = editFiles[:len(editFiles)-1]
+			roFiles = []string{last}
+		}
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(dag.SourceMap()),
+			Files:                  editFiles,
+			ReadOnlyFiles:          roFiles,
+			IncludeStandardImports: true,
+			AllowUnstable:          true,
+		})
+		if err != nil {
+			rt.Fatalf("New(dag): %v", err)
+		}
+		return renameRoundTripScenario{
+			ws:          ws,
+			allPaths:    allPaths,
+			hasReadOnly: len(roFiles) > 0,
+			allowLegacy: false,
+		}
+	})
+
+	type renameShadowKind uint8
+	const (
+		renameShadowNone renameShadowKind = iota
+		renameShadowNestedMsg
+		renameShadowNestedEnum
+		renameShadowTopService
+	)
+	shadowKindGen := rapid.OneOf(
+		rapid.Just(renameShadowNone),
+		rapid.Just(renameShadowNestedMsg),
+		rapid.Just(renameShadowNestedEnum),
+		rapid.Just(renameShadowTopService),
+	)
+
+	type renameRefStyle uint8
+	const (
+		renameRefRelative renameRefStyle = iota
+		renameRefPkgQualified
+		renameRefFullyQualified
+	)
+	refStyleGen := rapid.OneOf(
+		rapid.Just(renameRefRelative),
+		rapid.Just(renameRefPkgQualified),
+		rapid.Just(renameRefFullyQualified),
+	)
+
+	formatTypeRef := func(fromPkg, targetPkg, sym string, style renameRefStyle) string {
+		if style == renameRefFullyQualified {
+			return "." + targetPkg + "." + sym
+		}
+		if fromPkg == targetPkg {
+			if style == renameRefRelative {
+				return sym
 			}
 			return targetPkg + "." + sym
 		}
+		if style == renameRefRelative {
+			if strings.HasPrefix(fromPkg, targetPkg+".") {
+				return sym
+			}
+			if dot := strings.IndexByte(targetPkg, '.'); dot > 0 {
+				prefix := targetPkg[:dot]
+				if fromPkg == prefix || strings.HasPrefix(fromPkg, prefix+".") {
+					return targetPkg[dot+1:] + "." + sym
+				}
+			}
+		}
+		return targetPkg + "." + sym
+	}
+
+	shadowOptionScenGen := rapid.Custom(func(rt *rapid.T) renameRoundTripScenario {
+		includeGlobal := rapid.Bool().Draw(rt, "include_global")
+		callerReadOnly := rapid.Bool().Draw(rt, "caller_read_only")
+		pkgA := rapid.SampledFrom([]string{"acme", "acme.v1", "other"}).Draw(rt, "pkg_a")
+		pkgB := rapid.SampledFrom([]string{"acme.v2", "acme.common", "vendor.v1"}).Draw(rt, "pkg_b")
+		pkgC := rapid.SampledFrom([]string{"app", "acme", "acme.v1", "acme.sub"}).Draw(rt, "pkg_c")
+		shadowKind := shadowKindGen.Draw(rt, "shadow_kind")
+		shadowName := rapid.SampledFrom([]string{"beta", "gamma", "other", "common", "v2", "v3", "Global"}).Draw(rt, "shadow_name")
+		refStyleA := refStyleGen.Draw(rt, "ref_style_a")
+		refStyleB := refStyleGen.Draw(rt, "ref_style_b")
+		tagBracketFull := rapid.Bool().Draw(rt, "tag_bracket_full")
 
 		globalSrc := "syntax = \"proto2\";\nmessage Global {\n  optional string gid = 1;\n  message Sub { optional string sid = 1; }\n}\n"
 		depASrc := fmt.Sprintf("syntax = \"proto2\";\npackage %s;\nimport \"google/protobuf/descriptor.proto\";\nmessage Account { optional string id = 1; }\nmessage Box { extensions 100 to 200; }\nextend google.protobuf.MessageOptions { optional Box box_opt = 50001; }\n", pkgA)
 		depBSrc := fmt.Sprintf("syntax = \"proto2\";\npackage %s;\nimport \"dep_a.proto\";\nmessage Shared { optional string code = 1; }\nextend .%s.Box { optional string tag = 100; }\n", pkgB, pkgA)
 
-		buildCaller := func(withShadow int) string {
+		buildCaller := func(withShadow renameShadowKind) string {
 			var b strings.Builder
 			b.WriteString("syntax = \"proto2\";\npackage " + pkgC + ";\n")
 			if includeGlobal {
 				b.WriteString("import \"global.proto\";\n")
 			}
 			b.WriteString("import \"dep_a.proto\";\nimport \"dep_b.proto\";\n")
-			if withShadow == 3 {
+			if withShadow == renameShadowTopService {
 				b.WriteString("service " + shadowName + " {}\n")
 			}
 			tagRef := pkgB + ".tag"
@@ -616,9 +688,9 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 			b.WriteString("message Holder {\n")
 			b.WriteString("  option (" + optRef + ") = { [" + tagRef + "]: \"v\" };\n")
 			switch withShadow {
-			case 1:
+			case renameShadowNestedMsg:
 				b.WriteString("  message " + shadowName + " { optional int32 z = 1; }\n")
-			case 2:
+			case renameShadowNestedEnum:
 				b.WriteString("  enum " + shadowName + " { Z_VAL = 0; }\n")
 			}
 			b.WriteString("  optional " + formatTypeRef(pkgC, pkgA, "Account", refStyleA) + " acc = 1;\n")
@@ -648,8 +720,8 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 			editFiles = append(editFiles, "caller.proto")
 		}
 
-		callerSrc := buildCaller(shadowKind)
 		makeWS := func(cSrc string) *Workspace {
+			rt.Helper()
 			m := map[string][]byte{
 				"dep_a.proto":  []byte(depASrc),
 				"dep_b.proto":  []byte(depBSrc),
@@ -665,95 +737,446 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 				IncludeStandardImports: true,
 			})
 			if err != nil {
-				rt.Fatalf("New: %v", err)
+				rt.Fatalf("New(shadow): %v", err)
 			}
 			return ws
 		}
 
+		callerSrc := buildCaller(shadowKind)
 		ws := makeWS(callerSrc)
 		if preRes, err := ws.Snapshot().Compile(allPaths, DefaultCompileOptions()); err != nil || preRes.HasErrors() {
-			// Chosen shadowName collided in pre-rename schema; retry without shadow so pre-state is 100% clean.
-			callerSrc = buildCaller(0)
+			callerSrc = buildCaller(renameShadowNone)
 			ws = makeWS(callerSrc)
-			if preRes2, err2 := ws.Snapshot().Compile(allPaths, DefaultCompileOptions()); err2 != nil || preRes2.HasErrors() {
-				rt.Fatalf("clean baseline failed to compile: err=%v diags=%v\ncaller:\n%s", err2, preRes2.Diagnostics(), callerSrc)
-			}
 		}
-		snap := ws.Snapshot()
+		return renameRoundTripScenario{
+			ws:          ws,
+			allPaths:    allPaths,
+			hasReadOnly: callerReadOnly,
+			allowLegacy: true,
+		}
+	})
 
-		doPkgRename := rapid.Bool().Draw(rt, "doPkgRename")
-		if doPkgRename {
-			pkgCandidates := []string{pkgA, pkgB}
-			if !callerReadOnly {
-				pkgCandidates = append(pkgCandidates, pkgC)
-			}
-			oldPkg := rapid.SampledFrom(pkgCandidates).Draw(rt, "oldPkg")
-			newPkg := rapid.SampledFrom([]string{
-				"acme.v3", "beta.v1", "gamma.v2", "acme.other", "acme.v1.common", "acme.Global", "acme.sub", "moved",
-			}).Draw(rt, "newPkg")
+	scenGen := rapid.OneOf(dagScenGen, shadowOptionScenGen)
 
-			plan, err := snap.RenamePackage(protoreflect.FullName(oldPkg), newPkg)
-			if err != nil {
-				if callerReadOnly {
-					if !errors.Is(err, ErrReadOnly) && !errors.Is(err, ErrRenameConflict) {
-						rt.Fatalf("unexpected RenamePackage(%s -> %s) error (ro=true): %v", oldPkg, newPkg, err)
-					}
-				} else if !errors.Is(err, ErrRenameConflict) {
-					rt.Fatalf("unexpected RenamePackage(%s -> %s) error (ro=false): %v", oldPkg, newPkg, err)
+	rapid.Check(t, func(rt *rapid.T) {
+		scen := scenGen.Draw(rt, "scenario")
+		curSnap := scen.ws.Snapshot()
+
+		if preRes, err := curSnap.Compile(scen.allPaths, DefaultCompileOptions()); err != nil || preRes.HasErrors() {
+			rt.Fatalf("clean baseline failed to compile: err=%v diags=%v", err, preRes.Diagnostics())
+		}
+
+		assertAllowedRenameErr := func(stepT *rapid.T, opDesc string, err error) {
+			stepT.Helper()
+			if scen.hasReadOnly {
+				if !errors.Is(err, ErrReadOnly) && !errors.Is(err, ErrRenameConflict) {
+					stepT.Fatalf("unexpected %s error (hasReadOnly=true): %v", opDesc, err)
 				}
 				return
 			}
-			if callerReadOnly && len(plan.Changes["caller.proto"]) != 0 {
-				rt.Fatalf("RenamePackage(%s -> %s) modified read-only caller.proto: %+v", oldPkg, newPkg, plan.Changes)
+			if !errors.Is(err, ErrRenameConflict) {
+				stepT.Fatalf("unexpected %s error (hasReadOnly=false): %v", opDesc, err)
 			}
-			applied, err := snap.ApplyRename(plan)
-			if err != nil {
-				rt.Fatalf("ApplyRename(RenamePackage %s -> %s) failed: %v", oldPkg, newPkg, err)
-			}
-			postRes, err := applied.Compile(allPaths, DefaultCompileOptions())
-			if err != nil || postRes.HasErrors() {
-				rt.Fatalf("post-RenamePackage(%s -> %s) failed to compile: err=%v diags=%v\nchanges=%+v\ncaller:\n%s",
-					oldPkg, newPkg, err, postRes.Diagnostics(), plan.Changes, callerSrc)
-			}
-			return
 		}
 
-		symChoice := rapid.IntRange(0, 3).Draw(rt, "symChoice")
-		var targetFile, needle, newSym string
-		var baseSrc string
-		switch symChoice {
-		case 0:
-			targetFile, baseSrc, needle, newSym = "dep_a.proto", depASrc, "Account", rapid.SampledFrom([]string{"RenamedAccount", "Customer", "other", "Global"}).Draw(rt, "newSym")
-		case 1:
-			targetFile, baseSrc, needle, newSym = "dep_b.proto", depBSrc, "Shared", rapid.SampledFrom([]string{"RenamedShared", "CommonPayload", "beta"}).Draw(rt, "newSym")
-		case 2:
-			targetFile, baseSrc, needle, newSym = "dep_a.proto", depASrc, "box_opt", rapid.SampledFrom([]string{"renamed_box_opt", "custom_box"}).Draw(rt, "newSym")
-		default:
-			targetFile, baseSrc, needle, newSym = "dep_b.proto", depBSrc, "tag = 100", rapid.SampledFrom([]string{"renamed_tag", "ext_tag"}).Draw(rt, "newSym")
-		}
-		declOff := strings.Index(baseSrc, needle) + 1
-		plan, err := snap.Rename(targetFile, declOff, newSym)
-		if err != nil {
-			if callerReadOnly {
-				if !errors.Is(err, ErrReadOnly) && !errors.Is(err, ErrRenameConflict) {
-					rt.Fatalf("unexpected Rename(%s -> %s) error (ro=true): %v", needle, newSym, err)
+		applyAndVerifyClean := func(stepT *rapid.T, base *Snapshot, plan *RenamePlan, opDesc string) *Snapshot {
+			stepT.Helper()
+			for changedPath := range plan.Changes {
+				if base.IsReadOnly(changedPath) {
+					stepT.Fatalf("%s modified read-only file %s: %+v", opDesc, changedPath, plan.Changes)
 				}
-			} else if !errors.Is(err, ErrRenameConflict) {
-				rt.Fatalf("unexpected Rename(%s -> %s) error (ro=false): %v", needle, newSym, err)
 			}
-			return
+			applied, aErr := base.ApplyRename(plan)
+			if aErr != nil {
+				stepT.Fatalf("ApplyRename(%s) failed: %v", opDesc, aErr)
+			}
+			postRes, cErr := applied.Compile(scen.allPaths, DefaultCompileOptions())
+			if cErr != nil || postRes.HasErrors() {
+				var diags any
+				if postRes != nil {
+					diags = postRes.Diagnostics()
+				}
+				stepT.Fatalf("post-%s failed to compile: err=%v diags=%v\nchanges=%+v",
+					opDesc, cErr, diags, plan.Changes)
+			}
+			return applied
 		}
-		if callerReadOnly && len(plan.Changes["caller.proto"]) != 0 {
-			rt.Fatalf("Rename(%s -> %s) modified read-only caller.proto: %+v", needle, newSym, plan.Changes)
+
+		protogen.RepeatActions(rt, nil, map[string]func(*rapid.T){
+			"rename_symbol": func(stepT *rapid.T) {
+				allSyms, sErr := curSnap.WorkspaceSymbols("")
+				if sErr != nil {
+					stepT.Fatalf("WorkspaceSymbols: %v", sErr)
+				}
+				editable := make([]WorkspaceSymbol, 0, len(allSyms))
+				for _, sym := range allSyms {
+					if !curSnap.IsReadOnly(sym.File) && sym.SelectionSpan.Len() > 0 {
+						editable = append(editable, sym)
+					}
+				}
+				if len(editable) == 0 {
+					stepT.Skip("no editable symbols")
+				}
+
+				symFrac := rapid.Uint16().Draw(stepT, "sym_frac")
+				newSymFrac := rapid.Uint16().Draw(stepT, "new_sym_frac")
+				roundTripBack := rapid.Bool().Draw(stepT, "round_trip_back")
+
+				target := editable[scaleFrac(symFrac, len(editable))]
+
+				prep, prepErr := curSnap.PrepareRename(target.File, target.SelectionSpan.Start)
+				if prepErr != nil {
+					assertAllowedRenameErr(stepT, fmt.Sprintf("PrepareRename(%s)", target.FullName), prepErr)
+					return
+				}
+
+				origName := prep.Placeholder
+				isTitleDecl := len(origName) > 0 && origName[0] >= 'A' && origName[0] <= 'Z' &&
+					target.Kind != compile.SymbolEnumValue
+
+				var candidates []string
+				switch {
+				case target.Kind == compile.SymbolEnumValue:
+					candidates = []string{origName, "RENAMED_ALPHA_ITEM", "RENAMED_BETA_CONST", "CUSTOM_ENUM_ENTRY"}
+				case isTitleDecl:
+					candidates = []string{origName, "RenamedEntityAlpha", "RenamedNodeBeta", "CustomerItem", "Global"}
+					if scen.allowLegacy {
+						candidates = append(candidates, "other", "beta")
+					}
+				default:
+					candidates = []string{origName, "renamed_field_alpha", "renamed_item_beta", "custom_slot", "other"}
+				}
+				newSym := candidates[scaleFrac(newSymFrac, len(candidates))]
+
+				opDesc := fmt.Sprintf("Rename(%s -> %s)", target.FullName, newSym)
+				plan, rErr := curSnap.Rename(target.File, target.SelectionSpan.Start, newSym)
+				if rErr != nil {
+					assertAllowedRenameErr(stepT, opDesc, rErr)
+					return
+				}
+				nextSnap := applyAndVerifyClean(stepT, curSnap, plan, opDesc)
+
+				if roundTripBack && newSym != origName {
+					renamedFull := descriptor.JoinFullName(target.FullName.Parent(), newSym)
+					backDesc := fmt.Sprintf("RenameSymbol(%s -> %s)", renamedFull, origName)
+					backPlan, bErr := nextSnap.RenameSymbol(renamedFull, origName)
+					if bErr != nil {
+						assertAllowedRenameErr(stepT, backDesc, bErr)
+						curSnap = nextSnap
+						return
+					}
+					curSnap = applyAndVerifyClean(stepT, nextSnap, backPlan, backDesc)
+					return
+				}
+				curSnap = nextSnap
+			},
+
+			"rename_package": func(stepT *rapid.T) {
+				type editablePkgTarget struct {
+					name protoreflect.FullName
+					file string
+					off  int
+				}
+				var editablePkgs []editablePkgTarget
+				var seenPkgs []protoreflect.FullName
+				for _, fp := range curSnap.Files() {
+					if curSnap.IsReadOnly(fp) {
+						continue
+					}
+					pkgs, pErr := curSnap.effectivePackages(fp)
+					if pErr != nil {
+						continue
+					}
+					for _, pv := range pkgs {
+						if pv.HasName && pv.Name != "" && !slices.Contains(seenPkgs, pv.Name) {
+							seenPkgs = append(seenPkgs, pv.Name)
+							editablePkgs = append(editablePkgs, editablePkgTarget{
+								name: pv.Name,
+								file: fp,
+								off:  pv.NameSpan.Start,
+							})
+						}
+					}
+				}
+				if len(editablePkgs) == 0 {
+					stepT.Skip("no editable packages")
+				}
+
+				pkgFrac := rapid.Uint16().Draw(stepT, "pkg_frac")
+				newPkgFrac := rapid.Uint16().Draw(stepT, "new_pkg_frac")
+				pkgNames := []string{
+					"acme.v3", "beta.v1", "gamma.v2", "acme.other", "acme.v1.common", "acme.sub", "moved",
+				}
+				if scen.allowLegacy {
+					pkgNames = append(pkgNames, "acme.Global")
+				}
+				newPkg := pkgNames[scaleFrac(newPkgFrac, len(pkgNames))]
+				picked := editablePkgs[scaleFrac(pkgFrac, len(editablePkgs))]
+				oldPkg := picked.name
+
+				_, prepErr := curSnap.PrepareRename(picked.file, picked.off)
+				_, probeErr := curSnap.RenamePackage(oldPkg, "moved_probe_pkg")
+				if errors.Is(prepErr, ErrReadOnly) != errors.Is(probeErr, ErrReadOnly) {
+					stepT.Fatalf("PrepareRename(%s:%d) ErrReadOnly=%v != RenamePackage(%s -> moved_probe_pkg) ErrReadOnly=%v",
+						picked.file, picked.off, prepErr, oldPkg, probeErr)
+				}
+				if prepErr != nil {
+					assertAllowedRenameErr(stepT, fmt.Sprintf("PrepareRename(%s)", oldPkg), prepErr)
+				}
+
+				opDesc := fmt.Sprintf("RenamePackage(%s -> %s)", oldPkg, newPkg)
+				plan, rErr := curSnap.RenamePackage(oldPkg, newPkg)
+				if rErr != nil {
+					assertAllowedRenameErr(stepT, opDesc, rErr)
+					return
+				}
+				if prepErr != nil {
+					stepT.Fatalf("RenamePackage(%s -> %s) succeeded after PrepareRename failed with %v",
+						oldPkg, newPkg, prepErr)
+				}
+				curSnap = applyAndVerifyClean(stepT, curSnap, plan, opDesc)
+			},
+		})
+
+		rtSymFrac := rapid.Uint16().Draw(rt, "rt_sym_frac")
+		rtPkgFrac := rapid.Uint16().Draw(rt, "rt_pkg_frac")
+
+		readSnapBytes := func(checkT *rapid.T, snap *Snapshot, p string) []byte {
+			checkT.Helper()
+			b, err := snap.ReadFile(p)
+			if err != nil {
+				checkT.Fatalf("ReadFile(%s): %v", p, err)
+			}
+			return b
 		}
-		applied, err := snap.ApplyRename(plan)
-		if err != nil {
-			rt.Fatalf("ApplyRename(Rename %s -> %s) failed: %v", needle, newSym, err)
+
+		origFiles := make(map[string][]byte, len(scen.allPaths))
+		for _, p := range scen.allPaths {
+			origFiles[p] = readSnapBytes(rt, curSnap, p)
 		}
-		postRes, err := applied.Compile(allPaths, DefaultCompileOptions())
-		if err != nil || postRes.HasErrors() {
-			rt.Fatalf("post-Rename(%s -> %s) failed to compile: err=%v diags=%v\nchanges=%+v",
-				needle, newSym, err, postRes.Diagnostics(), plan.Changes)
+		baseRes, baseErr := curSnap.Compile(scen.allPaths, DefaultCompileOptions())
+		if baseErr != nil || baseRes.HasErrors() {
+			rt.Fatalf("post-actions baseline failed to compile: err=%v diags=%v", baseErr, baseRes.Diagnostics())
+		}
+		noSCIOpts := CompileOptions{
+			IncludeImports:      true,
+			IncludeSourceInfo:   false,
+			RetainSourceOptions: true,
+		}
+		baseNoSCI, baseNoSCIErr := curSnap.Compile(scen.allPaths, noSCIOpts)
+		if baseNoSCIErr != nil || baseNoSCI.HasErrors() {
+			rt.Fatalf("post-actions no-SCI baseline failed to compile: err=%v", baseNoSCIErr)
+		}
+
+		// 1. Mandatory non-vacuous symbol rename + exact byte-for-byte reverse round-trip.
+		type symSpanKey struct {
+			file string
+			sp   span.Span
+		}
+		type renamableSymCandidate struct {
+			sym            WorkspaceSymbol
+			prep           *RenameTarget
+			isGroup        bool
+			uniqueRefSpans int
+		}
+
+		allSyms, sErr := curSnap.WorkspaceSymbols("")
+		if sErr != nil {
+			rt.Fatalf("WorkspaceSymbols: %v", sErr)
+		}
+		seenDeclSpans := make(map[symSpanKey]bool, len(allSyms))
+		var directRefSyms []renamableSymCandidate
+		var anyRefSyms []renamableSymCandidate
+		var allRenamableSyms []renamableSymCandidate
+		for _, sym := range allSyms {
+			if curSnap.IsReadOnly(sym.File) || sym.SelectionSpan.Len() == 0 {
+				continue
+			}
+			dk := symSpanKey{file: sym.File, sp: sym.SelectionSpan}
+			if seenDeclSpans[dk] {
+				continue
+			}
+			seenDeclSpans[dk] = true
+
+			prep, prepErr := curSnap.PrepareRename(sym.File, sym.SelectionSpan.Start)
+			if prepErr != nil {
+				assertAllowedRenameErr(rt, fmt.Sprintf("PrepareRename(%s)", sym.FullName), prepErr)
+				continue
+			}
+			refs, refErr := curSnap.References(sym.File, sym.SelectionSpan.Start, false)
+			if refErr != nil {
+				rt.Fatalf("References(%s): %v", sym.FullName, refErr)
+			}
+			_, _, isGroup := curSnap.resolveGroupDualNames(prep.Symbol)
+			refSpanSet := make(map[symSpanKey]bool, len(refs))
+			hasDirectNonGroupRef := false
+			for _, loc := range refs {
+				rk := symSpanKey{file: loc.File, sp: loc.NameSpan}
+				if rk.file != sym.File || rk.sp != prep.Span {
+					refSpanSet[rk] = true
+				}
+				if !isGroup && loc.NameSpan.End == loc.Span.End {
+					hasDirectNonGroupRef = true
+				}
+			}
+			cand := renamableSymCandidate{
+				sym:            sym,
+				prep:           prep,
+				isGroup:        isGroup,
+				uniqueRefSpans: len(refSpanSet),
+			}
+			allRenamableSyms = append(allRenamableSyms, cand)
+			if len(refSpanSet) > 0 {
+				anyRefSyms = append(anyRefSyms, cand)
+			}
+			if hasDirectNonGroupRef {
+				directRefSyms = append(directRefSyms, cand)
+			}
+		}
+		if len(allRenamableSyms) == 0 {
+			rt.Fatalf("expected at least one renameable editable symbol")
+		}
+		symPool := allRenamableSyms
+		if len(directRefSyms) > 0 {
+			symPool = directRefSyms
+		} else if len(anyRefSyms) > 0 {
+			symPool = anyRefSyms
+		}
+		chosenSym := symPool[scaleFrac(rtSymFrac, len(symPool))]
+		origSymName := chosenSym.prep.Placeholder
+
+		var freshSymName string
+		switch {
+		case chosenSym.sym.Kind == compile.SymbolEnumValue:
+			freshSymName = strings.TrimRight(strings.ToUpper(origSymName), "_") + "_ZZRT"
+		case chosenSym.isGroup ||
+			chosenSym.sym.Kind == compile.SymbolMessage ||
+			chosenSym.sym.Kind == compile.SymbolEnum ||
+			chosenSym.sym.Kind == compile.SymbolService ||
+			chosenSym.sym.Kind == compile.SymbolMethod:
+			cleanOrig := strings.ReplaceAll(origSymName, "_", "")
+			freshSymName = "Zzrt" + strings.ToUpper(cleanOrig[:1]) + cleanOrig[1:]
+		default:
+			freshSymName = strings.TrimRight(strings.ToLower(origSymName), "_") + "_zzrt"
+		}
+
+		fwdSymDesc := fmt.Sprintf("mandatory Rename(%s -> %s)", chosenSym.sym.FullName, freshSymName)
+		fwdSymPlan, rSymErr := curSnap.Rename(chosenSym.sym.File, chosenSym.sym.SelectionSpan.Start, freshSymName)
+		if rSymErr != nil {
+			rt.Fatalf("%s failed: %v", fwdSymDesc, rSymErr)
+		}
+		totalSymEdits := 0
+		for _, edits := range fwdSymPlan.Changes {
+			totalSymEdits += len(edits)
+		}
+		if len(fwdSymPlan.Changes) == 0 || totalSymEdits < 1+chosenSym.uniqueRefSpans {
+			rt.Fatalf("%s produced %d edits across %d files, want at least %d",
+				fwdSymDesc, totalSymEdits, len(fwdSymPlan.Changes), 1+chosenSym.uniqueRefSpans)
+		}
+		midSymSnap := applyAndVerifyClean(rt, curSnap, fwdSymPlan, fwdSymDesc)
+		if midSymRes, mErr := midSymSnap.Compile(scen.allPaths, DefaultCompileOptions()); mErr != nil || len(midSymRes.Diagnostics()) != len(baseRes.Diagnostics()) {
+			rt.Fatalf("post-%s diagnostic count mismatch: err=%v got=%v wantCount=%d",
+				fwdSymDesc, mErr, midSymRes.Diagnostics(), len(baseRes.Diagnostics()))
+		}
+
+		renamedFull := descriptor.JoinFullName(chosenSym.prep.Symbol.Parent, freshSymName)
+		backSymDesc := fmt.Sprintf("mandatory reverse RenameSymbol(%s -> %s)", renamedFull, origSymName)
+		backSymPlan, bSymErr := midSymSnap.RenameSymbol(renamedFull, origSymName)
+		if bSymErr != nil {
+			rt.Fatalf("%s failed: %v", backSymDesc, bSymErr)
+		}
+		if len(backSymPlan.Changes) == 0 {
+			rt.Fatalf("%s produced empty plan", backSymDesc)
+		}
+		restoredSymSnap := applyAndVerifyClean(rt, midSymSnap, backSymPlan, backSymDesc)
+		for _, p := range scen.allPaths {
+			gotBytes := readSnapBytes(rt, restoredSymSnap, p)
+			if !bytes.Equal(gotBytes, origFiles[p]) {
+				rt.Fatalf("%s did not restore %s byte-for-byte:\ngot:\n%s\nwant:\n%s",
+					backSymDesc, p, gotBytes, origFiles[p])
+			}
+		}
+
+		// 2. Mandatory non-vacuous package rename + reverse round-trip.
+		var renamablePkgs []protoreflect.FullName
+		for _, fp := range curSnap.Files() {
+			if curSnap.IsReadOnly(fp) {
+				continue
+			}
+			pkgs, pErr := curSnap.effectivePackages(fp)
+			if pErr != nil {
+				continue
+			}
+			for _, pv := range pkgs {
+				if !pv.HasName || pv.Name == "" || slices.Contains(renamablePkgs, pv.Name) {
+					continue
+				}
+				if _, prepErr := curSnap.PrepareRename(fp, pv.NameSpan.Start); prepErr == nil {
+					renamablePkgs = append(renamablePkgs, pv.Name)
+				} else {
+					assertAllowedRenameErr(rt, fmt.Sprintf("PrepareRename(%s)", pv.Name), prepErr)
+				}
+			}
+		}
+		if !scen.hasReadOnly && len(renamablePkgs) == 0 {
+			rt.Fatalf("expected at least one renameable package when hasReadOnly=false")
+		}
+		if len(renamablePkgs) > 0 {
+			oldPkg := renamablePkgs[scaleFrac(rtPkgFrac, len(renamablePkgs))]
+			freshPkg := "zzrt.zz" + strings.ToLower(strings.NewReplacer(".", "", "_", "").Replace(string(oldPkg)))
+
+			runPkgRoundTrip := func(base *Snapshot) *Snapshot {
+				rt.Helper()
+				fwdDesc := fmt.Sprintf("mandatory RenamePackage(%s -> %s)", oldPkg, freshPkg)
+				fwdPlan, fErr := base.RenamePackage(oldPkg, freshPkg)
+				if fErr != nil {
+					rt.Fatalf("%s failed: %v", fwdDesc, fErr)
+				}
+				if len(fwdPlan.Changes) == 0 {
+					rt.Fatalf("%s produced empty plan", fwdDesc)
+				}
+				mid := applyAndVerifyClean(rt, base, fwdPlan, fwdDesc)
+
+				backDesc := fmt.Sprintf("mandatory reverse RenamePackage(%s -> %s)", freshPkg, oldPkg)
+				backPlan, bErr := mid.RenamePackage(protoreflect.FullName(freshPkg), string(oldPkg))
+				if bErr != nil {
+					rt.Fatalf("%s failed: %v", backDesc, bErr)
+				}
+				if len(backPlan.Changes) == 0 {
+					rt.Fatalf("%s produced empty plan", backDesc)
+				}
+				return applyAndVerifyClean(rt, mid, backPlan, backDesc)
+			}
+
+			revPkgSnap := runPkgRoundTrip(curSnap)
+			revNoSCI, revNoSCIErr := revPkgSnap.Compile(scen.allPaths, noSCIOpts)
+			if revNoSCIErr != nil || !proto.Equal(revNoSCI.DescriptorSet(), baseNoSCI.DescriptorSet()) {
+				rt.Fatalf("package round-trip %s -> %s -> %s mutated DescriptorSet: err=%v",
+					oldPkg, freshPkg, oldPkg, revNoSCIErr)
+			}
+
+			trip1Exact := true
+			revFiles := make(map[string][]byte, len(scen.allPaths))
+			for _, p := range scen.allPaths {
+				revFiles[p] = readSnapBytes(rt, revPkgSnap, p)
+				if !bytes.Equal(revFiles[p], origFiles[p]) {
+					trip1Exact = false
+					if !scen.allowLegacy {
+						rt.Fatalf("package round-trip %s -> %s -> %s did not restore %s byte-for-byte:\ngot:\n%s\nwant:\n%s",
+							oldPkg, freshPkg, oldPkg, p, revFiles[p], origFiles[p])
+					}
+				}
+			}
+			if !trip1Exact {
+				revPkgSnap2 := runPkgRoundTrip(revPkgSnap)
+				for _, p := range scen.allPaths {
+					gotBytes := readSnapBytes(rt, revPkgSnap2, p)
+					if !bytes.Equal(gotBytes, revFiles[p]) {
+						rt.Fatalf("canonicalized package round-trip %s -> %s -> %s did not restore %s byte-for-byte:\ngot:\n%s\nwant:\n%s",
+							oldPkg, freshPkg, oldPkg, p, gotBytes, revFiles[p])
+					}
+				}
+			}
 		}
 	})
 }
@@ -1197,38 +1620,248 @@ message Outer {
 func TestPrebuiltDescriptorsVsReadOnlyFilesRenameDifferentialRapid(t *testing.T) {
 	t.Parallel()
 
+	type prebuiltConsumerSpec struct {
+		label                     string
+		allowBrandNewEnumOverlay  bool
+		requiresRuntimeImport     bool
+		forcesRuntimeRetention    bool
+		forbidsLegacyCrossKindDup bool
+		forbidsOmitRefAnnotations bool
+		render                    func(legacyPrefix string) (body string, topTail string)
+	}
+
+	consumerSpecGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) prebuiltConsumerSpec {
+			brandNew := rapid.Bool().Draw(rt, "brand_new_enum_overlay")
+			return prebuiltConsumerSpec{
+				label:                    "mode_opt_fast",
+				allowBrandNewEnumOverlay: brandNew,
+				render: func(string) (string, string) {
+					return "  option (acme.v1.mode_opt) = OPT_MODE_FAST;\n", ""
+				},
+			}
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label: "legacy_opt_fast",
+			render: func(string) (string, string) {
+				return "  option (acme.v1.legacy_opt) = LEGACY_FAST;\n", ""
+			},
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label: "legacy_opt_shared",
+			render: func(string) (string, string) {
+				return "  option (acme.v1.legacy_opt) = SHARED_VAL;\n", ""
+			},
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label:                     "runtime_legacy_fields",
+			requiresRuntimeImport:     true,
+			forbidsLegacyCrossKindDup: true,
+			render: func(legacyPrefix string) (string, string) {
+				return "  " + legacyPrefix + "LegacyMode f = 1 [default = SHARED_VAL];\n  " + legacyPrefix + "LegacyMsg m = 2;\n", ""
+			},
+		}),
+		rapid.OneOf(
+			rapid.Custom(func(rt *rapid.T) prebuiltConsumerSpec {
+				dualRPC := rapid.Bool().Draw(rt, "dual_rpc_and_any")
+				return prebuiltConsumerSpec{
+					label:                 "any_legacy_msg",
+					requiresRuntimeImport: true,
+					render: func(legacyPrefix string) (string, string) {
+						body := "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LegacyMsg]: { id: \"x\" } };\n"
+						tail := ""
+						if dualRPC {
+							tail = "service ConsumerApi {\n  rpc Call(" + legacyPrefix + "LegacyMsg) returns (" + legacyPrefix + "LegacyMsg);\n}\n"
+						}
+						return body, tail
+					},
+				}
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label:                 "any_nested_payload",
+				requiresRuntimeImport: true,
+				render: func(legacyPrefix string) (string, string) {
+					return "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LegacyOuter.NestedPayload]: { nested_id: \"x\", nested_mode: LEGACY_FAST } };\n", ""
+				},
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label:                 "any_local_payload",
+				requiresRuntimeImport: true,
+				render: func(legacyPrefix string) (string, string) {
+					return "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LocalPayload]: { local_id: \"x\", local_mode: LEGACY_FAST } };\n", ""
+				},
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label:                 "wireset_nested_payload",
+				requiresRuntimeImport: true,
+				render: func(legacyPrefix string) (string, string) {
+					return "  option (acme.v1.wireset_opt) = { [" + legacyPrefix + "LegacyOuter.NestedPayload]: { nested_id: \"x\", nested_mode: LEGACY_FAST } };\n", ""
+				},
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label:                 "wireset_local_payload",
+				requiresRuntimeImport: true,
+				render: func(legacyPrefix string) (string, string) {
+					return "  option (acme.v1.wireset_opt) = { [" + legacyPrefix + "LocalPayload]: { local_id: \"x\", local_mode: LEGACY_FAST } };\n", ""
+				},
+			}),
+		),
+		rapid.OneOf(
+			rapid.Just(prebuiltConsumerSpec{
+				label: "holder_dotted_top",
+				render: func(string) (string, string) {
+					return "  option (acme.v1.holder_opt).field_a = SHARED_FAST;\n", ""
+				},
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label: "holder_dotted_nested",
+				render: func(string) (string, string) {
+					return "  option (acme.v1.holder_opt).nested_sub.nested_enum_a = SHARED_FAST;\n", ""
+				},
+			}),
+		),
+		rapid.OneOf(
+			rapid.Just(prebuiltConsumerSpec{
+				label: "holder_agg_top",
+				render: func(string) (string, string) {
+					return "  option (acme.v1.holder_opt) = { field_a: SHARED_FAST };\n", ""
+				},
+			}),
+			rapid.Just(prebuiltConsumerSpec{
+				label: "holder_agg_nested",
+				render: func(string) (string, string) {
+					return "  option (acme.v1.holder_opt) = { nested_sub: { nested_enum_a: SHARED_FAST, nested_tag: \"t\" } };\n", ""
+				},
+			}),
+		),
+		rapid.Just(prebuiltConsumerSpec{
+			label:                     "alias_opt_secondary",
+			forbidsOmitRefAnnotations: true,
+			render: func(string) (string, string) {
+				return "  option (acme.v1.alias_opt) = ALIAS_SECONDARY;\n", ""
+			},
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label:                  "runtime_extend_and_rpc",
+			requiresRuntimeImport:  true,
+			forcesRuntimeRetention: true,
+			render: func(legacyPrefix string) (string, string) {
+				return "", "extend " + legacyPrefix + "LegacyMsg {\n  int32 ext_on_legacy = 101;\n}\nservice ConsumerApi {\n  rpc Call(" + legacyPrefix + "LegacyMsg) returns (" + legacyPrefix + "LegacyMsg);\n}\n"
+			},
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label: "holder_sub_ext",
+			render: func(string) (string, string) {
+				return "  option (acme.v1.holder_opt) = { [acme.v1.sub_ext]: \"v\" };\n", ""
+			},
+		}),
+		rapid.Just(prebuiltConsumerSpec{
+			label: "str_opt",
+			render: func(string) (string, string) {
+				return "  option (acme.v1.str_opt) = \"ok\";\n", ""
+			},
+		}),
+	)
+
+	type legacyImportDriftMode uint8
+	const (
+		legacyDriftKeepPublic legacyImportDriftMode = iota
+		legacyDriftPrivate
+		legacyDriftOption
+		legacyDriftDrop
+	)
+	type legacyShadowMode uint8
+	const (
+		legacyShadowNone legacyShadowMode = iota
+		legacyShadowCrossFileEnum
+		legacyShadowCrossFileService
+	)
+	type legacyDriftSpec struct {
+		mode   legacyImportDriftMode
+		shadow legacyShadowMode
+	}
+	legacyDriftGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) legacyDriftSpec {
+			sh := rapid.OneOf(
+				rapid.Just(legacyShadowNone),
+				rapid.Just(legacyShadowCrossFileEnum),
+				rapid.Just(legacyShadowCrossFileService),
+			).Draw(rt, "legacy_shadow")
+			return legacyDriftSpec{mode: legacyDriftKeepPublic, shadow: sh}
+		}),
+		rapid.Just(legacyDriftSpec{mode: legacyDriftPrivate}),
+		rapid.Just(legacyDriftSpec{mode: legacyDriftOption}),
+		rapid.Just(legacyDriftSpec{mode: legacyDriftDrop}),
+	)
+
+	type legacyBrokenKind uint8
+	const (
+		legacyBrokenNone legacyBrokenKind = iota
+		legacyBrokenSwallowLegacyMsg
+		legacyBrokenSwallowLegacyOuter
+		legacyBrokenSwallowLocalPayload
+		legacyBrokenCrossKindDupEnum
+	)
+	legacyBrokenGen := rapid.OneOf(
+		rapid.Just(legacyBrokenNone),
+		rapid.Just(legacyBrokenSwallowLegacyMsg),
+		rapid.Just(legacyBrokenSwallowLegacyOuter),
+		rapid.Just(legacyBrokenSwallowLocalPayload),
+		rapid.Just(legacyBrokenCrossKindDupEnum),
+	)
+
+	type prebuiltPackagingSpec struct {
+		stripSourceProtos     bool
+		omitRefAnnotationsRaw bool
+		wireRoundTrip         bool
+		omitPlaceholderOptDep bool
+	}
+	packagingGen := rapid.OneOf(
+		rapid.Just(prebuiltPackagingSpec{}),
+		rapid.Just(prebuiltPackagingSpec{stripSourceProtos: true}),
+		rapid.Just(prebuiltPackagingSpec{stripSourceProtos: true, omitRefAnnotationsRaw: true}),
+		rapid.Custom(func(rt *rapid.T) prebuiltPackagingSpec {
+			return prebuiltPackagingSpec{
+				stripSourceProtos:     true,
+				omitRefAnnotationsRaw: true,
+				wireRoundTrip:         true,
+				omitPlaceholderOptDep: rapid.Bool().Draw(rt, "omit_placeholder_opt_dep"),
+			}
+		}),
+	)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		consumerRefKind := rapid.IntRange(0, 10).Draw(rt, "consumerRefKind")
-		retentionSource := rapid.Bool().Draw(rt, "retentionSource")
-		if consumerRefKind == 8 {
-			// Runtime extend/service RPC slots test retained runtime descriptors.
-			retentionSource = false
+		consumerSpec := consumerSpecGen.Draw(rt, "consumer_spec")
+		retentionSourceRaw := rapid.Bool().Draw(rt, "retention_source")
+		useOptionImportRaw := rapid.Bool().Draw(rt, "use_option_import")
+		driftSpec := legacyDriftGen.Draw(rt, "legacy_drift")
+		separateLegacyPkg := rapid.Bool().Draw(rt, "separate_legacy_pkg")
+		brokenRaw := legacyBrokenGen.Draw(rt, "legacy_broken")
+		overlayAddsCollidingSib := rapid.Bool().Draw(rt, "overlay_adds_colliding_sib")
+		includeImportsRaw := rapid.Bool().Draw(rt, "include_imports_in_preset")
+		pkgSpec := packagingGen.Draw(rt, "packaging")
+		optDupEnumAboveExtRaw := rapid.Bool().Draw(rt, "opt_dup_enum_above_ext")
+		probeFracs := rapid.SliceOfN(rapid.Uint16(), 1, 4).Draw(rt, "probe_fracs")
+
+		retentionSource := retentionSourceRaw && !consumerSpec.forcesRuntimeRetention
+		useOptionImport := useOptionImportRaw && !consumerSpec.requiresRuntimeImport
+		legacyBroken := brokenRaw
+		if legacyBroken == legacyBrokenCrossKindDupEnum && consumerSpec.forbidsLegacyCrossKindDup {
+			legacyBroken = legacyBrokenNone
 		}
-		nestedLegacyPayload := rapid.Bool().Draw(rt, "nestedLegacyPayload")
-		nestedPayloadVariant := 0
-		if nestedLegacyPayload && consumerRefKind == 4 {
-			nestedPayloadVariant = rapid.IntRange(0, 3).Draw(rt, "nestedPayloadVariant")
-		}
-		useOptionImport := rapid.Bool().Draw(rt, "useOptionImport")
-		// 0=keep import public, 1=downgrade to private import, 2=downgrade to import option, 3=drop import
-		legacyImportDrift := rapid.IntRange(0, 3).Draw(rt, "legacyImportDrift")
-		separateLegacyPkg := rapid.Bool().Draw(rt, "separateLegacyPkg")
-		// 0=valid, 1=swallowed declaration (`import\n`), 2=cross-kind duplicate (`enum LegacyMsg` before `message LegacyMsg`,
-		// valid for differential comparison when consumerRefKind != 3 since cold `.proto` field `LegacyMsg m` re-binds to `enum LegacyMsg` whereas prebuilt `.binpb` froze `TYPE_MESSAGE`)
-		maxBrokenMode := 2
-		if consumerRefKind == 3 {
-			maxBrokenMode = 1
-		}
-		legacyBrokenMode := rapid.IntRange(0, maxBrokenMode).Draw(rt, "legacyBrokenMode")
-		overlayAddsCollidingSib := rapid.Bool().Draw(rt, "overlayAddsCollidingSib")
-		overlayReplacesWithBrandNewEnum := consumerRefKind == 0 && retentionSource && rapid.Bool().Draw(rt, "overlayReplacesWithBrandNewEnum")
-		includeImportsInPreSet := rapid.Bool().Draw(rt, "includeImportsInPreSet")
-		stripSourceProtos := rapid.Bool().Draw(rt, "stripSourceProtos")
-		wireRoundTrip := stripSourceProtos && includeImportsInPreSet && rapid.Bool().Draw(rt, "wireRoundTrip")
-		omitRefAnnotations := stripSourceProtos && !retentionSource && consumerRefKind != 7 && (wireRoundTrip || rapid.Bool().Draw(rt, "omitRefAnnotations"))
-		// When `omitRefAnnotations` strips `ReferencedSymbols`, wire `.binpb` identifies extension options solely by
-		// field number on `optFD.Extensions()`, whereas cross-kind duplicate `enum` drops the extension from `optFD`.
-		optDupEnumAboveExt := !overlayReplacesWithBrandNewEnum && !omitRefAnnotations && rapid.Bool().Draw(rt, "optDupEnumAboveExt")
+		overlayReplacesWithBrandNewEnum := consumerSpec.allowBrandNewEnumOverlay && retentionSource
+		includeImportsInPreSet := includeImportsRaw || pkgSpec.wireRoundTrip
+		stripSourceProtos := pkgSpec.stripSourceProtos
+		wireRoundTrip := pkgSpec.wireRoundTrip && stripSourceProtos && includeImportsInPreSet
+		omitRefAnnotations := stripSourceProtos && !retentionSource && !consumerSpec.forbidsOmitRefAnnotations &&
+			(wireRoundTrip || pkgSpec.omitRefAnnotationsRaw)
+		optDupEnumAboveExt := optDupEnumAboveExtRaw && !overlayReplacesWithBrandNewEnum && !omitRefAnnotations
+
+		crossFileEnumShadowsLegacy := driftSpec.mode == legacyDriftKeepPublic &&
+			driftSpec.shadow == legacyShadowCrossFileEnum &&
+			!consumerSpec.forbidsLegacyCrossKindDup
+		serviceShadowLegacy := driftSpec.mode == legacyDriftKeepPublic &&
+			driftSpec.shadow == legacyShadowCrossFileService
 
 		retAttr := ""
 		if retentionSource {
@@ -1305,8 +1938,7 @@ export message LegacyMsg {
   extensions 100 to 200;
 }
 ` + legacyVisibilityPayloads)
-		crossFileEnumShadowsLegacy := consumerRefKind != 3 && legacyImportDrift == 0 && rapid.Bool().Draw(rt, "crossFileEnumShadowsLegacy")
-		serviceShadowLegacy := !crossFileEnumShadowsLegacy && legacyImportDrift == 0 && rapid.Bool().Draw(rt, "serviceShadowLegacy")
+
 		shadowLegacySrc := []byte("edition = \"2024\";\npackage " + legacyPkg + ";\nexport enum LegacyMsg {\n  SHADOW_ZERO = 0;\n}\n")
 		if serviceShadowLegacy {
 			shadowLegacySrc = []byte("edition = \"2024\";\npackage " + legacyPkg + ";\nservice LegacyMsg {}\n")
@@ -1317,19 +1949,14 @@ export message LegacyMsg {
 			activeLegacyBuf.WriteString("import public \"acme/a_shadow_legacy.proto\";\n")
 		}
 		activeLegacyBuf.WriteString("export enum LegacyMode {\n  LEGACY_ZERO = 0;\n  LEGACY_FAST = 1;\n  SHARED_VAL = 2;\n}\nexport enum SecondEnum {\n  SECOND_ZERO = 0;\n  SHARED_VAL = 2;\n}\n")
-		switch legacyBrokenMode {
-		case 1:
-			if nestedLegacyPayload && (nestedPayloadVariant == 0 || nestedPayloadVariant == 1) {
-				activeLegacyBuf.WriteString("export message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\nexport message WireSet {\n  option message_set_wire_format = true;\n  extensions 4 to max;\n}\n")
-				if nestedPayloadVariant == 0 {
-					activeLegacyBuf.WriteString("import\nexport message LegacyOuter {\n  message NestedPayload {\n    string nested_id = 1;\n    LegacyMode nested_mode = 2;\n    extend WireSet {\n      NestedPayload nested_wire_ext = 1000001;\n    }\n  }\n}\nlocal message LocalPayload {\n  string local_id = 1;\n  LegacyMode local_mode = 2;\n  extend WireSet {\n    LocalPayload local_wire_ext = 1000002;\n  }\n}\n")
-				} else {
-					activeLegacyBuf.WriteString("export message LegacyOuter {\n  message NestedPayload {\n    string nested_id = 1;\n    LegacyMode nested_mode = 2;\n    extend WireSet {\n      NestedPayload nested_wire_ext = 1000001;\n    }\n  }\n}\nimport\nlocal message LocalPayload {\n  string local_id = 1;\n  LegacyMode local_mode = 2;\n  extend WireSet {\n    LocalPayload local_wire_ext = 1000002;\n  }\n}\n")
-				}
-			} else {
-				activeLegacyBuf.WriteString("import\nexport message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\n" + legacyVisibilityPayloads)
-			}
-		case 2:
+		switch legacyBroken {
+		case legacyBrokenSwallowLegacyOuter:
+			activeLegacyBuf.WriteString("export message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\nexport message WireSet {\n  option message_set_wire_format = true;\n  extensions 4 to max;\n}\nimport\nexport message LegacyOuter {\n  message NestedPayload {\n    string nested_id = 1;\n    LegacyMode nested_mode = 2;\n    extend WireSet {\n      NestedPayload nested_wire_ext = 1000001;\n    }\n  }\n}\nlocal message LocalPayload {\n  string local_id = 1;\n  LegacyMode local_mode = 2;\n  extend WireSet {\n    LocalPayload local_wire_ext = 1000002;\n  }\n}\n")
+		case legacyBrokenSwallowLocalPayload:
+			activeLegacyBuf.WriteString("export message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\nexport message WireSet {\n  option message_set_wire_format = true;\n  extensions 4 to max;\n}\nexport message LegacyOuter {\n  message NestedPayload {\n    string nested_id = 1;\n    LegacyMode nested_mode = 2;\n    extend WireSet {\n      NestedPayload nested_wire_ext = 1000001;\n    }\n  }\n}\nimport\nlocal message LocalPayload {\n  string local_id = 1;\n  LegacyMode local_mode = 2;\n  extend WireSet {\n    LocalPayload local_wire_ext = 1000002;\n  }\n}\n")
+		case legacyBrokenSwallowLegacyMsg:
+			activeLegacyBuf.WriteString("import\nexport message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\n" + legacyVisibilityPayloads)
+		case legacyBrokenCrossKindDupEnum:
 			activeLegacyBuf.WriteString("export enum LegacyMsg {\n  DUP_KIND_ZERO = 0;\n}\nexport message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\n" + legacyVisibilityPayloads)
 		default:
 			activeLegacyBuf.WriteString("export message LegacyMsg {\n  string id = 1;\n  extensions 100 to 200;\n}\n" + legacyVisibilityPayloads)
@@ -1396,62 +2023,7 @@ extend google.protobuf.MessageOptions {
 		if useOptionImport {
 			impMod = "option "
 		}
-		var consumerBody string
-		var consumerTopTail string
-		switch consumerRefKind {
-		case 0:
-			consumerBody = "  option (acme.v1.mode_opt) = OPT_MODE_FAST;\n"
-		case 1:
-			consumerBody = "  option (acme.v1.legacy_opt) = LEGACY_FAST;\n"
-		case 2:
-			consumerBody = "  option (acme.v1.legacy_opt) = SHARED_VAL;\n"
-		case 3:
-			useOptionImport = false
-			impMod = ""
-			consumerBody = "  " + legacyPrefix + "LegacyMode f = 1 [default = SHARED_VAL];\n  " + legacyPrefix + "LegacyMsg m = 2;\n"
-		case 4:
-			useOptionImport = false
-			impMod = ""
-			if !nestedLegacyPayload {
-				consumerBody = "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LegacyMsg]: { id: \"x\" } };\n"
-				if rapid.Bool().Draw(rt, "dualRpcAndAny") {
-					consumerTopTail = "service ConsumerApi {\n  rpc Call(" + legacyPrefix + "LegacyMsg) returns (" + legacyPrefix + "LegacyMsg);\n}\n"
-				}
-			} else {
-				switch nestedPayloadVariant {
-				case 0:
-					consumerBody = "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LegacyOuter.NestedPayload]: { nested_id: \"x\", nested_mode: LEGACY_FAST } };\n"
-				case 1:
-					consumerBody = "  option (acme.v1.any_opt) = { [type.googleapis.com/" + legacyPrefix + "LocalPayload]: { local_id: \"x\", local_mode: LEGACY_FAST } };\n"
-				case 2:
-					consumerBody = "  option (acme.v1.wireset_opt) = { [" + legacyPrefix + "LegacyOuter.NestedPayload]: { nested_id: \"x\", nested_mode: LEGACY_FAST } };\n"
-				default:
-					consumerBody = "  option (acme.v1.wireset_opt) = { [" + legacyPrefix + "LocalPayload]: { local_id: \"x\", local_mode: LEGACY_FAST } };\n"
-				}
-			}
-		case 5:
-			if nestedLegacyPayload {
-				consumerBody = "  option (acme.v1.holder_opt).nested_sub.nested_enum_a = SHARED_FAST;\n"
-			} else {
-				consumerBody = "  option (acme.v1.holder_opt).field_a = SHARED_FAST;\n"
-			}
-		case 6:
-			if nestedLegacyPayload {
-				consumerBody = "  option (acme.v1.holder_opt) = { nested_sub: { nested_enum_a: SHARED_FAST, nested_tag: \"t\" } };\n"
-			} else {
-				consumerBody = "  option (acme.v1.holder_opt) = { field_a: SHARED_FAST };\n"
-			}
-		case 7:
-			consumerBody = "  option (acme.v1.alias_opt) = ALIAS_SECONDARY;\n"
-		case 8:
-			useOptionImport = false
-			impMod = ""
-			consumerTopTail = "extend " + legacyPrefix + "LegacyMsg {\n  int32 ext_on_legacy = 101;\n}\nservice ConsumerApi {\n  rpc Call(" + legacyPrefix + "LegacyMsg) returns (" + legacyPrefix + "LegacyMsg);\n}\n"
-		case 9:
-			consumerBody = "  option (acme.v1.holder_opt) = { [acme.v1.sub_ext]: \"v\" };\n"
-		case 10:
-			consumerBody = "  option (acme.v1.str_opt) = \"ok\";\n"
-		}
+		consumerBody, consumerTopTail := consumerSpec.render(legacyPrefix)
 		consumerSrc := []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/mid.proto\";\nimport " + impMod + "\"acme/opt.proto\";\nexport message Svc {\n" + consumerBody + "  acme.mid.MidCarrier mc = 99;\n}\n" + consumerTopTail)
 
 		wsBuild, err := New(Options{
@@ -1498,7 +2070,7 @@ extend google.protobuf.MessageOptions {
 			targetFDS := preRes.DescriptorSet()
 			if wireRoundTrip {
 				filtered := &descriptorpb.FileDescriptorSet{}
-				omitOptDep := useOptionImport && retentionSource && rapid.Bool().Draw(rt, "omitPlaceholderOptDep")
+				omitOptDep := useOptionImport && retentionSource && pkgSpec.omitPlaceholderOptDep
 				for _, fdp := range targetFDS.GetFile() {
 					if omitOptDep && (fdp.GetName() == "acme/opt.proto" || fdp.GetName() == "acme/legacy.proto") {
 						continue
@@ -1526,12 +2098,12 @@ extend google.protobuf.MessageOptions {
 			activeOptBuf.WriteString("edition = \"2024\";\npackage acme.v1;\nexport enum BrandNewEnum {\n  ZERO = 0;\n  OPT_MODE_FAST = 1;\n}\n")
 		} else {
 			activeOptBuf.WriteString("edition = \"2024\";\npackage acme.v1;\nimport \"google/protobuf/descriptor.proto\";\nimport \"google/protobuf/any.proto\";\n")
-			switch legacyImportDrift {
-			case 0:
+			switch driftSpec.mode {
+			case legacyDriftKeepPublic:
 				activeOptBuf.WriteString("import public \"acme/legacy.proto\";\n")
-			case 1:
+			case legacyDriftPrivate:
 				activeOptBuf.WriteString("import \"acme/legacy.proto\";\n")
-			case 2:
+			case legacyDriftOption:
 				activeOptBuf.WriteString("import option \"acme/legacy.proto\";\n")
 			}
 			activeOptBuf.WriteString("export enum OptMode {\n  OPT_MODE_UNSPECIFIED = 0;\n  OPT_MODE_FAST = 1;\n}\n")
@@ -1548,12 +2120,13 @@ extend google.protobuf.MessageOptions {
 			if optDupEnumAboveExt {
 				activeOptBuf.WriteString("export enum str_opt {\n  DUP_STR_ZERO = 0;\n}\nexport enum sub_ext {\n  DUP_SUB_ZERO = 0;\n}\n")
 			}
-			if legacyImportDrift <= 1 {
+			hasRuntimeLegacyInOpt := driftSpec.mode == legacyDriftKeepPublic || driftSpec.mode == legacyDriftPrivate
+			if hasRuntimeLegacyInOpt {
 				activeOptBuf.WriteString("export message UnusedOptMsg {\n  " + legacyPrefix + "LegacyMsg unused_item = 1;\n}\nextend google.protobuf.FieldOptions {\n  " + legacyPrefix + "LegacyMsg unused_fld_opt = 50099;\n}\n")
 			}
 			activeOptBuf.WriteString("extend OptHolder {\n  string sub_ext = 101" + retAttr + ";\n}\n")
 			activeOptBuf.WriteString("extend google.protobuf.MessageOptions {\n  OptMode mode_opt = 50001" + retAttr + ";\n")
-			if legacyImportDrift <= 1 {
+			if hasRuntimeLegacyInOpt {
 				activeOptBuf.WriteString("  " + legacyPrefix + "LegacyMode legacy_opt = 50002" + retAttr + ";\n")
 				activeOptBuf.WriteString("  " + legacyPrefix + "WireSet wireset_opt = 50007" + retAttr + ";\n")
 			}
@@ -1638,7 +2211,7 @@ extend google.protobuf.MessageOptions {
 				probeTarget{"shadow service LegacyMsg", "acme/a_shadow_legacy.proto", shadowLegacySrc, "service LegacyMsg", len("service ") + 2, "RenamedShadowLegacyService"},
 			)
 		}
-		if legacyBrokenMode == 2 {
+		if legacyBroken == legacyBrokenCrossKindDupEnum {
 			probes = append(probes,
 				probeTarget{"enum LegacyMsg", "acme/legacy.proto", activeLegacySrc, "export enum LegacyMsg", len("export enum ") + 2, "RenamedLegacyEnum"},
 			)
@@ -1691,13 +2264,14 @@ extend google.protobuf.MessageOptions {
 			}
 		}
 
-		pIdx1 := rapid.IntRange(0, len(probes)-1).Draw(rt, "probeIdx1")
-		pIdx2 := rapid.IntRange(0, len(probes)-1).Draw(rt, "probeIdx2")
-		selectedProbes := []probeTarget{probes[pIdx1]}
-		if pIdx2 != pIdx1 {
-			selectedProbes = append(selectedProbes, probes[pIdx2])
-		}
-		for _, pr := range selectedProbes {
+		seenProbeIdx := make(map[int]bool, len(probeFracs))
+		for _, pf := range probeFracs {
+			pIdx := scaleFrac(pf, len(probes))
+			if seenProbeIdx[pIdx] {
+				continue
+			}
+			seenProbeIdx[pIdx] = true
+			pr := probes[pIdx]
 			idx := bytes.Index(pr.src, []byte(pr.needle))
 			if idx < 0 {
 				rt.Fatalf("probe needle %q not found", pr.needle)
@@ -1706,8 +2280,8 @@ extend google.protobuf.MessageOptions {
 			roPrep, roPrepErr := snapRO.PrepareRename(pr.file, off)
 			prePrep, prePrepErr := snapPre.PrepareRename(pr.file, off)
 			if errors.Is(roPrepErr, ErrReadOnly) != errors.Is(prePrepErr, ErrReadOnly) {
-				rt.Fatalf("%s PrepareRename ErrReadOnly mismatch (refKind=%d retSrc=%v nested=%v/%d optImp=%v drift=%d sepPkg=%v broken=%d addSib=%v incImp=%v strip=%v wire=%v): RO=%v vs Pre=%v",
-					pr.name, consumerRefKind, retentionSource, nestedLegacyPayload, nestedPayloadVariant, useOptionImport, legacyImportDrift, separateLegacyPkg, legacyBrokenMode, overlayAddsCollidingSib, includeImportsInPreSet, stripSourceProtos, wireRoundTrip, roPrepErr, prePrepErr)
+				rt.Fatalf("%s PrepareRename ErrReadOnly mismatch (consumer=%s retSrc=%v optImp=%v drift=%d sepPkg=%v broken=%d addSib=%v incImp=%v strip=%v wire=%v): RO=%v vs Pre=%v",
+					pr.name, consumerSpec.label, retentionSource, useOptionImport, driftSpec.mode, separateLegacyPkg, legacyBroken, overlayAddsCollidingSib, includeImportsInPreSet, stripSourceProtos, wireRoundTrip, roPrepErr, prePrepErr)
 			}
 			selfName := pr.newName
 			if roPrep != nil && roPrep.Placeholder != "" {
@@ -1731,8 +2305,8 @@ extend google.protobuf.MessageOptions {
 			_, roRenErr := snapRO.Rename(pr.file, off, pr.newName)
 			_, preRenErr := snapPre.Rename(pr.file, off, pr.newName)
 			if errors.Is(roRenErr, ErrReadOnly) != errors.Is(preRenErr, ErrReadOnly) {
-				rt.Fatalf("%s Rename ErrReadOnly mismatch (refKind=%d retSrc=%v nested=%v/%d optImp=%v drift=%d sepPkg=%v broken=%d addSib=%v incImp=%v strip=%v wire=%v): RO=%v vs Pre=%v",
-					pr.name, consumerRefKind, retentionSource, nestedLegacyPayload, nestedPayloadVariant, useOptionImport, legacyImportDrift, separateLegacyPkg, legacyBrokenMode, overlayAddsCollidingSib, includeImportsInPreSet, stripSourceProtos, wireRoundTrip, roRenErr, preRenErr)
+				rt.Fatalf("%s Rename ErrReadOnly mismatch (consumer=%s retSrc=%v optImp=%v drift=%d sepPkg=%v broken=%d addSib=%v incImp=%v strip=%v wire=%v): RO=%v vs Pre=%v",
+					pr.name, consumerSpec.label, retentionSource, useOptionImport, driftSpec.mode, separateLegacyPkg, legacyBroken, overlayAddsCollidingSib, includeImportsInPreSet, stripSourceProtos, wireRoundTrip, roRenErr, preRenErr)
 			}
 		}
 	})
@@ -3795,6 +4369,7 @@ export message Use {
 		rtImpBothConsumer := []byte("edition = \"2024\";\npackage acme.app;\nimport \"acme/opt.proto\";\nexport message Svc {\n  option (acme.v1.rt_opt) = \"rt\";\n  option (acme.v1.src_opt) = \"src\";\n}\n")
 
 		buildStrippedConsumerSet := func(cSrc []byte) *descriptor.Set {
+			t.Helper()
 			wsB, bErr := New(Options{
 				Resolver: source.MustNewMap(map[string][]byte{
 					"acme/opt.proto":      cleanExtOptSrc,
@@ -4103,8 +4678,13 @@ export message Use {
 			t.Fatalf("Rename(scores -> ratings) edits in acme/use.proto = %d (%+v), want 1", got, scoresPlan.Changes)
 		}
 		keyInLitOff := bytes.Index(mapOptUseSrc, []byte("key: \"alpha\"")) + 1
-		if _, err := snapMapP3.PrepareRename("acme/use.proto", keyInLitOff); err == nil {
-			t.Fatalf("PrepareRename(synthetic map-entry key inside aggregate option) succeeded unexpectedly")
+		if _, err := snapMapP3.PrepareRename("acme/use.proto", keyInLitOff); !errors.Is(err, ErrRenameTarget) {
+			t.Fatalf("PrepareRename(synthetic map-entry key inside aggregate option) = %v, want ErrRenameTarget", err)
+		} else {
+			var rErr *RenameError
+			if !errors.As(err, &rErr) || rErr.Path != "acme/use.proto" {
+				t.Fatalf("PrepareRename(synthetic map-entry key) = %T (%+v), want *RenameError{Path: \"acme/use.proto\"}", err, rErr)
+			}
 		}
 		for _, synSym := range []struct {
 			fullName protoreflect.FullName
@@ -4115,8 +4695,14 @@ export message Use {
 			{"acme.v1.OptHolder.ScoresEntry.value", "int64"},
 			{"acme.p3.Item._opt_a", "other_oneof"},
 		} {
-			if _, sErr := snapMapP3.RenameSymbol(synSym.fullName, synSym.newName); sErr == nil {
-				t.Fatalf("RenameSymbol(synthetic %s -> %s) succeeded unexpectedly", synSym.fullName, synSym.newName)
+			if _, sErr := snapMapP3.RenameSymbol(synSym.fullName, synSym.newName); !errors.Is(sErr, ErrRenameTarget) {
+				t.Fatalf("RenameSymbol(synthetic %s -> %s) = %v, want ErrRenameTarget", synSym.fullName, synSym.newName, sErr)
+			} else {
+				var rErr *RenameError
+				if !errors.As(sErr, &rErr) || rErr.Target != string(synSym.fullName) {
+					t.Fatalf("RenameSymbol(synthetic %s -> %s) = %T (%+v), want *RenameError{Target: %q}",
+						synSym.fullName, synSym.newName, sErr, rErr, synSym.fullName)
+				}
 			}
 		}
 		if _, err := snapMapP3.RenameSymbol("acme.p3.Item.scores", "ScoresEntry"); err != nil {
@@ -5561,23 +6147,34 @@ enum E {
 func TestDirtyWorkspaceSlotPollutionAndConflictRepairRenameRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		roDirty := rapid.Bool().Draw(rt, "roDirty")
-		pollutePkgOpt := rapid.Bool().Draw(rt, "pollutePkgOpt")
-		polluteTypeOpt := rapid.Bool().Draw(rt, "polluteTypeOpt")
-		polluteWrongFieldOpt := rapid.Bool().Draw(rt, "polluteWrongFieldOpt")
-		injectTruncatedMap := rapid.Bool().Draw(rt, "injectTruncatedMap")
-		injectTruncatedOpt := rapid.Bool().Draw(rt, "injectTruncatedOpt")
-		injectCrossKindHolder := rapid.Bool().Draw(rt, "injectCrossKindHolder")
-		injectRepairableDup := rapid.Bool().Draw(rt, "injectRepairableDup")
+	type dirtyFaultKind uint8
+	const (
+		dirtyPollutePkgOpt dirtyFaultKind = iota
+		dirtyPolluteTypeOpt
+		dirtyPolluteWrongFieldOpt
+		dirtyTruncatedMap
+		dirtyTruncatedOpt
+		dirtyCrossKindHolder
+		dirtyRepairableDup
+	)
+	allFaults := []dirtyFaultKind{
+		dirtyPollutePkgOpt,
+		dirtyPolluteTypeOpt,
+		dirtyPolluteWrongFieldOpt,
+		dirtyTruncatedMap,
+		dirtyTruncatedOpt,
+		dirtyCrossKindHolder,
+		dirtyRepairableDup,
+	}
+	faultSetGen := rapid.SliceOfNDistinct(
+		rapid.SampledFrom(allFaults),
+		1,
+		len(allFaults),
+		rapid.ID[dirtyFaultKind],
+	)
+	triviaOpts := protogen.DefaultTriviaOptions()
 
-		// Ensure at least one dirty condition is active on every draw.
-		if !pollutePkgOpt && !polluteTypeOpt && !polluteWrongFieldOpt &&
-			!injectTruncatedMap && !injectTruncatedOpt && !injectCrossKindHolder && !injectRepairableDup {
-			pollutePkgOpt = true
-		}
-
-		depSrc := `syntax = "proto3";
+	baseDepSrc := `syntax = "proto3";
 package dep.v1;
 import "google/protobuf/descriptor.proto";
 
@@ -5593,6 +6190,28 @@ message DepMsg {
   int32 id = 1;
 }
 `
+	depSrcGen := rapid.OneOf(
+		rapid.Just(baseDepSrc),
+		rapid.Custom(func(rt *rapid.T) string {
+			return protogen.PerturbTrivia(rt, baseDepSrc, triviaOpts)
+		}),
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		roDirty := rapid.Bool().Draw(rt, "ro_dirty")
+		faultList := faultSetGen.Draw(rt, "dirty_faults")
+		depSrc := depSrcGen.Draw(rt, "dep_src")
+
+		hasFault := func(k dirtyFaultKind) bool {
+			return slices.Contains(faultList, k)
+		}
+		pollutePkgOpt := hasFault(dirtyPollutePkgOpt)
+		polluteTypeOpt := hasFault(dirtyPolluteTypeOpt)
+		polluteWrongFieldOpt := hasFault(dirtyPolluteWrongFieldOpt)
+		injectTruncatedMap := hasFault(dirtyTruncatedMap)
+		injectTruncatedOpt := hasFault(dirtyTruncatedOpt)
+		injectCrossKindHolder := hasFault(dirtyCrossKindHolder)
+		injectRepairableDup := hasFault(dirtyRepairableDup)
 		var app strings.Builder
 		app.WriteString(`syntax = "proto3";
 package app.v1;

@@ -175,75 +175,114 @@ extend google.protobuf.FeatureSet {
 }
 `)
 
+	type priorUtf8Mode uint8
+	const (
+		priorUtf8None priorUtf8Mode = iota
+		priorUtf8Clean
+		priorUtf8Swallowed
+	)
+	priorUtf8Gen := rapid.OneOf(
+		rapid.Just(priorUtf8None),
+		rapid.Just(priorUtf8Clean),
+		rapid.Just(priorUtf8Swallowed),
+	)
+
+	type visOptionForm uint8
+	const (
+		visFormDotted visOptionForm = iota
+		visFormAggregate
+		visFormAggregateWithAngleDecoy
+	)
+	visFormGen := rapid.OneOf(
+		rapid.Just(visFormDotted),
+		rapid.Just(visFormAggregate),
+		rapid.Just(visFormAggregateWithAngleDecoy),
+	)
+
+	type visOptionSpec struct {
+		vis           string
+		form          visOptionForm
+		swallowBefore bool
+	}
+	visOptGen := rapid.Custom(func(rt *rapid.T) visOptionSpec {
+		return visOptionSpec{
+			vis: rapid.SampledFrom([]string{
+				"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT", "BOGUS_VIS",
+			}).Draw(rt, "vis"),
+			form:          visFormGen.Draw(rt, "form"),
+			swallowBefore: rapid.Bool().Draw(rt, "swallow_before"),
+		}
+	})
+
 	rapid.Check(t, func(rt *rapid.T) {
 		ed := rapid.SampledFrom([]string{"2023", "2024", "2026"}).Draw(rt, "ed")
-		numOpts := rapid.IntRange(1, 3).Draw(rt, "numOpts")
-		useReadOnly := rapid.Bool().Draw(rt, "useReadOnly")
+		useReadOnly := rapid.Bool().Draw(rt, "use_read_only")
+		emptyDottedBefore := rapid.Bool().Draw(rt, "empty_dotted_before")
+		angleBracketInvalidOuterBefore := rapid.Bool().Draw(rt, "angle_invalid_outer_before")
+		pass2ParenBeforePass1 := rapid.Bool().Draw(rt, "pass2_paren_before_pass1")
+		priorUtf8 := priorUtf8Gen.Draw(rt, "prior_utf8")
+		optSpecs := rapid.SliceOfN(visOptGen, 1, 3).Draw(rt, "vis_opts")
+		lastOmittedSemi := rapid.Bool().Draw(rt, "last_omit_semi")
+		includeInnerDecoy := rapid.Bool().Draw(rt, "include_inner_decoy")
+
 		var depBuf strings.Builder
 		depBuf.WriteString(`edition = "` + ed + "\";\npackage dep.v1;\nimport \"google/protobuf/descriptor.proto\";\nimport \"ext/sub.proto\";\n")
 
 		firstVis := ""
 		sawFeatures := false
-		if rapid.Bool().Draw(rt, "emptyDottedBefore") {
+		if emptyDottedBefore {
 			depBuf.WriteString("option features.default_symbol_visibility =\n")
 		}
-		if rapid.Bool().Draw(rt, "angleBracketInvalidOuterBefore") {
+		if angleBracketInvalidOuterBefore {
 			depBuf.WriteString("option features = < default_symbol_visibility: LOCAL_ALL >;\n")
 		}
-		if rapid.Bool().Draw(rt, "pass2ParenBeforePass1") {
+		if pass2ParenBeforePass1 {
 			// Pass-2 parenthesized `(google.protobuf.FileOptions.features)` lexically before Pass-1
-			// `option features...` must only take effect if zero valid Pass-1 `features` options exist!
+			// `option features...` only takes effect if zero valid Pass-1 `features` options exist.
 			depBuf.WriteString("option (google.protobuf.FileOptions.features).utf8_validation = NONE;\n")
 		}
-		if rapid.Bool().Draw(rt, "priorUtf8Aggregate") {
-			if rapid.Bool().Draw(rt, "swallowPriorUtf8Agg") {
-				depBuf.WriteString("import\n")
-			}
+		switch priorUtf8 {
+		case priorUtf8Clean:
 			depBuf.WriteString("option features = { utf8_validation: VERIFY };\n")
+			sawFeatures = true
+		case priorUtf8Swallowed:
+			depBuf.WriteString("import\noption features = { utf8_validation: VERIFY };\n")
 			sawFeatures = true
 		}
 
-		lastOmittedSemi := false
-		for i := range numOpts {
-			vis := rapid.SampledFrom([]string{"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT", "BOGUS_VIS"}).Draw(rt, "vis")
-			useAggregate := rapid.Bool().Draw(rt, "useAggregate")
-			swallowBefore := rapid.Bool().Draw(rt, "swallowBefore")
-			omitSemi := i == numOpts-1 && rapid.Bool().Draw(rt, "omitSemi")
-			if omitSemi {
-				lastOmittedSemi = true
-			}
-			includeSubAngleDecoy := useAggregate && rapid.Bool().Draw(rt, "includeSubAngleDecoy")
-			if swallowBefore {
+		for i, spec := range optSpecs {
+			if spec.swallowBefore {
 				depBuf.WriteString("import\n")
 			}
-			if useAggregate {
+			switch spec.form {
+			case visFormAggregate, visFormAggregateWithAngleDecoy:
 				decoyField := ""
-				if includeSubAngleDecoy {
+				if spec.form == visFormAggregateWithAngleDecoy {
 					decoyField = "[ext.v1.ext_sub]: < default_symbol_visibility: EXPORT_ALL >, "
 				}
-				depBuf.WriteString("option features = { " + decoyField + "default_symbol_visibility: " + vis + " }")
-				if !sawFeatures && vis != "BOGUS_VIS" {
+				depBuf.WriteString("option features = { " + decoyField + "default_symbol_visibility: " + spec.vis + " }")
+				if !sawFeatures && spec.vis != "BOGUS_VIS" {
 					sawFeatures = true
 					if firstVis == "" {
-						firstVis = vis
+						firstVis = spec.vis
 					}
 				}
-			} else {
-				depBuf.WriteString("option features.default_symbol_visibility = " + vis)
-				if vis != "BOGUS_VIS" {
+			default:
+				depBuf.WriteString("option features.default_symbol_visibility = " + spec.vis)
+				if spec.vis != "BOGUS_VIS" {
 					sawFeatures = true
 					if firstVis == "" {
-						firstVis = vis
+						firstVis = spec.vis
 					}
 				}
 			}
+			omitSemi := i == len(optSpecs)-1 && lastOmittedSemi
 			if !omitSemi {
 				depBuf.WriteByte(';')
 			}
 			depBuf.WriteByte('\n')
 		}
-		// Decoy inside message braces (including after a broken line) must NEVER override file-level visibility.
-		includeInnerDecoy := rapid.Bool().Draw(rt, "includeInnerDecoy")
+		// Decoy inside message braces (including after a broken line) must never override file-level visibility.
 		if includeInnerDecoy {
 			decoyVis := "EXPORT_ALL"
 			if firstVis == "EXPORT_ALL" {
@@ -300,6 +339,7 @@ extend google.protobuf.FeatureSet {
 
 		appStr := string(appSrc)
 		checkSuggested := func(needle string, delta int, wantVisible bool) {
+			rt.Helper()
 			off := strings.Index(appStr, needle) + delta
 			got, sErr := snap.SuggestedImports("app/v1/use.proto", off)
 			if sErr != nil {
@@ -500,32 +540,153 @@ package dep.v1;
 export message google {}
 `)
 
-	baseOracleWS, err := New(Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"ext/feat.proto":      extFeatSrc,
-			"shadow/google.proto": shadowGoogleSrc,
-			"dep/v1/vis.proto":    []byte("edition = \"2024\";\npackage dep.v1;\n"),
-			"oracle/probe.proto":  []byte("edition = \"2024\";\npackage oracle.v1;\n"),
-		}),
-		Files:                  []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto", "oracle/probe.proto"},
-		IncludeStandardImports: true,
+	type descImportMode uint8
+	const (
+		descImportNone descImportMode = iota
+		descImportRegular
+		descImportRegularWithExtend
+		descImportOption
+	)
+	descImportGen := rapid.OneOf(
+		rapid.Just(descImportNone),
+		rapid.Just(descImportRegular),
+		rapid.Just(descImportRegularWithExtend),
+		rapid.Just(descImportOption),
+	)
+
+	type googleShadowMode uint8
+	const (
+		googleShadowNone googleShadowMode = iota
+		googleShadowLocalMsg
+		googleShadowSubPkgFeatureSet
+		googleShadowImportedMsg
+	)
+	googleShadowGen := rapid.OneOf(
+		rapid.Just(googleShadowNone),
+		rapid.Just(googleShadowLocalMsg),
+		rapid.Just(googleShadowSubPkgFeatureSet),
+		rapid.Just(googleShadowImportedMsg),
+	)
+
+	visTokGen := rapid.SampledFrom([]string{
+		"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT",
+		"DEFAULT_SYMBOL_VISIBILITY_UNKNOWN", "BOGUS_VIS",
+		"0", "1", "2", "3", "4", "99", "-1", "0x1", "0x3",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseEditWS, err := New(Options{
-		Resolver: source.MustNewMap(map[string][]byte{
-			"ext/feat.proto":      extFeatSrc,
-			"shadow/google.proto": shadowGoogleSrc,
-			"dep/v1/vis.proto":    []byte("edition = \"2024\";\npackage dep.v1;\n"),
-			"app/v1/use.proto":    []byte("edition = \"2024\";\npackage app.v1;\n"),
-		}),
-		Files:                  []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto", "app/v1/use.proto"},
-		IncludeStandardImports: true,
+	utf8TokGen := rapid.SampledFrom([]string{
+		"VERIFY", "NONE", "UTF8_VALIDATION_UNKNOWN", "0", "2", "3",
 	})
-	if err != nil {
-		t.Fatal(err)
+
+	type stmtRenderFn func(depPkg string) string
+	stmtBodyGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features = { default_symbol_visibility: " + v + " }"
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features.default_symbol_visibility = " + v
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features = { [dep.v1.unknown_ext]: 1, default_symbol_visibility: " + v + " }"
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(depPkg string) string {
+				return "option features = { [type.googleapis.com/" + depPkg + ".TopDefault]: {}, default_symbol_visibility: " + v + " }"
+			}
+		}),
+		rapid.Just(stmtRenderFn(func(string) string {
+			return "option features.(dep.v1.unknown_ext) = 1"
+		})),
+		rapid.Just(stmtRenderFn(func(string) string {
+			return "option features.(ext.v1.ext_feat).flag = 1"
+		})),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features = { [ext.v1.ext_feat]: { flag: 1 }, default_symbol_visibility: " + v + " }"
+			}
+		}),
+		rapid.Just(stmtRenderFn(func(depPkg string) string {
+			return "option features.(" + depPkg + ".same_file_feat) = 1"
+		})),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			u := utf8TokGen.Draw(rt, "utf8_tok")
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features = { utf8_validation: " + u + ", default_symbol_visibility: " + v + " }"
+			}
+		}),
+		rapid.Just(stmtRenderFn(func(string) string {
+			return "option features.utf8_validation = UTF8_VALIDATION_UNKNOWN"
+		})),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option (google.protobuf.FileOptions.features).default_symbol_visibility = " + v
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features.(google.protobuf.FeatureSet.default_symbol_visibility) = " + v
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) stmtRenderFn {
+			v := visTokGen.Draw(rt, "vis_tok")
+			return func(string) string {
+				return "option features.(FeatureSet.default_symbol_visibility) = " + v
+			}
+		}),
+	)
+
+	type recoverWrapSpec struct {
+		prefix string
+		term   string
 	}
+	recoverGen := rapid.OneOf(
+		rapid.Just(recoverWrapSpec{prefix: "", term: ";"}),
+		rapid.Just(recoverWrapSpec{prefix: "import\n", term: ";"}),
+		rapid.Just(recoverWrapSpec{prefix: "option features.(pb.go).api_level =\n", term: ";"}),
+		rapid.Just(recoverWrapSpec{prefix: "", term: ""}),
+		rapid.Just(recoverWrapSpec{prefix: "import \"typing_incomplete\n", term: ";"}),
+		rapid.Just(recoverWrapSpec{prefix: "option go_package = \"esc\\\"\n", term: ";"}),
+	)
+
+	type oracleStmtSpec struct {
+		render  stmtRenderFn
+		recover recoverWrapSpec
+	}
+	stmtGen := rapid.Custom(func(rt *rapid.T) oracleStmtSpec {
+		return oracleStmtSpec{
+			render:  stmtBodyGen.Draw(rt, "stmt_body"),
+			recover: recoverGen.Draw(rt, "stmt_recover"),
+		}
+	})
+
+	type trailingFaultMode uint8
+	const (
+		trailingFaultNone trailingFaultMode = iota
+		trailingFaultTypingMsg
+		trailingFaultSwallowedDecoy
+		trailingFaultStrayNumber
+		trailingFaultIncompleteFeaturesDot
+	)
+	trailingFaultGen := rapid.OneOf(
+		rapid.Just(trailingFaultNone),
+		rapid.Just(trailingFaultTypingMsg),
+		rapid.Just(trailingFaultSwallowedDecoy),
+		rapid.Just(trailingFaultStrayNumber),
+		rapid.Just(trailingFaultIncompleteFeaturesDot),
+	)
 
 	rapid.Check(t, func(rt *rapid.T) {
 		ed := rapid.SampledFrom([]string{
@@ -533,15 +694,15 @@ export message google {}
 			"MAX", "99997_TEST_ONLY", "1_TEST_ONLY", "LEGACY", "UNSTABLE", "202",
 		}).Draw(rt, "ed")
 		atLeast2024Syntax := ed == "2024" || ed == "2026" || ed == "UNSTABLE" || ed == "99997_TEST_ONLY" || ed == "MAX"
-		useReadOnly := rapid.Bool().Draw(rt, "useReadOnly")
-		importDescKind := rapid.IntRange(0, 2).Draw(rt, "importDescKind") // 0=none, 1=import, 2=import option (2024+)
-		shadowKind := rapid.IntRange(0, 3).Draw(rt, "shadowKind")         // 0=none, 1=local google, 2=google.protobuf.sub FeatureSet, 3=imported google
-		depHasExtend := importDescKind == 1 && rapid.Bool().Draw(rt, "depHasExtend")
-		importExtFeat := rapid.Bool().Draw(rt, "importExtFeat")
-		numStmts := rapid.IntRange(1, 3).Draw(rt, "numStmts")
+		useReadOnly := rapid.Bool().Draw(rt, "use_read_only")
+		descImp := descImportGen.Draw(rt, "desc_import")
+		shadowKind := googleShadowGen.Draw(rt, "google_shadow")
+		importExtFeat := rapid.Bool().Draw(rt, "import_ext_feat")
+		stmts := rapid.SliceOfN(stmtGen, 1, 3).Draw(rt, "stmts")
+		trailingErr := trailingFaultGen.Draw(rt, "trailing_fault")
 
 		depPkg := "dep.v1"
-		if shadowKind == 2 {
+		if shadowKind == googleShadowSubPkgFeatureSet {
 			depPkg = "google.protobuf.sub"
 		}
 
@@ -551,10 +712,10 @@ export message google {}
 			dirtyBuf.WriteString(s)
 		}
 		writeBoth(`edition = "` + ed + "\";\npackage " + depPkg + ";\n")
-		switch importDescKind {
-		case 1:
+		switch descImp {
+		case descImportRegular, descImportRegularWithExtend:
 			writeBoth("import \"google/protobuf/descriptor.proto\";\n")
-		case 2:
+		case descImportOption:
 			if atLeast2024Syntax {
 				writeBoth("import option \"google/protobuf/descriptor.proto\";\n")
 			}
@@ -562,21 +723,21 @@ export message google {}
 		if importExtFeat {
 			writeBoth("import \"ext/feat.proto\";\n")
 		}
-		if shadowKind == 3 && depPkg == "dep.v1" {
+		if shadowKind == googleShadowImportedMsg && depPkg == "dep.v1" {
 			writeBoth("import \"shadow/google.proto\";\n")
 		}
-		if depHasExtend {
+		if descImp == descImportRegularWithExtend {
 			writeBoth("extend google.protobuf.MessageOptions { string dep_marker = 50901; }\n")
 			writeBoth("extend google.protobuf.FeatureSet { int32 same_file_feat = 9992 [retention = RETENTION_RUNTIME, targets = TARGET_TYPE_FILE, feature_support = { edition_introduced: EDITION_2023 }, edition_defaults = { edition: EDITION_LEGACY, value: \"0\" }]; }\n")
 		}
 		switch shadowKind {
-		case 1:
+		case googleShadowLocalMsg:
 			if !atLeast2024Syntax {
 				writeBoth("message google {}\n")
 			} else {
 				writeBoth("export message google {}\n")
 			}
-		case 2:
+		case googleShadowSubPkgFeatureSet:
 			if !atLeast2024Syntax {
 				writeBoth("message FeatureSet {}\n")
 			} else {
@@ -584,64 +745,13 @@ export message google {}
 			}
 		}
 
-		for range numStmts {
-			kind := rapid.IntRange(0, 12).Draw(rt, "stmtKind")
-			recoverMode := rapid.IntRange(0, 5).Draw(rt, "recoverMode") // 0=clean, 1=import\n, 2=option features.x =\n, 3=omit ';', 4=unclosed import string, 5=unclosed escaped-quote option string
-			visTok := rapid.SampledFrom([]string{
-				"EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT",
-				"DEFAULT_SYMBOL_VISIBILITY_UNKNOWN", "BOGUS_VIS",
-				"0", "1", "2", "3", "4", "99", "-1", "0x1", "0x3",
-			}).Draw(rt, "visTok")
-			var stmtCore string
-			switch kind {
-			case 0:
-				stmtCore = "option features = { default_symbol_visibility: " + visTok + " }"
-			case 1:
-				stmtCore = "option features.default_symbol_visibility = " + visTok
-			case 2:
-				stmtCore = "option features = { [dep.v1.unknown_ext]: 1, default_symbol_visibility: " + visTok + " }"
-			case 3:
-				stmtCore = "option features = { [type.googleapis.com/" + depPkg + ".TopDefault]: {}, default_symbol_visibility: " + visTok + " }"
-			case 4:
-				stmtCore = "option features.(dep.v1.unknown_ext) = 1"
-			case 5:
-				stmtCore = "option features.(ext.v1.ext_feat).flag = 1"
-			case 6:
-				stmtCore = "option features = { [ext.v1.ext_feat]: { flag: 1 }, default_symbol_visibility: " + visTok + " }"
-			case 7:
-				stmtCore = "option features.(" + depPkg + ".same_file_feat) = 1"
-			case 8:
-				utf8Tok := rapid.SampledFrom([]string{"VERIFY", "NONE", "UTF8_VALIDATION_UNKNOWN", "0", "2", "3"}).Draw(rt, "utf8Tok")
-				stmtCore = "option features = { utf8_validation: " + utf8Tok + ", default_symbol_visibility: " + visTok + " }"
-			case 9:
-				stmtCore = "option features.utf8_validation = UTF8_VALIDATION_UNKNOWN"
-			case 10:
-				stmtCore = "option (google.protobuf.FileOptions.features).default_symbol_visibility = " + visTok
-			case 11:
-				stmtCore = "option features.(google.protobuf.FeatureSet.default_symbol_visibility) = " + visTok
-			case 12:
-				stmtCore = "option features.(FeatureSet.default_symbol_visibility) = " + visTok
-			}
+		for _, st := range stmts {
+			stmtCore := st.render(depPkg)
 			cleanBuf.WriteString(stmtCore + ";\n")
-			switch recoverMode {
-			case 1:
-				dirtyBuf.WriteString("import\n")
-			case 2:
-				dirtyBuf.WriteString("option features.(pb.go).api_level =\n")
-			case 4:
-				dirtyBuf.WriteString("import \"typing_incomplete\n")
-			case 5:
-				dirtyBuf.WriteString("option go_package = \"esc\\\"\n")
-			}
-			if recoverMode == 3 {
-				dirtyBuf.WriteString(stmtCore + "\n")
-			} else {
-				dirtyBuf.WriteString(stmtCore + ";\n")
-			}
+			dirtyBuf.WriteString(st.recover.prefix + stmtCore + st.recover.term + "\n")
 		}
 
-		trailingErr := rapid.IntRange(0, 4).Draw(rt, "trailingSyntaxError")
-		if trailingErr == 3 {
+		if trailingErr == trailingFaultStrayNumber {
 			if strings.HasSuffix(dirtyBuf.String(), ";\n") {
 				for _, buf := range []*strings.Builder{&cleanBuf, &dirtyBuf} {
 					s := strings.TrimRight(buf.String(), "\n")
@@ -658,29 +768,35 @@ export message google {}
 			writeBoth("export message ClashMsgFirst {}\nlocal enum ClashMsgFirst { CLASH_M_ZERO = 0; }\n")
 			writeBoth("local enum ClashEnumFirst { CLASH_E_ZERO = 0; }\nexport message ClashEnumFirst {}\n")
 		}
+		hasDecoyCarrier := trailingErr == trailingFaultSwallowedDecoy
 		switch trailingErr {
-		case 1:
+		case trailingFaultTypingMsg:
 			writeBoth("message TypingNow\n")
-		case 2:
+		case trailingFaultSwallowedDecoy:
 			dirtyBuf.WriteString("import\nmessage DecoyCarrier {\n  option features.message_encoding = DELIMITED;\n}\n")
 			cleanBuf.WriteString("message DecoyCarrier {\n  option features.message_encoding = DELIMITED;\n}\n")
-		case 4:
+		case trailingFaultIncompleteFeaturesDot:
 			writeBoth("option features.\n")
 		}
 		cleanOracleSrc := []byte(cleanBuf.String())
 		depSrc := []byte(dirtyBuf.String())
 
-		// Compiler ground truth: check whether referencing TopDefault or NestedDefault from another file triggers CodeSymbolVisibility.
+		// Compiler ground truth in an isolated per-trial Workspace: check whether referencing TopDefault or NestedDefault from another file triggers CodeSymbolVisibility.
 		oracleProbe := []byte("edition = \"2024\";\npackage oracle.v1;\nimport \"dep/v1/vis.proto\";\nexport message Probe {\n  ." + depPkg + ".TopDefault f_top = 1;\n  ." + depPkg + ".TopDefault.NestedDefault f_nested = 2;\n}\n")
-		oracleSnap, err := baseOracleWS.Snapshot().Update("dep/v1/vis.proto", cleanOracleSrc)
+		oracleWS, err := New(Options{
+			Resolver: source.MustNewMap(map[string][]byte{
+				"ext/feat.proto":      extFeatSrc,
+				"shadow/google.proto": shadowGoogleSrc,
+				"dep/v1/vis.proto":    cleanOracleSrc,
+				"oracle/probe.proto":  oracleProbe,
+			}),
+			Files:                  []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto", "oracle/probe.proto"},
+			IncludeStandardImports: true,
+		})
 		if err != nil {
 			rt.Fatal(err)
 		}
-		oracleSnap, err = oracleSnap.Update("oracle/probe.proto", oracleProbe)
-		if err != nil {
-			rt.Fatal(err)
-		}
-		oracleRes, err := oracleSnap.Compile([]string{"oracle/probe.proto"}, CompileOptions{Partial: true})
+		oracleRes, err := oracleWS.Snapshot().Compile([]string{"oracle/probe.proto"}, CompileOptions{Partial: true})
 		if oracleRes == nil {
 			rt.Fatalf("Compile oracle returned nil result: %v", err)
 		}
@@ -707,19 +823,19 @@ export message google {}
 			if !callerImportsDep {
 				appBuf.WriteString("  " + depPkg + ".TopDefault f_sug_top = 1;\n")
 				appBuf.WriteString("  " + depPkg + ".TopDefault.NestedDefault f_sug_nested = 2;\n")
-				if trailingErr == 2 {
+				if hasDecoyCarrier {
 					appBuf.WriteString("  " + depPkg + ".DecoyCarrier f_sug_decoy = 3;\n")
 				}
 			}
 			appBuf.WriteString("  option (app.v1.any_opt) = { [type.googleapis.com/" + depPkg + ".Top\n")
 			appBuf.WriteString("  };\n")
-			if trailingErr == 2 {
+			if hasDecoyCarrier {
 				appBuf.WriteString("  option (app.v1.any_opt) = { [type.googleapis.com/" + depPkg + ".Decoy\n")
 				appBuf.WriteString("  };\n")
 			}
 			appBuf.WriteString("  " + depPkg + ".Top\n")
 			appBuf.WriteString("  " + depPkg + ".TopDefault.Nested\n")
-			if trailingErr == 2 {
+			if hasDecoyCarrier {
 				appBuf.WriteString("  " + depPkg + ".Decoy\n")
 			}
 			if atLeast2024Syntax {
@@ -729,34 +845,26 @@ export message google {}
 			appSrc := []byte(appBuf.String())
 			appStr := string(appSrc)
 
-			var snap *Snapshot
-			if useReadOnly {
-				ws, wErr := New(Options{
-					Resolver: source.MustNewMap(map[string][]byte{
-						"ext/feat.proto":      extFeatSrc,
-						"shadow/google.proto": shadowGoogleSrc,
-						"dep/v1/vis.proto":    depSrc,
-						"app/v1/use.proto":    appSrc,
-					}),
-					Files:                  []string{"app/v1/use.proto"},
-					ReadOnlyFiles:          []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto"},
-					IncludeStandardImports: true,
-				})
-				if wErr != nil {
-					rt.Fatal(wErr)
-				}
-				snap = ws.Snapshot()
-			} else {
-				var uErr error
-				snap, uErr = baseEditWS.Snapshot().Update("dep/v1/vis.proto", depSrc)
-				if uErr != nil {
-					rt.Fatal(uErr)
-				}
-				snap, uErr = snap.Update("app/v1/use.proto", appSrc)
-				if uErr != nil {
-					rt.Fatal(uErr)
-				}
+			wsOpts := Options{
+				Resolver: source.MustNewMap(map[string][]byte{
+					"ext/feat.proto":      extFeatSrc,
+					"shadow/google.proto": shadowGoogleSrc,
+					"dep/v1/vis.proto":    depSrc,
+					"app/v1/use.proto":    appSrc,
+				}),
+				IncludeStandardImports: true,
 			}
+			if useReadOnly {
+				wsOpts.Files = []string{"app/v1/use.proto"}
+				wsOpts.ReadOnlyFiles = []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto"}
+			} else {
+				wsOpts.Files = []string{"ext/feat.proto", "shadow/google.proto", "dep/v1/vis.proto", "app/v1/use.proto"}
+			}
+			ws, wErr := New(wsOpts)
+			if wErr != nil {
+				rt.Fatal(wErr)
+			}
+			snap := ws.Snapshot()
 
 			if !callerImportsDep {
 				topSugOff := strings.Index(appStr, depPkg+".TopDefault f_sug_top") + len(depPkg+".") + 2
@@ -775,7 +883,7 @@ export message google {}
 				if (len(gotNestSug) > 0) != wantNestedVisible {
 					rt.Fatalf("SuggestedImports(NestedDefault) = %v, wantVisible=%v for dep:\n%s", gotNestSug, wantNestedVisible, depSrc)
 				}
-				if trailingErr == 2 {
+				if hasDecoyCarrier {
 					decoySugOff := strings.Index(appStr, depPkg+".DecoyCarrier f_sug_decoy") + len(depPkg+".") + 2
 					gotDecoySug, err := snap.SuggestedImports("app/v1/use.proto", decoySugOff)
 					if err != nil {
@@ -826,7 +934,7 @@ export message google {}
 					callerImportsDep, useReadOnly, hasLabelSuffix(anyItems, "TopDefault]"), wantTopVisible, depSrc)
 			}
 
-			if trailingErr == 2 {
+			if hasDecoyCarrier {
 				decoyCompOff := strings.Index(appStr, "  "+depPkg+".Decoy\n") + len("  "+depPkg+".Decoy")
 				decoyItems, err := snap.Completions("app/v1/use.proto", decoyCompOff)
 				if err != nil {

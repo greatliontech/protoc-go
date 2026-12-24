@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -431,60 +433,314 @@ export message Item {
 	}
 }
 
+type fatalCheckTB interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+func scaleFrac(coord uint16, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return int((uint64(coord) * uint64(n)) >> 16)
+}
+
+func assertLocateProbeInvariants(
+	tb fatalCheckTB,
+	snap *Snapshot,
+	path string,
+	srcLen int,
+	offset int,
+	includeDecl bool,
+	requireRoundTrip bool,
+) {
+	tb.Helper()
+
+	loc, err := snap.Locate(path, offset)
+	if err != nil {
+		tb.Fatalf("Locate(%s, %d) error: %v", path, offset, err)
+	}
+	if loc.TokenSpan.Start < 0 || loc.TokenSpan.End < loc.TokenSpan.Start || loc.TokenSpan.End > srcLen {
+		tb.Fatalf("Locate(%s, %d) invalid TokenSpan %v for len %d", path, offset, loc.TokenSpan, srcLen)
+	}
+	if loc.RefSpan.Start < 0 || loc.RefSpan.End < loc.RefSpan.Start || loc.RefSpan.End > srcLen {
+		tb.Fatalf("Locate(%s, %d) invalid RefSpan %v for len %d", path, offset, loc.RefSpan, srcLen)
+	}
+
+	defs, err := snap.Definition(path, offset)
+	if err != nil {
+		tb.Fatalf("Definition(%s, %d) error: %v", path, offset, err)
+	}
+	for _, d := range defs {
+		dSrc, rErr := snap.ReadFile(d.File)
+		if rErr != nil {
+			tb.Fatalf("Definition(%s, %d) target file %s unreadable: %v", path, offset, d.File, rErr)
+		}
+		if d.Span.Start < 0 || d.NameSpan.Start < d.Span.Start ||
+			d.NameSpan.End < d.NameSpan.Start || d.NameSpan.End > d.Span.End ||
+			d.Span.End > len(dSrc) {
+			tb.Fatalf("Definition(%s, %d) out-of-bounds Location %+v (len=%d)", path, offset, d, len(dSrc))
+		}
+	}
+
+	refs, err := snap.References(path, offset, includeDecl)
+	if err != nil {
+		tb.Fatalf("References(%s, %d, %v) error: %v", path, offset, includeDecl, err)
+	}
+	for i, r := range refs {
+		rSrc, rErr := snap.ReadFile(r.File)
+		if rErr != nil {
+			tb.Fatalf("References(%s, %d) file %s unreadable: %v", path, offset, r.File, rErr)
+		}
+		if r.Span.Start < 0 || r.NameSpan.Start < r.Span.Start ||
+			r.NameSpan.End < r.NameSpan.Start || r.NameSpan.End > r.Span.End ||
+			r.Span.End > len(rSrc) {
+			tb.Fatalf("References(%s, %d) out-of-bounds Location %+v (len=%d)", path, offset, r, len(rSrc))
+		}
+		if i > 0 {
+			prev := refs[i-1]
+			if r.File < prev.File || (r.File == prev.File && r.Span.Start < prev.Span.Start) {
+				tb.Fatalf("References(%s, %d) not sorted: %+v before %+v", path, offset, prev, r)
+			}
+			if r.File == prev.File && loc.Kind != TargetImport && r.NameSpan.Start < prev.NameSpan.End {
+				tb.Fatalf("References(%s, %d) overlapping NameSpans in %s: %+v and %+v", path, offset, r.File, prev, r)
+			}
+		}
+	}
+
+	highlights, err := snap.DocumentHighlights(path, offset)
+	if err != nil {
+		tb.Fatalf("DocumentHighlights(%s, %d) error: %v", path, offset, err)
+	}
+	for i, h := range highlights {
+		if h.Span.Start < 0 || h.Span.End <= h.Span.Start || h.Span.End > srcLen {
+			tb.Fatalf("DocumentHighlights(%s, %d)[%d] out-of-bounds %+v (len=%d)", path, offset, i, h, srcLen)
+		}
+		if h.Kind.String() == "unknown" {
+			tb.Fatalf("DocumentHighlights(%s, %d)[%d] unknown kind %v", path, offset, i, h.Kind)
+		}
+		if i > 0 && h.Span.Start < highlights[i-1].Span.End {
+			tb.Fatalf("DocumentHighlights(%s, %d) not sorted/disjoint: %+v before %+v",
+				path, offset, highlights[i-1], h)
+		}
+	}
+
+	if !requireRoundTrip {
+		return
+	}
+
+	switch loc.Kind {
+	case TargetSymbolDecl, TargetSymbolRef:
+		if loc.Symbol == nil {
+			return
+		}
+		if len(defs) != 1 {
+			tb.Fatalf("clean schema Definition(%s, %d) on %s = %d defs, want 1",
+				path, offset, loc.Symbol.FullName, len(defs))
+		}
+		defLoc, lErr := snap.Locate(defs[0].File, defs[0].NameSpan.Start)
+		if lErr != nil {
+			tb.Fatalf("Locate(def %s:%d): %v", defs[0].File, defs[0].NameSpan.Start, lErr)
+		}
+		if defLoc.Kind != TargetSymbolDecl || defLoc.Symbol == nil ||
+			defLoc.Symbol.File != defs[0].File || defLoc.Symbol.NameSpan != defs[0].NameSpan {
+			tb.Fatalf("Definition round-trip mismatch at %s:%d: got %+v (sym=%+v), want decl at %+v",
+				defs[0].File, defs[0].NameSpan, defLoc, defLoc.Symbol, defs[0])
+		}
+		for _, r := range refs {
+			rLoc, rErr := snap.Locate(r.File, r.NameSpan.Start)
+			if rErr != nil {
+				tb.Fatalf("Locate(ref %s:%d): %v", r.File, r.NameSpan.Start, rErr)
+			}
+			if (rLoc.Kind != TargetSymbolDecl && rLoc.Kind != TargetSymbolRef) ||
+				rLoc.Symbol == nil ||
+				rLoc.Symbol.File != defs[0].File ||
+				rLoc.Symbol.NameSpan != defs[0].NameSpan {
+				tb.Fatalf("Reference %+v did not Locate back to %+v: got kind=%v sym=%+v",
+					r, defs[0], rLoc.Kind, rLoc.Symbol)
+			}
+		}
+
+	case TargetPackage:
+		for _, d := range defs {
+			dLoc, lErr := snap.Locate(d.File, d.NameSpan.Start)
+			if lErr != nil || dLoc.Kind != TargetPackage || dLoc.PackageName != loc.PackageName {
+				tb.Fatalf("Package Definition %+v Locate = (%+v, %v), want package %s",
+					d, dLoc, lErr, loc.PackageName)
+			}
+		}
+		for _, r := range refs {
+			rLoc, rErr := snap.Locate(r.File, r.NameSpan.Start)
+			if rErr != nil || rLoc.Kind != TargetPackage || rLoc.PackageName != loc.PackageName {
+				tb.Fatalf("Package Reference %+v Locate = (%+v, %v), want package %s",
+					r, rLoc, rErr, loc.PackageName)
+			}
+		}
+
+	case TargetImport:
+		for _, r := range refs {
+			if r.File == loc.ImportPath {
+				continue
+			}
+			rLoc, rErr := snap.Locate(r.File, r.NameSpan.Start)
+			if rErr != nil || rLoc.Kind != TargetImport || rLoc.ImportPath != loc.ImportPath {
+				tb.Fatalf("Import Reference %+v Locate = (%+v, %v), want import %s",
+					r, rLoc, rErr, loc.ImportPath)
+			}
+		}
+	}
+}
+
 func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		body := rapid.SampledFrom([]string{
-			"syntax = \"proto3\";\npackage p;\nmessage A { int32 x = 1; }\nmessage B { A a = 1; }\n",
-			"edition = \"2024\";\npackage p.q;\nexport enum E { E_Z = 0; }\nexport message M {\n  E e = 1;\n  unterminated_line.",
-			"",
-			"// comment only\n",
-		}).Draw(rt, "src")
-
+	// Deterministic degenerate empty and comment-only boundary sweeps.
+	for _, body := range []string{"", "// comment only\n", "/* block */"} {
 		ws, err := New(Options{
 			Resolver:               source.MustNewMap(map[string][]byte{"f.proto": []byte(body)}),
 			Files:                  []string{"f.proto"},
 			IncludeStandardImports: true,
 		})
 		if err != nil {
+			t.Fatalf("New(degenerate): %v", err)
+		}
+		snap := ws.Snapshot()
+		for off := -4; off <= len(body)+4; off++ {
+			assertLocateProbeInvariants(t, snap, "f.proto", len(body), off, true, false)
+		}
+		if unused, uErr := snap.UnusedImports("f.proto"); uErr != nil || len(unused) != 0 {
+			t.Fatalf("UnusedImports(degenerate) = (%v, %v), want empty", unused, uErr)
+		}
+	}
+
+	type locateScenario struct {
+		files   map[string][]byte
+		entries []string
+		clean   bool
+	}
+
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 3
+	dagCfg.MaxImportsPerFile = 2
+	dagCfg.AllowOptionImports = true
+	dagCfg.IncludeComments = true
+	dagCfg.AST.IncludeComments = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
+
+	draftCfg := protogen.DefaultDraftConfig()
+	draftCfg.AST.Path = "gen/draft.proto"
+	draftCfg.AST.IncludeComments = true
+	draftGen := protogen.SpliceDraftFaults(draftCfg)
+
+	cleanScenGen := rapid.Custom(func(rt *rapid.T) locateScenario {
+		dag := dagGen.Draw(rt, "clean_dag")
+		return locateScenario{
+			files:   dag.SourceMap(),
+			entries: slices.Clone(dag.EntryPaths),
+			clean:   true,
+		}
+	})
+	draftScenGen := rapid.Custom(func(rt *rapid.T) locateScenario {
+		dag := dagGen.Draw(rt, "base_dag")
+		draft := draftGen.Draw(rt, "draft_file")
+		files := dag.SourceMap()
+		files["gen/draft.proto"] = []byte(draft.BrokenSource)
+		entries := append(slices.Clone(dag.EntryPaths), "gen/draft.proto")
+		return locateScenario{
+			files:   files,
+			entries: entries,
+			clean:   false,
+		}
+	})
+	scenGen := rapid.OneOf(cleanScenGen, draftScenGen)
+
+	type locateProbeSpec struct {
+		fileFrac    uint16
+		offsetMode  int
+		offsetFrac  uint16
+		includeDecl bool
+	}
+	probeGen := rapid.Custom(func(rt *rapid.T) locateProbeSpec {
+		return locateProbeSpec{
+			fileFrac:    rapid.Uint16().Draw(rt, "file_frac"),
+			offsetMode:  rapid.SampledFrom([]int{0, -1, -4, 1, 4}).Draw(rt, "offset_mode"),
+			offsetFrac:  rapid.Uint16().Draw(rt, "offset_frac"),
+			includeDecl: rapid.Bool().Draw(rt, "include_decl"),
+		}
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		scen := scenGen.Draw(rt, "scenario")
+		probes := rapid.SliceOfN(probeGen, 1, 12).Draw(rt, "probes")
+		declFileFrac := rapid.Uint16().Draw(rt, "decl_file_frac")
+
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(scen.files),
+			Files:                  scen.entries,
+			IncludeStandardImports: true,
+			AllowUnstable:          true,
+		})
+		if err != nil {
 			rt.Fatalf("New: %v", err)
 		}
 		snap := ws.Snapshot()
-		offset := rapid.IntRange(-4, len(body)+4).Draw(rt, "offset")
 
-		loc, err := snap.Locate("f.proto", offset)
-		if err != nil {
-			rt.Fatalf("Locate(%d) error: %v", offset, err)
-		}
-		if loc.TokenSpan.Start < 0 || loc.TokenSpan.End > len(body) || loc.TokenSpan.End < loc.TokenSpan.Start {
-			rt.Fatalf("invalid TokenSpan %v for len %d", loc.TokenSpan, len(body))
-		}
-		defs, err := snap.Definition("f.proto", offset)
-		if err != nil {
-			rt.Fatalf("Definition(%d) error: %v", offset, err)
-		}
-		for _, d := range defs {
-			if d.NameSpan.Start < d.Span.Start || d.NameSpan.End > d.Span.End {
-				rt.Fatalf("Definition NameSpan %v outside Span %v", d.NameSpan, d.Span)
+		for _, path := range scen.entries {
+			srcLen := len(scen.files[path])
+			unusedImps, uErr := snap.UnusedImports(path)
+			if uErr != nil {
+				rt.Fatalf("UnusedImports(%s) error: %v", path, uErr)
+			}
+			for _, ui := range unusedImps {
+				if ui.Span.Start < 0 || ui.PathSpan.Start < ui.Span.Start ||
+					ui.PathSpan.End < ui.PathSpan.Start || ui.PathSpan.End > ui.Span.End ||
+					ui.Span.End > srcLen {
+					rt.Fatalf("UnusedImport(%s) %+v out of bounds for len %d", path, ui, srcLen)
+				}
 			}
 		}
-		refs, err := snap.References("f.proto", offset, strings.Contains(body, "message"))
-		if err != nil {
-			rt.Fatalf("References(%d) error: %v", offset, err)
-		}
-		for i := 1; i < len(refs); i++ {
-			if refs[i-1].File == refs[i].File && refs[i].Span.Start < refs[i-1].Span.Start {
-				rt.Fatalf("References not sorted: %v before %v", refs[i-1], refs[i])
+
+		for _, p := range probes {
+			path := scen.entries[scaleFrac(p.fileFrac, len(scen.entries))]
+			srcLen := len(scen.files[path])
+			var off int
+			switch {
+			case p.offsetMode < 0:
+				off = p.offsetMode
+			case p.offsetMode > 0:
+				off = srcLen + p.offsetMode
+			default:
+				off = scaleFrac(p.offsetFrac, srcLen+1)
 			}
+			assertLocateProbeInvariants(rt, snap, path, srcLen, off, p.includeDecl, scen.clean)
 		}
-		unusedImps, err := snap.UnusedImports("f.proto")
-		if err != nil {
-			rt.Fatalf("UnusedImports error: %v", err)
-		}
-		for _, ui := range unusedImps {
-			if ui.Span.Start < 0 || ui.PathSpan.Start < ui.Span.Start || ui.PathSpan.End > ui.Span.End || ui.Span.End > len(body) {
-				rt.Fatalf("UnusedImport %+v out of bounds for len %d", ui, len(body))
+
+		if scen.clean {
+			declPath := scen.entries[scaleFrac(declFileFrac, len(scen.entries))]
+			declLen := len(scen.files[declPath])
+			docSyms, dErr := snap.DocumentSymbols(declPath)
+			if dErr != nil {
+				rt.Fatalf("DocumentSymbols(%s): %v", declPath, dErr)
+			}
+			var checkSymTree func(syms []DocumentSymbol)
+			checkSymTree = func(syms []DocumentSymbol) {
+				rt.Helper()
+				for _, ds := range syms {
+					assertLocateProbeInvariants(rt, snap, declPath, declLen, ds.SelectionSpan.Start, true, true)
+					checkSymTree(ds.Children)
+				}
+			}
+			checkSymTree(docSyms)
+
+			imps, iErr := snap.effectiveImports(declPath)
+			if iErr != nil {
+				rt.Fatalf("effectiveImports(%s): %v", declPath, iErr)
+			}
+			for _, imp := range imps {
+				if imp.hasPath && imp.pathSpan.Len() > 1 {
+					assertLocateProbeInvariants(rt, snap, declPath, declLen, imp.pathSpan.Start+1, true, true)
+				}
 			}
 		}
 	})

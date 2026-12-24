@@ -1,13 +1,17 @@
 package workspace
 
 import (
+	"cmp"
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"pgregory.net/rapid"
 )
@@ -220,65 +224,226 @@ message T {
 func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		nMsgs := rapid.IntRange(0, 3).Draw(rt, "n_msgs")
-		incomplete := rapid.Bool().Draw(rt, "incomplete")
+	type symbolsScenario struct {
+		files   map[string][]byte
+		entries []string
+	}
 
-		var buf []byte
-		buf = append(buf, "// top line 1\n// top line 2\nedition = \"2024\";\npackage acme.r;\n"...)
-		for i := range nMsgs {
-			buf = append(buf, fmt.Sprintf("export message M%d {\n  string message = 1;\n  int32 count = 2;\n}\n", i)...)
+	dagCfg := protogen.DefaultDAGConfig()
+	dagCfg.MinFiles = 1
+	dagCfg.MaxFiles = 3
+	dagCfg.MaxImportsPerFile = 2
+	dagCfg.AllowOptionImports = true
+	dagCfg.IncludeComments = true
+	dagCfg.AST.IncludeComments = true
+	dagCfg.AST.AllowUninterpretedOptions = true
+	dagGen := protogen.SchemaDAGGen(dagCfg)
+
+	draftCfg := protogen.DefaultDraftConfig()
+	draftCfg.AST.Path = "gen/draft.proto"
+	draftCfg.AST.IncludeComments = true
+	draftCfg.AST.AllowUninterpretedOptions = true
+	draftGen := protogen.SpliceDraftFaults(draftCfg)
+
+	triviaOpts := protogen.TriviaOptions{
+		AllowBOM:                    true,
+		AllowCRLF:                   true,
+		AllowBlankLineExpansion:     true,
+		AllowBlockCommentTightening: true,
+	}
+
+	cleanScenGen := rapid.Custom(func(rt *rapid.T) symbolsScenario {
+		dag := dagGen.Draw(rt, "clean_dag")
+		return symbolsScenario{
+			files:   dag.SourceMap(),
+			entries: slices.Clone(dag.EntryPaths),
 		}
-		if incomplete {
-			buf = append(buf, "export message Broken {\n  string unfinished\n"...)
+	})
+	triviaScenGen := rapid.Custom(func(rt *rapid.T) symbolsScenario {
+		dag := dagGen.Draw(rt, "trivia_dag")
+		fileFrac := rapid.Uint16().Draw(rt, "trivia_file_frac")
+		files := dag.SourceMap()
+		target := dag.Files[scaleFrac(fileFrac, len(dag.Files))]
+		files[target.Path] = []byte(protogen.PerturbTrivia(rt, target.Source, triviaOpts))
+		return symbolsScenario{
+			files:   files,
+			entries: slices.Clone(dag.EntryPaths),
 		}
+	})
+	draftScenGen := rapid.Custom(func(rt *rapid.T) symbolsScenario {
+		dag := dagGen.Draw(rt, "base_dag")
+		draft := draftGen.Draw(rt, "draft_file")
+		files := dag.SourceMap()
+		files["gen/draft.proto"] = []byte(draft.BrokenSource)
+		return symbolsScenario{
+			files:   files,
+			entries: append(slices.Clone(dag.EntryPaths), "gen/draft.proto"),
+		}
+	})
+	scenGen := rapid.OneOf(cleanScenGen, triviaScenGen, draftScenGen)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		scen := scenGen.Draw(rt, "scenario")
+		querySymFrac := rapid.Uint16().Draw(rt, "query_sym_frac")
+		flipUpper := rapid.Bool().Draw(rt, "flip_upper")
 
 		ws, err := New(Options{
-			Resolver:               source.MustNewMap(map[string][]byte{"r.proto": buf}),
-			Files:                  []string{"r.proto"},
+			Resolver:               source.MustNewMap(scen.files),
+			Files:                  scen.entries,
 			IncludeStandardImports: true,
+			AllowUnstable:          true,
 		})
 		if err != nil {
 			rt.Fatalf("New: %v", err)
 		}
 		snap := ws.Snapshot()
 
-		sem, err := snap.SemanticTokens("r.proto")
-		if err != nil {
-			rt.Fatalf("SemanticTokens: %v", err)
-		}
-		prevEnd := 0
-		for i, st := range sem {
-			if st.Span.Start < prevEnd || st.Span.End <= st.Span.Start || st.Span.End > len(buf) {
-				rt.Fatalf("SemanticTokens[%d] invalid/overlapping span %v (prevEnd=%d, len=%d)", i, st.Span, prevEnd, len(buf))
+		for _, path := range scen.entries {
+			buf := scen.files[path]
+			tree, tErr := snap.Tree(path)
+			if tErr != nil {
+				rt.Fatalf("Tree(%s): %v", path, tErr)
 			}
-			prevEnd = st.Span.End
+			li, lErr := snap.LineIndex(path)
+			if lErr != nil {
+				rt.Fatalf("LineIndex(%s): %v", path, lErr)
+			}
+
+			sem, sErr := snap.SemanticTokens(path)
+			if sErr != nil {
+				rt.Fatalf("SemanticTokens(%s): %v", path, sErr)
+			}
+			for _, tokSet := range [][]SemanticToken{sem, SemanticTokensFromTree(tree)} {
+				prevEnd := 0
+				for i, st := range tokSet {
+					if st.Span.Start < prevEnd || st.Span.End <= st.Span.Start || st.Span.End > len(buf) {
+						rt.Fatalf("SemanticTokens(%s)[%d] invalid/overlapping span %v (prevEnd=%d, len=%d)",
+							path, i, st.Span, prevEnd, len(buf))
+					}
+					if st.Kind.String() == "unknown" {
+						rt.Fatalf("SemanticTokens(%s)[%d] unknown kind %v", path, i, st.Kind)
+					}
+					prevEnd = st.Span.End
+				}
+			}
+
+			docSyms, dErr := snap.DocumentSymbols(path)
+			if dErr != nil {
+				rt.Fatalf("DocumentSymbols(%s): %v", path, dErr)
+			}
+			if !slices.EqualFunc(docSyms, DocumentSymbolsFromTree(tree), equalDocSymbolExact) {
+				rt.Fatalf("DocumentSymbols(%s) != DocumentSymbolsFromTree", path)
+			}
+			var checkDocSymList func(list []DocumentSymbol, parentSpan span.Span)
+			checkDocSymList = func(list []DocumentSymbol, parentSpan span.Span) {
+				rt.Helper()
+				for i, ds := range list {
+					if ds.Span.Start < parentSpan.Start || ds.Span.End > parentSpan.End || ds.Span.End < ds.Span.Start {
+						rt.Fatalf("DocumentSymbol(%s) %q Span %v outside parent %v",
+							path, ds.Name, ds.Span, parentSpan)
+					}
+					if ds.SelectionSpan.Start < ds.Span.Start ||
+						ds.SelectionSpan.End < ds.SelectionSpan.Start ||
+						ds.SelectionSpan.End > ds.Span.End {
+						rt.Fatalf("DocumentSymbol(%s) %q SelectionSpan %v outside Span %v",
+							path, ds.Name, ds.SelectionSpan, ds.Span)
+					}
+					if i > 0 && ds.Span.Start < list[i-1].Span.Start {
+						rt.Fatalf("DocumentSymbols(%s) siblings out of source order: %v before %v",
+							path, list[i-1].Span, ds.Span)
+					}
+					checkDocSymList(ds.Children, ds.Span)
+				}
+			}
+			checkDocSymList(docSyms, span.Span{Start: 0, End: len(buf)})
+
+			folds, fErr := snap.FoldingRanges(path)
+			if fErr != nil {
+				rt.Fatalf("FoldingRanges(%s): %v", path, fErr)
+			}
+			if !slices.Equal(folds, FoldingRangesFromTree(tree)) {
+				rt.Fatalf("FoldingRanges(%s) != FoldingRangesFromTree", path)
+			}
+			for i, fr := range folds {
+				if fr.Span.Start < 0 || fr.Span.End <= fr.Span.Start || fr.Span.End > len(buf) {
+					rt.Fatalf("FoldingRange(%s)[%d] out of bounds: %+v (len=%d)", path, i, fr, len(buf))
+				}
+				if fr.Kind.String() == "unknown" {
+					rt.Fatalf("FoldingRange(%s)[%d] unknown kind %v", path, i, fr.Kind)
+				}
+				pStart, ok1 := li.OffsetToPos(fr.Span.Start)
+				pEnd, ok2 := li.OffsetToPos(fr.Span.End)
+				if !ok1 || !ok2 || pEnd.Line <= pStart.Line {
+					rt.Fatalf("FoldingRange(%s)[%d] not multi-line: %+v (%v..%v)",
+						path, i, fr, pStart, pEnd)
+				}
+				if i > 0 {
+					prev := folds[i-1]
+					ord := cmp.Or(
+						cmp.Compare(prev.Span.Start, fr.Span.Start),
+						cmp.Compare(prev.Span.End, fr.Span.End),
+						cmp.Compare(prev.Kind, fr.Kind),
+					)
+					if ord >= 0 {
+						rt.Fatalf("FoldingRanges(%s) not strictly sorted/deduped: %+v before %+v", path, prev, fr)
+					}
+				}
+			}
 		}
 
-		docSyms, err := snap.DocumentSymbols("r.proto")
-		if err != nil {
-			rt.Fatalf("DocumentSymbols: %v", err)
+		allWS, wErr := snap.WorkspaceSymbols("")
+		if wErr != nil {
+			rt.Fatalf("WorkspaceSymbols(\"\"): %v", wErr)
 		}
-		var checkDocSym func(ds DocumentSymbol)
-		checkDocSym = func(ds DocumentSymbol) {
-			if ds.SelectionSpan.Start < ds.Span.Start || ds.SelectionSpan.End > ds.Span.End || ds.Span.End > len(buf) {
-				rt.Fatalf("DocumentSymbol %q SelectionSpan %v outside Span %v", ds.Name, ds.SelectionSpan, ds.Span)
+		for i, wsSym := range allWS {
+			fBuf := scen.files[wsSym.File]
+			if wsSym.Span.Start < 0 || wsSym.SelectionSpan.Start < wsSym.Span.Start ||
+				wsSym.SelectionSpan.End < wsSym.SelectionSpan.Start ||
+				wsSym.SelectionSpan.End > wsSym.Span.End ||
+				wsSym.Span.End > len(fBuf) {
+				rt.Fatalf("WorkspaceSymbols[%d] out-of-bounds %+v (len=%d)", i, wsSym, len(fBuf))
 			}
-			for _, ch := range ds.Children {
-				checkDocSym(ch)
+			if i > 0 {
+				prev := allWS[i-1]
+				ord := cmp.Or(
+					cmp.Compare(prev.File, wsSym.File),
+					cmp.Compare(prev.Span.Start, wsSym.Span.Start),
+					cmp.Compare(prev.FullName, wsSym.FullName),
+				)
+				if ord > 0 {
+					rt.Fatalf("WorkspaceSymbols not sorted: %+v before %+v", prev, wsSym)
+				}
 			}
-		}
-		for _, ds := range docSyms {
-			checkDocSym(ds)
 		}
 
-		folds, err := snap.FoldingRanges("r.proto")
-		if err != nil {
-			rt.Fatalf("FoldingRanges: %v", err)
-		}
-		for i, fr := range folds {
-			if fr.Span.Start < 0 || fr.Span.End <= fr.Span.Start || fr.Span.End > len(buf) {
-				rt.Fatalf("FoldingRange[%d] out of bounds: %v", i, fr)
+		if len(allWS) > 0 {
+			target := allWS[scaleFrac(querySymFrac, len(allWS))]
+			query := target.Name
+			if len(query) > 3 {
+				query = query[1 : len(query)-1]
+			}
+			if flipUpper {
+				query = strings.ToUpper(query)
+			} else {
+				query = strings.ToLower(query)
+			}
+			matched, mErr := snap.WorkspaceSymbols(query)
+			if mErr != nil {
+				rt.Fatalf("WorkspaceSymbols(%q): %v", query, mErr)
+			}
+			needleLower := strings.ToLower(query)
+			foundTarget := false
+			for _, m := range matched {
+				if m == target {
+					foundTarget = true
+				}
+				if !strings.Contains(strings.ToLower(m.Name), needleLower) &&
+					!strings.Contains(strings.ToLower(string(m.FullName)), needleLower) {
+					rt.Fatalf("WorkspaceSymbols(%q) returned non-matching symbol %+v", query, m)
+				}
+			}
+			if !foundTarget {
+				rt.Fatalf("WorkspaceSymbols(%q) missed target %+v (got %d results)", query, target, len(matched))
 			}
 		}
 	})
@@ -498,51 +663,137 @@ service ItemService {
 func TestSelectionRangesUniversalContainmentAndStrictExpansionRapid(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(rt *rapid.T) {
-		withOpt := rapid.Bool().Draw(rt, "with_opt")
-		broken := rapid.Bool().Draw(rt, "broken")
+	astCfg := protogen.DefaultASTConfig()
+	astCfg.Path = "sel.proto"
+	astCfg.AllowUninterpretedOptions = true
+	astCfg.IncludeComments = true
+	fileGen := protogen.FileASTGen(astCfg)
 
-		var buf []byte
-		buf = append(buf, "// doc comment\nedition = \"2024\";\npackage acme.sel;\nexport message Box {\n  string label = 1;\n"...)
-		if withOpt {
-			buf = append(buf, "  option (my.opt) = { nested: { key: \"val\" } };\n"...)
+	draftCfg := protogen.DefaultDraftConfig()
+	draftCfg.AST = astCfg
+	draftGen := protogen.SpliceDraftFaults(draftCfg)
+
+	triviaOpts := protogen.TriviaOptions{
+		AllowBOM:                    true,
+		AllowCRLF:                   true,
+		AllowBlankLineExpansion:     true,
+		AllowBlockCommentTightening: true,
+	}
+
+	srcGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) []byte {
+			return []byte(fileGen.Draw(rt, "clean_ast").Source)
+		}),
+		rapid.Custom(func(rt *rapid.T) []byte {
+			gf := fileGen.Draw(rt, "trivia_ast")
+			return []byte(protogen.PerturbTrivia(rt, gf.Source, triviaOpts))
+		}),
+		rapid.Custom(func(rt *rapid.T) []byte {
+			return []byte(draftGen.Draw(rt, "draft_ast").BrokenSource)
+		}),
+	)
+
+	type selProbeSpec struct {
+		mode int
+		frac uint16
+	}
+	probeGen := rapid.Custom(func(rt *rapid.T) selProbeSpec {
+		return selProbeSpec{
+			mode: rapid.SampledFrom([]int{0, -2, -1, 1, 2}).Draw(rt, "mode"),
+			frac: rapid.Uint16().Draw(rt, "frac"),
 		}
-		if broken {
-			buf = append(buf, "  message Unclosed {\n    int32 x = \n"...)
-		} else {
-			buf = append(buf, "}\n"...)
-		}
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		buf := srcGen.Draw(rt, "src")
+		probeSpecs := rapid.SliceOfN(probeGen, 1, 32).Draw(rt, "probes")
 
 		tree := syntax.Parse(buf, syntax.Options{File: "sel.proto"})
-		offsets := make([]int, len(buf)+1)
-		for i := 0; i <= len(buf); i++ {
-			offsets[i] = i
-		}
-		all := SelectionRangesFromTree(tree, offsets)
-		if len(all) != len(offsets) {
-			rt.Fatalf("SelectionRangesFromTree len=%d, want %d", len(all), len(offsets))
-		}
-		for off, chain := range all {
-			if len(chain) == 0 {
-				rt.Fatalf("empty selection chain at off=%d", off)
+		docSyms := DocumentSymbolsFromTree(tree)
+		var declSpans []span.Span
+		var collectDeclSpans func(list []DocumentSymbol)
+		collectDeclSpans = func(list []DocumentSymbol) {
+			for _, ds := range list {
+				if ds.Kind != compile.SymbolPackage &&
+					ds.SelectionSpan.Len() > 0 &&
+					(ds.SelectionSpan.Start > 0 || ds.SelectionSpan.End < len(buf)) {
+					declSpans = append(declSpans, ds.SelectionSpan)
+				}
+				collectDeclSpans(ds.Children)
 			}
+		}
+		collectDeclSpans(docSyms)
+
+		offsets := make([]int, 0, len(probeSpecs)+len(declSpans)+6)
+		offsets = append(offsets, -2, -1, 0, len(buf), len(buf)+1, len(buf)+2)
+		for _, p := range probeSpecs {
+			switch {
+			case p.mode < 0:
+				offsets = append(offsets, p.mode)
+			case p.mode > 0:
+				offsets = append(offsets, len(buf)+p.mode)
+			default:
+				offsets = append(offsets, scaleFrac(p.frac, len(buf)+1))
+			}
+		}
+		declBaseIdx := len(offsets)
+		for _, dsp := range declSpans {
+			offsets = append(offsets, dsp.Start)
+		}
+
+		ws, err := New(Options{
+			Resolver:               source.MustNewMap(map[string][]byte{"sel.proto": buf}),
+			Files:                  []string{"sel.proto"},
+			IncludeStandardImports: false,
+		})
+		if err != nil {
+			rt.Fatalf("New: %v", err)
+		}
+		snap := ws.Snapshot()
+		fromSnap, sErr := snap.SelectionRanges("sel.proto", offsets)
+		if sErr != nil {
+			rt.Fatalf("SelectionRanges: %v", sErr)
+		}
+
+		all := SelectionRangesFromTree(tree, offsets)
+		if len(all) != len(offsets) || len(fromSnap) != len(offsets) {
+			rt.Fatalf("SelectionRanges len=(%d, %d), want %d", len(fromSnap), len(all), len(offsets))
+		}
+		for idx, rawOff := range offsets {
+			chain := all[idx]
+			if !slices.Equal(chain, fromSnap[idx]) {
+				rt.Fatalf("SelectionRanges != SelectionRangesFromTree at off=%d: %v vs %v",
+					rawOff, fromSnap[idx], chain)
+			}
+			if len(chain) == 0 {
+				rt.Fatalf("empty selection chain at off=%d", rawOff)
+			}
+			clampedOff := min(max(0, rawOff), len(buf))
 			for j, sp := range chain {
 				if sp.Start < 0 || sp.End < sp.Start || sp.End > len(buf) {
-					rt.Fatalf("out-of-bounds span %v at off=%d idx=%d", sp, off, j)
+					rt.Fatalf("out-of-bounds span %v at off=%d idx=%d", sp, rawOff, j)
 				}
-				if off < sp.Start || off > sp.End {
-					rt.Fatalf("span %v does not contain off=%d at idx=%d", sp, off, j)
+				if clampedOff < sp.Start || clampedOff > sp.End {
+					rt.Fatalf("span %v does not contain clamped off=%d (raw=%d) at idx=%d",
+						sp, clampedOff, rawOff, j)
 				}
 				if j > 0 {
 					prev := chain[j-1]
 					if sp == prev || sp.Start > prev.Start || sp.End < prev.End {
-						rt.Fatalf("non-expanding selection chain at off=%d: prev=%v cur=%v", off, prev, sp)
+						rt.Fatalf("non-expanding selection chain at off=%d: prev=%v cur=%v", rawOff, prev, sp)
 					}
 				}
 			}
 			last := chain[len(chain)-1]
 			if last.Start != 0 || last.End != len(buf) {
 				rt.Fatalf("outermost selection span = %v, want {0, %d}", last, len(buf))
+			}
+		}
+		for i, dsp := range declSpans {
+			chain := all[declBaseIdx+i]
+			if len(chain) < 2 || chain[0] != dsp {
+				rt.Fatalf("declaration selection chain at %v = %v, want innermost %v and len >= 2",
+					dsp, chain, dsp)
 			}
 		}
 	})

@@ -14,6 +14,7 @@ import (
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -403,29 +404,124 @@ export message Island {
 	}
 }
 
+func linkConsumerToBase(src string, syntax protogen.SyntaxLevel, base *protogen.GeneratedFile) []byte {
+	pkgPos := strings.Index(src, "package ")
+	if pkgPos >= 0 {
+		if nl := strings.IndexByte(src[pkgPos:], '\n'); nl >= 0 {
+			cut := pkgPos + nl + 1
+			src = src[:cut] + "import \"base.proto\";\n" + src[cut:]
+		}
+	}
+	if base != nil && base.Package != "" && len(base.Messages) > 0 {
+		msgPos := strings.Index(src, "message ")
+		if msgPos >= 0 {
+			if brace := strings.IndexByte(src[msgPos:], '{'); brace >= 0 {
+				afterBrace := msgPos + brace + 1
+				if nl := strings.IndexByte(src[afterBrace:], '\n'); nl >= 0 {
+					cut := afterBrace + nl + 1
+					lbl := ""
+					if syntax == protogen.Proto2 {
+						lbl = "optional "
+					}
+					refLine := fmt.Sprintf("  %s.%s.%s base_link = 888;\n", lbl, base.Package, base.Messages[0].Name)
+					src = src[:cut] + refLine + src[cut:]
+				}
+			}
+		}
+	}
+	return []byte(src)
+}
+
 func TestSnapshotIncrementalVsColdBatchStateMachineRapid(t *testing.T) {
 	t.Parallel()
 
+	baseCfg := protogen.DefaultASTConfig()
+	baseCfg.Path = "base.proto"
+	baseCfg.AllowEmptyPackage = false
+	baseCfg.ForceExportFirstTopMessage = true
+	baseCfg.MinMessages = 1
+	baseCfg.MaxMessages = 2
+	baseCfg.MaxDepth = 1
+	baseCfg.IncludeComments = true
+	baseFileGen := protogen.FileASTGen(baseCfg)
+
+	consumerCfg := protogen.DefaultASTConfig()
+	consumerCfg.Path = "consumer.proto"
+	consumerCfg.AllowEmptyPackage = false
+	consumerCfg.AllowReserved = false
+	consumerCfg.MinMessages = 1
+	consumerCfg.MaxMessages = 2
+	consumerCfg.MaxDepth = 1
+	consumerCfg.IncludeComments = true
+	consumerCleanGen := protogen.FileASTGen(consumerCfg)
+
+	consumerDraftCfg := protogen.DefaultDraftConfig()
+	consumerDraftCfg.MinFaults = 1
+	consumerDraftCfg.MaxFaults = 2
+	consumerDraftCfg.AST = consumerCfg
+	consumerDraftCfg.AST.AllowStandaloneImports = false
+	consumerDraftGen := protogen.SpliceDraftFaults(consumerDraftCfg)
+
+	extraCfg := protogen.DefaultASTConfig()
+	extraCfg.Path = "extra.proto"
+	extraCfg.MinMessages = 1
+	extraCfg.MaxMessages = 2
+	extraCfg.MaxDepth = 1
+	extraCfg.IncludeComments = true
+	extraFileGen := protogen.FileASTGen(extraCfg)
+
+	type consumerVariantKind uint8
+	const (
+		consumerVarClean consumerVariantKind = iota
+		consumerVarDraft
+		consumerVarSemanticErr
+	)
+	type consumerActionPlan struct {
+		kind      consumerVariantKind
+		cleanFile *protogen.GeneratedFile
+		draftFile *protogen.DraftFile
+		semErrSrc string
+	}
+	consumerPlanGen := rapid.OneOf(
+		rapid.Custom(func(rt *rapid.T) consumerActionPlan {
+			return consumerActionPlan{
+				kind:      consumerVarClean,
+				cleanFile: consumerCleanGen.Draw(rt, "clean_consumer"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) consumerActionPlan {
+			return consumerActionPlan{
+				kind:      consumerVarDraft,
+				draftFile: consumerDraftGen.Draw(rt, "draft_consumer"),
+			}
+		}),
+		rapid.Custom(func(rt *rapid.T) consumerActionPlan {
+			sem := rapid.SampledFrom([]string{
+				"edition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  MissingType broken = 1;\n}\n",
+				"edition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  string first = 1;\n  int32 dup = 1;\n}\n",
+			}).Draw(rt, "sem_err_consumer")
+			return consumerActionPlan{
+				kind:      consumerVarSemanticErr,
+				semErrSrc: sem,
+			}
+		}),
+	)
+
+	triviaOpts := protogen.TriviaOptions{
+		AllowBOM:                    true,
+		AllowCRLF:                   true,
+		AllowBlankLineExpansion:     true,
+		AllowBlockCommentTightening: true,
+	}
+
 	rapid.Check(t, func(rt *rapid.T) {
+		initBase := baseFileGen.Draw(rt, "init_base")
+		initConsAST := consumerCleanGen.Draw(rt, "init_consumer")
+		initConsumerBytes := linkConsumerToBase(initConsAST.Source, initConsAST.Syntax, initBase)
+
 		initFiles := map[string][]byte{
-			"base.proto": []byte(`edition = "2024";
-package acme.v1;
-export enum State {
-  STATE_UNSPECIFIED = 0;
-  STATE_READY = 1;
-}
-export message BaseItem {
-  string id = 1;
-  State state = 2;
-}
-`),
-			"consumer.proto": []byte(`edition = "2024";
-package acme.v1;
-import "base.proto";
-export message Envelope {
-  BaseItem item = 1;
-}
-`),
+			"base.proto":     []byte(initBase.Source),
+			"consumer.proto": initConsumerBytes,
 		}
 
 		opts := DefaultOptions()
@@ -437,138 +533,242 @@ export message Envelope {
 			rt.Fatalf("New: %v", err)
 		}
 
-		// Maintain an independent ground-truth map of virtual file contents!
+		curBase := initBase
 		model := map[string][]byte{
 			"base.proto":     slices.Clone(initFiles["base.proto"]),
 			"consumer.proto": slices.Clone(initFiles["consumer.proto"]),
 		}
+		activeFiles := []string{"base.proto", "consumer.proto"}
 		curSnap := ws.Snapshot()
 
-		type recordedHistory struct {
-			snap      *Snapshot
-			modelCopy map[string][]byte
+		initSnap := curSnap
+		initModelCopy := map[string][]byte{
+			"base.proto":     slices.Clone(model["base.proto"]),
+			"consumer.proto": slices.Clone(model["consumer.proto"]),
 		}
-		history := []recordedHistory{{
-			snap: curSnap,
-			modelCopy: map[string][]byte{
-				"base.proto":     slices.Clone(model["base.proto"]),
-				"consumer.proto": slices.Clone(model["consumer.proto"]),
-			},
-		}}
+		initActiveCopy := slices.Clone(activeFiles)
 
-		steps := rapid.IntRange(4, 12).Draw(rt, "steps")
-		for step := range steps {
-			op := rapid.IntRange(0, 5).Draw(rt, fmt.Sprintf("op_%d", step))
-			switch op {
-			case 0:
-				// Trivia / comment / whitespace mutation on base.proto!
-				comment := rapid.SampledFrom([]string{
-					"// comment A\n",
-					"/* multi\n   line */\n\n",
-					"// single line\n",
-				}).Draw(rt, fmt.Sprintf("trivia_%d", step))
-				nextSrc := append([]byte(comment), model["base.proto"]...)
-				nextSnap, uErr := curSnap.Open("base.proto", nextSrc)
-				if uErr != nil {
-					rt.Fatalf("Open(base.proto): %v", uErr)
-				}
-				curSnap = nextSnap
-				model["base.proto"] = nextSrc
-
-			case 1:
-				// Structural mutation on base.proto (adding/changing fields & features)!
-				extraField := rapid.SampledFrom([]string{
-					"",
-					"  int32 version = 3;\n",
-					"  string label = 3 [features.utf8_validation = NONE];\n",
-				}).Draw(rt, fmt.Sprintf("base_field_%d", step))
-				nextSrc := []byte("edition = \"2024\";\npackage acme.v1;\nexport enum State {\n  STATE_UNSPECIFIED = 0;\n  STATE_READY = 1;\n}\nexport message BaseItem {\n  string id = 1;\n  State state = 2;\n" + extraField + "}\n")
-				nextSnap, uErr := curSnap.Open("base.proto", nextSrc)
-				if uErr != nil {
-					rt.Fatalf("Open(base.proto): %v", uErr)
-				}
-				curSnap = nextSnap
-				model["base.proto"] = nextSrc
-
-			case 2:
-				// Valid or broken/erroneous mutation on consumer.proto!
-				variant := rapid.SampledFrom([]string{
-					"edition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  BaseItem item = 1;\n  string note = 2;\n}\n",
-					"// shifted header\n\nedition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  BaseItem item = 1;\n}\n",
-					"edition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  MissingType broken = 1;\n}\n",
-					"edition = \"2024\";\npackage acme.v1;\nimport \"base.proto\";\nexport message Envelope {\n  BaseItem item = 1;\n  int32 dup = 1;\n}\n",
-				}).Draw(rt, fmt.Sprintf("cons_var_%d", step))
-				nextSnap, uErr := curSnap.Open("consumer.proto", []byte(variant))
-				if uErr != nil {
-					rt.Fatalf("Open(consumer.proto): %v", uErr)
-				}
-				curSnap = nextSnap
-				model["consumer.proto"] = []byte(variant)
-
-			case 3:
-				// Create or update optional third file `extra.proto`!
-				extraSrc := []byte(fmt.Sprintf("syntax = \"proto3\";\npackage extra;\nmessage Box { int32 v = %d; }\n", step+1))
-				var nextSnap *Snapshot
-				var cErr error
-				if _, exists := model["extra.proto"]; exists {
-					nextSnap, cErr = curSnap.Update("extra.proto", extraSrc)
-				} else {
-					nextSnap, cErr = curSnap.Create("extra.proto", extraSrc)
-				}
-				if cErr != nil {
-					rt.Fatalf("Create/Update(extra.proto): %v", cErr)
-				}
-				curSnap = nextSnap
-				model["extra.proto"] = extraSrc
-
-			case 4:
-				// Delete `extra.proto` if present!
-				if _, exists := model["extra.proto"]; exists {
-					nextSnap, dErr := curSnap.Delete("extra.proto")
-					if dErr != nil {
-						rt.Fatalf("Delete(extra.proto): %v", dErr)
-					}
-					curSnap = nextSnap
-					delete(model, "extra.proto")
-				}
-
-			case 5:
-				// Close `base.proto` overlay, reverting to initial Resolver bytes!
-				nextSnap, clErr := curSnap.Close("base.proto")
-				if clErr != nil {
-					rt.Fatalf("Close(base.proto): %v", clErr)
-				}
-				curSnap = nextSnap
-				model["base.proto"] = slices.Clone(initFiles["base.proto"])
+		addActive := func(p string) {
+			if !slices.Contains(activeFiles, p) {
+				activeFiles = append(activeFiles, p)
+				slices.Sort(activeFiles)
 			}
-
-			snapCopy := make(map[string][]byte, len(model))
-			for k, v := range model {
-				snapCopy[k] = slices.Clone(v)
-			}
-			history = append(history, recordedHistory{snap: curSnap, modelCopy: snapCopy})
-
-			incImports := rapid.Bool().Draw(rt, fmt.Sprintf("inc_imp_%d", step))
-			incSCI := rapid.Bool().Draw(rt, fmt.Sprintf("inc_sci_%d", step))
-			retain := rapid.Bool().Draw(rt, fmt.Sprintf("retain_%d", step))
-			partial := rapid.Bool().Draw(rt, fmt.Sprintf("partial_%d", step))
-
-			assertSnapshotMatchesColdBatch(rt, curSnap, model, []string{"consumer.proto"}, CompileOptions{
-				IncludeImports:      incImports,
-				IncludeSourceInfo:   incSCI,
-				RetainSourceOptions: retain,
-				Partial:             partial,
+		}
+		removeActive := func(p string) {
+			activeFiles = slices.DeleteFunc(activeFiles, func(item string) bool {
+				return item == p
 			})
 		}
 
-		// Verify earlier immutable snapshots in history still match their exact historical models!
-		first := history[0]
-		assertSnapshotMatchesColdBatch(rt, first.snap, first.modelCopy, []string{"consumer.proto"}, CompileOptions{
+		rec := new(protogen.ActionRecorder)
+		protogen.RepeatActionsWithRecorder(rt, rec, func(checkT *rapid.T) {
+			if !slices.Equal(curSnap.Files(), activeFiles) {
+				checkT.Fatalf("Snapshot.Files() = %v, want %v\ntrace:\n%s",
+					curSnap.Files(), activeFiles, rec.FormatTrace())
+			}
+		}, map[string]func(*rapid.T){
+			"open_trivia": func(stepT *rapid.T) {
+				targetFrac := rapid.Uint16().Draw(stepT, "trivia_target_frac")
+				useUpdate := rapid.Bool().Draw(stepT, "use_update")
+				banner := rapid.OneOf(rapid.Just(""), protogen.CommentGen()).Draw(stepT, "banner")
+
+				target := activeFiles[scaleFrac(targetFrac, len(activeFiles))]
+				baseSrc := strings.TrimPrefix(string(model[target]), "\xEF\xBB\xBF")
+				if banner != "" {
+					baseSrc = banner + "\n" + baseSrc
+				}
+				perturbed := protogen.PerturbTrivia(stepT, baseSrc, triviaOpts)
+				nextBytes := []byte(perturbed)
+				rec.Annotatef("target=%s update=%v", target, useUpdate)
+
+				prevUnit, prevUErr := curSnap.parsedUnit(target)
+				if prevUErr != nil {
+					stepT.Fatalf("parsedUnit(%s) before open_trivia: %v", target, prevUErr)
+				}
+				firewallOpts := CompileOptions{
+					IncludeImports:      true,
+					IncludeSourceInfo:   false,
+					RetainSourceOptions: true,
+					Partial:             true,
+				}
+				var preRes *CompileResult
+				var preCErr error
+				if !prevUnit.exactKey {
+					preRes, preCErr = curSnap.Compile([]string{target}, firewallOpts)
+				}
+
+				var nextSnap *Snapshot
+				var uErr error
+				if useUpdate {
+					nextSnap, uErr = curSnap.Update(target, nextBytes)
+				} else {
+					nextSnap, uErr = curSnap.Open(target, nextBytes)
+				}
+				if uErr != nil {
+					stepT.Fatalf("open_trivia(%s): %v", target, uErr)
+				}
+				nextUnit, nextUErr := nextSnap.parsedUnit(target)
+				if nextUErr != nil {
+					stepT.Fatalf("parsedUnit(%s) after open_trivia: %v", target, nextUErr)
+				}
+				if !prevUnit.exactKey {
+					if nextUnit.exactKey {
+						stepT.Fatalf("open_trivia(%s) flipped exactKey true: diags=%v", target, nextUnit.tree.Diagnostics())
+					}
+					if nextUnit.summary.Fingerprint() != prevUnit.summary.Fingerprint() {
+						stepT.Fatalf("open_trivia(%s) mutated FileSummary fingerprint", target)
+					}
+					if preCErr == nil && preRes != nil && len(preRes.Diagnostics()) == 0 {
+						beforeStats := ws.Stats()
+						if _, postCErr := nextSnap.Compile([]string{target}, firewallOpts); postCErr != nil {
+							stepT.Fatalf("Compile(%s) after open_trivia: %v", target, postCErr)
+						}
+						afterStats := ws.Stats()
+						if afterStats.LinkHits != beforeStats.LinkHits+1 || afterStats.LinkMisses != beforeStats.LinkMisses {
+							stepT.Fatalf("open_trivia(%s) missed FileSummary firewall: before=%+v after=%+v",
+								target, beforeStats, afterStats)
+						}
+					}
+				}
+				curSnap = nextSnap
+				model[target] = nextBytes
+				addActive(target)
+			},
+
+			"open_structural": func(stepT *rapid.T) {
+				nextBase := baseFileGen.Draw(stepT, "next_base")
+				nextBytes := []byte(nextBase.Source)
+				rec.Annotatef("syntax=%s pkg=%s", nextBase.Syntax, nextBase.Package)
+
+				nextSnap, uErr := curSnap.Open("base.proto", nextBytes)
+				if uErr != nil {
+					stepT.Fatalf("Open(base.proto): %v", uErr)
+				}
+				curSnap = nextSnap
+				curBase = nextBase
+				model["base.proto"] = nextBytes
+				addActive("base.proto")
+			},
+
+			"open_consumer": func(stepT *rapid.T) {
+				plan := consumerPlanGen.Draw(stepT, "consumer_plan")
+				var nextBytes []byte
+				switch plan.kind {
+				case consumerVarClean:
+					nextBytes = linkConsumerToBase(plan.cleanFile.Source, plan.cleanFile.Syntax, curBase)
+					rec.Annotate("clean")
+				case consumerVarDraft:
+					nextBytes = linkConsumerToBase(plan.draftFile.BrokenSource, plan.draftFile.Clean.Syntax, curBase)
+					rec.Annotate("draft")
+				default:
+					nextBytes = []byte(plan.semErrSrc)
+					rec.Annotate("semantic_err")
+				}
+				nextSnap, uErr := curSnap.Open("consumer.proto", nextBytes)
+				if uErr != nil {
+					stepT.Fatalf("Open(consumer.proto): %v", uErr)
+				}
+				curSnap = nextSnap
+				model["consumer.proto"] = nextBytes
+				addActive("consumer.proto")
+			},
+
+			"create_or_update_extra": func(stepT *rapid.T) {
+				extraAST := extraFileGen.Draw(stepT, "extra_ast")
+				extraBytes := []byte(extraAST.Source)
+				var nextSnap *Snapshot
+				var cErr error
+				if _, exists := model["extra.proto"]; exists {
+					rec.Annotate("update_extra")
+					nextSnap, cErr = curSnap.Update("extra.proto", extraBytes)
+				} else {
+					rec.Annotate("create_extra")
+					nextSnap, cErr = curSnap.Create("extra.proto", extraBytes)
+				}
+				if cErr != nil {
+					stepT.Fatalf("Create/Update(extra.proto): %v", cErr)
+				}
+				curSnap = nextSnap
+				model["extra.proto"] = extraBytes
+				addActive("extra.proto")
+			},
+
+			"delete_or_close": func(stepT *rapid.T) {
+				op := rapid.SampledFrom([]string{"close_base", "delete_extra", "close_extra"}).Draw(stepT, "del_close_op")
+				rec.Annotate(op)
+				switch op {
+				case "close_base":
+					nextSnap, clErr := curSnap.Close("base.proto")
+					if clErr != nil {
+						stepT.Fatalf("Close(base.proto): %v", clErr)
+					}
+					curSnap = nextSnap
+					curBase = initBase
+					model["base.proto"] = slices.Clone(initFiles["base.proto"])
+					addActive("base.proto")
+
+				case "delete_extra":
+					if _, exists := model["extra.proto"]; exists {
+						nextSnap, dErr := curSnap.Delete("extra.proto")
+						if dErr != nil {
+							stepT.Fatalf("Delete(extra.proto): %v", dErr)
+						}
+						curSnap = nextSnap
+						delete(model, "extra.proto")
+						removeActive("extra.proto")
+					} else {
+						if _, dErr := curSnap.Delete("extra.proto"); !errors.Is(dErr, source.ErrNotFound) {
+							stepT.Fatalf("Delete(absent extra.proto) = %v, want source.ErrNotFound", dErr)
+						}
+					}
+
+				default:
+					nextSnap, clErr := curSnap.Close("extra.proto")
+					if clErr != nil {
+						stepT.Fatalf("Close(extra.proto): %v", clErr)
+					}
+					curSnap = nextSnap
+					delete(model, "extra.proto")
+					removeActive("extra.proto")
+				}
+			},
+
+			"verify_compile_and_intel": func(stepT *rapid.T) {
+				compOpts := CompileOptions{
+					IncludeImports:      rapid.Bool().Draw(stepT, "inc_imp"),
+					IncludeSourceInfo:   rapid.Bool().Draw(stepT, "inc_sci"),
+					RetainSourceOptions: rapid.Bool().Draw(stepT, "retain_opts"),
+					Partial:             rapid.Bool().Draw(stepT, "partial"),
+				}
+				fileFrac := rapid.Uint16().Draw(stepT, "file_frac")
+				offFrac := rapid.Uint16().Draw(stepT, "off_frac")
+				rec.Annotatef("partial=%v sci=%v", compOpts.Partial, compOpts.IncludeSourceInfo)
+
+				assertSnapshotMatchesColdBatch(stepT, curSnap, model, []string{"consumer.proto"}, compOpts)
+				assertSnapshotIntelMatchesColdWorkspace(stepT, curSnap, model, activeFiles, fileFrac, offFrac)
+			},
+		})
+
+		finalOpts := CompileOptions{
+			IncludeImports:      rapid.Bool().Draw(rt, "final_inc_imp"),
+			IncludeSourceInfo:   rapid.Bool().Draw(rt, "final_inc_sci"),
+			RetainSourceOptions: rapid.Bool().Draw(rt, "final_retain"),
+			Partial:             rapid.Bool().Draw(rt, "final_partial"),
+		}
+		finalFileFrac := rapid.Uint16().Draw(rt, "final_file_frac")
+		finalOffFrac := rapid.Uint16().Draw(rt, "final_off_frac")
+
+		assertSnapshotMatchesColdBatch(rt, curSnap, model, []string{"consumer.proto"}, finalOpts)
+		assertSnapshotIntelMatchesColdWorkspace(rt, curSnap, model, activeFiles, finalFileFrac, finalOffFrac)
+
+		// Verify the initial immutable Snapshot still matches its historical model after all transitions.
+		assertSnapshotMatchesColdBatch(rt, initSnap, initModelCopy, []string{"consumer.proto"}, CompileOptions{
 			IncludeImports:      true,
 			IncludeSourceInfo:   true,
 			RetainSourceOptions: true,
 			Partial:             true,
 		})
+		assertSnapshotIntelMatchesColdWorkspace(rt, initSnap, initModelCopy, initActiveCopy, finalFileFrac, finalOffFrac)
 	})
 }
 
@@ -579,6 +779,7 @@ func assertSnapshotMatchesColdBatch(
 	entries []string,
 	opts CompileOptions,
 ) {
+	rt.Helper()
 	gotRes, gotErr := snap.Compile(entries, opts)
 	wantRes, wantErr := compile.Compile(entries, compile.Options{
 		Resolver:               source.MustNewMap(model),
@@ -589,11 +790,22 @@ func assertSnapshotMatchesColdBatch(
 		Partial:                opts.Partial,
 	})
 
-	if (gotErr == nil) != (wantErr == nil) {
+	if (gotErr != nil) != (wantErr != nil) {
 		rt.Fatalf("error presence mismatch: incremental=%v, cold=%v", gotErr, wantErr)
 	}
-	if gotErr != nil && wantErr != nil && gotErr.Error() != wantErr.Error() {
-		rt.Fatalf("formatted error mismatch:\nincremental: %s\ncold:        %s", gotErr.Error(), wantErr.Error())
+	if gotErr != nil && wantErr != nil {
+		var gotCompErr, wantCompErr *compile.Error
+		if !errors.As(gotErr, &gotCompErr) || !errors.As(wantErr, &wantCompErr) {
+			rt.Fatalf("expected *compile.Error from Compile, got incremental=%T (%v), cold=%T (%v)",
+				gotErr, gotErr, wantErr, wantErr)
+		}
+		if !slices.EqualFunc(gotCompErr.Diagnostics(), wantCompErr.Diagnostics(), equalDiagExact) {
+			rt.Fatalf("error diagnostics mismatch:\nincremental: %+v\ncold:        %+v",
+				gotCompErr.Diagnostics(), wantCompErr.Diagnostics())
+		}
+		if gotErr.Error() != wantErr.Error() {
+			rt.Fatalf("formatted error mismatch:\nincremental: %s\ncold:        %s", gotErr.Error(), wantErr.Error())
+		}
 	}
 	if gotErr != nil {
 		return
@@ -609,7 +821,7 @@ func assertSnapshotMatchesColdBatch(
 		rt.Fatalf("Diagnostics mismatch:\nincremental: %v\ncold:        %v", gotDiags, wantDiags)
 	}
 
-	// Verify resolved FeatureSets match bit-for-bit across all compiled files and messages!
+	// Verify resolved FeatureSets match bit-for-bit across all compiled files and messages.
 	for _, wf := range wantRes.Set().Files() {
 		gf, ok := gotRes.FileDescriptor(wf.Path())
 		if !ok {
@@ -633,6 +845,121 @@ func assertSnapshotMatchesColdBatch(
 			}
 		}
 	}
+}
+
+func assertSnapshotIntelMatchesColdWorkspace(
+	rt *rapid.T,
+	snap *Snapshot,
+	model map[string][]byte,
+	activeFiles []string,
+	fileFrac uint16,
+	offFrac uint16,
+) {
+	rt.Helper()
+
+	coldOpts := DefaultOptions()
+	coldOpts.Resolver = source.MustNewMap(model)
+	coldOpts.Files = activeFiles
+	coldWS, err := New(coldOpts)
+	if err != nil {
+		rt.Fatalf("cold New: %v", err)
+	}
+	coldSnap := coldWS.Snapshot()
+
+	for _, p := range activeFiles {
+		incDiags, incErr := snap.Diagnostics(p)
+		coldDiags, coldErr := coldSnap.Diagnostics(p)
+		if incErr != nil || coldErr != nil {
+			rt.Fatalf("Diagnostics(%s) err: inc=%v cold=%v", p, incErr, coldErr)
+		}
+		if !slices.EqualFunc(incDiags, coldDiags, equalDiagExact) {
+			rt.Fatalf("Diagnostics(%s) mismatch:\ninc:  %v\ncold: %v", p, incDiags, coldDiags)
+		}
+
+		incSyms, incSErr := snap.DocumentSymbols(p)
+		coldSyms, coldSErr := coldSnap.DocumentSymbols(p)
+		if incSErr != nil || coldSErr != nil {
+			rt.Fatalf("DocumentSymbols(%s) err: inc=%v cold=%v", p, incSErr, coldSErr)
+		}
+		if !slices.EqualFunc(incSyms, coldSyms, equalDocSymbolExact) {
+			rt.Fatalf("DocumentSymbols(%s) mismatch:\ninc:  %+v\ncold: %+v", p, incSyms, coldSyms)
+		}
+	}
+
+	if len(activeFiles) == 0 {
+		return
+	}
+	probeFile := activeFiles[scaleFrac(fileFrac, len(activeFiles))]
+	probeOff := scaleFrac(offFrac, len(model[probeFile])+1)
+
+	incLoc, incLErr := snap.Locate(probeFile, probeOff)
+	coldLoc, coldLErr := coldSnap.Locate(probeFile, probeOff)
+	if incLErr != nil || coldLErr != nil {
+		rt.Fatalf("Locate(%s, %d) err: inc=%v cold=%v", probeFile, probeOff, incLErr, coldLErr)
+	}
+	if !equalCursorTarget(incLoc, coldLoc) {
+		rt.Fatalf("Locate(%s, %d) mismatch:\ninc:  %+v (sym=%+v)\ncold: %+v (sym=%+v)",
+			probeFile, probeOff, incLoc, incLoc.Symbol, coldLoc, coldLoc.Symbol)
+	}
+
+	incHov, incHErr := snap.Hover(probeFile, probeOff)
+	coldHov, coldHErr := coldSnap.Hover(probeFile, probeOff)
+	if incHErr != nil || coldHErr != nil {
+		rt.Fatalf("Hover(%s, %d) err: inc=%v cold=%v", probeFile, probeOff, incHErr, coldHErr)
+	}
+	if (incHov == nil) != (coldHov == nil) {
+		rt.Fatalf("Hover(%s, %d) presence mismatch: inc=%v cold=%v", probeFile, probeOff, incHov, coldHov)
+	}
+	if incHov != nil && (incHov.Span != coldHov.Span || incHov.Markdown() != coldHov.Markdown()) {
+		rt.Fatalf("Hover(%s, %d) content mismatch:\ninc:  %s\ncold: %s",
+			probeFile, probeOff, incHov.Markdown(), coldHov.Markdown())
+	}
+
+	incComp, incCErr := snap.Completions(probeFile, probeOff)
+	coldComp, coldCErr := coldSnap.Completions(probeFile, probeOff)
+	if incCErr != nil || coldCErr != nil {
+		rt.Fatalf("Completions(%s, %d) err: inc=%v cold=%v", probeFile, probeOff, incCErr, coldCErr)
+	}
+	if !slices.Equal(incComp, coldComp) {
+		rt.Fatalf("Completions(%s, %d) mismatch:\ninc:  %+v\ncold: %+v", probeFile, probeOff, incComp, coldComp)
+	}
+}
+
+func equalDocSymbolExact(a, b DocumentSymbol) bool {
+	return a.Name == b.Name &&
+		a.Detail == b.Detail &&
+		a.Kind == b.Kind &&
+		a.Deprecated == b.Deprecated &&
+		a.Span == b.Span &&
+		a.SelectionSpan == b.SelectionSpan &&
+		slices.EqualFunc(a.Children, b.Children, equalDocSymbolExact)
+}
+
+func equalCursorTarget(a, b *CursorTarget) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if a.File != b.File ||
+		a.Offset != b.Offset ||
+		a.TokenSpan != b.TokenSpan ||
+		a.RefSpan != b.RefSpan ||
+		a.TokenText != b.TokenText ||
+		a.Kind != b.Kind ||
+		a.ImportPath != b.ImportPath ||
+		a.PackageName != b.PackageName ||
+		a.EnclosingScope != b.EnclosingScope {
+		return false
+	}
+	if (a.Symbol == nil) != (b.Symbol == nil) {
+		return false
+	}
+	if a.Symbol == nil {
+		return true
+	}
+	return *a.Symbol == *b.Symbol
 }
 
 func equalDiagExact(a, b diag.Diagnostic) bool {
