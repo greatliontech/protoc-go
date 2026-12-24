@@ -405,6 +405,7 @@ func TestZeroGlobalRegistryTouch(t *testing.T) {
 				t.Errorf("%s directly imports unsafe; protoc-go packages must remain 100%% safe pure Go", relSlash)
 			}
 			recordAlias := func(dst map[string]bool) {
+				t.Helper()
 				if imp.Name == nil {
 					return
 				}

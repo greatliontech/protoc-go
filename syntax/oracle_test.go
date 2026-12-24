@@ -4,6 +4,7 @@ package syntax_test
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -322,16 +323,22 @@ service Svc {
 				Files:   tc.files,
 				Targets: []string{tc.entry},
 			})
-			oracleValid := oracleErr == nil
-			if oracleValid != tc.wantValid {
-				t.Fatalf("oracle validity = %v (err=%v stderr=%q), want %v", oracleValid, oracleErr, stderr, tc.wantValid)
+			if tc.wantValid {
+				if oracleErr != nil {
+					t.Fatalf("oracle unexpectedly failed: %v (stderr=%q)", oracleErr, stderr)
+				}
+			} else {
+				var oracleCompErr *testoracle.CompileError
+				if !errors.As(oracleErr, &oracleCompErr) {
+					t.Fatalf("oracle err = %v (stderr=%q), want *testoracle.CompileError", oracleErr, stderr)
+				}
 			}
 
 			tr := syntax.Parse(tc.files[tc.entry], syntax.Options{File: tc.entry})
 			ourValid := !tr.HasErrors()
-			if ourValid != oracleValid {
-				t.Fatalf("syntax.Parse validity = %v (diags=%v), oracle validity = %v (err=%v stderr=%q)",
-					ourValid, tr.Diagnostics(), oracleValid, oracleErr, stderr)
+			if ourValid != tc.wantValid {
+				t.Fatalf("syntax.Parse validity = %v (diags=%v), want %v (oracle err=%v stderr=%q)",
+					ourValid, tr.Diagnostics(), tc.wantValid, oracleErr, stderr)
 			}
 		})
 	}

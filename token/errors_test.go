@@ -162,11 +162,8 @@ func TestCUnescapeBytesAllNineErrorSitesAndExactOffsets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := CUnescapeBytes(tc.input)
-			if err == nil {
-				t.Fatalf("CUnescapeBytes(%q) = %x, want error", tc.input, got)
-			}
 			if !errors.Is(err, ErrInvalidEscape) {
-				t.Fatalf("errors.Is(%v, ErrInvalidEscape) = false", err)
+				t.Fatalf("CUnescapeBytes(%q) = (%x, %v), want ErrInvalidEscape", tc.input, got, err)
 			}
 			var ue *UnescapeError
 			if !errors.As(err, &ue) {

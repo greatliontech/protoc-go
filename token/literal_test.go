@@ -365,20 +365,20 @@ func TestCEscapeAndCUnescapeBytes(t *testing.T) {
 		}
 	}
 
-	rapid.Check(t, func(t *rapid.T) {
-		b := rapid.SliceOfBytesMatching(".*").Draw(t, "bytes")
+	rapid.Check(t, func(rt *rapid.T) {
+		b := rapid.SliceOf(rapid.Byte()).Draw(rt, "bytes")
 		esc := CEscapeBytes(b)
 		for i := 0; i < len(esc); i++ {
 			if esc[i] < 0x20 || esc[i] > 0x7E {
-				t.Fatalf("CEscapeBytes emitted non-printable ASCII byte 0x%02x in %q", esc[i], esc)
+				rt.Fatalf("CEscapeBytes emitted non-printable ASCII byte 0x%02x in %q", esc[i], esc)
 			}
 		}
 		dec, err := CUnescapeBytes(esc)
 		if err != nil {
-			t.Fatalf("CUnescapeBytes(CEscapeBytes(%x)) error: %v", b, err)
+			rt.Fatalf("CUnescapeBytes(CEscapeBytes(%x)) error: %v", b, err)
 		}
 		if !bytes.Equal(dec, b) {
-			t.Fatalf("round-trip mismatch: got %x, want %x", dec, b)
+			rt.Fatalf("round-trip mismatch: got %x, want %x", dec, b)
 		}
 		// Also verify UnescapeString('"' + CEscapeBytes(b) + '"') round-trips every arbitrary []byte!
 		quoted := make([]byte, 0, len(esc)+2)
@@ -387,7 +387,7 @@ func TestCEscapeAndCUnescapeBytes(t *testing.T) {
 		quoted = append(quoted, '"')
 		strDec := UnescapeString(quoted)
 		if !bytes.Equal(strDec, b) {
-			t.Fatalf("UnescapeString round-trip mismatch: got %x, want %x", strDec, b)
+			rt.Fatalf("UnescapeString round-trip mismatch: got %x, want %x", strDec, b)
 		}
 	})
 }

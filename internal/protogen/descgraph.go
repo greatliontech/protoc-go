@@ -1,6 +1,7 @@
 package protogen
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -9,6 +10,10 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
+
+// ErrInvalidPostOrder marks a topological post-order validation failure in
+// MultigraphOracle.ValidatePostOrder.
+var ErrInvalidPostOrder = errors.New("protogen: invalid topological post-order")
 
 // MultigraphConfig configures MultigraphGen for descriptor graph, closure, and
 // set-builder property testing.
@@ -98,24 +103,25 @@ type rawGraphNodePlan struct {
 
 type rawGraphEdgePlan struct {
 	kind     ImportKind
-	fromRank int
-	toRank   int
+	fromFrac uint16
+	toFrac   uint16
 }
 
 type rawUnresolvedEdgePlan struct {
 	kind        ImportKind
-	fromRank    int
+	fromFrac    uint16
 	missingSlot int
 }
 
 type rawConflictPlan struct {
-	nodeRank    int
+	nodeFrac    uint16
 	altFieldTag int32
 }
 
 // MultigraphGen generates descriptor dependency multigraphs using explicit
-// rapid.SliceOfN node and edge collections and rapid.SampledFrom edge kinds
-// with zero percentage-threshold IntRange draws.
+// rapid.SliceOfN node and edge collections, rapid.SampledFrom edge kinds, and
+// ScaleFrac fractional vertex selection with zero modulo wrap-around or
+// percentage-threshold IntRange draws.
 func MultigraphGen(cfg MultigraphConfig) *rapid.Generator[*GeneratedMultigraph] {
 	minNodes := max(cfg.MinNodes, 1)
 	maxNodes := max(cfg.MaxNodes, minNodes)
@@ -153,22 +159,22 @@ func MultigraphGen(cfg MultigraphConfig) *rapid.Generator[*GeneratedMultigraph] 
 	edgePlanGen := rapid.Custom(func(rt *rapid.T) rawGraphEdgePlan {
 		return rawGraphEdgePlan{
 			kind:     edgeKindGen.Draw(rt, "edge_kind"),
-			fromRank: rapid.IntRange(0, 31).Draw(rt, "edge_from"),
-			toRank:   rapid.IntRange(0, 31).Draw(rt, "edge_to"),
+			fromFrac: FracGen().Draw(rt, "edge_from"),
+			toFrac:   FracGen().Draw(rt, "edge_to"),
 		}
 	})
 
 	unresPlanGen := rapid.Custom(func(rt *rapid.T) rawUnresolvedEdgePlan {
 		return rawUnresolvedEdgePlan{
 			kind:        unresKindGen.Draw(rt, "unres_kind"),
-			fromRank:    rapid.IntRange(0, 31).Draw(rt, "unres_from"),
+			fromFrac:    FracGen().Draw(rt, "unres_from"),
 			missingSlot: rapid.IntRange(0, 3).Draw(rt, "unres_slot"),
 		}
 	})
 
 	confPlanGen := rapid.Custom(func(rt *rapid.T) rawConflictPlan {
 		return rawConflictPlan{
-			nodeRank:    rapid.IntRange(0, 31).Draw(rt, "conflict_node"),
+			nodeFrac:    FracGen().Draw(rt, "conflict_node"),
 			altFieldTag: int32(rapid.IntRange(2, 50).Draw(rt, "conflict_tag")),
 		}
 	})
@@ -214,11 +220,11 @@ func MultigraphGen(cfg MultigraphConfig) *rapid.Generator[*GeneratedMultigraph] 
 			for _, ep := range edgePlans {
 				var fromIdx, toIdx int
 				if cfg.AllowCycles {
-					fromIdx = ep.fromRank % n
-					toIdx = ep.toRank % n
+					fromIdx = ScaleFrac(ep.fromFrac, n)
+					toIdx = ScaleFrac(ep.toFrac, n)
 				} else {
-					fromIdx = 1 + (ep.fromRank % (n - 1))
-					toIdx = ep.toRank % fromIdx
+					fromIdx = 1 + ScaleFrac(ep.fromFrac, n-1)
+					toIdx = ScaleFrac(ep.toFrac, fromIdx)
 				}
 				isOpt := ep.kind == ImportOption && nodes[fromIdx].Syntax.SupportsOptionImport()
 				isPub := ep.kind == ImportPublic
@@ -249,7 +255,7 @@ func MultigraphGen(cfg MultigraphConfig) *rapid.Generator[*GeneratedMultigraph] 
 		}
 		seenUnres := make(map[unresKey]bool, len(unresPlans))
 		for _, up := range unresPlans {
-			fromIdx := up.fromRank % n
+			fromIdx := ScaleFrac(up.fromFrac, n)
 			target := "missing_" + strconv.Itoa(up.missingSlot) + ".proto"
 			isOpt := up.kind == ImportOption && nodes[fromIdx].Syntax.SupportsOptionImport()
 			isWk := up.kind == ImportWeak && nodes[fromIdx].Syntax.SupportsWeakImport()
@@ -277,7 +283,7 @@ func MultigraphGen(cfg MultigraphConfig) *rapid.Generator[*GeneratedMultigraph] 
 
 		var conflicts []*descriptorpb.FileDescriptorProto
 		for idx, cp := range confPlans {
-			targetNode := nodes[cp.nodeRank%n]
+			targetNode := nodes[ScaleFrac(cp.nodeFrac, n)]
 			altField := "conflict_field_" + strconv.Itoa(idx)
 			altProto := buildNodeFileDescriptorProto(
 				targetNode.Index,
@@ -552,7 +558,7 @@ func (o *MultigraphOracle) VisibleImports(nodePath string) []string {
 func (o *MultigraphOracle) ValidatePostOrder(entries []string, order []string) error {
 	if o == nil {
 		if len(order) != 0 {
-			return fmt.Errorf("non-empty order %v on empty oracle", order)
+			return fmt.Errorf("%w: non-empty order %v on empty oracle", ErrInvalidPostOrder, order)
 		}
 		return nil
 	}
@@ -560,25 +566,25 @@ func (o *MultigraphOracle) ValidatePostOrder(entries []string, order []string) e
 	pos := make(map[string]int, len(order))
 	for i, p := range order {
 		if _, dup := pos[p]; dup {
-			return fmt.Errorf("duplicate path %q in post-order %v", p, order)
+			return fmt.Errorf("%w: duplicate path %q in post-order %v", ErrInvalidPostOrder, p, order)
 		}
 		pos[p] = i
 	}
 	gotSorted := slices.Clone(order)
 	slices.Sort(gotSorted)
 	if !slices.Equal(gotSorted, want) {
-		return fmt.Errorf("post-order node set = %v, want reachable closure %v", gotSorted, want)
+		return fmt.Errorf("%w: post-order node set = %v, want reachable closure %v", ErrInvalidPostOrder, gotSorted, want)
 	}
 	for _, p := range want {
 		u := o.IndexByPath[p]
 		if o.AllReach[u][u] {
-			return fmt.Errorf("reachable node %q participates in a cycle", p)
+			return fmt.Errorf("%w: reachable node %q participates in a cycle", ErrInvalidPostOrder, p)
 		}
 		for v := range len(o.Paths) {
 			if o.directResolved[u][v] {
 				depPath := o.Paths[v]
 				if pos[depPath] > pos[p] {
-					return fmt.Errorf("dependency %q (pos %d) does not precede importer %q (pos %d)", depPath, pos[depPath], p, pos[p])
+					return fmt.Errorf("%w: dependency %q (pos %d) does not precede importer %q (pos %d)", ErrInvalidPostOrder, depPath, pos[depPath], p, pos[p])
 				}
 			}
 		}

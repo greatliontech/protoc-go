@@ -26,6 +26,14 @@ func (e sentinelError) Error() string { return string(e) }
 // tests fail non-zero on ErrRefused rather than skipping.
 const ErrRefused sentinelError = "conformance oracle refused"
 
+// ErrInvalidPath marks a non-canonical or traversal virtual file path supplied
+// to the conformance oracle harness.
+const ErrInvalidPath sentinelError = "invalid virtual file path"
+
+// ErrInvalidRequest marks a malformed oracle invocation request (such as empty
+// Targets or missing plugin directives).
+const ErrInvalidRequest sentinelError = "invalid oracle compile request"
+
 // RefusedError reports why an oracle binary or reference source checkout was
 // refused, naming both the expected pin and what was observed.
 type RefusedError struct {

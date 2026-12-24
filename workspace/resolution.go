@@ -851,16 +851,6 @@ func (s *Snapshot) importedFileDescriptorForCompletion(p string, compRes *compil
 	return nil
 }
 
-func (s *Snapshot) findVisibleMessageDescriptor(
-	defFile string,
-	callerFile string,
-	rtDeps, optDeps map[string]bool,
-	fullName protoreflect.FullName,
-	compRes *compile.Result,
-) protoreflect.MessageDescriptor {
-	return s.findMessageDescriptorInClosure(defFile, callerFile, rtDeps, optDeps, fullName, true, compRes)
-}
-
 func (s *Snapshot) findMessageDescriptorInClosure(
 	defFile string,
 	callerFile string,

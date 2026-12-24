@@ -503,12 +503,14 @@ func TestNextURLTokenAndRepeatedEOF(t *testing.T) {
 func TestLexerLosslessByteConservationRapid(t *testing.T) {
 	t.Parallel()
 
+	modeGen := rapid.SampledFrom([]Mode{ModeProto, ModeTextFormat})
+
 	t.Run("arbitrary raw bytes", func(t *testing.T) {
-		rapid.Check(t, func(t *rapid.T) {
-			src := rapid.SliceOfBytesMatching(".*").Draw(t, "src")
-			mode := Mode(rapid.IntRange(0, 1).Draw(t, "mode"))
+		rapid.Check(t, func(rt *rapid.T) {
+			src := rapid.SliceOf(rapid.Byte()).Draw(rt, "src")
+			mode := modeGen.Draw(rt, "mode")
 			tokens, _ := Lex(src, Options{File: "fuzz.proto", Mode: mode})
-			verifyLosslessPartition(t, src, tokens)
+			verifyLosslessPartition(rt, src, tokens)
 		})
 	})
 
@@ -551,13 +553,13 @@ func TestLexerLosslessByteConservationRapid(t *testing.T) {
 			[]byte("/"),
 		}
 
-		rapid.Check(t, func(t *rapid.T) {
-			parts := rapid.SliceOfN(rapid.SampledFrom(fragments), 0, 30).Draw(t, "parts")
+		rapid.Check(t, func(rt *rapid.T) {
+			parts := rapid.SliceOfN(rapid.SampledFrom(fragments), 0, 30).Draw(rt, "parts")
 			var src []byte
 			for _, p := range parts {
 				src = append(src, p...)
 			}
-			mode := Mode(rapid.IntRange(0, 1).Draw(t, "mode"))
+			mode := modeGen.Draw(rt, "mode")
 			l := NewLexer(src, Options{File: "soup.proto", Mode: mode})
 			var tokens []Token
 			inBracket := false
@@ -579,7 +581,7 @@ func TestLexerLosslessByteConservationRapid(t *testing.T) {
 					break
 				}
 			}
-			verifyLosslessPartition(t, src, tokens)
+			verifyLosslessPartition(rt, src, tokens)
 		})
 	})
 }

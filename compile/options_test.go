@@ -13,6 +13,7 @@ import (
 	"github.com/greatliontech/protoc-go/edition"
 	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -622,6 +623,7 @@ func TestDisjointSubfieldOptionOrderInvarianceRapid(t *testing.T) {
 }
 
 func hydrateWithTypes(rt *rapid.T, r *Result, types *descriptor.Types) proto.Message {
+	rt.Helper()
 	fdp := r.DirectFiles()[0].SourceProto()
 	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(fdp.GetMessageType()[0].GetOptions())
 	if err != nil {
@@ -664,12 +666,9 @@ func TestUninterpretedOptionRejectedWithoutCustomExtensionOptions(t *testing.T) 
 				}),
 				IncludeStandardImports: true,
 			})
-			if err == nil || res != nil {
-				t.Fatalf("expected strict Compile error for %s, got res=%v err=%v", tc.name, res, err)
-			}
 			var compErr *Error
-			if !errors.As(err, &compErr) {
-				t.Fatalf("expected *compile.Error, got %T (%v)", err, err)
+			if !errors.As(err, &compErr) || res != nil {
+				t.Fatalf("expected strict *compile.Error and nil res for %s, got res=%v err=%T (%v)", tc.name, res, err, err)
 			}
 			found := false
 			for _, d := range compErr.Diagnostics() {
@@ -785,12 +784,9 @@ message M {
 		Resolver:               files,
 		IncludeStandardImports: true,
 	})
-	if err == nil {
-		t.Fatal("expected strict Compile to fail on invalid UTF-8 string option")
-	}
 	var compErr *Error
 	if !errors.As(err, &compErr) {
-		t.Fatalf("expected *compile.Error, got %T (%v)", err, err)
+		t.Fatalf("expected *compile.Error on invalid UTF-8 string option, got %T (%v)", err, err)
 	}
 	var sawUTF8 bool
 	for _, d := range compErr.Diagnostics() {
@@ -1842,8 +1838,11 @@ extend WireSet { optional WireSet ext = 1000000000; }
 			}),
 			IncludeStandardImports: true,
 		})
-		if err == nil {
-			t.Fatal("expected tag 1000000000 to be rejected when message_set_wire_format is parenthesized")
+		var msCompErr *Error
+		if !errors.As(err, &msCompErr) || !slices.ContainsFunc(msCompErr.Diagnostics(), func(d diag.Diagnostic) bool {
+			return d.Code == CodeExtensionNumberOutBounds
+		}) {
+			t.Fatalf("expected CodeExtensionNumberOutBounds when message_set_wire_format is parenthesized, got %v", err)
 		}
 
 		// 2. Parenthesized (FieldOptions.features) on map field is NOT cloned onto KvEntry.key/value.
@@ -1884,8 +1883,11 @@ export message bad_lower {}
 			}),
 			IncludeStandardImports: true,
 		})
-		if err == nil {
-			t.Fatal("expected STYLE2024 naming error when FileOptions.features is parenthesized in Pass 2")
+		var ed24CompErr *Error
+		if !errors.As(err, &ed24CompErr) || !slices.ContainsFunc(ed24CompErr.Diagnostics(), func(d diag.Diagnostic) bool {
+			return d.Code == CodeNamingStyle
+		}) {
+			t.Fatalf("expected CodeNamingStyle when FileOptions.features is parenthesized in Pass 2, got %v", err)
 		}
 	})
 
@@ -2077,11 +2079,11 @@ message UnshadowedUser {
 		t.Fatalf("nil-file FindExtensionByNumber(MessageOptions, 50077) = (%v, %v)", xtByNum, err)
 	}
 
-	// Hydrating MessageOptions with low == nil (via hydrateOptionsToDynamic) resolves the schema extension.
+	// Hydrating MessageOptions with low == nil (via hydrateOptionsToDynamicForFile) resolves the schema extension.
 	msgOpts := unshadowedLow.fdp.GetMessageType()[0].GetOptions()
-	nilHydrated, ok := cs.hydrateOptionsToDynamic(msgOpts)
+	nilHydrated, ok := cs.hydrateOptionsToDynamicForFile(nil, msgOpts)
 	if !ok || nilHydrated.Get(xtByName.TypeDescriptor()).String() != "hello" {
-		t.Fatalf("hydrateOptionsToDynamic(msgOpts) = (ok=%v, val=%v), want \"hello\"", ok, nilHydrated)
+		t.Fatalf("hydrateOptionsToDynamicForFile(nil, msgOpts) = (ok=%v, val=%v), want \"hello\"", ok, nilHydrated)
 	}
 
 	// Seed extTypesByFull with dynamicpb.NewExtensionType(xd) (distinct concrete ExtensionType
@@ -2172,8 +2174,13 @@ func TestCompileExcessiveMessageNestingDoesNotPanicWhenDescriptorBuildReturnsNil
 			Resolver: resMap,
 			Partial:  partial,
 		})
-		if !partial && err == nil {
-			t.Fatal("Compile(deep.proto, Partial=false) unexpectedly succeeded")
+		if !partial {
+			var deepCompErr *Error
+			if !errors.As(err, &deepCompErr) || !slices.ContainsFunc(deepCompErr.Diagnostics(), func(d diag.Diagnostic) bool {
+				return d.Code == syntax.CodeMaxMessageNesting
+			}) {
+				t.Fatalf("Compile(deep.proto, Partial=false) err = %v, want syntax.CodeMaxMessageNesting", err)
+			}
 		}
 		if partial && (err != nil || res == nil) {
 			t.Fatalf("Compile(deep.proto, Partial=true) = (%v, %v), want partial Result without panic", res, err)

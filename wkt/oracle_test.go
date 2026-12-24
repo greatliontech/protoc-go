@@ -82,6 +82,7 @@ func TestOracleCanonicalIncludeBundleByteAndDescriptorParity(t *testing.T) {
 	}
 
 	hydrate := func(in *descriptorpb.FileDescriptorProto) *descriptorpb.FileDescriptorProto {
+		t.Helper()
 		wire, mErr := proto.MarshalOptions{Deterministic: true}.Marshal(in)
 		if mErr != nil {
 			t.Fatal(mErr)

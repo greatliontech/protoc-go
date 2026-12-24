@@ -212,15 +212,18 @@ func TestSymbolTablePackageLimitsSiblingEnumCollisionsAndLookupModes(t *testing.
 		t.Fatalf("Resolve mutated SymbolTable reference tracking")
 	}
 
-	// Verify recordFileUsed and boundary guards.
-	nilSymTable.recordFileUsed("caller.proto", "def.proto")
-	stRO.recordFileUsed("", "def.proto")
-	stRO.recordFileUsed("caller.proto", "")
-	if stRO.IsFileUsed("caller.proto", "def.proto") {
-		t.Fatalf("empty recordFileUsed arguments unexpectedly marked file used")
+	// Verify IsFileUsed boundary guards, read-only Resolve non-mutation, and lookup recording.
+	if nilSymTable.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("nil SymbolTable.IsFileUsed returned true")
 	}
-	stRO.recordFileUsed("caller.proto", "def.proto")
-	if !stRO.IsFileUsed("caller.proto", "def.proto") {
-		t.Fatalf("expected IsFileUsed(caller.proto, def.proto) == true after recordFileUsed")
+	if stRO.Resolve("caller.proto", roDeps, nil, "p.Target", "", LookupTypes, false).Status != LookupOK || stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("read-only Resolve unexpectedly marked file used")
+	}
+	stRO.lookup("", roDeps, nil, "p.Target", "", LookupTypes, false)
+	if stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("empty fromFile lookup unexpectedly marked caller.proto file usage")
+	}
+	if stRO.lookup("caller.proto", roDeps, nil, "p.Target", "", LookupTypes, false).Status != LookupOK || !stRO.IsFileUsed("caller.proto", "def.proto") {
+		t.Fatalf("expected IsFileUsed(caller.proto, def.proto) == true after recording lookup")
 	}
 }

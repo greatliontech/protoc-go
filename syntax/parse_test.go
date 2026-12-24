@@ -450,6 +450,7 @@ message AfterDefault {
 }
 
 func assertNoZeroChildrenInteriorNodes(rt *rapid.T, n cst.Node) {
+	rt.Helper()
 	for ch := range n.ChildNodes() {
 		if ch.NumChildren() == 0 {
 			rt.Fatalf("found 0-child interior CST node %v at %v", ch.Kind(), ch.FullSpan())

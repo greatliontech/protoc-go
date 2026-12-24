@@ -1299,6 +1299,7 @@ func TestWalkFileBalancedLifecycleAndSymbolTableParityRapid(t *testing.T) {
 
 		walkedSymbols := make(map[protoreflect.FullName]walkedSym)
 		recordSym := func(fn protoreflect.FullName, ws walkedSym) {
+			rt.Helper()
 			if prev, dup := walkedSymbols[fn]; dup {
 				rt.Fatalf("duplicate symbol %q visited: prev=%+v cur=%+v\n%s", fn, prev, ws, gf.Source)
 			}

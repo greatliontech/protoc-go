@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -234,8 +235,8 @@ func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		dag := dagGen.Draw(rt, "dag")
-		fileSlot := rapid.IntRange(0, 15).Draw(rt, "file_slot")
-		rawProbes := rapid.SliceOfN(rapid.IntRange(-2, 8192), 1, 24).Draw(rt, "offsets")
+		tf := dag.Files[protogen.ScaleFrac(protogen.FracGen().Draw(rt, "target_file_frac"), len(dag.Files))]
+		probeFracs := rapid.SliceOfN(protogen.FracGen(), 1, 24).Draw(rt, "offset_fracs")
 
 		ws, err := New(Options{
 			Resolver:               source.MustNewMap(dag.SourceMap()),
@@ -247,10 +248,10 @@ func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
 			rt.Fatalf("New: %v", err)
 		}
 		snap := ws.Snapshot()
-		tf := dag.Files[fileSlot%len(dag.Files)]
 		srcLen := len(tf.Source)
 
 		checkOffset := func(off int, mustResolve bool, symName string) {
+			rt.Helper()
 			h, hErr := snap.Hover(tf.Path, off)
 			if hErr != nil {
 				rt.Fatalf("Hover(%s, %d) returned error: %v", tf.Path, off, hErr)
@@ -274,12 +275,8 @@ func TestHoverTotalOverArbitraryOffsetsRapid(t *testing.T) {
 		for _, boundOff := range []int{-2, -1, 0, srcLen, srcLen + 1, srcLen + 2} {
 			checkOffset(boundOff, false, "")
 		}
-		for _, rawOff := range rawProbes {
-			off := rawOff
-			if off >= 0 {
-				off = rawOff % (srcLen + 3)
-			}
-			checkOffset(off, false, "")
+		for _, frac := range probeFracs {
+			checkOffset(protogen.ScaleFrac(frac, srcLen+3), false, "")
 		}
 
 		docSyms, err := snap.DocumentSymbols(tf.Path)
@@ -592,8 +589,8 @@ message DupMsg {}
 	if err != nil || hSpeedOpt == nil || !strings.Contains(hSpeedOpt.Markdown(), "`value=1`") {
 		t.Fatalf("Hover(option optimize_for = SPEED with colliding message SPEED) = %+v (err=%v)", hSpeedOpt, err)
 	}
-	if _, rErr := snapWKTCol.PrepareRename("acme/opt_col.proto", speedOptOff); rErr == nil {
-		t.Fatalf("expected PrepareRename on WKT OptimizeMode.SPEED to refuse with ErrReadOnly despite colliding message SPEED")
+	if _, rErr := snapWKTCol.PrepareRename("acme/opt_col.proto", speedOptOff); !errors.Is(rErr, ErrReadOnly) {
+		t.Fatalf("PrepareRename on WKT OptimizeMode.SPEED err = %v, want ErrReadOnly despite colliding message SPEED", rErr)
 	}
 
 	// Parent message prefix lookup (`.acme.hover.ParentMsg.Child` imported from prebuilt `Descriptors`, while an unimported

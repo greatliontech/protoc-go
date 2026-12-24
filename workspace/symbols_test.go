@@ -261,9 +261,9 @@ func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testin
 	})
 	triviaScenGen := rapid.Custom(func(rt *rapid.T) symbolsScenario {
 		dag := dagGen.Draw(rt, "trivia_dag")
-		fileFrac := rapid.Uint16().Draw(rt, "trivia_file_frac")
+		fileFrac := protogen.FracGen().Draw(rt, "trivia_file_frac")
 		files := dag.SourceMap()
-		target := dag.Files[scaleFrac(fileFrac, len(dag.Files))]
+		target := dag.Files[protogen.ScaleFrac(fileFrac, len(dag.Files))]
 		files[target.Path] = []byte(protogen.PerturbTrivia(rt, target.Source, triviaOpts))
 		return symbolsScenario{
 			files:   files,
@@ -284,7 +284,7 @@ func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testin
 
 	rapid.Check(t, func(rt *rapid.T) {
 		scen := scenGen.Draw(rt, "scenario")
-		querySymFrac := rapid.Uint16().Draw(rt, "query_sym_frac")
+		querySymFrac := protogen.FracGen().Draw(rt, "query_sym_frac")
 		flipUpper := rapid.Bool().Draw(rt, "flip_upper")
 
 		ws, err := New(Options{
@@ -417,7 +417,7 @@ func TestSemanticTokensAndFoldingRangesUniversalOrderingAndBoundsRapid(t *testin
 		}
 
 		if len(allWS) > 0 {
-			target := allWS[scaleFrac(querySymFrac, len(allWS))]
+			target := allWS[protogen.ScaleFrac(querySymFrac, len(allWS))]
 			query := target.Name
 			if len(query) > 3 {
 				query = query[1 : len(query)-1]
@@ -700,7 +700,7 @@ func TestSelectionRangesUniversalContainmentAndStrictExpansionRapid(t *testing.T
 	probeGen := rapid.Custom(func(rt *rapid.T) selProbeSpec {
 		return selProbeSpec{
 			mode: rapid.SampledFrom([]int{0, -2, -1, 1, 2}).Draw(rt, "mode"),
-			frac: rapid.Uint16().Draw(rt, "frac"),
+			frac: protogen.FracGen().Draw(rt, "frac"),
 		}
 	})
 
@@ -733,7 +733,7 @@ func TestSelectionRangesUniversalContainmentAndStrictExpansionRapid(t *testing.T
 			case p.mode > 0:
 				offsets = append(offsets, len(buf)+p.mode)
 			default:
-				offsets = append(offsets, scaleFrac(p.frac, len(buf)+1))
+				offsets = append(offsets, protogen.ScaleFrac(p.frac, len(buf)+1))
 			}
 		}
 		declBaseIdx := len(offsets)

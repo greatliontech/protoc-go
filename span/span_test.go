@@ -115,28 +115,28 @@ func TestPosDisplayFormatLocationAndSourceCodeInfoSpan(t *testing.T) {
 func TestSpanAlgebraRapidProperties(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(t *rapid.T) {
+	rapid.Check(t, func(rt *rapid.T) {
 		a := Span{
-			Start: rapid.IntRange(-20, 40).Draw(t, "a.Start"),
-			End:   rapid.IntRange(-20, 40).Draw(t, "a.End"),
+			Start: rapid.IntRange(-20, 40).Draw(rt, "a.Start"),
+			End:   rapid.IntRange(-20, 40).Draw(rt, "a.End"),
 		}
 		b := Span{
-			Start: rapid.IntRange(-20, 40).Draw(t, "b.Start"),
-			End:   rapid.IntRange(-20, 40).Draw(t, "b.End"),
+			Start: rapid.IntRange(-20, 40).Draw(rt, "b.Start"),
+			End:   rapid.IntRange(-20, 40).Draw(rt, "b.End"),
 		}
 
 		if a.IsEmpty() != (a.Len() == 0) {
-			t.Fatalf("IsEmpty/Len mismatch on %v", a)
+			rt.Fatalf("IsEmpty/Len mismatch on %v", a)
 		}
 
 		c1 := a.Cover(b)
 		c2 := b.Cover(a)
 		if c1 != c2 {
-			t.Fatalf("Cover non-commutative: %v vs %v", c1, c2)
+			rt.Fatalf("Cover non-commutative: %v vs %v", c1, c2)
 		}
 		if a.Start <= a.End && b.Start <= b.End {
 			if !c1.ContainsSpan(a) || !c1.ContainsSpan(b) {
-				t.Fatalf("Cover %v does not contain %v and %v", c1, a, b)
+				rt.Fatalf("Cover %v does not contain %v and %v", c1, a, b)
 			}
 		}
 	})

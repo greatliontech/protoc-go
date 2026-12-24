@@ -260,9 +260,9 @@ cp "`+payloadFile+`" "$out"
 	}
 	oracle := NewOracle(admitted)
 
-	// Empty Targets must fail.
-	if _, _, err := oracle.CompileDescriptorSet(t.Context(), CompileRequest{}); err == nil {
-		t.Fatalf("empty Targets should fail")
+	// Empty Targets must fail with ErrInvalidRequest.
+	if _, _, err := oracle.CompileDescriptorSet(t.Context(), CompileRequest{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty Targets err = %v, want ErrInvalidRequest", err)
 	}
 
 	// Non-canonical / path-traversal Files keys must be rejected before writing disk!
@@ -280,8 +280,8 @@ cp "`+payloadFile+`" "$out"
 		badReq := DefaultCompileRequest()
 		badReq.Files = map[string][]byte{badKey: []byte("edition = \"2026\";")}
 		badReq.Targets = []string{"ok.proto"}
-		if _, _, err := oracle.CompileDescriptorSet(t.Context(), badReq); err == nil {
-			t.Fatalf("bad Files key %q was accepted, want error", badKey)
+		if _, _, err := oracle.CompileDescriptorSet(t.Context(), badReq); !errors.Is(err, ErrInvalidPath) || errors.Is(err, ErrRefused) {
+			t.Fatalf("bad Files key %q err = %v, want ErrInvalidPath (and not ErrRefused)", badKey, err)
 		}
 	}
 
@@ -488,8 +488,8 @@ exit 1
 	}
 	oracle := NewOracle(admitted)
 
-	if _, _, err := oracle.CompileEditionDefaults(t.Context(), EditionDefaultsRequest{}); err == nil {
-		t.Fatalf("empty Targets should fail on CompileEditionDefaults")
+	if _, _, err := oracle.CompileEditionDefaults(t.Context(), EditionDefaultsRequest{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty Targets on CompileEditionDefaults err = %v, want ErrInvalidRequest", err)
 	}
 	gotDefs, _, err := oracle.CompileEditionDefaults(t.Context(), EditionDefaultsRequest{
 		StandardImports: StandardImportsBefore,
@@ -501,6 +501,12 @@ exit 1
 		t.Fatalf("CompileEditionDefaults = (%v, %v), want (%v, nil)", gotDefs, err, wantDefs)
 	}
 
+	if _, _, err := oracle.EncodeMessage(t.Context(), CompileRequest{}, "acme.Msg", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty Targets on EncodeMessage err = %v, want ErrInvalidRequest", err)
+	}
+	if _, _, err := oracle.DecodeMessage(t.Context(), CompileRequest{}, "acme.Msg", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty Targets on DecodeMessage err = %v, want ErrInvalidRequest", err)
+	}
 	req := CompileRequest{Targets: []string{"google/protobuf/descriptor.proto"}, StandardImports: StandardImportsBefore}
 	enc, _, err := oracle.EncodeMessage(t.Context(), req, "acme.Msg", []byte("wire-in"))
 	if err != nil || string(enc) != "wire-in" {
@@ -534,6 +540,16 @@ exit 1
 		t.Fatal(err)
 	}
 	oraclePlug := NewOracle(admittedPlug)
+	for _, badPlugReq := range []PluginRequest{
+		{},
+		{Targets: []string{"google/protobuf/descriptor.proto"}},
+		{Targets: []string{"google/protobuf/descriptor.proto"}, Plugins: []PluginDirective{{PluginPath: pluginBin}}},
+		{Targets: []string{"google/protobuf/descriptor.proto"}, Plugins: []PluginDirective{{Name: "probe", PluginPath: "rel/protoc-gen-probe"}}},
+	} {
+		if _, _, pErr := oraclePlug.RunPlugins(t.Context(), badPlugReq); !errors.Is(pErr, ErrInvalidRequest) {
+			t.Fatalf("RunPlugins(%+v) err = %v, want ErrInvalidRequest", badPlugReq, pErr)
+		}
+	}
 	outs, _, err := oraclePlug.RunPlugins(t.Context(), PluginRequest{
 		StandardImports: StandardImportsBefore,
 		Targets:         []string{"google/protobuf/descriptor.proto"},

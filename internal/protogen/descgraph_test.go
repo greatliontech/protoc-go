@@ -1,6 +1,7 @@
 package protogen_test
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestMultigraphNilSafety(t *testing.T) {
 	if err := nilOracle.ValidatePostOrder(nil, nil); err != nil {
 		t.Fatalf("nilOracle.ValidatePostOrder(nil, nil) = %v", err)
 	}
-	if err := nilOracle.ValidatePostOrder(nil, []string{"a.proto"}); err == nil {
-		t.Fatalf("nilOracle.ValidatePostOrder(nil, non-empty) unexpectedly succeeded")
+	if err := nilOracle.ValidatePostOrder(nil, []string{"a.proto"}); !errors.Is(err, protogen.ErrInvalidPostOrder) {
+		t.Fatalf("nilOracle.ValidatePostOrder(nil, non-empty) err = %v, want ErrInvalidPostOrder", err)
 	}
 }
 
@@ -249,13 +250,17 @@ func TestMultigraphGenCyclesParallelUnresolvedAndConflicts(t *testing.T) {
 
 		set, err := descriptor.BuildFileDescriptorSet(g.FileDescriptorSet(false), descriptor.DefaultBuildOptions())
 		if oracle.HasCycle || out.hasUnresRuntime {
-			if err == nil {
-				tb.Fatalf("BuildFileDescriptorSet unexpectedly succeeded (cycle=%v unresRuntime=%v edges=%+v)",
-					oracle.HasCycle, out.hasUnresRuntime, g.Edges)
+			isCycleErr := errors.Is(err, descriptor.ErrImportCycle)
+			isUnresErr := errors.Is(err, descriptor.ErrUnresolvedImport)
+			if (!isCycleErr && !isUnresErr) ||
+				(!oracle.HasCycle && !isUnresErr) ||
+				(!out.hasUnresRuntime && !isCycleErr) {
+				tb.Fatalf("BuildFileDescriptorSet err = %v (cycle=%v unresRuntime=%v edges=%+v), want matching ErrImportCycle/ErrUnresolvedImport",
+					err, oracle.HasCycle, out.hasUnresRuntime, g.Edges)
 			}
 			if oracle.HasCycle {
-				if postErr := oracle.ValidatePostOrder(oracle.Paths, oracle.Paths); postErr == nil {
-					tb.Fatalf("ValidatePostOrder unexpectedly succeeded on cyclic graph %v", oracle.CycleNodes)
+				if postErr := oracle.ValidatePostOrder(oracle.Paths, oracle.Paths); !errors.Is(postErr, protogen.ErrInvalidPostOrder) {
+					tb.Fatalf("ValidatePostOrder on cyclic graph %v err = %v, want ErrInvalidPostOrder", oracle.CycleNodes, postErr)
 				}
 			}
 		} else {
@@ -292,9 +297,9 @@ func TestMultigraphGenCyclesParallelUnresolvedAndConflicts(t *testing.T) {
 		}
 
 		if len(g.Conflicts) > 0 {
-			if _, confErr := descriptor.BuildFileDescriptorSet(fdsWithConflicts, descriptor.DefaultBuildOptions()); confErr == nil {
-				tb.Fatalf("BuildFileDescriptorSet(includeConflicts=true) unexpectedly succeeded with %d conflicts",
-					len(g.Conflicts))
+			if _, confErr := descriptor.BuildFileDescriptorSet(fdsWithConflicts, descriptor.DefaultBuildOptions()); !errors.Is(confErr, descriptor.ErrDuplicateFile) {
+				tb.Fatalf("BuildFileDescriptorSet(includeConflicts=true) err = %v, want ErrDuplicateFile (%d conflicts)",
+					confErr, len(g.Conflicts))
 			}
 			if out.cleanBuild {
 				out.conflictRejectedCleanly = true
@@ -456,14 +461,14 @@ func TestMultigraphOraclePostOrderRejectsInvalidOrders(t *testing.T) {
 		},
 	}
 	oracle := protogen.ComputeMultigraphOracle(twoNode)
-	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto", "node_0.proto"}); err == nil {
-		t.Fatalf("expected duplicate rejection")
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto", "node_0.proto"}); !errors.Is(err, protogen.ErrInvalidPostOrder) {
+		t.Fatalf("duplicate rejection err = %v, want ErrInvalidPostOrder", err)
 	}
-	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto"}); err == nil {
-		t.Fatalf("expected missing node rejection")
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto"}); !errors.Is(err, protogen.ErrInvalidPostOrder) {
+		t.Fatalf("missing node rejection err = %v, want ErrInvalidPostOrder", err)
 	}
-	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_1.proto", "node_0.proto"}); err == nil {
-		t.Fatalf("expected reversed dependency order rejection")
+	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_1.proto", "node_0.proto"}); !errors.Is(err, protogen.ErrInvalidPostOrder) {
+		t.Fatalf("reversed dependency order rejection err = %v, want ErrInvalidPostOrder", err)
 	}
 	if err := oracle.ValidatePostOrder(oracle.Paths, []string{"node_0.proto", "node_1.proto"}); err != nil {
 		t.Fatalf("valid post-order rejected: %v", err)

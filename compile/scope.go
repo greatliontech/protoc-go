@@ -505,13 +505,6 @@ func (t *SymbolTable) recordSymbolOnly(fromFile string, fn protoreflect.FullName
 	}
 }
 
-func (t *SymbolTable) recordFileUsed(fromFile, depFile string) {
-	if t == nil || fromFile == "" || depFile == "" {
-		return
-	}
-	t.trackerFor(fromFile).usedFiles[depFile] = true
-}
-
 // IsFileUsed reports whether fromFile referenced any symbol in depFile.
 func (t *SymbolTable) IsFileUsed(fromFile, depFile string) bool {
 	if t == nil {

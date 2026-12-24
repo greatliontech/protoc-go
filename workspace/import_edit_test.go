@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -178,8 +179,8 @@ service Svc {
 		t.Fatalf("New(tag): %v", err)
 	}
 	snapTag := wsTag.Snapshot()
-	if _, _, badErr := snapTag.NextMessageFieldNumber("../bad.proto", 0); badErr == nil {
-		t.Fatalf("expected invalid path error from NextMessageFieldNumber")
+	if _, _, badErr := snapTag.NextMessageFieldNumber("../bad.proto", 0); !errors.Is(badErr, source.ErrInvalidPath) {
+		t.Fatalf("NextMessageFieldNumber(../bad.proto) err = %v, want source.ErrInvalidPath", badErr)
 	}
 
 	mapOff := bytes.Index(msgSrc, []byte("  map")) + len("  map")
@@ -355,7 +356,6 @@ message Outer {
 		lo := rapid.OneOf(
 			rapid.Int32Range(1, 25),
 			rapid.Int32Range(18990, 20010),
-			rapid.Just(int32(1)),
 		).Draw(rt, "band_lo")
 		width := rapid.OneOf(
 			rapid.Int32Range(0, 6),
@@ -687,8 +687,8 @@ func TestPlanImportEditAndRoundTripRapid(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	snap := ws.Snapshot()
-	if _, _, _, badErr := snap.PlanImportEdit("../bad.proto", "dep/v1/regular.proto"); badErr == nil {
-		t.Fatalf("expected invalid path error from Snapshot.PlanImportEdit")
+	if _, _, _, badErr := snap.PlanImportEdit("../bad.proto", "dep/v1/regular.proto"); !errors.Is(badErr, source.ErrInvalidPath) {
+		t.Fatalf("PlanImportEdit(../bad.proto) err = %v, want source.ErrInvalidPath", badErr)
 	}
 	if edDup, alreadyDup, okDup, dupErr := snap.PlanImportEdit("a/v1/a.proto", "dep/v1/opt_only.proto"); dupErr != nil || alreadyDup || okDup || edDup != (TextEdit{}) {
 		t.Fatalf("PlanImportEdit(conflicting import option path) = (%+v, %v, %v, %v), want refusal (zero, false, false, nil)", edDup, alreadyDup, okDup, dupErr)

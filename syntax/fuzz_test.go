@@ -18,6 +18,7 @@ func FuzzParseLosslessAndAggregateRecovery(f *testing.F) {
 			return
 		}
 		checkTree := func(label string, tr *syntax.Tree) {
+			t.Helper()
 			if got := tr.Green().Bytes(); !bytes.Equal(got, raw) {
 				t.Fatalf("%s failed verbatim lossless round-trip", label)
 			}

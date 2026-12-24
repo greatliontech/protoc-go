@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/runtime/protoiface"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
@@ -196,8 +197,8 @@ func TestMessageSetRegistryTypeNameResolutionAndNestedCodecs(t *testing.T) {
 
 	// Verify RecursionLimit == 1 rejects nested MessageSet item payload (never resetting 1-1=0 to 10,000!)
 	// and nil Resolver in raw UnmarshalInput does not fall back to GlobalTypes!
-	if err := (proto.UnmarshalOptions{Resolver: types, RecursionLimit: 1}).Unmarshal(remarshaled, busMT.New().Interface()); err == nil {
-		t.Fatalf("expected RecursionLimit: 1 to fail when unmarshaling MessageSet item payload")
+	if err := (proto.UnmarshalOptions{Resolver: types, RecursionLimit: 1}).Unmarshal(remarshaled, busMT.New().Interface()); !errors.Is(err, ErrMessageSetWire) {
+		t.Fatalf("RecursionLimit: 1 unmarshaling MessageSet item payload err = %v, want ErrMessageSetWire", err)
 	}
 	rawTarget := busMT.New()
 	if _, err := rawTarget.ProtoMethods().Unmarshal(protoiface.UnmarshalInput{
@@ -216,8 +217,8 @@ func TestMessageSetRegistryTypeNameResolutionAndNestedCodecs(t *testing.T) {
 	if xt, err := types.FindMessageSetExtension("acme.BusMessageSet", "acme.PayloadA"); err != nil || xt.TypeDescriptor().Number() != 1000 {
 		t.Fatalf("FindMessageSetExtension(BusMessageSet, PayloadA) = (%v, %v)", xt, err)
 	}
-	if _, err := types.FindMessageSetExtension("acme.OtherBus", "acme.PayloadA"); err == nil {
-		t.Fatalf("FindMessageSetExtension with wrong extendee succeeded")
+	if _, err := types.FindMessageSetExtension("acme.OtherBus", "acme.PayloadA"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("FindMessageSetExtension with wrong extendee err = %v, want protoregistry.NotFound", err)
 	}
 }
 
@@ -295,17 +296,21 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	knownXTs := make([]protoreflect.ExtensionType, len(slotTags))
+	type knownSlot struct {
+		tag int32
+		xt  protoreflect.ExtensionType
+	}
+	slots := make([]knownSlot, len(slotTags))
 	for i, tag := range slotTags {
 		xt, findErr := types.FindExtensionByNumber("acme.BusMessageSet", protoreflect.FieldNumber(tag))
 		if findErr != nil {
 			t.Fatalf("FindExtensionByNumber(%d) error: %v", tag, findErr)
 		}
-		knownXTs[i] = xt
+		slots[i] = knownSlot{tag: tag, xt: xt}
 	}
 
 	type knownItemPlan struct {
-		slotIdx      int
+		slot         knownSlot
 		text         string
 		num          int64
 		reverseOrder bool
@@ -319,7 +324,7 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 
 	knownItemGen := rapid.Custom(func(rt *rapid.T) knownItemPlan {
 		return knownItemPlan{
-			slotIdx:      rapid.IntRange(0, len(slotTags)-1).Draw(rt, "slot"),
+			slot:         rapid.SampledFrom(slots).Draw(rt, "slot"),
 			text:         rapid.String().Draw(rt, "text"),
 			num:          rapid.Int64().Draw(rt, "num"),
 			reverseOrder: rapid.Bool().Draw(rt, "reverse"),
@@ -338,8 +343,8 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 		}
 	})
 
-	knownSliceGen := rapid.SliceOfNDistinct(knownItemGen, 0, len(slotTags), func(p knownItemPlan) int {
-		return p.slotIdx
+	knownSliceGen := rapid.SliceOfNDistinct(knownItemGen, 0, len(slots), func(p knownItemPlan) int32 {
+		return p.slot.tag
 	})
 	unknownSliceGen := rapid.SliceOfNDistinct(unknownItemGen, 0, 4, func(p unknownItemPlan) int32 {
 		return p.typeID
@@ -370,7 +375,7 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 		m := busMT.New()
 		var customWire []byte
 		for _, kp := range knownPlans {
-			xt := knownXTs[kp.slotIdx]
+			xt := kp.slot.xt
 			xd := xt.TypeDescriptor()
 			sub := m.Mutable(xd).Message()
 			textFD := sub.Descriptor().Fields().ByName("text")
@@ -387,7 +392,7 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 				merged := append(append([]byte(nil), chunk1...), chunk2...)
 				chunks = [][]byte{merged}
 			}
-			customWire = appendCustomItem(customWire, slotTags[kp.slotIdx], chunks, kp.reverseOrder)
+			customWire = appendCustomItem(customWire, kp.slot.tag, chunks, kp.reverseOrder)
 		}
 		for _, up := range unknownPlans {
 			unkPayload := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), up.val)
@@ -420,16 +425,16 @@ func TestMessageSetWireRoundTripRapid(t *testing.T) {
 			rt.Fatalf("Unmarshal(customWire, DiscardUnknown=false) error: %v", err)
 		}
 		for _, kp := range knownPlans {
-			xd := knownXTs[kp.slotIdx].TypeDescriptor()
+			xd := kp.slot.xt.TypeDescriptor()
 			if !mKeepUnk.Has(xd) {
-				rt.Fatalf("decoded customWire missing known slot %d (tag %d)", kp.slotIdx, slotTags[kp.slotIdx])
+				rt.Fatalf("decoded customWire missing known tag %d", kp.slot.tag)
 			}
 			gotSub := mKeepUnk.Get(xd).Message()
 			if gotText := gotSub.Get(gotSub.Descriptor().Fields().ByName("text")).String(); gotText != kp.text {
-				rt.Fatalf("slot %d text = %q, want %q", kp.slotIdx, gotText, kp.text)
+				rt.Fatalf("tag %d text = %q, want %q", kp.slot.tag, gotText, kp.text)
 			}
 			if gotNum := gotSub.Get(gotSub.Descriptor().Fields().ByName("num")).Int(); gotNum != kp.num {
-				rt.Fatalf("slot %d num = %d, want %d", kp.slotIdx, gotNum, kp.num)
+				rt.Fatalf("tag %d num = %d, want %d", kp.slot.tag, gotNum, kp.num)
 			}
 		}
 		if (len(unknownPlans) > 0) != (len(mKeepUnk.GetUnknown()) > 0) {
@@ -506,15 +511,15 @@ func TestDynamicMessageAndTypesFullProtoreflectSurface(t *testing.T) {
 	types := set.Types()
 
 	var nilTypes *Types
-	if _, err := nilTypes.FindEnumByName("acme.State"); err == nil {
-		t.Fatalf("nil Types.FindEnumByName succeeded")
+	if _, err := nilTypes.FindEnumByName("acme.State"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("nil Types.FindEnumByName err = %v, want protoregistry.NotFound", err)
 	}
 	et, err := types.FindEnumByName("acme.State")
 	if err != nil || et.Descriptor().FullName() != "acme.State" {
 		t.Fatalf("FindEnumByName(acme.State) = (%v, %v)", et, err)
 	}
-	if _, err := types.FindEnumByName("acme.Missing"); err == nil {
-		t.Fatalf("FindEnumByName(acme.Missing) succeeded")
+	if _, err := types.FindEnumByName("acme.Missing"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("FindEnumByName(acme.Missing) err = %v, want protoregistry.NotFound", err)
 	}
 
 	mt, err := types.FindMessageByName("acme.Envelope")

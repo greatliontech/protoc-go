@@ -475,21 +475,23 @@ export message Order {
 			ExtraEnv:        []string{helperEnvKey + "=1"},
 			Plugins:         []testoracle.PluginDirective{{Name: "gate", Parameter: "mode=" + rejectMode}},
 		})
-		if oErr == nil {
-			t.Fatalf("expected oracle to reject %s on Edition 2026 target", rejectMode)
+		var oracleCompErr *testoracle.CompileError
+		if !errors.As(oErr, &oracleCompErr) {
+			t.Fatalf("oracle %s on Edition 2026 target err = %v, want *testoracle.CompileError", rejectMode, oErr)
 		}
 	}
 
 	p3OptFiles := map[string][]byte{
 		"p3.proto": []byte("syntax = \"proto3\";\npackage p3;\nmessage Item { optional string tag = 1; }\n"),
 	}
+	var p3OracleCompErr *testoracle.CompileError
 	if _, _, oErr := oracle.RunPlugins(t.Context(), testoracle.PluginRequest{
 		Files:           p3OptFiles,
 		Targets:         []string{"p3.proto"},
 		StandardImports: testoracle.StandardImportsBefore,
 		ExtraEnv:        []string{helperEnvKey + "=1"},
 		Plugins:         []testoracle.PluginDirective{{Name: "gate", Parameter: "mode=no_p3opt"}},
-	}); oErr == nil {
-		t.Fatalf("expected oracle to reject plugin lacking FEATURE_PROTO3_OPTIONAL on proto3 optional target")
+	}); !errors.As(oErr, &p3OracleCompErr) {
+		t.Fatalf("oracle plugin lacking FEATURE_PROTO3_OPTIONAL err = %v, want *testoracle.CompileError", oErr)
 	}
 }

@@ -20,5 +20,7 @@
 //   - Never draw values inside index-coupled or count-coupled for loops.
 //   - Never gate optional features with inverted IntRange(...) <= pct or == 0
 //     comparisons that activate complex features when shrinking toward zero.
+//   - Map fractional index draws onto dynamic bounds via FracGen and ScaleFrac
+//     rather than modulo wrap-around.
 //   - Drive stateful action sequences through rt.Repeat action maps.
 package protogen

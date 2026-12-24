@@ -3,7 +3,6 @@ package descriptor
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // Domain sentinel errors matched via errors.Is across descriptor graph
@@ -46,6 +45,31 @@ var (
 	// message extensions, or exceeded MessageSet recursion depth.
 	ErrMessageSetWire = errors.New("descriptor: invalid MessageSet wire data")
 )
+
+func sentinelLabel(err error) (string, bool) {
+	switch err {
+	case ErrInvalidDescriptor:
+		return "invalid descriptor", true
+	case ErrDuplicateFile:
+		return "duplicate file", true
+	case ErrUnresolvedImport:
+		return "unresolved import", true
+	case ErrImportCycle:
+		return "import cycle", true
+	case ErrDescriptorConflict:
+		return "conflicting file descriptor", true
+	case ErrSymbolConflict:
+		return "symbol conflict", true
+	case ErrUnresolvedSymbol:
+		return "unresolved symbol", true
+	case ErrInvalidDefault:
+		return "invalid default value", true
+	case ErrMessageSetWire:
+		return "invalid MessageSet wire data", true
+	default:
+		return "", false
+	}
+}
 
 // Error describes a structured failure during descriptor materialization,
 // graph assembly, registry registration, or MessageSet wire framing.
@@ -92,8 +116,11 @@ func (e *Error) Error() string {
 		}
 	case e.ImportPath != "":
 		if e.Err != nil {
-			base := strings.TrimPrefix(e.Err.Error(), "descriptor: ")
-			detail = fmt.Sprintf("%s %q", base, e.ImportPath)
+			if base, ok := sentinelLabel(e.Err); ok {
+				detail = fmt.Sprintf("%s %q", base, e.ImportPath)
+			} else {
+				detail = fmt.Sprintf("%s %q", e.Err.Error(), e.ImportPath)
+			}
 		} else {
 			detail = fmt.Sprintf("import %q", e.ImportPath)
 		}
@@ -103,14 +130,23 @@ func (e *Error) Error() string {
 	case e.Cause != nil:
 		detail = e.Cause.Error()
 	case e.Err != nil:
-		detail = strings.TrimPrefix(e.Err.Error(), "descriptor: ")
+		if base, ok := sentinelLabel(e.Err); ok {
+			detail = base
+		} else {
+			detail = e.Err.Error()
+		}
 	}
 
 	if detail == "" {
 		return loc
 	}
-	if loc == "descriptor" && strings.HasPrefix(detail, "descriptor: ") {
-		return detail
+	if loc == "descriptor" && e.Reason == "" && e.ImportPath == "" && e.Cause != nil {
+		if _, ok := e.Cause.(*Error); ok {
+			return detail
+		}
+		if _, ok := sentinelLabel(e.Cause); ok {
+			return detail
+		}
 	}
 	return loc + ": " + detail
 }

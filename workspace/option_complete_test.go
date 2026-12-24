@@ -661,7 +661,7 @@ extend google.protobuf.MessageOptions {
 	type aggOneofSpec struct {
 		branches   []aggBranchSpec
 		hasActive  bool
-		activeSlot int
+		activeFrac uint16
 	}
 
 	singGen := rapid.Custom(func(rt *rapid.T) aggSingularSpec {
@@ -688,7 +688,7 @@ extend google.protobuf.MessageOptions {
 		return aggOneofSpec{
 			branches:   rapid.SliceOfNDistinct(branchGen, 2, 3, func(b aggBranchSpec) string { return b.stem }).Draw(rt, "branches"),
 			hasActive:  rapid.Bool().Draw(rt, "has_active"),
-			activeSlot: rapid.IntRange(0, 7).Draw(rt, "active_slot"),
+			activeFrac: protogen.FracGen().Draw(rt, "active_frac"),
 		}
 	})
 
@@ -698,7 +698,7 @@ extend google.protobuf.MessageOptions {
 		oneofs := rapid.SliceOfN(oneofGen, 1, 2).Draw(rt, "oneofs")
 		repeateds := rapid.SliceOfNDistinct(repGen, 1, 3, func(r aggRepeatedSpec) string { return r.name }).Draw(rt, "repeateds")
 		unclosed := rapid.Bool().Draw(rt, "unclosed")
-		probeSlots := rapid.SliceOfN(rapid.IntRange(0, 8192), 1, 4).Draw(rt, "probe_slots")
+		probeFracs := rapid.SliceOfN(protogen.FracGen(), 1, 4).Draw(rt, "probe_fracs")
 
 		visKw := ""
 		if level.SupportsVisibility() {
@@ -749,7 +749,7 @@ extend google.protobuf.MessageOptions {
 		}
 		for oi, og := range oneofs {
 			if og.hasActive {
-				aIdx := og.activeSlot % len(og.branches)
+				aIdx := protogen.ScaleFrac(og.activeFrac, len(og.branches))
 				fmt.Fprintf(&appBuf, "    %s: %s\n", oneofBranchNames[oi][aIdx], og.branches[aIdx].kind.litVal)
 			}
 		}
@@ -823,8 +823,8 @@ extend google.protobuf.MessageOptions {
 			}
 		}
 
-		for _, slot := range probeSlots {
-			probeOff := slot % (len(src) + 1)
+		for _, frac := range probeFracs {
+			probeOff := protogen.ScaleFrac(frac, len(src)+1)
 			anyItems, pErr := snap.Completions("app.proto", probeOff)
 			if pErr != nil {
 				rt.Fatalf("Completions at probeOff=%d: %v", probeOff, pErr)
@@ -3565,6 +3565,7 @@ extend google.protobuf.MessageOptions {
 
 	for _, tr := range []sourceTier{tierFiles, tierReadOnly, tierDescriptors} {
 		buildExtWS := func(mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+			t.Helper()
 			resFiles := map[string][]byte{"main.proto": []byte(mainSrc)}
 			opts := Options{
 				Files:                  []string{"main.proto"},
@@ -4061,13 +4062,12 @@ export message CleanWireItem {
 		}
 		// And prove importing `unimp_mset.proto` next to `import option "opt_collide.proto"` fails Compile!
 		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_collide.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [outer.WireItem]: {} };\n}\n")
-		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
 			Descriptors:            descSet,
 			IncludeStandardImports: true,
-		}); cErr == nil {
-			t.Fatalf("%s expected outer.WireItem collision with optDeps to fail Compile", msetTierName(tr))
-		}
+		})
+		requireWorkspaceCompileErrorDiag(t, msetTierName(tr)+" outer.WireItem optDeps collision", cErr, compile.CodeSymbolDuplicate)
 	}
 
 	// (b) Inner-scope shadowing: `outer.inner.WireItem` option extension in `optDeps` shadows
@@ -4084,6 +4084,7 @@ extend google.protobuf.MessageOptions {
 `)
 	for _, tr := range []msetTier{msetFiles, msetReadOnly, msetDescriptors} {
 		buildShadowWS := func(mainSrc string) (*Workspace, map[string][]byte, *descriptor.Set) {
+			t.Helper()
 			resFiles := map[string][]byte{
 				"wire_base.proto":        wireBaseProto,
 				"opt_inner_shadow.proto": optInnerShadowProto,
@@ -4195,13 +4196,12 @@ export message Use {
 			compileFiles[k] = v
 		}
 		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_inner_shadow.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [WireItem]: { payload_f: \"x\" } };\n}\n")
-		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
 			Descriptors:            descSet,
 			IncludeStandardImports: true,
-		}); cErr == nil {
-			t.Fatalf("%s expected shadowed [WireItem] to fail Compile", msetTierName(tr))
-		}
+		})
+		requireWorkspaceCompileErrorDiag(t, msetTierName(tr)+" shadowed [WireItem]", cErr, compile.CodeAggregateInvalid)
 		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"wire_base.proto\";\nimport \"unimp_mset.proto\";\nimport option \"opt_inner_shadow.proto\";\nexport message Use {\n  option (outer.inner.mset_opt) = { [outer.WireItem]: { payload_f: \"x\" } };\n}\n")
 		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
@@ -4270,12 +4270,11 @@ export message Use {
 		"unimp_inner.proto": unimpInnerExtProto,
 		"main.proto":        []byte(main3Scope),
 	}
-	if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+	_, scope3Err := compile.Compile([]string{"main.proto"}, compile.Options{
 		Resolver:               source.MustNewMap(files3Scope),
 		IncludeStandardImports: true,
-	}); cErr == nil {
-		t.Fatal("expected 3-scope main.proto without unimp_inner.proto to fail Compile because opt_mid.proto shadows root rt_mset.proto")
-	}
+	})
+	requireWorkspaceCompileErrorDiag(t, "3-scope main.proto without unimp_inner.proto", scope3Err, compile.CodeAggregateInvalid)
 	ws3Scope, err := New(Options{
 		Resolver:               source.MustNewMap(files3Scope),
 		Files:                  []string{"wire3.proto", "rt_mset.proto", "opt_mid.proto", "unimp_inner.proto", "main.proto"},
@@ -4800,13 +4799,12 @@ extend Container {
 			t.Fatalf("%s spliced (.acme.target_opt) failed Compile: %v\n%s", tierName(tr), cErr, string(splicedOpt))
 		}
 		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme;\nimport \"facade_self_opt.proto\";\nexport message Use {\n  option (acme.target_opt) = \"v\";\n}\n")
-		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
 			Descriptors:            pDesc,
 			IncludeStandardImports: true,
-		}); cErr == nil {
-			t.Fatalf("%s expected unrooted (acme.target_opt) to fail Compile", tierName(tr))
-		}
+		})
+		requireWorkspaceCompileErrorDiag(t, tierName(tr)+" unrooted (acme.target_opt)", cErr, compile.CodeOptionUnknown)
 
 		// (b) Bracketed `option (box) = { [ }` -> `[ext_field]` without `[acme.ext_field]`.
 		mainBrack := "edition = \"2024\";\npackage acme;\nimport \"box.proto\";\nexport message Use {\n  option (box) = { [ };\n}\n"
@@ -5092,13 +5090,12 @@ export message FooEntry {
 			t.Fatalf("%s spliced [a.FooEntry.ext] failed Compile: %v\n%s", tierName(tr), cErr, string(splicedMap))
 		}
 		compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage app;\nimport \"map_ext_facade.proto\";\nexport message Use {\n  option (a.child_opt) = { [FooEntry.ext]: \"bad\" };\n}\n")
-		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
 			Descriptors:            mapDesc,
 			IncludeStandardImports: true,
-		}); cErr == nil {
-			t.Fatalf("%s expected [FooEntry.ext] to fail Compile due to synthetic a.b.FooEntry shadowing", tierName(tr))
-		}
+		})
+		requireWorkspaceCompileErrorDiag(t, tierName(tr)+" [FooEntry.ext] synthetic FooEntry shadowing", cErr, compile.CodeAggregateInvalid)
 
 		badSugSrc := "edition = \"2024\";\npackage app;\nexport message Use {\n  option (a.child_opt) = { [FooEntry.ext]: \"bad\" };\n}\n"
 		wsBadSug, _, _ := buildWS(

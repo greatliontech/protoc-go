@@ -69,6 +69,7 @@ func FuzzHostFSParseFlagAndPathConfinement(f *testing.F) {
 		}
 
 		checkResolvedVirtual := func(input, backVirt string) {
+			t.Helper()
 			if err := source.ValidatePath(backVirt); err != nil {
 				t.Fatalf("ResolveVirtualPath(%q) returned non-canonical virtual path %q: %v", input, backVirt, err)
 			}

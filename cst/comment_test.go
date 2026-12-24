@@ -159,6 +159,7 @@ func TestCommentTrackerLifecycle(t *testing.T) {
 
 	toks := lexRedTokens(t, src)
 	findSemiOrBrace := func(from int, text string) int {
+		t.Helper()
 		for i := from; i < len(toks); i++ {
 			if toks[i].Text() == text {
 				return i

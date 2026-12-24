@@ -34,11 +34,8 @@ func TestParseErrorFormattingAndUnwrap(t *testing.T) {
 	_, err := format.FormatWithOptions([]byte("syntax = \"proto3\";\nmessage {\n"), format.Options{
 		File: "svc/bad.proto",
 	})
-	if err == nil {
-		t.Fatalf("expected error on invalid .proto")
-	}
 	if !errors.Is(err, format.ErrParse) {
-		t.Fatalf("errors.Is(err, ErrParse) = false: %v", err)
+		t.Fatalf("FormatWithOptions err = %v, want ErrParse", err)
 	}
 	var pe *format.ParseError
 	if !errors.As(err, &pe) {

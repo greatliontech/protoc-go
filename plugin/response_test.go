@@ -544,7 +544,7 @@ type insertionPointPlan struct {
 }
 
 type insertionChunkPlan struct {
-	pointSlot       int
+	pointFrac       uint16
 	headToken       string
 	extraTokens     []string
 	splitStream     bool
@@ -575,7 +575,7 @@ func TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid(t *te
 	})
 	chunkPlanGen := rapid.Custom(func(rt *rapid.T) insertionChunkPlan {
 		return insertionChunkPlan{
-			pointSlot:       rapid.IntRange(0, 11).Draw(rt, "point_slot"),
+			pointFrac:       protogen.FracGen().Draw(rt, "point_frac"),
 			headToken:       tokGen.Draw(rt, "head_tok"),
 			extraTokens:     rapid.SliceOfN(tokGen, 0, 2).Draw(rt, "extra_toks"),
 			splitStream:     rapid.Bool().Draw(rt, "split_stream"),
@@ -632,7 +632,7 @@ func TestInsertionSplicingPreservesOrderIndentationAndAnnotationSpansRapid(t *te
 		orderedMarkersByPoint := make([][]string, len(points))
 
 		for cIdx, ch := range chunks {
-			pIdx := ch.pointSlot % len(points)
+			pIdx := protogen.ScaleFrac(ch.pointFrac, len(points))
 			effIndent := pointIndents[pIdx]
 			insBuilder := NewResponse(DefaultCapabilities())
 			insGF, err := insBuilder.NewInsertion("out.txt", pointNames[pIdx])

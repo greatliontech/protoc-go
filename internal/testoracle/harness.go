@@ -394,11 +394,11 @@ func (e *CompileError) Unwrap() error { return e.Err }
 
 func validateCanonicalRelativePath(rel string) (string, error) {
 	if rel == "" || rel == "." || strings.ContainsRune(rel, '\\') || strings.ContainsRune(rel, 0) || !fs.ValidPath(rel) {
-		return "", fmt.Errorf("testoracle: non-canonical virtual file path %q", rel)
+		return "", fmt.Errorf("testoracle: non-canonical virtual file path %q: %w", rel, ErrInvalidPath)
 	}
 	localRel, err := filepath.Localize(rel)
 	if err != nil {
-		return "", fmt.Errorf("testoracle: invalid virtual file path %q: %w", rel, err)
+		return "", fmt.Errorf("testoracle: invalid virtual file path %q: %w: %w", rel, ErrInvalidPath, err)
 	}
 	return localRel, nil
 }
@@ -507,7 +507,7 @@ func (o *Oracle) execProtocWithEnv(ctx context.Context, workDir string, extraEnv
 // resulting FileDescriptorSet.
 func (o *Oracle) CompileDescriptorSet(ctx context.Context, req CompileRequest) (*descriptorpb.FileDescriptorSet, string, error) {
 	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: CompileRequest.Targets must not be empty", ErrInvalidRequest)
 	}
 	workDir, err := os.MkdirTemp("", "protocgo-oracle-*")
 	if err != nil {
@@ -569,7 +569,7 @@ type EditionDefaultsRequest struct {
 // empty extension registry.
 func (o *Oracle) CompileEditionDefaults(ctx context.Context, req EditionDefaultsRequest) (*descriptorpb.FeatureSetDefaults, string, error) {
 	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: EditionDefaultsRequest.Targets must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: EditionDefaultsRequest.Targets must not be empty", ErrInvalidRequest)
 	}
 	workDir, err := os.MkdirTemp("", "protocgo-oracle-defaults-*")
 	if err != nil {
@@ -613,7 +613,7 @@ func (o *Oracle) CompileEditionDefaults(ctx context.Context, req EditionDefaults
 // and returns the serialized wire bytes.
 func (o *Oracle) EncodeMessage(ctx context.Context, req CompileRequest, messageFullName string, textproto []byte) ([]byte, string, error) {
 	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: CompileRequest.Targets must not be empty", ErrInvalidRequest)
 	}
 	workDir, err := os.MkdirTemp("", "protocgo-oracle-encode-*")
 	if err != nil {
@@ -634,7 +634,7 @@ func (o *Oracle) EncodeMessage(ctx context.Context, req CompileRequest, messageF
 // returns the formatted textformat output.
 func (o *Oracle) DecodeMessage(ctx context.Context, req CompileRequest, messageFullName string, wire []byte) ([]byte, string, error) {
 	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: CompileRequest.Targets must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: CompileRequest.Targets must not be empty", ErrInvalidRequest)
 	}
 	workDir, err := os.MkdirTemp("", "protocgo-oracle-decode-*")
 	if err != nil {
@@ -682,10 +682,10 @@ type PluginRequest struct {
 // and returns all generated files keyed by canonical forward-slash relative path.
 func (o *Oracle) RunPlugins(ctx context.Context, req PluginRequest) (map[string][]byte, string, error) {
 	if len(req.Targets) == 0 {
-		return nil, "", errors.New("testoracle: PluginRequest.Targets must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: PluginRequest.Targets must not be empty", ErrInvalidRequest)
 	}
 	if len(req.Plugins) == 0 {
-		return nil, "", errors.New("testoracle: PluginRequest.Plugins must not be empty")
+		return nil, "", fmt.Errorf("testoracle: %w: PluginRequest.Plugins must not be empty", ErrInvalidRequest)
 	}
 
 	workDir, err := os.MkdirTemp("", "protocgo-oracle-plugin-*")
@@ -707,7 +707,7 @@ func (o *Oracle) RunPlugins(ctx context.Context, req PluginRequest) (map[string]
 	var selfExe string
 	for _, pd := range req.Plugins {
 		if pd.Name == "" {
-			return nil, "", errors.New("testoracle: PluginDirective.Name must not be empty")
+			return nil, "", fmt.Errorf("testoracle: %w: PluginDirective.Name must not be empty", ErrInvalidRequest)
 		}
 		exe := pd.PluginPath
 		if exe == "" {
@@ -721,7 +721,7 @@ func (o *Oracle) RunPlugins(ctx context.Context, req PluginRequest) (map[string]
 			exe = selfExe
 		}
 		if !filepath.IsAbs(exe) {
-			return nil, "", fmt.Errorf("testoracle: PluginPath %q must be absolute", exe)
+			return nil, "", fmt.Errorf("testoracle: %w: PluginPath %q must be absolute", ErrInvalidRequest, exe)
 		}
 		args = append(args, fmt.Sprintf("--plugin=protoc-gen-%s=%s", pd.Name, exe))
 		args = append(args, fmt.Sprintf("--%s_out=%s", pd.Name, outDir))

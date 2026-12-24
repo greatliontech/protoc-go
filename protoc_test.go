@@ -201,7 +201,7 @@ func TestRootFacadeEquivalenceRapid(t *testing.T) {
 		rootOpts.IncludeSourceInfo = includeSourceInfo
 		rootOpts.RetainSourceOptions = retainSourceOpts
 
-		gotRoot, err := Compile(t.Context(), dag.EntryPaths, rootOpts)
+		gotRoot, err := Compile(rt.Context(), dag.EntryPaths, rootOpts)
 		if err != nil || gotRoot.HasErrors() {
 			rt.Fatalf("protoc.Compile: (%v, %v)", gotRoot, err)
 		}

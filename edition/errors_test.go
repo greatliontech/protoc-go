@@ -207,11 +207,8 @@ func assertStructuredEditionError(
 	wantHasCause bool,
 ) *Error {
 	t.Helper()
-	if err == nil {
-		t.Fatalf("got nil error, want sentinel %v (%q)", wantSentinel, wantMsg)
-	}
-	if !errors.Is(err, wantSentinel) {
-		t.Fatalf("errors.Is(%v, %v) = false", err, wantSentinel)
+	if wantSentinel == nil || !errors.Is(err, wantSentinel) {
+		t.Fatalf("errors.Is(%v, %v) = false (%q)", err, wantSentinel, wantMsg)
 	}
 	var edErr *Error
 	if !errors.As(err, &edErr) {

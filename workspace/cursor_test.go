@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,14 @@ import (
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
 )
+
+func resolveCursorContainment(tree *syntax.Tree, offset int) cursorContainment {
+	return resolveCursorContainmentWithPkg(tree, filePackage(tree), offset)
+}
+
+func analyzeCursor(tree *syntax.Tree, offset int) cursorContext {
+	return analyzeCursorWithPkg(tree, filePackage(tree), offset)
+}
 
 func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 	t.Parallel()
@@ -141,6 +150,7 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 		src []byte,
 		off int,
 	) cursorContext {
+		rt.Helper()
 		ctx := analyzeCursor(tree, off)
 		for _, ct := range ctx.completedToks {
 			if ct.Kind() == token.KindSymbol {
@@ -204,7 +214,7 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 		cont := containerGen.Draw(rt, "container")
 		unclosed := rapid.Bool().Draw(rt, "unclosed")
 		stub := rapid.SampledFrom(stubs).Draw(rt, "stub")
-		extraSlots := rapid.SliceOfN(rapid.IntRange(0, 8192), 0, 8).Draw(rt, "extra_slots")
+		extraFracs := rapid.SliceOfN(protogen.FracGen(), 0, 8).Draw(rt, "extra_fracs")
 
 		var b strings.Builder
 		b.WriteString(hdr)
@@ -235,8 +245,8 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 		for off := max(0, stubIdx-2); off <= min(len(src), stubIdx+len(stub)+2); off++ {
 			offsets = append(offsets, off)
 		}
-		for _, slot := range extraSlots {
-			offsets = append(offsets, slot%(len(src)+1))
+		for _, frac := range extraFracs {
+			offsets = append(offsets, protogen.ScaleFrac(frac, len(src)+1))
 		}
 
 		atLeast2024 := hdr == "edition = \"2024\";\n" || hdr == "edition = \"2026\";\n"
@@ -323,7 +333,7 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		df := draftGen.Draw(rt, "draft")
-		extraSlots := rapid.SliceOfN(rapid.IntRange(0, 16384), 0, 8).Draw(rt, "extra_slots")
+		extraFracs := rapid.SliceOfN(protogen.FracGen(), 0, 8).Draw(rt, "extra_fracs")
 
 		src := []byte(df.BrokenSource)
 		tree := syntax.Parse(src, syntax.Options{File: "rapid_draft.proto"})
@@ -345,8 +355,8 @@ func TestCursorContainmentSlotsAndVisibilityRapid(t *testing.T) {
 				assertCursorAndCompletionInvariants(rt, tree, snap, "rapid_draft.proto", src, off)
 			}
 		}
-		for _, slot := range extraSlots {
-			assertCursorAndCompletionInvariants(rt, tree, snap, "rapid_draft.proto", src, slot%(len(src)+1))
+		for _, frac := range extraFracs {
+			assertCursorAndCompletionInvariants(rt, tree, snap, "rapid_draft.proto", src, protogen.ScaleFrac(frac, len(src)+1))
 		}
 	})
 }
@@ -1508,17 +1518,18 @@ export enum NegEnum {
 		return false
 	}
 
-	assertCleanCompile := func(fatalf func(string, ...any), snap *Snapshot, label string, src []byte) {
+	assertCleanCompile := func(tb fatalCheckTB, snap *Snapshot, label string, src []byte) {
+		tb.Helper()
 		sTest, err := snap.Update("app/main.proto", src)
 		if err != nil {
-			fatalf("%s: Update: %v", label, err)
+			tb.Fatalf("%s: Update: %v", label, err)
 		}
 		res, err := sTest.Compile([]string{"app/main.proto"}, CompileOptions{})
 		if err != nil {
-			fatalf("%s: Compile error: %v\nsrc:\n%s", label, err, string(src))
+			tb.Fatalf("%s: Compile error: %v\nsrc:\n%s", label, err, string(src))
 		}
 		if res.HasErrors() {
-			fatalf("%s: unexpected compile diagnostics: %+v\nsrc:\n%s", label, res.Diagnostics(), string(src))
+			tb.Fatalf("%s: unexpected compile diagnostics: %+v\nsrc:\n%s", label, res.Diagnostics(), string(src))
 		}
 	}
 
@@ -1532,7 +1543,8 @@ export enum NegEnum {
 		"msgpkg/item.proto",
 		"grppkg/team.proto",
 	}
-	newAppSnapshot := func(fatalf func(string, ...any), src []byte) *Snapshot {
+	newAppSnapshot := func(tb fatalCheckTB, src []byte) *Snapshot {
+		tb.Helper()
 		ws, err := New(Options{
 			Resolver: source.MustNewMap(map[string][]byte{
 				"dep/opts.proto":          depOptsProto,
@@ -1551,7 +1563,7 @@ export enum NegEnum {
 			AllowUnstable:          true,
 		})
 		if err != nil {
-			fatalf("New: %v", err)
+			tb.Fatalf("New: %v", err)
 		}
 		return ws.Snapshot()
 	}
@@ -1595,8 +1607,8 @@ export enum NegEnum {
 	}
 
 	type tokProbeSpec struct {
-		idx  int
-		frac int
+		idxFrac uint16
+		frac    uint16
 	}
 
 	applyGapTrivia := func(stage1 string, gapCycle []string, gapOverrides map[int]string, eofTail string) (string, []liveTok) {
@@ -1649,92 +1661,93 @@ export enum NegEnum {
 	}
 
 	verifyMetamorphicOracles := func(
-		fatalf func(string, ...any),
+		tb fatalCheckTB,
 		origSrc string,
 		snapOrig *Snapshot,
 		wantNextOverride int32,
 		mutText string,
 		mutToks []liveTok,
-		cmtFracs []int,
-		sugProbes []int,
+		cmtFracs []uint16,
+		sugFracs []uint16,
 		tokProbes []tokProbeSpec,
-		gapFracs []int,
-		metaIdxs []int,
+		gapFracs []uint16,
+		metaFracs []uint16,
 	) {
+		tb.Helper()
 		origToks := lexLiveTokens(origSrc)
 		if len(origToks) != len(mutToks) {
-			fatalf("token count drift after trivia perturbation: orig=%d mut=%d\nmut:\n%s",
+			tb.Fatalf("token count drift after trivia perturbation: orig=%d mut=%d\nmut:\n%s",
 				len(origToks), len(mutToks), mutText)
 		}
 		mutSrc := []byte(mutText)
-		snap := newAppSnapshot(fatalf, mutSrc)
+		snap := newAppSnapshot(tb, mutSrc)
 		commentInteriorSpans := collectCommentInteriors(mutText)
 
 		// Oracle 1: Trivia-perturbed source must compile cleanly with zero errors.
-		assertCleanCompile(fatalf, snap, "baseline_trivia_mutated", mutSrc)
+		assertCleanCompile(tb, snap, "baseline_trivia_mutated", mutSrc)
 
 		// Oracle 2: Offsets strictly inside any comment MUST suppress Completions, NextMessageFieldNumber, and SuggestFieldNumber.
 		for ci, csp := range commentInteriorSpans {
 			frac := cmtFracs[ci%len(cmtFracs)]
-			probe := csp.Start + (csp.End-csp.Start)*frac/1024
+			probe := csp.Start + protogen.ScaleFrac(frac, csp.End-csp.Start+1)
 			if items, err := snap.Completions("app/main.proto", probe); err != nil || len(items) != 0 {
-				fatalf("Completions inside comment at %d (%+v) = (%+v, %v), want empty\nsrc:\n%s",
+				tb.Fatalf("Completions inside comment at %d (%+v) = (%+v, %v), want empty\nsrc:\n%s",
 					probe, csp, items, err, mutText)
 			}
 			if tag, ok, err := snap.NextMessageFieldNumber("app/main.proto", probe); err != nil || ok {
-				fatalf("NextMessageFieldNumber inside comment at %d (%+v) = (%d, %v, %v), want false",
+				tb.Fatalf("NextMessageFieldNumber inside comment at %d (%+v) = (%d, %v, %v), want false",
 					probe, csp, tag, ok, err)
 			}
 			if sug, ok, err := snap.SuggestFieldNumber("app/main.proto", probe); err != nil || ok {
-				fatalf("SuggestFieldNumber inside comment at %d (%+v) = (%+v, %v, %v), want false",
+				tb.Fatalf("SuggestFieldNumber inside comment at %d (%+v) = (%+v, %v, %v), want false",
 					probe, csp, sug, ok, err)
 			}
 		}
 
 		// Oracle 3: SuggestFieldNumber on any non-comment offset of a valid file MUST NEVER report NeedsQuickFix=true,
 		// and applying its renumbering edit MUST compile with zero errors!
-		for _, rawOff := range sugProbes {
-			off := rawOff % (len(mutSrc) + 1)
+		for _, rawFrac := range sugFracs {
+			off := protogen.ScaleFrac(rawFrac, len(mutSrc)+1)
 			sug, ok, err := snap.SuggestFieldNumber("app/main.proto", off)
 			if err != nil {
-				fatalf("SuggestFieldNumber(%d): %v", off, err)
+				tb.Fatalf("SuggestFieldNumber(%d): %v", off, err)
 			}
 			if !ok {
 				continue
 			}
 			if sug.NeedsQuickFix {
-				fatalf("SuggestFieldNumber(%d) reported NeedsQuickFix=true (%+v) on already-valid file:\n%s",
+				tb.Fatalf("SuggestFieldNumber(%d) reported NeedsQuickFix=true (%+v) on already-valid file:\n%s",
 					off, sug, mutText)
 			}
 			patched, err := ApplyEdits(mutSrc, []TextEdit{sug.Edit})
 			if err != nil {
-				fatalf("ApplyEdits(SuggestFieldNumber %+v): %v", sug, err)
+				tb.Fatalf("ApplyEdits(SuggestFieldNumber %+v): %v", sug, err)
 			}
-			assertCleanCompile(fatalf, snap, fmt.Sprintf("suggest_field_number_off_%d", off), patched)
+			assertCleanCompile(tb, snap, fmt.Sprintf("suggest_field_number_off_%d", off), patched)
 		}
 
 		// Oracle 4: Non-circular CST-ground-truth Completions & ApplyEdits -> Compile round-trip.
 		tree := syntax.Parse(mutSrc, syntax.Options{File: "app/main.proto"})
 		if len(mutToks) > 0 {
 			for _, tp := range tokProbes {
-				tk := mutToks[tp.idx%len(mutToks)]
-				probeOff := tk.sp.Start + (tk.sp.End-tk.sp.Start)*tp.frac/1024
+				tk := mutToks[protogen.ScaleFrac(tp.idxFrac, len(mutToks))]
+				probeOff := tk.sp.Start + protogen.ScaleFrac(tp.frac, tk.sp.End-tk.sp.Start+1)
 				items, err := snap.Completions("app/main.proto", probeOff)
 				if err != nil {
-					fatalf("Completions(%d): %v", probeOff, err)
+					tb.Fatalf("Completions(%d): %v", probeOff, err)
 				}
 				ctx := analyzeCursor(tree, probeOff)
 				for _, it := range items {
 					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(mutSrc) ||
 						probeOff < it.ReplaceSpan.Start || probeOff > it.ReplaceSpan.End {
-						fatalf("invalid ReplaceSpan %+v at off=%d", it.ReplaceSpan, probeOff)
+						tb.Fatalf("invalid ReplaceSpan %+v at off=%d", it.ReplaceSpan, probeOff)
 					}
 					if (it.Kind == CompletionKeyword) != (it.KeywordRole != KeywordNone) {
-						fatalf("KeywordRole invariant violated on %+v", it)
+						tb.Fatalf("KeywordRole invariant violated on %+v", it)
 					}
 					if ctx.hasActiveTok && ctx.activeTok.Kind() == token.KindIdent &&
 						(it.ReplaceSpan.Start > ctx.activeTok.Span().Start || it.ReplaceSpan.End < ctx.activeTok.Span().End) {
-						fatalf("truncated active-ident ReplaceSpan %+v for activeTok=%q (%+v) at off=%d item=%+v\nsrc:\n%s",
+						tb.Fatalf("truncated active-ident ReplaceSpan %+v for activeTok=%q (%+v) at off=%d item=%+v\nsrc:\n%s",
 							it.ReplaceSpan, ctx.activeTok.Text(), ctx.activeTok.Span(), probeOff, it, mutText)
 					}
 				}
@@ -1744,19 +1757,20 @@ export enum NegEnum {
 					cstText := cstTok.Text()
 					cstSpan := cstTok.Span()
 					verifyGroundTruthRoundTrip := func(slotKind string, pred func(CompletionItem) bool) {
+						tb.Helper()
 						idx := slices.IndexFunc(items, func(it CompletionItem) bool {
 							return it.ImportPath == "" && pred(it)
 						})
 						if idx < 0 {
-							fatalf("%s at off=%d (tok=%q %+v): missing ground-truth candidate in %+v\nsrc:\n%s",
+							tb.Fatalf("%s at off=%d (tok=%q %+v): missing ground-truth candidate in %+v\nsrc:\n%s",
 								slotKind, probeOff, cstText, cstSpan, items, mutText)
 						}
 						chosen := items[idx]
 						patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
 						if aErr != nil {
-							fatalf("%s ApplyEdits(%+v) error: %v", slotKind, chosen, aErr)
+							tb.Fatalf("%s ApplyEdits(%+v) error: %v", slotKind, chosen, aErr)
 						}
-						assertCleanCompile(fatalf, snap, fmt.Sprintf("%s_%s_at_%d", slotKind, chosen.Label, probeOff), patched)
+						assertCleanCompile(tb, snap, fmt.Sprintf("%s_%s_at_%d", slotKind, chosen.Label, probeOff), patched)
 					}
 
 					for anc := range tokAncestorChain(cstTok) {
@@ -1829,9 +1843,9 @@ export enum NegEnum {
 						(it.Kind == CompletionEnumValue || it.KeywordRole == KeywordBoolLiteral || it.KeywordRole == KeywordStreamModifier) {
 						patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: it.ReplaceSpan, NewText: it.InsertText}})
 						if aErr != nil {
-							fatalf("ApplyEdits(%+v) error: %v", it, aErr)
+							tb.Fatalf("ApplyEdits(%+v) error: %v", it, aErr)
 						}
-						assertCleanCompile(fatalf, snap, fmt.Sprintf("value_or_kw_%s_at_%d", it.Label, probeOff), patched)
+						assertCleanCompile(tb, snap, fmt.Sprintf("value_or_kw_%s_at_%d", it.Label, probeOff), patched)
 					}
 				}
 
@@ -1839,16 +1853,16 @@ export enum NegEnum {
 				truncSrc := mutSrc[:probeOff]
 				sTrunc, uErr := snap.Update("app/main.proto", truncSrc)
 				if uErr != nil {
-					fatalf("Update(trunc): %v", uErr)
+					tb.Fatalf("Update(trunc): %v", uErr)
 				}
 				tItems, cErr := sTrunc.Completions("app/main.proto", len(truncSrc))
 				if cErr != nil {
-					fatalf("Completions(trunc %d): %v", probeOff, cErr)
+					tb.Fatalf("Completions(trunc %d): %v", probeOff, cErr)
 				}
 				for _, it := range tItems {
 					if it.ReplaceSpan.Start < 0 || it.ReplaceSpan.End < it.ReplaceSpan.Start || it.ReplaceSpan.End > len(truncSrc) ||
 						len(truncSrc) < it.ReplaceSpan.Start || len(truncSrc) > it.ReplaceSpan.End {
-						fatalf("trunc invalid ReplaceSpan %+v at len=%d", it.ReplaceSpan, len(truncSrc))
+						tb.Fatalf("trunc invalid ReplaceSpan %+v at len=%d", it.ReplaceSpan, len(truncSrc))
 					}
 				}
 			}
@@ -1955,63 +1969,63 @@ export enum NegEnum {
 		collectSpanOracles(tree.Root())
 		for si, so := range spanOracles {
 			frac := gapFracs[si%len(gapFracs)]
-			gapOff := so.sp.Start + (so.sp.End-so.sp.Start)*frac/1024
+			gapOff := so.sp.Start + protogen.ScaleFrac(frac, so.sp.End-so.sp.Start+1)
 			if isInsideMutatedComment(gapOff) {
 				continue
 			}
 			gItems, gErr := snap.Completions("app/main.proto", gapOff)
 			if gErr != nil {
-				fatalf("%s Completions(%d): %v", so.kind, gapOff, gErr)
+				tb.Fatalf("%s Completions(%d): %v", so.kind, gapOff, gErr)
 			}
 			gIdx := slices.IndexFunc(gItems, func(it CompletionItem) bool {
 				return it.ImportPath == "" && so.match(it)
 			})
 			if gIdx < 0 {
-				fatalf("%s at off=%d (%+v): missing ground-truth candidate in %+v\nsrc:\n%s",
+				tb.Fatalf("%s at off=%d (%+v): missing ground-truth candidate in %+v\nsrc:\n%s",
 					so.kind, gapOff, so.sp, gItems, mutText)
 			}
 			chosen := gItems[gIdx]
 			patched, aErr := ApplyEdits(mutSrc, []TextEdit{{Span: chosen.ReplaceSpan, NewText: chosen.InsertText}})
 			if aErr != nil {
-				fatalf("%s ApplyEdits(%+v): %v", so.kind, chosen, aErr)
+				tb.Fatalf("%s ApplyEdits(%+v): %v", so.kind, chosen, aErr)
 			}
-			assertCleanCompile(fatalf, snap, fmt.Sprintf("%s_%s_at_%d", so.kind, chosen.Label, gapOff), patched)
+			assertCleanCompile(tb, snap, fmt.Sprintf("%s_%s_at_%d", so.kind, chosen.Label, gapOff), patched)
 		}
 
 		// Oracle 6: Metamorphic `Locate` & `Hover` invariance across `origToks[k] <-> mutToks[k]`.
 		if len(origToks) > 0 {
-			for _, rawIdx := range metaIdxs {
-				k := rawIdx % len(origToks)
+			for _, rawFrac := range metaFracs {
+				k := protogen.ScaleFrac(rawFrac, len(origToks))
 				if origToks[k].kind != token.KindIdent {
 					continue
 				}
 				origLoc, err := snapOrig.Locate("app/main.proto", origToks[k].sp.Start)
 				if err != nil {
-					fatalf("orig Locate(%d): %v", origToks[k].sp.Start, err)
+					tb.Fatalf("orig Locate(%d): %v", origToks[k].sp.Start, err)
 				}
 				mutLoc, err := snap.Locate("app/main.proto", mutToks[k].sp.Start)
 				if err != nil {
-					fatalf("mut Locate(%d): %v", mutToks[k].sp.Start, err)
+					tb.Fatalf("mut Locate(%d): %v", mutToks[k].sp.Start, err)
 				}
 				if origLoc.Kind != mutLoc.Kind || origLoc.EnclosingScope != mutLoc.EnclosingScope {
-					fatalf("Locate metamorphic drift on %q: orig=(%v, %s) mut=(%v, %s)",
+					tb.Fatalf("Locate metamorphic drift on %q: orig=(%v, %s) mut=(%v, %s)",
 						origToks[k].text, origLoc.Kind, origLoc.EnclosingScope, mutLoc.Kind, mutLoc.EnclosingScope)
 				}
 				if (origLoc.Symbol == nil) != (mutLoc.Symbol == nil) ||
 					(origLoc.Symbol != nil && (origLoc.Symbol.FullName != mutLoc.Symbol.FullName || origLoc.Symbol.Kind != mutLoc.Symbol.Kind || origLoc.Symbol.File != mutLoc.Symbol.File)) {
-					fatalf("Locate Symbol metamorphic drift on %q: orig=%+v mut=%+v", origToks[k].text, origLoc.Symbol, mutLoc.Symbol)
+					tb.Fatalf("Locate Symbol metamorphic drift on %q: orig=%+v mut=%+v", origToks[k].text, origLoc.Symbol, mutLoc.Symbol)
 				}
 
 				origHov, err := snapOrig.Hover("app/main.proto", origToks[k].sp.Start)
 				if err != nil {
-					fatalf("orig Hover(%d): %v", origToks[k].sp.Start, err)
+					tb.Fatalf("orig Hover(%d): %v", origToks[k].sp.Start, err)
 				}
 				mutHov, err := snap.Hover("app/main.proto", mutToks[k].sp.Start)
 				if err != nil {
-					fatalf("mut Hover(%d): %v", mutToks[k].sp.Start, err)
+					tb.Fatalf("mut Hover(%d): %v", mutToks[k].sp.Start, err)
 				}
 				if (origHov == nil) != (mutHov == nil) {
-					fatalf("Hover nil drift on %q: orig=%+v mut=%+v", origToks[k].text, origHov, mutHov)
+					tb.Fatalf("Hover nil drift on %q: orig=%+v mut=%+v", origToks[k].text, origHov, mutHov)
 				}
 				if origHov != nil {
 					origFeatMD := formatHoverFeaturesMarkdown(origHov.Features, origHov.Kind, origHov.Descriptor)
@@ -2019,10 +2033,10 @@ export enum NegEnum {
 					if origHov.FullName != mutHov.FullName || origHov.Kind != mutHov.Kind ||
 						origHov.Signature != mutHov.Signature || origHov.WireInfo != mutHov.WireInfo ||
 						!proto.Equal(origHov.Features, mutHov.Features) || origFeatMD != mutFeatMD {
-						fatalf("Hover metadata drift on %q:\norig=%+v\nmut=%+v", origToks[k].text, origHov, mutHov)
+						tb.Fatalf("Hover metadata drift on %q:\norig=%+v\nmut=%+v", origToks[k].text, origHov, mutHov)
 					}
 					if md := mutHov.Markdown(); md == "" || !strings.Contains(md, mutHov.Signature) {
-						fatalf("Hover Markdown missing signature %q: %q", mutHov.Signature, md)
+						tb.Fatalf("Hover Markdown missing signature %q: %q", mutHov.Signature, md)
 					}
 				}
 			}
@@ -2037,7 +2051,7 @@ export enum NegEnum {
 					if rbOrig, okRB := findLastChildSymbol(ch, "}"); okRB {
 						origTag, okOrig, oErr := snapOrig.NextMessageFieldNumber("app/main.proto", rbOrig.Span().Start)
 						if oErr != nil || !okOrig {
-							fatalf("orig NextMessageFieldNumber = (%d, %v, %v)", origTag, okOrig, oErr)
+							tb.Fatalf("orig NextMessageFieldNumber = (%d, %v, %v)", origTag, okOrig, oErr)
 						}
 						wantNext = origTag
 					}
@@ -2056,7 +2070,7 @@ export enum NegEnum {
 			insAt := rb.Span().Start
 			nextTag, okTag, tErr := snap.NextMessageFieldNumber("app/main.proto", insAt)
 			if tErr != nil || !okTag || nextTag != wantNext {
-				fatalf("NextMessageFieldNumber at message close = (%d, %v, %v), want (%d, true, nil)",
+				tb.Fatalf("NextMessageFieldNumber at message close = (%d, %v, %v), want (%d, true, nil)",
 					nextTag, okTag, tErr, wantNext)
 			}
 
@@ -2065,57 +2079,57 @@ export enum NegEnum {
 			optCursor := insAt + 1 + len(stubOpt)
 			sOpt, err := snap.Update("app/main.proto", optBuf)
 			if err != nil {
-				fatalf("Update(optBuf): %v", err)
+				tb.Fatalf("Update(optBuf): %v", err)
 			}
 			optItems, err := sOpt.Completions("app/main.proto", optCursor)
 			if err != nil {
-				fatalf("Completions(optBuf): %v", err)
+				tb.Fatalf("Completions(optBuf): %v", err)
 			}
 			extraOptIdx := slices.IndexFunc(optItems, func(it CompletionItem) bool { return it.Label == "(extra.v1.extra_msg_note)" })
 			if extraOptIdx < 0 || optItems[extraOptIdx].ImportPath != "dep/extra.proto" {
-				fatalf("missing unimported (extra.v1.extra_msg_note) completion: %+v", optItems)
+				tb.Fatalf("missing unimported (extra.v1.extra_msg_note) completion: %+v", optItems)
 			}
 			extraOptItem := optItems[extraOptIdx]
 			impEdit, already, okImp, err := sOpt.PlanImportEdit("app/main.proto", extraOptItem.ImportPath)
 			if err != nil || !okImp || already {
-				fatalf("PlanImportEdit(%q) = (%+v, %v, %v, %v)", extraOptItem.ImportPath, impEdit, already, okImp, err)
+				tb.Fatalf("PlanImportEdit(%q) = (%+v, %v, %v, %v)", extraOptItem.ImportPath, impEdit, already, okImp, err)
 			}
 			patchedOpt, err := ApplyEdits(optBuf, []TextEdit{
 				impEdit,
 				{Span: extraOptItem.ReplaceSpan, NewText: extraOptItem.InsertText},
 			})
 			if err != nil {
-				fatalf("ApplyEdits(unimported option + import): %v", err)
+				tb.Fatalf("ApplyEdits(unimported option + import): %v", err)
 			}
-			assertCleanCompile(fatalf, snap, "unimported_option_plus_plan_import_edit", patchedOpt)
+			assertCleanCompile(tb, snap, "unimported_option_plus_plan_import_edit", patchedOpt)
 
 			fullUnimpOpt := "\n  option (extra.v1.extra_msg_note) = \"ok\";\n"
 			unimpBuf := slices.Concat(mutSrc[:insAt], []byte(fullUnimpOpt), mutSrc[insAt:])
 			openParenOff := insAt + strings.Index(fullUnimpOpt, "(")
 			sUnimp, err := snap.Update("app/main.proto", unimpBuf)
 			if err != nil {
-				fatalf("Update(unimpBuf): %v", err)
+				tb.Fatalf("Update(unimpBuf): %v", err)
 			}
 			sugImps, err := sUnimp.SuggestedImports("app/main.proto", openParenOff)
 			if err != nil || !slices.Contains(sugImps, "dep/extra.proto") {
-				fatalf("SuggestedImports at '(' = (%v, %v), want dep/extra.proto", sugImps, err)
+				tb.Fatalf("SuggestedImports at '(' = (%v, %v), want dep/extra.proto", sugImps, err)
 			}
 			impEdit2, already2, okImp2, err := sUnimp.PlanImportEdit("app/main.proto", "dep/extra.proto")
 			if err != nil || !okImp2 || already2 {
-				fatalf("PlanImportEdit(SuggestedImports) = (%+v, %v, %v, %v)", impEdit2, already2, okImp2, err)
+				tb.Fatalf("PlanImportEdit(SuggestedImports) = (%+v, %v, %v, %v)", impEdit2, already2, okImp2, err)
 			}
 			patchedSuggested, err := ApplyEdits(unimpBuf, []TextEdit{impEdit2})
 			if err != nil {
-				fatalf("ApplyEdits(SuggestedImports): %v", err)
+				tb.Fatalf("ApplyEdits(SuggestedImports): %v", err)
 			}
-			assertCleanCompile(fatalf, snap, "suggested_imports_plus_plan_import_edit", patchedSuggested)
+			assertCleanCompile(tb, snap, "suggested_imports_plus_plan_import_edit", patchedSuggested)
 			break
 		}
 	}
 
 	origSnaps := make(map[string]*Snapshot, len(templates))
 	for _, tmpl := range templates {
-		origSnaps[tmpl.name] = newAppSnapshot(t.Fatalf, []byte(tmpl.src))
+		origSnaps[tmpl.name] = newAppSnapshot(t, []byte(tmpl.src))
 	}
 
 	// 1. Deterministic Any-URL & multi-edition template pass exercising inter-token
@@ -2129,25 +2143,25 @@ export enum NegEnum {
 		" // line comment option map<string, int32> fake = 2;\n  ",
 	}
 	detTokProbes := make([]tokProbeSpec, 16)
-	detMetaIdxs := make([]int, 16)
+	detMetaFracs := make([]uint16, 16)
 	for i := range 16 {
-		detTokProbes[i] = tokProbeSpec{idx: i * 7, frac: (i * 257) % 1025}
-		detMetaIdxs[i] = i * 5
+		detTokProbes[i] = tokProbeSpec{idxFrac: uint16((i * 4099) & 0xffff), frac: uint16((i * 16417) & 0xffff)}
+		detMetaFracs[i] = uint16((i * 5113) & 0xffff)
 	}
 	for _, tmpl := range templates {
 		mutText, mutToks := applyGapTrivia(tmpl.src, detCycle, nil, "\n// trailing eof comment option message = 1;\n")
 		verifyMetamorphicOracles(
-			t.Fatalf,
+			t,
 			tmpl.src,
 			origSnaps[tmpl.name],
 			tmpl.wantNext,
 			mutText,
 			mutToks,
-			[]int{0, 512, 1024},
-			[]int{0, 31, 97, 211},
+			[]uint16{0, 32768, 65535},
+			[]uint16{0, 8192, 32768, 65535},
 			detTokProbes,
-			[]int{0, 512, 1024},
-			detMetaIdxs,
+			[]uint16{0, 32768, 65535},
+			detMetaFracs,
 		)
 	}
 
@@ -2194,8 +2208,8 @@ export enum NegEnum {
 	)
 	tokProbeGen := rapid.Custom(func(rt *rapid.T) tokProbeSpec {
 		return tokProbeSpec{
-			idx:  rapid.IntRange(0, 4095).Draw(rt, "tok_idx"),
-			frac: rapid.IntRange(0, 1024).Draw(rt, "tok_frac"),
+			idxFrac: protogen.FracGen().Draw(rt, "tok_idx_frac"),
+			frac:    protogen.FracGen().Draw(rt, "tok_frac"),
 		}
 	})
 
@@ -2205,29 +2219,29 @@ export enum NegEnum {
 		gapCycle := rapid.SliceOfN(gapSlotGen, 0, 16).Draw(rt, "gap_cycle")
 		gapOverrides := rapid.MapOfN(rapid.IntRange(1, 512), gapSlotGen, 0, 8).Draw(rt, "gap_overrides")
 		eofTail := eofTailGen.Draw(rt, "eof_tail")
-		cmtFracs := rapid.SliceOfN(rapid.IntRange(0, 1024), 1, 6).Draw(rt, "cmt_fracs")
-		sugProbes := rapid.SliceOfN(rapid.IntRange(0, 65535), 1, 8).Draw(rt, "sug_probes")
+		cmtFracs := rapid.SliceOfN(protogen.FracGen(), 1, 6).Draw(rt, "cmt_fracs")
+		sugFracs := rapid.SliceOfN(protogen.FracGen(), 1, 8).Draw(rt, "sug_fracs")
 		tokProbes := rapid.SliceOfN(tokProbeGen, 1, 12).Draw(rt, "tok_probes")
-		gapFracs := rapid.SliceOfN(rapid.IntRange(0, 1024), 1, 6).Draw(rt, "gap_fracs")
-		metaIdxs := rapid.SliceOfN(rapid.IntRange(0, 4095), 1, 10).Draw(rt, "meta_idxs")
+		gapFracs := rapid.SliceOfN(protogen.FracGen(), 1, 6).Draw(rt, "gap_fracs")
+		metaFracs := rapid.SliceOfN(protogen.FracGen(), 1, 10).Draw(rt, "meta_fracs")
 
 		snapOrig := origSnaps[doc.name]
 		if snapOrig == nil {
-			snapOrig = newAppSnapshot(rt.Fatalf, []byte(doc.src))
+			snapOrig = newAppSnapshot(rt, []byte(doc.src))
 		}
 		mutText, mutToks := applyGapTrivia(stage1, gapCycle, gapOverrides, eofTail)
 		verifyMetamorphicOracles(
-			rt.Fatalf,
+			rt,
 			doc.src,
 			snapOrig,
 			doc.wantNext,
 			mutText,
 			mutToks,
 			cmtFracs,
-			sugProbes,
+			sugFracs,
 			tokProbes,
 			gapFracs,
-			metaIdxs,
+			metaFracs,
 		)
 	})
 }
@@ -3334,8 +3348,8 @@ export message Use {
 	recReservedSrc := "edition = \"2024\";\npackage app.v1;\nexport message Outer {\n  string draft\n  export message Inner {\n    reserved foo;\n    string bar = 1 [deprecated = true];\n  }\n}\n"
 	_, snapRecRes := newSnap(recReservedSrc)
 	barOff := strings.Index(recReservedSrc, "bar = 1") + 1
-	if _, renErr := snapRecRes.Rename("app/main.proto", barOff, "foo"); renErr == nil {
-		t.Fatalf("Rename(bar -> reserved foo) inside recovered Inner succeeded, want ErrRenameConflict")
+	if _, renErr := snapRecRes.Rename("app/main.proto", barOff, "foo"); !errors.Is(renErr, ErrRenameConflict) {
+		t.Fatalf("Rename(bar -> reserved foo) inside recovered Inner err = %v, want ErrRenameConflict", renErr)
 	}
 	depOptOff := strings.Index(recReservedSrc, "deprecated = true") + 2
 	if hlDep, err := snapRecRes.DocumentHighlights("app/main.proto", depOptOff); err != nil ||
@@ -3359,8 +3373,8 @@ export message Use {
 	if prepGrp, err := snapRecGrp.PrepareRename("app/main.proto", myGrpOff); err != nil || prepGrp == nil || prepGrp.Placeholder != "MyGroup" {
 		t.Fatalf("PrepareRename(MyGroup) inside recovered block = (%+v, %v), want Placeholder=\"MyGroup\"", prepGrp, err)
 	}
-	if _, badGrpErr := snapRecGrp.Rename("app/main.proto", myGrpOff, "lowercase_group"); badGrpErr == nil {
-		t.Fatalf("Rename(MyGroup -> lowercase_group) inside recovered block succeeded, want capital-letter group error")
+	if _, badGrpErr := snapRecGrp.Rename("app/main.proto", myGrpOff, "lowercase_group"); !errors.Is(badGrpErr, ErrInvalidName) {
+		t.Fatalf("Rename(MyGroup -> lowercase_group) inside recovered block err = %v, want ErrInvalidName", badGrpErr)
 	}
 
 	grpLowerNextLineSrc := "syntax = \"proto2\";\npackage app.v1;\nmessage Outer {\n  optional group\n  rep\n}\n"
@@ -3517,8 +3531,8 @@ service Svc {
 		blankedReservedSrc := "edition = \"2024\";\npackage app.v1;\nexport message Outer {\n  int32 broken =\n  reserved foo\n  reserved 10 to max\n  export message Inner {\n    int32 x = 1;\n  }\n  string bar = 1;\n}\n"
 		_, snapBlankRes := newSnap(blankedReservedSrc)
 		barBlankOff := strings.Index(blankedReservedSrc, "bar = 1") + 1
-		if _, renErr := snapBlankRes.Rename("app/main.proto", barBlankOff, "foo"); renErr == nil {
-			t.Fatalf("Rename(bar -> blanked reserved foo) succeeded, want ErrRenameConflict")
+		if _, renErr := snapBlankRes.Rename("app/main.proto", barBlankOff, "foo"); !errors.Is(renErr, ErrRenameConflict) {
+			t.Fatalf("Rename(bar -> blanked reserved foo) err = %v, want ErrRenameConflict", renErr)
 		}
 		if _, renMaxErr := snapBlankRes.Rename("app/main.proto", barBlankOff, "max"); renMaxErr != nil {
 			t.Fatalf("Rename(bar -> max with `reserved 10 to max`) failed unexpectedly: %v", renMaxErr)
@@ -3722,8 +3736,8 @@ service Svc {
 		concatResRenameSrc := "syntax = \"proto3\";\npackage app.v1;\nmessage M {\n  int32 broken =\n  reserved \"foo\" \"bar\";\n  string baz = 1;\n}\n"
 		_, sConcatRen := newSnap(concatResRenameSrc)
 		bazOff := strings.Index(concatResRenameSrc, "baz = 1") + 1
-		if _, err := sConcatRen.Rename("app/main.proto", bazOff, "foobar"); err == nil {
-			t.Fatalf("Rename(baz -> concatenated reserved \"foo\" \"bar\") succeeded, want ErrRenameConflict")
+		if _, err := sConcatRen.Rename("app/main.proto", bazOff, "foobar"); !errors.Is(err, ErrRenameConflict) {
+			t.Fatalf("Rename(baz -> concatenated reserved \"foo\" \"bar\") err = %v, want ErrRenameConflict", err)
 		}
 		if _, err := sConcatRen.Rename("app/main.proto", bazOff, "foo"); err != nil {
 			t.Fatalf("Rename(baz -> non-reserved prefix \"foo\" of \"foo\" \"bar\") failed unexpectedly: %v", err)
@@ -3939,8 +3953,8 @@ service Svc {
 		if err != nil || hovInner == nil || !hovInner.Deprecated {
 			t.Fatalf("Hover(Inner with blanked `option deprecated = true`) = (%+v, %v), want Deprecated=true", hovInner, err)
 		}
-		if _, err := sNested.Rename("app/main.proto", innerDurNameOff, "inner_taken"); err == nil {
-			t.Fatalf("Rename(2-level blanked inner_dur -> reserved inner_taken) succeeded, want ErrRenameConflict")
+		if _, err := sNested.Rename("app/main.proto", innerDurNameOff, "inner_taken"); !errors.Is(err, ErrRenameConflict) {
+			t.Fatalf("Rename(2-level blanked inner_dur -> reserved inner_taken) err = %v, want ErrRenameConflict", err)
 		}
 		docSyms, err := sNested.DocumentSymbols("app/main.proto")
 		if err != nil {
@@ -4327,6 +4341,7 @@ import "dep/opts.proto";
 		}
 
 		mkSnap := func(src []byte) *Snapshot {
+			rt.Helper()
 			ws, err := New(Options{
 				Resolver: source.MustNewMap(map[string][]byte{
 					"dep/opts.proto": depProto,

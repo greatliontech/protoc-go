@@ -44,10 +44,6 @@ type cursorContext struct {
 	hasActiveTok  bool
 }
 
-func resolveCursorContainment(tree *syntax.Tree, offset int) cursorContainment {
-	return resolveCursorContainmentWithPkg(tree, filePackage(tree), offset)
-}
-
 func resolveCursorContainmentWithPkg(tree *syntax.Tree, pkg protoreflect.FullName, offset int) cursorContainment {
 	var childBuf [32]cst.Node
 	var brackBuf [33]childBrackState
@@ -283,10 +279,6 @@ descend:
 	out.allowsVisibility = atLeast2024 &&
 		(out.blockKind == cst.KindFile || out.blockKind == cst.KindMessageDecl || out.blockKind == cst.KindGroupDecl)
 	return out, bodyStart, children, inBrack
-}
-
-func analyzeCursor(tree *syntax.Tree, offset int) cursorContext {
-	return analyzeCursorWithPkg(tree, filePackage(tree), offset)
 }
 
 func analyzeCursorWithPkg(tree *syntax.Tree, pkg protoreflect.FullName, offset int) cursorContext {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
@@ -438,11 +439,17 @@ type fatalCheckTB interface {
 	Fatalf(string, ...any)
 }
 
-func scaleFrac(coord uint16, n int) int {
-	if n <= 1 {
-		return 0
+func requireWorkspaceCompileErrorDiag(tb fatalCheckTB, label string, err error, wantCode diag.Code) {
+	tb.Helper()
+	var compErr *compile.Error
+	if !errors.As(err, &compErr) {
+		tb.Fatalf("%s: expected *compile.Error (%v), got %v", label, wantCode, err)
 	}
-	return int((uint64(coord) * uint64(n)) >> 16)
+	if !slices.ContainsFunc(compErr.Diagnostics(), func(d diag.Diagnostic) bool {
+		return d.Severity == diag.SeverityError && d.Code == wantCode
+	}) {
+		tb.Fatalf("%s: missing error diagnostic %v in %+v", label, wantCode, compErr.Diagnostics())
+	}
 }
 
 func assertLocateProbeInvariants(
@@ -663,9 +670,9 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 	}
 	probeGen := rapid.Custom(func(rt *rapid.T) locateProbeSpec {
 		return locateProbeSpec{
-			fileFrac:    rapid.Uint16().Draw(rt, "file_frac"),
+			fileFrac:    protogen.FracGen().Draw(rt, "file_frac"),
 			offsetMode:  rapid.SampledFrom([]int{0, -1, -4, 1, 4}).Draw(rt, "offset_mode"),
-			offsetFrac:  rapid.Uint16().Draw(rt, "offset_frac"),
+			offsetFrac:  protogen.FracGen().Draw(rt, "offset_frac"),
 			includeDecl: rapid.Bool().Draw(rt, "include_decl"),
 		}
 	})
@@ -673,7 +680,7 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		scen := scenGen.Draw(rt, "scenario")
 		probes := rapid.SliceOfN(probeGen, 1, 12).Draw(rt, "probes")
-		declFileFrac := rapid.Uint16().Draw(rt, "decl_file_frac")
+		declFileFrac := protogen.FracGen().Draw(rt, "decl_file_frac")
 
 		ws, err := New(Options{
 			Resolver:               source.MustNewMap(scen.files),
@@ -702,7 +709,7 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 		}
 
 		for _, p := range probes {
-			path := scen.entries[scaleFrac(p.fileFrac, len(scen.entries))]
+			path := scen.entries[protogen.ScaleFrac(p.fileFrac, len(scen.entries))]
 			srcLen := len(scen.files[path])
 			var off int
 			switch {
@@ -711,13 +718,13 @@ func TestLocateArbitraryOffsetsNeverPanicAndPreserveBoundsRapid(t *testing.T) {
 			case p.offsetMode > 0:
 				off = srcLen + p.offsetMode
 			default:
-				off = scaleFrac(p.offsetFrac, srcLen+1)
+				off = protogen.ScaleFrac(p.offsetFrac, srcLen+1)
 			}
 			assertLocateProbeInvariants(rt, snap, path, srcLen, off, p.includeDecl, scen.clean)
 		}
 
 		if scen.clean {
-			declPath := scen.entries[scaleFrac(declFileFrac, len(scen.entries))]
+			declPath := scen.entries[protogen.ScaleFrac(declFileFrac, len(scen.entries))]
 			declLen := len(scen.files[declPath])
 			docSyms, dErr := snap.DocumentSymbols(declPath)
 			if dErr != nil {

@@ -568,11 +568,11 @@ func TestSnapshotIncrementalVsColdBatchStateMachineRapid(t *testing.T) {
 			}
 		}, map[string]func(*rapid.T){
 			"open_trivia": func(stepT *rapid.T) {
-				targetFrac := rapid.Uint16().Draw(stepT, "trivia_target_frac")
+				targetFrac := protogen.FracGen().Draw(stepT, "trivia_target_frac")
 				useUpdate := rapid.Bool().Draw(stepT, "use_update")
 				banner := rapid.OneOf(rapid.Just(""), protogen.CommentGen()).Draw(stepT, "banner")
 
-				target := activeFiles[scaleFrac(targetFrac, len(activeFiles))]
+				target := activeFiles[protogen.ScaleFrac(targetFrac, len(activeFiles))]
 				baseSrc := strings.TrimPrefix(string(model[target]), "\xEF\xBB\xBF")
 				if banner != "" {
 					baseSrc = banner + "\n" + baseSrc
@@ -740,8 +740,8 @@ func TestSnapshotIncrementalVsColdBatchStateMachineRapid(t *testing.T) {
 					RetainSourceOptions: rapid.Bool().Draw(stepT, "retain_opts"),
 					Partial:             rapid.Bool().Draw(stepT, "partial"),
 				}
-				fileFrac := rapid.Uint16().Draw(stepT, "file_frac")
-				offFrac := rapid.Uint16().Draw(stepT, "off_frac")
+				fileFrac := protogen.FracGen().Draw(stepT, "file_frac")
+				offFrac := protogen.FracGen().Draw(stepT, "off_frac")
 				rec.Annotatef("partial=%v sci=%v", compOpts.Partial, compOpts.IncludeSourceInfo)
 
 				assertSnapshotMatchesColdBatch(stepT, curSnap, model, []string{"consumer.proto"}, compOpts)
@@ -755,8 +755,8 @@ func TestSnapshotIncrementalVsColdBatchStateMachineRapid(t *testing.T) {
 			RetainSourceOptions: rapid.Bool().Draw(rt, "final_retain"),
 			Partial:             rapid.Bool().Draw(rt, "final_partial"),
 		}
-		finalFileFrac := rapid.Uint16().Draw(rt, "final_file_frac")
-		finalOffFrac := rapid.Uint16().Draw(rt, "final_off_frac")
+		finalFileFrac := protogen.FracGen().Draw(rt, "final_file_frac")
+		finalOffFrac := protogen.FracGen().Draw(rt, "final_off_frac")
 
 		assertSnapshotMatchesColdBatch(rt, curSnap, model, []string{"consumer.proto"}, finalOpts)
 		assertSnapshotIntelMatchesColdWorkspace(rt, curSnap, model, activeFiles, finalFileFrac, finalOffFrac)
@@ -889,8 +889,8 @@ func assertSnapshotIntelMatchesColdWorkspace(
 	if len(activeFiles) == 0 {
 		return
 	}
-	probeFile := activeFiles[scaleFrac(fileFrac, len(activeFiles))]
-	probeOff := scaleFrac(offFrac, len(model[probeFile])+1)
+	probeFile := activeFiles[protogen.ScaleFrac(fileFrac, len(activeFiles))]
+	probeOff := protogen.ScaleFrac(offFrac, len(model[probeFile])+1)
 
 	incLoc, incLErr := snap.Locate(probeFile, probeOff)
 	coldLoc, coldLErr := coldSnap.Locate(probeFile, probeOff)

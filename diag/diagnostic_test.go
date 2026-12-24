@@ -213,23 +213,23 @@ func TestCompareTotalOrderRapid(t *testing.T) {
 	}
 
 	gen := diagnosticGen()
-	rapid.Check(t, func(t *rapid.T) {
-		a := gen.Draw(t, "a")
-		b := gen.Draw(t, "b")
-		c := gen.Draw(t, "c")
+	rapid.Check(t, func(rt *rapid.T) {
+		a := gen.Draw(rt, "a")
+		b := gen.Draw(rt, "b")
+		c := gen.Draw(rt, "c")
 
 		if Compare(a, a) != 0 {
-			t.Fatalf("irreflexive Compare(a, a) != 0")
+			rt.Fatalf("irreflexive Compare(a, a) != 0")
 		}
 		ab := Compare(a, b)
 		ba := Compare(b, a)
 		if (ab < 0 && ba <= 0) || (ab > 0 && ba >= 0) || (ab == 0 && ba != 0) {
-			t.Fatalf("antisymmetry violated: Compare(a,b)=%d Compare(b,a)=%d", ab, ba)
+			rt.Fatalf("antisymmetry violated: Compare(a,b)=%d Compare(b,a)=%d", ab, ba)
 		}
 		bc := Compare(b, c)
 		ac := Compare(a, c)
 		if ab <= 0 && bc <= 0 && ac > 0 {
-			t.Fatalf("transitivity violated: ab=%d bc=%d ac=%d", ab, bc, ac)
+			rt.Fatalf("transitivity violated: ab=%d bc=%d ac=%d", ab, bc, ac)
 		}
 	})
 }

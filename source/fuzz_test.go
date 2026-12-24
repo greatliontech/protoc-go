@@ -41,7 +41,7 @@ func FuzzValidatePathAndOverlay(f *testing.F) {
 		}))
 		ov2, ovErr := ov.WithFile(p, overrideContent)
 		if !wantValid {
-			if ovErr == nil || !errors.Is(ovErr, source.ErrInvalidPath) {
+			if !errors.Is(ovErr, source.ErrInvalidPath) {
 				t.Fatalf("Overlay.WithFile(%q) err=%v, want ErrInvalidPath", p, ovErr)
 			}
 			return

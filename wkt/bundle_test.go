@@ -10,6 +10,7 @@ import (
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -142,11 +143,11 @@ func TestCanonical20FileBundleAndPreMaterializedDescriptors(t *testing.T) {
 	if err := fReg.RegisterFile(extraFD); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Files().FindFileByPath("user/pollute.proto"); err == nil {
-		t.Fatalf("mutating wkt.Files() polluted subsequent wkt.Files() calls")
+	if _, err := Files().FindFileByPath("user/pollute.proto"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("mutating wkt.Files() polluted subsequent wkt.Files() calls: err=%v, want NotFound", err)
 	}
-	if _, err := FallbackResolver().FindFileByPath("user/pollute.proto"); err == nil {
-		t.Fatalf("mutating wkt.Files() polluted wkt.FallbackResolver()")
+	if _, err := FallbackResolver().FindFileByPath("user/pollute.proto"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("mutating wkt.Files() polluted wkt.FallbackResolver(): err=%v, want NotFound", err)
 	}
 
 	ds := DescriptorSet()

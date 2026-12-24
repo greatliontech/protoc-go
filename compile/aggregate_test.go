@@ -496,6 +496,7 @@ func aggNodeSpecGen(depth, maxDepth int) *rapid.Generator[aggNodeSpec] {
 }
 
 func verifyAggNodeWire(rt *rapid.T, raw []byte, spec aggNodeSpec) {
+	rt.Helper()
 	var gotTag int32
 	var gotKeys []int32
 	gotMap := make(map[int32]string)

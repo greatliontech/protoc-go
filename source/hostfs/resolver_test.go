@@ -325,7 +325,6 @@ func TestMultiRootPrecedenceAndRoundTripRapid(t *testing.T) {
 	t.Parallel()
 
 	baseTmp := t.TempDir()
-	iter := 0
 
 	segGen := protogen.IdentGen("")
 	vpathGen := rapid.Custom(func(rt *rapid.T) string {
@@ -364,10 +363,9 @@ func TestMultiRootPrecedenceAndRoundTripRapid(t *testing.T) {
 		layers := rapid.SliceOfN(layerGen, 1, 4).Draw(rt, "layers")
 		queries := rapid.SliceOfN(vpathGen, 1, 4).Draw(rt, "queries")
 
-		iter++
-		caseDir := filepath.Join(baseTmp, fmt.Sprintf("case_%d", iter))
-		if err := os.MkdirAll(caseDir, 0o755); err != nil {
-			rt.Fatalf("MkdirAll(caseDir): %v", err)
+		caseDir, err := os.MkdirTemp(baseTmp, "case_*")
+		if err != nil {
+			rt.Fatalf("MkdirTemp(caseDir): %v", err)
 		}
 
 		mappings := make([]Mapping, 0, len(layers))

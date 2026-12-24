@@ -957,10 +957,6 @@ func (cs *compilerState) validateFieldPostOptions(low *loweredFile, lf *loweredF
 	}
 }
 
-func (cs *compilerState) hydrateOptionsToDynamic(optsMsg proto.Message) (protoreflect.Message, bool) {
-	return cs.hydrateOptionsToDynamicForFile(nil, optsMsg)
-}
-
 func (cs *compilerState) hydrateOptionsToDynamicForFile(low *loweredFile, optsMsg proto.Message) (protoreflect.Message, bool) {
 	if optsMsg == nil {
 		return nil, false

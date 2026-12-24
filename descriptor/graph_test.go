@@ -1149,11 +1149,10 @@ func TestMultigraphTopologicalClosureAndVisibilityOracleRapid(t *testing.T) {
 			AllowWeak:          true,
 			AllowOption:        true,
 		})
-		entriesGen := rapid.SliceOfN(rapid.IntRange(0, 31), 0, 6)
 
 		rapid.Check(t, func(rt *rapid.T) {
 			g := acyclicGen.Draw(rt, "graph")
-			entryRanks := entriesGen.Draw(rt, "entries")
+			entryFracs := rapid.SliceOfN(protogen.FracGen(), 0, 6).Draw(rt, "entries")
 			oracle := protogen.ComputeMultigraphOracle(g)
 
 			set, err := BuildFileDescriptorSet(g.FileDescriptorSet(false), DefaultBuildOptions())
@@ -1161,12 +1160,12 @@ func TestMultigraphTopologicalClosureAndVisibilityOracleRapid(t *testing.T) {
 				rt.Fatalf("BuildFileDescriptorSet on acyclic multigraph failed: %v", err)
 			}
 
-			n := len(g.Nodes)
-			entryPaths := make([]string, 0, len(entryRanks))
-			directEntries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
-			placeholderEntries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
-			for _, r := range entryRanks {
-				p := g.Nodes[r%n].Path
+			entryPaths := make([]string, 0, len(entryFracs))
+			directEntries := make([]protoreflect.FileDescriptor, 0, len(entryFracs))
+			placeholderEntries := make([]protoreflect.FileDescriptor, 0, len(entryFracs))
+			for _, frac := range entryFracs {
+				nd := g.Nodes[protogen.ScaleFrac(frac, len(g.Nodes))]
+				p := nd.Path
 				entryPaths = append(entryPaths, p)
 				f, ok := set.FileByPath(p)
 				if !ok {
@@ -1241,19 +1240,18 @@ func TestMultigraphTopologicalClosureAndVisibilityOracleRapid(t *testing.T) {
 			AllowUnresolved:    true,
 			MaxUnresolved:      3,
 		})
-		entriesGen := rapid.SliceOfN(rapid.IntRange(0, 31), 1, 6)
 
 		rapid.Check(t, func(rt *rapid.T) {
 			g := cyclicGen.Draw(rt, "graph")
-			entryRanks := entriesGen.Draw(rt, "entries")
+			entryFracs := rapid.SliceOfN(protogen.FracGen(), 1, 6).Draw(rt, "entries")
 			oracle := protogen.ComputeMultigraphOracle(g)
 			files := materializeRawMultigraphDescriptors(g)
 
-			n := len(g.Nodes)
-			entryPaths := make([]string, 0, len(entryRanks))
-			entries := make([]protoreflect.FileDescriptor, 0, len(entryRanks))
-			for _, r := range entryRanks {
-				p := g.Nodes[r%n].Path
+			entryPaths := make([]string, 0, len(entryFracs))
+			entries := make([]protoreflect.FileDescriptor, 0, len(entryFracs))
+			for _, frac := range entryFracs {
+				nd := g.Nodes[protogen.ScaleFrac(frac, len(g.Nodes))]
+				p := nd.Path
 				entryPaths = append(entryPaths, p)
 				entries = append(entries, files[p])
 			}

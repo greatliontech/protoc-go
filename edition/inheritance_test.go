@@ -580,6 +580,7 @@ func countSetFeatureLeaves(fs *descriptorpb.FeatureSet) int {
 }
 
 func canonicalFeatureSetBytes(rt *rapid.T, fs *descriptorpb.FeatureSet, extRes protoregistry.ExtensionTypeResolver) []byte {
+	rt.Helper()
 	wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(fs)
 	if err != nil {
 		rt.Fatalf("Marshal(FeatureSet): %v", err)
@@ -916,15 +917,10 @@ func TestFeatureInheritanceShrinksToSingleField(t *testing.T) {
 	modeFD := custXTDesc.Message().Fields().ByName("mode")
 
 	var shrunkFS *descriptorpb.FeatureSet
-	maxObservedLeaves := 0
 	capTB := &featureShrinkCaptureTB{name: "TestFeatureSetShrink"}
 
 	rapid.Check(capTB, func(rt *rapid.T) {
 		fs := h.gen.Draw(rt, "fs")
-		leaves := countSetFeatureLeaves(fs)
-		if leaves > maxObservedLeaves {
-			maxObservedLeaves = leaves
-		}
 		shrunkFS = fs
 
 		if fs != nil {
@@ -941,10 +937,25 @@ func TestFeatureInheritanceShrinksToSingleField(t *testing.T) {
 	if !capTB.Failed() {
 		t.Fatalf("expected deliberate custom.mode failure")
 	}
-	if maxObservedLeaves < 5 {
-		t.Fatalf("generator only reached %d simultaneous feature fields, expected multi-field draws", maxObservedLeaves)
-	}
 	if got := countSetFeatureLeaves(shrunkFS); got != 1 {
 		t.Fatalf("shrunk FeatureSet retained %d set fields, want minimal 1-field FeatureSet: %v", got, shrunkFS)
 	}
+
+	t.Run("multi_field_reachability_shrinks_to_five_leaves", func(t *testing.T) {
+		var shrunkMulti *descriptorpb.FeatureSet
+		capMulti := &featureShrinkCaptureTB{name: "TestFeatureSetMultiLeafShrink"}
+		rapid.Check(capMulti, func(rt *rapid.T) {
+			fs := h.gen.Draw(rt, "fs")
+			if countSetFeatureLeaves(fs) >= 5 {
+				shrunkMulti = fs
+				rt.Fatalf("deliberate failure when >= 5 feature leaves are set")
+			}
+		})
+		if !capMulti.Failed() || shrunkMulti == nil {
+			t.Fatalf("expected FeatureSet generator to reach >= 5 set leaves")
+		}
+		if got := countSetFeatureLeaves(shrunkMulti); got != 5 {
+			t.Fatalf("shrunk multi-leaf FeatureSet has %d leaves, want exact boundary 5", got)
+		}
+	})
 }

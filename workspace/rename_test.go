@@ -818,11 +818,11 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 					stepT.Skip("no editable symbols")
 				}
 
-				symFrac := rapid.Uint16().Draw(stepT, "sym_frac")
-				newSymFrac := rapid.Uint16().Draw(stepT, "new_sym_frac")
+				symFrac := protogen.FracGen().Draw(stepT, "sym_frac")
+				newSymFrac := protogen.FracGen().Draw(stepT, "new_sym_frac")
 				roundTripBack := rapid.Bool().Draw(stepT, "round_trip_back")
 
-				target := editable[scaleFrac(symFrac, len(editable))]
+				target := editable[protogen.ScaleFrac(symFrac, len(editable))]
 
 				prep, prepErr := curSnap.PrepareRename(target.File, target.SelectionSpan.Start)
 				if prepErr != nil {
@@ -846,7 +846,7 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 				default:
 					candidates = []string{origName, "renamed_field_alpha", "renamed_item_beta", "custom_slot", "other"}
 				}
-				newSym := candidates[scaleFrac(newSymFrac, len(candidates))]
+				newSym := candidates[protogen.ScaleFrac(newSymFrac, len(candidates))]
 
 				opDesc := fmt.Sprintf("Rename(%s -> %s)", target.FullName, newSym)
 				plan, rErr := curSnap.Rename(target.File, target.SelectionSpan.Start, newSym)
@@ -902,16 +902,16 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 					stepT.Skip("no editable packages")
 				}
 
-				pkgFrac := rapid.Uint16().Draw(stepT, "pkg_frac")
-				newPkgFrac := rapid.Uint16().Draw(stepT, "new_pkg_frac")
+				pkgFrac := protogen.FracGen().Draw(stepT, "pkg_frac")
+				newPkgFrac := protogen.FracGen().Draw(stepT, "new_pkg_frac")
 				pkgNames := []string{
 					"acme.v3", "beta.v1", "gamma.v2", "acme.other", "acme.v1.common", "acme.sub", "moved",
 				}
 				if scen.allowLegacy {
 					pkgNames = append(pkgNames, "acme.Global")
 				}
-				newPkg := pkgNames[scaleFrac(newPkgFrac, len(pkgNames))]
-				picked := editablePkgs[scaleFrac(pkgFrac, len(editablePkgs))]
+				newPkg := pkgNames[protogen.ScaleFrac(newPkgFrac, len(pkgNames))]
+				picked := editablePkgs[protogen.ScaleFrac(pkgFrac, len(editablePkgs))]
 				oldPkg := picked.name
 
 				_, prepErr := curSnap.PrepareRename(picked.file, picked.off)
@@ -938,8 +938,8 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 			},
 		})
 
-		rtSymFrac := rapid.Uint16().Draw(rt, "rt_sym_frac")
-		rtPkgFrac := rapid.Uint16().Draw(rt, "rt_pkg_frac")
+		rtSymFrac := protogen.FracGen().Draw(rt, "rt_sym_frac")
+		rtPkgFrac := protogen.FracGen().Draw(rt, "rt_pkg_frac")
 
 		readSnapBytes := func(checkT *rapid.T, snap *Snapshot, p string) []byte {
 			checkT.Helper()
@@ -1042,7 +1042,7 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 		} else if len(anyRefSyms) > 0 {
 			symPool = anyRefSyms
 		}
-		chosenSym := symPool[scaleFrac(rtSymFrac, len(symPool))]
+		chosenSym := symPool[protogen.ScaleFrac(rtSymFrac, len(symPool))]
 		origSymName := chosenSym.prep.Placeholder
 
 		var freshSymName string
@@ -1122,7 +1122,7 @@ func TestRenameRoundTripPreservesCleanCompilationRapid(t *testing.T) {
 			rt.Fatalf("expected at least one renameable package when hasReadOnly=false")
 		}
 		if len(renamablePkgs) > 0 {
-			oldPkg := renamablePkgs[scaleFrac(rtPkgFrac, len(renamablePkgs))]
+			oldPkg := renamablePkgs[protogen.ScaleFrac(rtPkgFrac, len(renamablePkgs))]
 			freshPkg := "zzrt.zz" + strings.ToLower(strings.NewReplacer(".", "", "_", "").Replace(string(oldPkg)))
 
 			runPkgRoundTrip := func(base *Snapshot) *Snapshot {
@@ -1841,7 +1841,7 @@ func TestPrebuiltDescriptorsVsReadOnlyFilesRenameDifferentialRapid(t *testing.T)
 		includeImportsRaw := rapid.Bool().Draw(rt, "include_imports_in_preset")
 		pkgSpec := packagingGen.Draw(rt, "packaging")
 		optDupEnumAboveExtRaw := rapid.Bool().Draw(rt, "opt_dup_enum_above_ext")
-		probeFracs := rapid.SliceOfN(rapid.Uint16(), 1, 4).Draw(rt, "probe_fracs")
+		probeFracs := rapid.SliceOfN(protogen.FracGen(), 1, 4).Draw(rt, "probe_fracs")
 
 		retentionSource := retentionSourceRaw && !consumerSpec.forcesRuntimeRetention
 		useOptionImport := useOptionImportRaw && !consumerSpec.requiresRuntimeImport
@@ -2266,7 +2266,7 @@ extend google.protobuf.MessageOptions {
 
 		seenProbeIdx := make(map[int]bool, len(probeFracs))
 		for _, pf := range probeFracs {
-			pIdx := scaleFrac(pf, len(probes))
+			pIdx := protogen.ScaleFrac(pf, len(probes))
 			if seenProbeIdx[pIdx] {
 				continue
 			}

@@ -1020,4 +1020,34 @@ func TestASTAndDAGGeneratorsShrinkToMinimalCounterexamples(t *testing.T) {
 			t.Fatalf("shrunk message from nested extend not minimal: %+v", m1)
 		}
 	})
+
+	t.Run("SpliceDraftFaults_shrinks_multiple_faults_to_single_minimal_fault", func(t *testing.T) {
+		cfg := protogen.DefaultDraftConfig()
+		cfg.MinFaults = 1
+		cfg.MaxFaults = 4
+		gen := protogen.SpliceDraftFaults(cfg)
+
+		var shrunk *protogen.DraftFile
+		startedMulti := false
+		capTB := &shrinkCaptureTB{name: "TestSpliceDraftFaultsShrink"}
+		rapid.Check(capTB, func(rt *rapid.T) {
+			df := gen.Draw(rt, "draft")
+			if !startedMulti && len(df.Faults) < 2 {
+				return
+			}
+			startedMulti = true
+			shrunk = df
+			rt.Fatalf("shrink multi-fault draft down to 1 minimal injected fault")
+		})
+		if !capTB.Failed() || shrunk == nil {
+			t.Fatalf("expected multi-fault SpliceDraftFaults counterexample to be found")
+		}
+		if len(shrunk.Faults) != 1 {
+			t.Fatalf("shrunk Faults count = %d, want minimal 1", len(shrunk.Faults))
+		}
+		if shrunk.Clean.Syntax != protogen.Proto3 || len(shrunk.Clean.Messages) != 1 ||
+			len(shrunk.Clean.Enums) != 0 || len(shrunk.Clean.Services) != 0 {
+			t.Fatalf("shrunk clean file underlying DraftFile not minimal: %+v", shrunk.Clean)
+		}
+	})
 }

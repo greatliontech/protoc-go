@@ -7,6 +7,28 @@ import (
 	"pgregory.net/rapid"
 )
 
+// ScaleFrac maps a uint16 draw monotonically onto [0, n) (returning 0 when n <= 1)
+// without modulo wrap-around when n shrinks.
+func ScaleFrac(frac uint16, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return int((uint64(frac) * uint64(n)) >> 16)
+}
+
+// FracGen generates a shrink-monotonic uint16 fixed-point fraction over
+// [0, 65535] for ScaleFrac. Composing nibble- and byte-width draws avoids
+// rapid.Uint16()'s geometric bit-length bias (which places ~75% of 16-bit draws
+// below 4096 and collapses ScaleFrac onto index 0) while shrinking cleanly to 0.
+func FracGen() *rapid.Generator[uint16] {
+	return rapid.Custom(func(rt *rapid.T) uint16 {
+		hi := rapid.Uint16Range(0, 15).Draw(rt, "hi")
+		mid := rapid.Uint16Range(0, 15).Draw(rt, "mid")
+		lo := rapid.Uint16Range(0, 255).Draw(rt, "lo")
+		return (hi << 12) | (mid << 8) | lo
+	})
+}
+
 // ActionStep records one executed transition in a RepeatActions state-machine run.
 type ActionStep struct {
 	Index  int

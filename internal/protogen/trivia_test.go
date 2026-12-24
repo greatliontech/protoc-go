@@ -299,7 +299,7 @@ func TestPerturbTriviaPreservesTokensAndComments(t *testing.T) {
 }
 
 func TestSegmentIsBlockCommentAndAdjacentTokenBoundaries(t *testing.T) {
-	t.Parallel()
+	t.Chdir(t.TempDir())
 
 	segCases := []struct {
 		name string
@@ -351,13 +351,9 @@ func TestSegmentIsBlockCommentAndAdjacentTokenBoundaries(t *testing.T) {
 
 		opts := protogen.DefaultTriviaOptions()
 		opts.AllowBlockCommentTightening = true
-		sawTightRealBlock := false
 
 		rapid.Check(t, func(rt *rapid.T) {
 			perturbed := protogen.PerturbTrivia(rt, src, opts)
-			if src == "/* real */ *bar" && strings.Contains(perturbed, "/* real */*bar") {
-				sawTightRealBlock = true
-			}
 			if strings.Contains(perturbed, "*//") {
 				rt.Fatalf("PerturbTrivia collapsed space before slash on %q -> %q", src, perturbed)
 			}
@@ -370,11 +366,30 @@ func TestSegmentIsBlockCommentAndAdjacentTokenBoundaries(t *testing.T) {
 				rt.Fatalf("comments corrupted for %q:\ngot:  %q\nwant: %q\nperturbed: %q", src, gotComments, wantComments, perturbed)
 			}
 		})
-
-		if src == "/* real */ *bar" && !sawTightRealBlock {
-			t.Fatalf("expected AllowBlockCommentTightening to tighten real block comment before *bar")
-		}
 	}
+
+	t.Run("AllowBlockCommentTightening_reaches_and_shrinks_cleanly", func(t *testing.T) {
+		const tightSrc = "  /* real */ *bar\t "
+		opts := protogen.DefaultTriviaOptions()
+		opts.AllowBlockCommentTightening = true
+		opts.AllowBOM = true
+
+		var shrunk string
+		capTB := &shrinkCaptureTB{name: "TestTightBlockCommentShrink"}
+		rapid.Check(capTB, func(rt *rapid.T) {
+			got := protogen.PerturbTrivia(rt, tightSrc, opts)
+			if strings.Contains(got, "/* real */*bar") {
+				shrunk = got
+				rt.Fatalf("deliberate failure on tightened block comment")
+			}
+		})
+		if !capTB.Failed() {
+			t.Fatalf("expected AllowBlockCommentTightening to reach tightened block comment")
+		}
+		if shrunk != "/* real */*bar" {
+			t.Fatalf("AllowBlockCommentTightening shrunk to %q, want %q", shrunk, "/* real */*bar")
+		}
+	})
 }
 
 func TestPerturbTriviaShrinksToMinimalCanonicalWhitespace(t *testing.T) {
@@ -400,5 +415,67 @@ func TestPerturbTriviaShrinksToMinimalCanonicalWhitespace(t *testing.T) {
 	const wantShrunk = "syntax = \"proto3\" ;\n\nmessage Item { int32 id = 1 ; }"
 	if last != wantShrunk {
 		t.Fatalf("PerturbTrivia shrunk to:\n%q\nwant:\n%q", last, wantShrunk)
+	}
+
+	// Verify PerturbTrivia consumes an identical fixed-shape draw stream across
+	// zero-whitespace, short, and multi-slot inputs so downstream draws stay
+	// aligned when an earlier AST draw shrinks wCount.
+	afterDrawFor := func(input string) *rapid.Generator[int] {
+		return rapid.Custom(func(rt *rapid.T) int {
+			_ = protogen.PerturbTrivia(rt, input, opts)
+			return rapid.IntRange(0, 1<<20).Draw(rt, "downstream")
+		})
+	}
+	genEmpty := afterDrawFor("")
+	genZeroWS := afterDrawFor("message{}")
+	genOneWS := afterDrawFor("a b")
+	genManyWS := afterDrawFor(strings.Repeat("field = 1;\n", 12))
+	for seed := 1; seed <= 32; seed++ {
+		wantAfter := genEmpty.Example(seed)
+		for _, gotAfter := range []int{
+			genZeroWS.Example(seed),
+			genOneWS.Example(seed),
+			genManyWS.Example(seed),
+		} {
+			if gotAfter != wantAfter {
+				t.Fatalf("seed %d: downstream draw drifted across wCount (%d != %d)", seed, gotAfter, wantAfter)
+			}
+		}
+	}
+
+	// With 17 interior horizontal slots (exceeding the 16-slot cycle ceiling),
+	// every non-empty cycle repeats slot 16 at index 16%len(cycle) < 16, so
+	// reaching a unique override at the final slot proves FracGen + ScaleFrac
+	// override indexing covers the full [0, wCount) range.
+	var toks18 [18]string
+	for i := range toks18 {
+		toks18[i] = "x"
+	}
+	src17Slots := strings.Join(toks18[:], " ")
+	gen17 := rapid.Custom(func(rt *rapid.T) string {
+		return protogen.PerturbTrivia(rt, src17Slots, protogen.TriviaOptions{})
+	})
+	sawUniqueLastSlotOverride := false
+	for seed := 1; seed <= 256; seed++ {
+		sample := gen17.Example(seed)
+		parts := strings.Split(sample, "x")
+		if len(parts) != 19 {
+			t.Fatalf("seed %d: expected 19 split parts, got %d (%q)", seed, len(parts), sample)
+		}
+		lastWS := parts[17]
+		dupBefore := false
+		for i := 1; i <= 16; i++ {
+			if parts[i] == lastWS {
+				dupBefore = true
+				break
+			}
+		}
+		if !dupBefore {
+			sawUniqueLastSlotOverride = true
+			break
+		}
+	}
+	if !sawUniqueLastSlotOverride {
+		t.Fatalf("PerturbTrivia never overrode final slot wCount-1 independently across deterministic seeds 1..256")
 	}
 }

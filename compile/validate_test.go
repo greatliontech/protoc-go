@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -571,7 +572,7 @@ const (
 type styleFaultPlan struct {
 	kind       styleFaultKind
 	prefix     string
-	targetSlot int
+	targetFrac uint16
 	casingBad  string
 }
 
@@ -580,20 +581,19 @@ func TestValidateStyle2024And2026Rapid(t *testing.T) {
 
 	wordGen := rapid.SampledFrom([]string{"alpha", "beta", "gamma", "item", "node", "user", "route", "token"})
 	wordsSliceGen := rapid.SliceOfN(wordGen, 1, 3)
-
 	faultGen := rapid.OneOf(
 		rapid.Just(styleFaultPlan{kind: styleFaultNone}),
 		rapid.Custom(func(rt *rapid.T) styleFaultPlan {
 			return styleFaultPlan{
 				kind:       styleFaultAccessorPrefix,
 				prefix:     rapid.SampledFrom([]string{"has_", "get_", "set_", "clear_"}).Draw(rt, "acc_prefix"),
-				targetSlot: rapid.IntRange(0, 7).Draw(rt, "target_slot"),
+				targetFrac: protogen.FracGen().Draw(rt, "target_frac"),
 			}
 		}),
 		rapid.Custom(func(rt *rapid.T) styleFaultPlan {
 			return styleFaultPlan{
 				kind:       styleFaultValueSuffix,
-				targetSlot: rapid.IntRange(0, 7).Draw(rt, "val_target_slot"),
+				targetFrac: protogen.FracGen().Draw(rt, "val_target_frac"),
 			}
 		}),
 		rapid.Just(styleFaultPlan{kind: styleFaultDescriptorName}),
@@ -610,7 +610,6 @@ func TestValidateStyle2024And2026Rapid(t *testing.T) {
 		enumValLists := rapid.SliceOfN(wordsSliceGen, 1, 3).Draw(rt, "enum_vals")
 		fieldWordLists := rapid.SliceOfN(wordsSliceGen, 1, 4).Draw(rt, "fields")
 		oneofWordLists := rapid.SliceOfN(wordsSliceGen, 0, 2).Draw(rt, "oneofs")
-		fault := faultGen.Draw(rt, "fault")
 
 		var titleParts []string
 		for _, w := range msgWords {
@@ -662,16 +661,18 @@ func TestValidateStyle2024And2026Rapid(t *testing.T) {
 			tag++
 		}
 
+		fault := faultGen.Draw(rt, "fault")
+
 		var wantSpanText string
 		var wantSiblingLabel bool
 		switch fault.kind {
 		case styleFaultAccessorPrefix:
-			target := siblingTargets[fault.targetSlot%len(siblingTargets)]
+			target := siblingTargets[protogen.ScaleFrac(fault.targetFrac, len(siblingTargets))]
 			wantSpanText = fault.prefix + target
 			wantSiblingLabel = true
 			bodyLines = append(bodyLines, fmt.Sprintf("  bool %s = %d;", wantSpanText, tag))
 		case styleFaultValueSuffix:
-			target := siblingTargets[fault.targetSlot%len(siblingTargets)]
+			target := siblingTargets[protogen.ScaleFrac(fault.targetFrac, len(siblingTargets))]
 			wantSpanText = target + "_value"
 			wantSiblingLabel = true
 			bodyLines = append(bodyLines, fmt.Sprintf("  int32 %s = %d;", wantSpanText, tag))
@@ -787,7 +788,7 @@ export message BadMsg {
 func TestHydrateOptionsToDynamicResilientFallback(t *testing.T) {
 	t.Parallel()
 
-	// Directly exercise hydrateOptionsToDynamic's UnmarshalResilient fallback when
+	// Directly exercise hydrateOptionsToDynamicForFile's UnmarshalResilient fallback when
 	// MessageOptions unknown wire bytes contain a malformed VERIFY UTF-8 extension
 	// alongside a valid wrong_target extension.
 	res, err := Compile([]string{"schema.proto"}, Options{
@@ -825,9 +826,9 @@ message M {}
 	mopts := &descriptorpb.MessageOptions{}
 	mopts.ProtoReflect().SetUnknown(unk)
 
-	dyn, ok := cs.hydrateOptionsToDynamic(mopts)
+	dyn, ok := cs.hydrateOptionsToDynamicForFile(nil, mopts)
 	if !ok || dyn == nil {
-		t.Fatal("hydrateOptionsToDynamic returned false on malformed sibling wire")
+		t.Fatal("hydrateOptionsToDynamicForFile(nil, mopts) returned false on malformed sibling wire")
 	}
 	wtExt := cs.lookupExtensionDescriptor("dynres.wrong_target")
 	if wtExt == nil {

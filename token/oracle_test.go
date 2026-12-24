@@ -18,6 +18,7 @@ func TestUpstreamReferenceProtoCorpusLosslessLex(t *testing.T) {
 
 	lexedFiles := 0
 	walkDir := func(dir, relPrefix string) {
+		t.Helper()
 		items, readErr := os.ReadDir(dir)
 		if readErr != nil {
 			t.Fatalf("reading %s: %v", dir, readErr)

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"pgregory.net/rapid"
 )
 
@@ -222,8 +223,8 @@ func TestLineIndexDifferentialAndRoundTripRapid(t *testing.T) {
 		{0x00},
 	}
 
-	rapid.Check(t, func(t *rapid.T) {
-		chunks := rapid.SliceOfN(rapid.SampledFrom(alphabet), 0, 24).Draw(t, "chunks")
+	rapid.Check(t, func(rt *rapid.T) {
+		chunks := rapid.SliceOfN(rapid.SampledFrom(alphabet), 0, 24).Draw(rt, "chunks")
 		var src []byte
 		for _, c := range chunks {
 			src = append(src, c...)
@@ -231,48 +232,49 @@ func TestLineIndexDifferentialAndRoundTripRapid(t *testing.T) {
 
 		idx := NewLineIndex(src)
 		if idx.SourceLen() != len(src) {
-			t.Fatalf("SourceLen = %d, want %d", idx.SourceLen(), len(src))
+			rt.Fatalf("SourceLen = %d, want %d", idx.SourceLen(), len(src))
 		}
 
 		for off := 0; off <= len(src); off++ {
 			gotPos, ok := idx.OffsetToPos(off)
 			if !ok {
-				t.Fatalf("OffsetToPos(%d) failed", off)
+				rt.Fatalf("OffsetToPos(%d) failed", off)
 			}
 			wantPos := oracleOffsetToTab8Pos(src, off)
 			if gotPos != wantPos {
-				t.Fatalf("OffsetToPos(%d) = %+v, want %+v (src=%x)", off, gotPos, wantPos, src)
+				rt.Fatalf("OffsetToPos(%d) = %+v, want %+v (src=%x)", off, gotPos, wantPos, src)
 			}
 
 			rtOff, ok := idx.PosToOffset(gotPos)
 			if !ok || rtOff != off {
-				t.Fatalf("PosToOffset(%+v) = (%d, %v), want (%d, true)", gotPos, rtOff, ok, off)
+				rt.Fatalf("PosToOffset(%+v) = (%d, %v), want (%d, true)", gotPos, rtOff, ok, off)
 			}
 			if clamped := idx.ClampPosToOffset(gotPos); clamped != off {
-				t.Fatalf("ClampPosToOffset(%+v) = %d, want %d", gotPos, clamped, off)
+				rt.Fatalf("ClampPosToOffset(%+v) = %d, want %d", gotPos, clamped, off)
 			}
 		}
 
-		a := rapid.IntRange(0, len(src)).Draw(t, "a")
-		b := rapid.IntRange(0, len(src)).Draw(t, "b")
+		a := protogen.ScaleFrac(protogen.FracGen().Draw(rt, "a_frac"), len(src)+1)
+		b := protogen.ScaleFrac(protogen.FracGen().Draw(rt, "b_frac"), len(src)+1)
 		sp := Span{Start: min(a, b), End: max(a, b)}
 		rng, ok := idx.SpanToRange(sp)
 		if !ok {
-			t.Fatalf("SpanToRange(%v) failed", sp)
+			rt.Fatalf("SpanToRange(%v) failed", sp)
 		}
 		rtSpan, ok := idx.RangeToSpan(rng)
 		if !ok || rtSpan != sp {
-			t.Fatalf("RangeToSpan(%+v) = (%v, %v), want %v", rng, rtSpan, ok, sp)
+			rt.Fatalf("RangeToSpan(%+v) = (%v, %v), want %v", rng, rtSpan, ok, sp)
 		}
 
 		// ClampRangeToSpan always yields a valid Span for arbitrary synthetic ranges.
+		lineSpan := idx.LineCount() + 5
 		randRange := Range{
-			Start: Pos{Line: rapid.IntRange(-2, idx.LineCount()+2).Draw(t, "rl1"), Column: rapid.IntRange(-2, 30).Draw(t, "rc1")},
-			End:   Pos{Line: rapid.IntRange(-2, idx.LineCount()+2).Draw(t, "rl2"), Column: rapid.IntRange(-2, 30).Draw(t, "rc2")},
+			Start: Pos{Line: -2 + protogen.ScaleFrac(protogen.FracGen().Draw(rt, "rl1_frac"), lineSpan), Column: rapid.IntRange(-2, 30).Draw(rt, "rc1")},
+			End:   Pos{Line: -2 + protogen.ScaleFrac(protogen.FracGen().Draw(rt, "rl2_frac"), lineSpan), Column: rapid.IntRange(-2, 30).Draw(rt, "rc2")},
 		}
 		clampedSpan := idx.ClampRangeToSpan(randRange)
 		if !clampedSpan.IsValidFor(len(src)) {
-			t.Fatalf("ClampRangeToSpan(%+v) = %v invalid for len=%d", randRange, clampedSpan, len(src))
+			rt.Fatalf("ClampRangeToSpan(%+v) = %v invalid for len=%d", randRange, clampedSpan, len(src))
 		}
 	})
 }

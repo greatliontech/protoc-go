@@ -263,7 +263,8 @@ func TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid(t *testing.T) {
 		return false
 	}
 
-	checkCandidateTag := func(fatalf func(string, ...any), reserved []tagInterval, fields []int32, want int32) {
+	checkCandidateTag := func(tb fatalCheckTB, reserved []tagInterval, fields []int32, want int32) {
+		tb.Helper()
 		var body strings.Builder
 		body.WriteString("syntax = \"proto3\";\npackage p;\nmessage M {\n")
 		for _, iv := range reserved {
@@ -285,25 +286,25 @@ func TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid(t *testing.T) {
 			IncludeStandardImports: true,
 		})
 		if err != nil {
-			fatalf("New: %v", err)
+			tb.Fatalf("New: %v", err)
 		}
 		items, err := ws.Snapshot().Completions("m.proto", len(src))
 		if err != nil {
-			fatalf("Completions error: %v", err)
+			tb.Fatalf("Completions error: %v", err)
 		}
 		if len(items) != 1 || items[0].Kind != CompletionFieldNumber {
-			fatalf("expected 1 CompletionFieldNumber item, got %v", items)
+			tb.Fatalf("expected 1 CompletionFieldNumber item, got %v", items)
 		}
 		if items[0].InsertText != fmt.Sprintf("%d", want) {
-			fatalf("got next field number %q, want %d\nsrc:\n%s", items[0].InsertText, want, body.String())
+			tb.Fatalf("got next field number %q, want %d\nsrc:\n%s", items[0].InsertText, want, body.String())
 		}
 	}
 
 	// Deterministic 19000..19999 boundary checks.
-	checkCandidateTag(t.Fatalf, []tagInterval{{1, 18999}}, nil, 20000)
-	checkCandidateTag(t.Fatalf, []tagInterval{{1, 18998}}, []int32{18999}, 20000)
-	checkCandidateTag(t.Fatalf, []tagInterval{{1, 18998}}, []int32{20000}, 18999)
-	checkCandidateTag(t.Fatalf, []tagInterval{{1, 18999}, {20000, 20005}}, nil, 20006)
+	checkCandidateTag(t, []tagInterval{{1, 18999}}, nil, 20000)
+	checkCandidateTag(t, []tagInterval{{1, 18998}}, []int32{18999}, 20000)
+	checkCandidateTag(t, []tagInterval{{1, 18998}}, []int32{20000}, 18999)
+	checkCandidateTag(t, []tagInterval{{1, 18999}, {20000, 20005}}, nil, 20006)
 
 	rangeGen := rapid.OneOf(
 		rapid.Custom(func(rt *rapid.T) tagInterval {
@@ -354,7 +355,7 @@ func TestCompletionsNextFieldNumberSkipsReservedAnd19000Rapid(t *testing.T) {
 			break
 		}
 
-		checkCandidateTag(rt.Fatalf, reserved, fields, want)
+		checkCandidateTag(rt, reserved, fields, want)
 	})
 }
 
@@ -1661,7 +1662,7 @@ local message Outer {
 			unimpBefore := rapid.Bool().Draw(rt, "unimp_before")
 			rogueMsgs := rapid.SliceOfNDistinct(rapid.SampledFrom(rogueMsgPool), 1, 3, rapid.ID[string]).Draw(rt, "rogue_msgs")
 			rogueExts := rapid.SliceOfNDistinct(protogen.IdentGen("rogue_ext"), 1, 3, rapid.ID[string]).Draw(rt, "rogue_exts")
-			probeSlot := rapid.IntRange(0, 8192).Draw(rt, "probe_slot")
+			probeFrac := protogen.FracGen().Draw(rt, "probe_frac")
 
 			cleanMap := dag.SourceMap()
 			cleanFiles := slices.Clone(dag.EntryPaths)
@@ -1738,7 +1739,7 @@ local message Outer {
 					target.Path, cleanToks, pollToks)
 			}
 
-			arbitraryOff := probeSlot % (len(target.Source) + 1)
+			arbitraryOff := protogen.ScaleFrac(probeFrac, len(target.Source)+1)
 			cItems, err1 := sClean.Completions(target.Path, arbitraryOff)
 			pItems, err2 := sPoll.Completions(target.Path, arbitraryOff)
 			if err1 != nil || err2 != nil {
@@ -1858,6 +1859,7 @@ func TestSwallowedBlockRecoveryDifferentialRapid(t *testing.T) {
 		brokenSrc := []byte(df.BrokenSource)
 
 		mkSnap := func(src []byte) *Snapshot {
+			rt.Helper()
 			ws, err := New(Options{
 				Resolver:               source.MustNewMap(map[string][]byte{"app/main.proto": src}),
 				Files:                  []string{"app/main.proto"},
@@ -3355,13 +3357,12 @@ func TestSymmetricPackageMessageCollisionAndAggregateSelfShadowing(t *testing.T)
 			// Prove unrooted `acme.acme` field type fails compilation when `dep/acme.proto` is imported.
 			unrootedBad := []byte("edition = \"2024\";\npackage acme;\nimport \"dep/acme.proto\";\nexport message Use {\n  acme.acme f = 1;\n}\n")
 			compileFiles["main.proto"] = unrootedBad
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(compileFiles),
 				Descriptors:            descSet,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected unrooted acme.acme f = 1 to fail Compile under self-shadowing", tierName(tr))
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" unrooted acme.acme self-shadowing", cErr, compile.CodeSymbolShadowed)
 		}
 
 		// Short prefix `ac` resolves single-segment `acme` cleanly to `acme.acme`.
@@ -3734,13 +3735,12 @@ extend Container {
 
 			// Negative control: unrooted `acme.Target f = 1;` fails Compile once `dep/acme.proto` is imported.
 			compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme;\nimport \"dep/acme.proto\";\nexport message Use {\n  acme.Target f = 1;\n}\n")
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(compileFiles),
 				Descriptors:            descSet,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected unrooted acme.Target to fail Compile under sibling self-shadowing", tierName(tr))
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" unrooted acme.Target sibling self-shadowing", cErr, compile.CodeSymbolShadowed)
 		}
 
 		// SuggestedImports must reject shadowed `acme.Target` and accept `.acme.Target` and `Target`.
@@ -3813,13 +3813,12 @@ extend Container {
 
 			// Negative control: `[acme.ext_field]` fails Compile once `dep/acme.proto` is imported.
 			compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme;\nimport \"container.proto\";\nimport \"dep/acme.proto\";\nexport message Use {\n  option (box) = { [acme.ext_field]: \"v\" };\n}\n")
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(compileFiles),
 				Descriptors:            bDesc,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected [acme.ext_field] to fail Compile under sibling self-shadowing", tierName(tr))
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" [acme.ext_field] sibling self-shadowing", cErr, compile.CodeAggregateInvalid)
 
 			badExtSugMain := "edition = \"2024\";\npackage acme;\nimport \"container.proto\";\nexport message Use {\n  option (box) = { [acme.ext_field]: \"v\" };\n}\n"
 			wsBadExtSug, _, _ := buildSiblingWS(tr, badExtSugMain)
@@ -3881,16 +3880,15 @@ extend Container {
 	}); cErr != nil {
 		t.Fatalf("proto2 group sibling .Acme.Target failed Compile: %v", cErr)
 	}
-	if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+	_, p2GroupErr := compile.Compile([]string{"main.proto"}, compile.Options{
 		Resolver: source.MustNewMap(map[string][]byte{
 			"box.proto":           proto2Box,
 			"ro/group_acme.proto": roGroupAcme,
 			"main.proto":          []byte("syntax = \"proto2\";\npackage Acme;\nimport \"ro/group_acme.proto\";\nmessage Use {\n  optional Acme.Target f = 1;\n}\n"),
 		}),
 		IncludeStandardImports: true,
-	}); cErr == nil {
-		t.Fatal("expected proto2 group sibling unrooted Acme.Target to fail Compile")
-	}
+	})
+	requireWorkspaceCompileErrorDiag(t, "proto2 group sibling unrooted Acme.Target", p2GroupErr, compile.CodeSymbolShadowed)
 
 	proto2LowerBox := []byte("syntax = \"proto2\";\npackage acme;\nmessage Box {\n  extensions 100 to 200;\n}\n")
 	roExtFirst := []byte("syntax = \"proto2\";\npackage acme;\nimport \"box.proto\";\nextend Box {\n  optional int32 acme = 100;\n}\nmessage acme {}\nmessage Target {}\n")
@@ -4527,13 +4525,12 @@ export message PrivOnly {}
 
 			// Negative control: bare `rpc Bad(RPCRoute)` fails Compile once `facade.proto` is imported.
 			compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme.sub;\nimport \"facade.proto\";\nservice S {\n  rpc Bad(RPCRoute) returns (acme.RPCRoute);\n}\n")
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(compileFiles),
 				Descriptors:            activeDesc,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected bare rpc Bad(RPCRoute) to fail Compile under enum shadowing from pub.proto", tierName(tr))
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" bare rpc Bad(RPCRoute) enum shadowing", cErr, compile.CodeSymbolNotMessage)
 		}
 
 		mainSugRPC := "edition = \"2024\";\npackage acme.sub;\nservice S {\n  rpc Bad(RPCRoute) returns (acme.RPCRoute);\n}\n"
@@ -4689,13 +4686,12 @@ export message PrivOnly {}
 			}
 
 			compileFiles["main.proto"] = []byte("edition = \"2024\";\npackage acme;\nimport \"facade_self.proto\";\nexport message Use {\n  acme.Target f = 1;\n}\n")
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(compileFiles),
 				Descriptors:            activeDesc,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected unrooted acme.Target to fail Compile under pub_self.proto aggregate self-shadowing", tierName(tr))
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" pub_self.proto aggregate self-shadowing", cErr, compile.CodeSymbolShadowed)
 		}
 
 		for _, tc := range []struct {
@@ -4895,13 +4891,12 @@ export message PrivOnly {}
 					compileFiles[k] = v
 				}
 				compileFiles["main.proto"] = []byte(tc.wantCompileFail)
-				if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+				_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 					Resolver:               source.MustNewMap(compileFiles),
 					Descriptors:            colDesc,
 					IncludeStandardImports: true,
-				}); cErr == nil {
-					t.Fatalf("%s/%s expected collision to fail non-partial Compile", tc.name, tierName(tr))
-				}
+				})
+				requireWorkspaceCompileErrorDiag(t, tc.name+"/"+tierName(tr), cErr, compile.CodeSymbolDuplicate)
 			}
 		}
 	}
@@ -5217,13 +5212,12 @@ extend google.protobuf.MessageOptions {
 		}
 
 		compileFiles["main.proto"] = []byte("syntax = \"proto2\";\npackage app;\nimport \"facade_map.proto\";\nmessage Use {\n  option (a.mset_opt) = { [FooEntry]: {} };\n}\n")
-		if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+		_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 			Resolver:               source.MustNewMap(compileFiles),
 			Descriptors:            mapDesc,
 			IncludeStandardImports: true,
-		}); cErr == nil {
-			t.Fatalf("%s expected [FooEntry] to fail Compile due to synthetic a.b.FooEntry shadowing", tierName(tr))
-		}
+		})
+		requireWorkspaceCompileErrorDiag(t, tierName(tr)+" synthetic a.b.FooEntry shadowing", cErr, compile.CodeAggregateInvalid)
 	}
 }
 
@@ -5513,13 +5507,12 @@ export message Use {
 			if tr == tierDescriptorSet {
 				forcedDesc = depDesc
 			}
-			if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+			_, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
 				Resolver:               source.MustNewMap(forcedFiles),
 				Descriptors:            forcedDesc,
 				IncludeStandardImports: true,
-			}); cErr == nil {
-				t.Fatalf("%s expected forced import of optDeps-colliding %s to fail Compile", tierName(tr), depPath)
-			}
+			})
+			requireWorkspaceCompileErrorDiag(t, tierName(tr)+" forced import of "+depPath, cErr, compile.CodeSymbolDuplicate)
 		}
 	}
 
@@ -5978,15 +5971,14 @@ export message Box {
 	}
 
 	// Verify non-partial Compile indeed fails when referencing `Box.FooEntry` on `map_first.proto`.
-	if _, cErr := compile.Compile([]string{"main.proto"}, compile.Options{
+	_, mapFirstErr := compile.Compile([]string{"main.proto"}, compile.Options{
 		Resolver: source.MustNewMap(map[string][]byte{
 			"map_first.proto": mapFirstValid,
 			"main.proto":      []byte("edition = \"2024\";\npackage acme;\nimport \"map_first.proto\";\nexport message Use {\n  Box.FooEntry f = 1;\n}\n"),
 		}),
 		IncludeStandardImports: true,
-	}); cErr == nil {
-		t.Fatal("expected Box.FooEntry after map<string, int32> foo = 1 to fail Compile")
-	}
+	})
+	requireWorkspaceCompileErrorDiag(t, "Box.FooEntry after map<string, int32> foo = 1", mapFirstErr, compile.CodeMapEntryDirectUse)
 
 	// 2. Direct `lookupNonSymsSymbolInFile`, `classifyCandidateScopeSymbol`, and `LookupTypes`
 	// shadowing parity for:

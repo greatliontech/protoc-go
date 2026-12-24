@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/span"
 	"pgregory.net/rapid"
 )
@@ -80,28 +81,49 @@ func TestBagNilZeroValueIsolationAndCounts(t *testing.T) {
 func TestBagSortedPermutationInvarianceRapid(t *testing.T) {
 	t.Parallel()
 
-	diagsGen := rapid.SliceOfN(diagnosticGen(), 0, 16)
-	rapid.Check(t, func(t *rapid.T) {
-		ds := diagsGen.Draw(t, "diags")
+	type rankedDiagnostic struct {
+		diag Diagnostic
+		rank uint16
+	}
+	entryGen := rapid.Custom(func(rt *rapid.T) rankedDiagnostic {
+		return rankedDiagnostic{
+			diag: diagnosticGen().Draw(rt, "diag"),
+			rank: protogen.FracGen().Draw(rt, "rank"),
+		}
+	})
+	entriesGen := rapid.SliceOfN(entryGen, 0, 16)
+	rapid.Check(t, func(rt *rapid.T) {
+		entries := entriesGen.Draw(rt, "diags")
+		ds := make([]Diagnostic, len(entries))
+		for i, e := range entries {
+			ds[i] = e.diag
+		}
 
 		var b1 Bag
 		b1.AddAll(ds...)
 		s1 := b1.Sorted()
 
-		perm := rapid.Permutation(ds).Draw(t, "perm")
+		shuffled := slices.Clone(entries)
+		slices.SortStableFunc(shuffled, func(a, b rankedDiagnostic) int {
+			return int(a.rank) - int(b.rank)
+		})
+		perm := make([]Diagnostic, len(shuffled))
+		for i, e := range shuffled {
+			perm[i] = e.diag
+		}
 		var b2 Bag
 		b2.AddAll(perm...)
 		s2 := b2.Sorted()
 
 		if len(s1) != len(s2) {
-			t.Fatalf("length mismatch %d vs %d", len(s1), len(s2))
+			rt.Fatalf("length mismatch %d vs %d", len(s1), len(s2))
 		}
 		for i := range s1 {
 			if Compare(s1[i], s2[i]) != 0 {
-				t.Fatalf("permutation changed sorted output at %d: %+v vs %+v", i, s1[i], s2[i])
+				rt.Fatalf("permutation changed sorted output at %d: %+v vs %+v", i, s1[i], s2[i])
 			}
 			if i > 0 && Compare(s1[i-1], s1[i]) > 0 {
-				t.Fatalf("not sorted at %d: %+v > %+v", i, s1[i-1], s1[i])
+				rt.Fatalf("not sorted at %d: %+v > %+v", i, s1[i-1], s1[i])
 			}
 		}
 	})

@@ -23,10 +23,7 @@ type testSentinelError string
 
 func (e testSentinelError) Error() string { return string(e) }
 
-const (
-	errCustomCause           testSentinelError = "custom underlying cause"
-	errPrefixedDescriptorMsg testSentinelError = "descriptor: preformatted cause"
-)
+const errCustomCause testSentinelError = "custom underlying cause"
 
 type failingExtResolver struct {
 	err error
@@ -83,6 +80,11 @@ func TestErrorNilSafetyFormattingAndMultiUnwrap(t *testing.T) {
 	}
 
 	numCause := &strconv.NumError{Func: "ParseInt", Num: "bad", Err: strconv.ErrSyntax}
+	nestedDescCause := &Error{
+		File:   "acme/inner.proto",
+		Reason: "inner failure",
+		Err:    ErrInvalidDescriptor,
+	}
 
 	cases := []struct {
 		name       string
@@ -127,15 +129,15 @@ func TestErrorNilSafetyFormattingAndMultiUnwrap(t *testing.T) {
 			wantUnwrap: []error{numCause},
 		},
 		{
-			name:       "prefixed_cause_at_root",
-			err:        &Error{Cause: errPrefixedDescriptorMsg},
-			wantString: "descriptor: preformatted cause",
-			wantUnwrap: []error{errPrefixedDescriptorMsg},
+			name:       "nested_descriptor_error_at_root",
+			err:        &Error{Cause: nestedDescCause},
+			wantString: "descriptor: acme/inner.proto: inner failure",
+			wantUnwrap: []error{nestedDescCause},
 		},
 		{
-			name:       "prefixed_reason_at_root",
-			err:        &Error{Reason: "descriptor: custom root reason", Err: ErrInvalidDescriptor},
-			wantString: "descriptor: custom root reason",
+			name:       "sentinel_cause_at_root",
+			err:        &Error{Cause: ErrInvalidDescriptor},
+			wantString: "descriptor: invalid descriptor",
 			wantUnwrap: []error{ErrInvalidDescriptor},
 		},
 		{
@@ -208,7 +210,7 @@ func TestErrorNilSafetyFormattingAndMultiUnwrap(t *testing.T) {
 				t.Fatalf("errors.As(*Error) = %v, want %v", asErr, tc.err)
 			}
 			for _, s := range sentinels {
-				wantMatch := slices.Contains(tc.wantUnwrap, s)
+				wantMatch := slices.Contains(tc.wantUnwrap, s) || (slices.Contains(tc.wantUnwrap, error(nestedDescCause)) && s == ErrInvalidDescriptor)
 				if got := errors.Is(wrapped, s); got != wantMatch {
 					t.Fatalf("errors.Is(err, %v) = %v, want %v", s, got, wantMatch)
 				}
@@ -240,14 +242,20 @@ func TestErrorRapidProperties(t *testing.T) {
 		ErrInvalidDefault,
 		ErrMessageSetWire,
 	}
-	causes := []error{nil, errCustomCause, protoregistry.NotFound}
+	causes := []error{
+		nil,
+		errCustomCause,
+		protoregistry.NotFound,
+		ErrInvalidDescriptor,
+		&Error{File: "inner.proto", Reason: "inner failure", Err: ErrInvalidDescriptor},
+	}
 
 	errGen := rapid.Custom(func(rt *rapid.T) *Error {
 		return &Error{
 			File:       rapid.SampledFrom([]string{"", "a.proto", "dir/sub.proto"}).Draw(rt, "file"),
 			FullName:   rapid.SampledFrom([]string{"", "acme.Msg", "acme.Msg.field"}).Draw(rt, "full_name"),
 			ImportPath: rapid.SampledFrom([]string{"", "dep.proto"}).Draw(rt, "import_path"),
-			Reason:     rapid.SampledFrom([]string{"", "specific failure", "descriptor: preformatted"}).Draw(rt, "reason"),
+			Reason:     rapid.SampledFrom([]string{"", "specific failure", "unprefixed detail"}).Draw(rt, "reason"),
 			Err:        rapid.SampledFrom(sentinels).Draw(rt, "sentinel"),
 			Cause:      rapid.SampledFrom(causes).Draw(rt, "cause"),
 		}
@@ -309,11 +317,8 @@ func assertDescErr(
 	wantImport string,
 ) *Error {
 	t.Helper()
-	if err == nil {
-		t.Fatalf("got nil error, want sentinel %v (file=%q fullName=%q import=%q)", wantSentinel, wantFile, wantFullName, wantImport)
-	}
-	if !errors.Is(err, wantSentinel) {
-		t.Fatalf("errors.Is(%v, %v) = false", err, wantSentinel)
+	if wantSentinel == nil || !errors.Is(err, wantSentinel) {
+		t.Fatalf("errors.Is(%v, %v) = false (file=%q fullName=%q import=%q)", err, wantSentinel, wantFile, wantFullName, wantImport)
 	}
 	var de *Error
 	if !errors.As(err, &de) {

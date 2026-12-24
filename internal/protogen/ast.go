@@ -550,7 +550,7 @@ type rawFieldPlan struct {
 	stem        string
 	tagStep     int32
 	scalarType  string
-	refSlot     int
+	refFrac     uint16
 	useTypeRef  bool
 	labelChoice int
 	optChoice   int
@@ -568,7 +568,7 @@ type rawMapPlan struct {
 	keyType   string
 	valScalar string
 	useValRef bool
-	refSlot   int
+	refFrac   uint16
 }
 
 type rawGroupPlan struct {
@@ -608,8 +608,8 @@ type rawMessagePlan struct {
 
 type rawMethodPlan struct {
 	stem       string
-	inSlot     int
-	outSlot    int
+	inFrac     uint16
+	outFrac    uint16
 	clientStr  bool
 	serverStr  bool
 	deprecated bool
@@ -678,7 +678,7 @@ func rawFieldPlanGen(includeComments bool) *rapid.Generator[rawFieldPlan] {
 			tagStep:     int32(rapid.IntRange(1, 5).Draw(rt, "tag_step")),
 			scalarType:  rapid.SampledFrom(allScalarTypes).Draw(rt, "scalar_type"),
 			useTypeRef:  rapid.Bool().Draw(rt, "use_type_ref"),
-			refSlot:     rapid.IntRange(0, 15).Draw(rt, "ref_slot"),
+			refFrac:     FracGen().Draw(rt, "ref_slot"),
 			labelChoice: rapid.SampledFrom([]int{0, 1, 2}).Draw(rt, "label_choice"),
 			optChoice:   rapid.SampledFrom([]int{0, 1, 2, 3, 4}).Draw(rt, "opt_choice"),
 			trailing:    trailGen.Draw(rt, "field_trail"),
@@ -735,7 +735,7 @@ func rawMessagePlanGen(cfg ASTConfig, depth int) *rapid.Generator[rawMessagePlan
 			keyType:   rapid.SampledFrom(mapKeyScalarTypes).Draw(rt, "map_key"),
 			valScalar: rapid.SampledFrom(allScalarTypes).Draw(rt, "map_val_scalar"),
 			useValRef: rapid.Bool().Draw(rt, "map_val_ref"),
-			refSlot:   rapid.IntRange(0, 15).Draw(rt, "map_ref_slot"),
+			refFrac:   FracGen().Draw(rt, "map_ref_slot"),
 		}
 	})
 
@@ -847,8 +847,8 @@ func rawServicePlanGen(cfg ASTConfig) *rapid.Generator[rawServicePlan] {
 	methodGen := rapid.Custom(func(rt *rapid.T) rawMethodPlan {
 		return rawMethodPlan{
 			stem:       rapid.SampledFrom(titleStems).Draw(rt, "rpc_stem"),
-			inSlot:     rapid.IntRange(0, 15).Draw(rt, "rpc_in"),
-			outSlot:    rapid.IntRange(0, 15).Draw(rt, "rpc_out"),
+			inFrac:     FracGen().Draw(rt, "rpc_in"),
+			outFrac:    FracGen().Draw(rt, "rpc_out"),
 			clientStr:  rapid.Bool().Draw(rt, "rpc_client_stream"),
 			serverStr:  rapid.Bool().Draw(rt, "rpc_server_stream"),
 			deprecated: cfg.AllowOptions && rapid.Bool().Draw(rt, "rpc_deprecated"),
@@ -1451,7 +1451,7 @@ func materializeMessage(
 		highTag = mapTag
 		valType := mp.valScalar
 		if mp.useValRef && len(localTypes) > 0 {
-			cand := localTypes[mp.refSlot%len(localTypes)]
+			cand := localTypes[ScaleFrac(mp.refFrac, len(localTypes))]
 			if canUseTypeInField(level, cand, false) {
 				valType = cand.fullName
 			}
@@ -1588,8 +1588,8 @@ func materializeService(w *lineWriter, name string, plan rawServicePlan, msgType
 	w.emit("service " + name + " {" + plan.comments.trailing)
 	w.markAnchor("  ", DraftScopeService)
 	for _, mp := range plan.methods {
-		inType := msgTypes[mp.inSlot%len(msgTypes)]
-		outType := msgTypes[mp.outSlot%len(msgTypes)]
+		inType := msgTypes[ScaleFrac(mp.inFrac, len(msgTypes))]
+		outType := msgTypes[ScaleFrac(mp.outFrac, len(msgTypes))]
 		ms := MethodSpec{
 			Name:            "Call" + mp.stem,
 			InputType:       inType,
@@ -1658,7 +1658,7 @@ func canUseTypeInField(level SyntaxLevel, ref externalTypeRef, forceImplicit boo
 
 func pickFieldType(level SyntaxLevel, fp rawFieldPlan, avail []externalTypeRef) (typeName string, isScalar bool, isClosedEnum bool) {
 	if fp.useTypeRef && len(avail) > 0 {
-		cand := avail[fp.refSlot%len(avail)]
+		cand := avail[ScaleFrac(fp.refFrac, len(avail))]
 		if canUseTypeInField(level, cand, false) {
 			return cand.fullName, false, cand.isClosedEnum
 		}
@@ -1813,7 +1813,7 @@ func (d *GeneratedDAG) SourceMap() map[string][]byte {
 }
 
 type rawDAGEdgePlan struct {
-	targetRank int
+	targetFrac uint16
 	kindChoice int
 }
 
@@ -1847,10 +1847,9 @@ func SchemaDAGGen(cfg DAGConfig) *rapid.Generator[*GeneratedDAG] {
 	astCfg.ForceExportFirstTopMessage = true
 	astCfg.AllowStandaloneImports = false
 
-	maxTargetRank := max(maxFiles-1, 15)
 	edgeGen := rapid.Custom(func(rt *rapid.T) rawDAGEdgePlan {
 		return rawDAGEdgePlan{
-			targetRank: rapid.IntRange(0, maxTargetRank).Draw(rt, "dag_target"),
+			targetFrac: FracGen().Draw(rt, "dag_target"),
 			kindChoice: rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(rt, "dag_edge_kind"),
 		}
 	})
@@ -1893,7 +1892,7 @@ func SchemaDAGGen(cfg DAGConfig) *rapid.Generator[*GeneratedDAG] {
 					}
 				}
 				for _, e := range np.edges {
-					tIdx := e.targetRank % idx
+					tIdx := ScaleFrac(e.targetFrac, idx)
 					if seenTargets[tIdx] {
 						continue
 					}
@@ -2071,8 +2070,8 @@ var serviceDraftSnippets = []string{
 }
 
 type rawDraftFaultPlan struct {
-	anchorSlot  int
-	snippetSlot int
+	anchorFrac  uint16
+	snippetFrac uint16
 }
 
 // SpliceDraftFaults generates a valid GeneratedFile and splices one or more
@@ -2085,8 +2084,8 @@ func SpliceDraftFaults(cfg DraftConfig) *rapid.Generator[*DraftFile] {
 
 	faultPlanGen := rapid.Custom(func(rt *rapid.T) rawDraftFaultPlan {
 		return rawDraftFaultPlan{
-			anchorSlot:  rapid.IntRange(0, 31).Draw(rt, "anchor_slot"),
-			snippetSlot: rapid.IntRange(0, 31).Draw(rt, "snippet_slot"),
+			anchorFrac:  FracGen().Draw(rt, "anchor_slot"),
+			snippetFrac: FracGen().Draw(rt, "snippet_slot"),
 		}
 	})
 
@@ -2105,9 +2104,9 @@ func SpliceDraftFaults(cfg DraftConfig) *rapid.Generator[*DraftFile] {
 		}
 		byAfterLine := make(map[int][]scheduledInsert, len(plans))
 		for _, p := range plans {
-			anc := anchors[p.anchorSlot%len(anchors)]
+			anc := anchors[ScaleFrac(p.anchorFrac, len(anchors))]
 			pool := draftPoolForAnchor(anc)
-			snip := pool[p.snippetSlot%len(pool)]
+			snip := pool[ScaleFrac(p.snippetFrac, len(pool))]
 			byAfterLine[anc.afterLine] = append(byAfterLine[anc.afterLine], scheduledInsert{
 				anchor:  anc,
 				snippet: snip,

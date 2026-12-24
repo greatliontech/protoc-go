@@ -388,6 +388,7 @@ func TestHydrateAndStripSourceRetentionResilientToMalformedUTF8Extension(t *test
 	// Verify tag 50001 (invalid UTF-8 runtime option) is preserved verbatim in both
 	// hydrated and stripped unknown bytes, while RETENTION_SOURCE tags 50002 & 50004 are absent after strip.
 	extractUnknownTags := func(m protoreflect.Message) map[protowire.Number][]byte {
+		t.Helper()
 		out := make(map[protowire.Number][]byte)
 		unk := m.GetUnknown()
 		for len(unk) > 0 {

@@ -259,6 +259,7 @@ func verifyOverlayAgainstModel(
 	overrides map[string]modelOverride,
 	universe []string,
 ) {
+	rt.Helper()
 	var wantOverridden []string
 	for k := range overrides {
 		wantOverridden = append(wantOverridden, k)
@@ -497,6 +498,7 @@ func TestOverlayStateMachineRapid(t *testing.T) {
 				rec.Annotatef("bad=%q", bad)
 
 				checkInvalid := func(op string, err error) {
+					stepT.Helper()
 					if !errors.Is(err, ErrInvalidPath) {
 						stepT.Fatalf("%s(%q) err = %v, want ErrInvalidPath", op, bad, err)
 					}
@@ -553,13 +555,22 @@ func TestOverlayStateMachineShrinksToMinimalCounterexample(t *testing.T) {
 					stepT.Fatal(err)
 				}
 				ov = next
-				writtenNonEmpty[p] = len(buf) > 0
+				if len(buf) > 0 {
+					writtenNonEmpty[p] = true
+				} else {
+					delete(writtenNonEmpty, p)
+				}
 			},
 			"delete": func(stepT *rapid.T) {
-				p := pathGen.Draw(stepT, "path")
-				if !writtenNonEmpty[p] {
+				if len(writtenNonEmpty) == 0 {
 					stepT.SkipNow()
 				}
+				readyPaths := make([]string, 0, len(writtenNonEmpty))
+				for p := range writtenNonEmpty {
+					readyPaths = append(readyPaths, p)
+				}
+				slices.Sort(readyPaths)
+				p := readyPaths[protogen.ScaleFrac(protogen.FracGen().Draw(stepT, "path_frac"), len(readyPaths))]
 				next, err := ov.WithDeleted(p)
 				if err != nil {
 					stepT.Fatal(err)

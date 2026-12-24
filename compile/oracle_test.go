@@ -4,6 +4,7 @@ package compile_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/internal/testoracle"
 	"github.com/greatliontech/protoc-go/source"
@@ -487,12 +489,14 @@ func TestOracleDiagnosticRejectionParity(t *testing.T) {
 	oracle := testoracle.Require(t)
 
 	cases := []struct {
-		name    string
-		files   map[string][]byte
-		targets []string
+		name     string
+		files    map[string][]byte
+		targets  []string
+		wantCode diag.Code
 	}{
 		{
-			name: "any_payload_from_option_dependency_rejected",
+			name:     "any_payload_from_option_dependency_rejected",
+			wantCode: compile.CodeAnyTypeNotFound,
 			files: map[string][]byte{
 				"opt_payload.proto": []byte(`edition = "2024";
 package p;
@@ -516,7 +520,8 @@ message M {
 			targets: []string{"main.proto"},
 		},
 		{
-			name: "messageset_typename_from_option_dependency_rejected",
+			name:     "messageset_typename_from_option_dependency_rejected",
+			wantCode: compile.CodeAggregateInvalid,
 			files: map[string][]byte{
 				"mset.proto": []byte(`edition = "2024";
 package p;
@@ -551,7 +556,8 @@ message M {
 			targets: []string{"main.proto"},
 		},
 		{
-			name: "option_dependency_enum_value_debug_redact_rejected",
+			name:     "option_dependency_enum_value_debug_redact_rejected",
+			wantCode: compile.CodeDebugRedactOptionDep,
 			files: map[string][]byte{
 				"redact_opt.proto": []byte(`edition = "2024";
 package p;
@@ -575,7 +581,8 @@ export message M {
 			targets: []string{"main.proto"},
 		},
 		{
-			name: "same_file_custom_feature_rejected",
+			name:     "same_file_custom_feature_rejected",
+			wantCode: compile.CodeFeatureSameFile,
 			files: map[string][]byte{
 				"same.proto": []byte(`edition = "2024";
 package p;
@@ -597,7 +604,8 @@ option features.(p.feat).f = true;
 			targets: []string{"same.proto"},
 		},
 		{
-			name: "dotted_then_aggregate_option_duplicate_rejected",
+			name:     "dotted_then_aggregate_option_duplicate_rejected",
+			wantCode: compile.CodeOptionDuplicate,
 			files: map[string][]byte{
 				"dup.proto": []byte(`syntax = "proto3";
 package p;
@@ -613,7 +621,8 @@ message M {
 			targets: []string{"dup.proto"},
 		},
 		{
-			name: "missing_required_field_in_aggregate_rejected",
+			name:     "missing_required_field_in_aggregate_rejected",
+			wantCode: compile.CodeRequiredUninitialized,
 			files: map[string][]byte{
 				"req.proto": []byte(`edition = "2024";
 package p;
@@ -630,7 +639,8 @@ message M {
 			targets: []string{"req.proto"},
 		},
 		{
-			name: "strict_nested_export_message_rejected_in_2026",
+			name:     "strict_nested_export_message_rejected_in_2026",
+			wantCode: compile.CodeStrictVisibility,
 			files: map[string][]byte{
 				"vis.proto": []byte(`edition = "2026";
 package p;
@@ -642,7 +652,8 @@ export message Outer {
 			targets: []string{"vis.proto"},
 		},
 		{
-			name: "cross_file_local_same_package_rejected",
+			name:     "cross_file_local_same_package_rejected",
+			wantCode: compile.CodeSymbolVisibility,
 			files: map[string][]byte{
 				"a.proto": []byte(`edition = "2026";
 package samepkg;
@@ -657,7 +668,8 @@ export message Use { DefaultLocal d = 1; }
 			targets: []string{"b.proto"},
 		},
 		{
-			name: "style2026_accessor_collision_rejected",
+			name:     "style2026_accessor_collision_rejected",
+			wantCode: compile.CodeNamingStyle,
 			files: map[string][]byte{
 				"style.proto": []byte(`edition = "2026";
 package p;
@@ -670,7 +682,8 @@ export message M {
 			targets: []string{"style.proto"},
 		},
 		{
-			name: "option_target_mismatch_enforce_proto_limits_on_file_rejected",
+			name:     "option_target_mismatch_enforce_proto_limits_on_file_rejected",
+			wantCode: compile.CodeOptionTarget,
 			files: map[string][]byte{
 				"lim.proto": []byte(`edition = "2026";
 package p;
@@ -681,7 +694,8 @@ export message M { int32 x = 1; }
 			targets: []string{"lim.proto"},
 		},
 		{
-			name: "removed_option_cc_enable_arenas_in_2026_rejected",
+			name:     "removed_option_cc_enable_arenas_in_2026_rejected",
+			wantCode: compile.CodeFeatureLifecycle,
 			files: map[string][]byte{
 				"rem.proto": []byte(`edition = "2026";
 package p;
@@ -692,7 +706,8 @@ export message M { int32 x = 1; }
 			targets: []string{"rem.proto"},
 		},
 		{
-			name: "undeclared_extension_in_declared_range_rejected",
+			name:     "undeclared_extension_in_declared_range_rejected",
+			wantCode: compile.CodeExtensionDeclInvalid,
 			files: map[string][]byte{
 				"decl.proto": []byte(`syntax = "proto2";
 package p;
@@ -714,14 +729,16 @@ extend Base {
 			targets: []string{"decl.proto"},
 		},
 		{
-			name: "jstype_on_int32_rejected",
+			name:     "jstype_on_int32_rejected",
+			wantCode: compile.CodeOptionType,
 			files: map[string][]byte{
 				"jst.proto": []byte(`syntax = "proto3"; package p; message M { int32 bad = 1 [jstype = JS_STRING]; }`),
 			},
 			targets: []string{"jst.proto"},
 		},
 		{
-			name: "delimited_suboption_feature_support_rejected",
+			name:     "delimited_suboption_feature_support_rejected",
+			wantCode: compile.CodeFeatureLifecycle,
 			files: map[string][]byte{
 				"opt.proto": []byte(`edition = "2024";
 package opt;
@@ -745,7 +762,8 @@ export message M {
 			targets: []string{"main.proto"},
 		},
 		{
-			name: "enum_custom_json_whitespace_integer_rejected",
+			name:     "enum_custom_json_whitespace_integer_rejected",
+			wantCode: compile.CodeEnumJSONConflict,
 			files: map[string][]byte{
 				"ej.proto": []byte(`edition = "2026";
 package p;
@@ -759,7 +777,8 @@ export enum Code {
 			targets: []string{"ej.proto"},
 		},
 		{
-			name: "parenthesized_uninterpreted_option_rejected",
+			name:     "parenthesized_uninterpreted_option_rejected",
+			wantCode: compile.CodeOptionReservedName,
 			files: map[string][]byte{
 				"uo.proto": []byte(`syntax = "proto2";
 package p;
@@ -773,7 +792,8 @@ message M { option (uninterpreted_option) = 1; }
 			targets: []string{"uo.proto"},
 		},
 		{
-			name: "map_enum_suboption_feature_support_rejected",
+			name:     "map_enum_suboption_feature_support_rejected",
+			wantCode: compile.CodeFeatureLifecycle,
 			files: map[string][]byte{
 				"opt.proto": []byte(`edition = "2024";
 package opt;
@@ -811,8 +831,11 @@ export message M {
 				IncludeStandardImports: true,
 				IncludeImports:         true,
 			})
-			if gotErr == nil {
-				t.Fatalf("compile.Compile unexpectedly succeeded; want error")
+			var compErr *compile.Error
+			if !errors.As(gotErr, &compErr) || !slices.ContainsFunc(compErr.Diagnostics(), func(d diag.Diagnostic) bool {
+				return d.Severity == diag.SeverityError && d.Code == tc.wantCode
+			}) {
+				t.Fatalf("compile.Compile err = %v (diags=%v), want *compile.Error with %v", gotErr, compErr.Diagnostics(), tc.wantCode)
 			}
 
 			_, stderr, oracleErr := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
@@ -821,8 +844,9 @@ export message M {
 				StandardImports: testoracle.StandardImportsBefore,
 				IncludeImports:  true,
 			})
-			if oracleErr == nil {
-				t.Fatalf("oracle unexpectedly succeeded (stderr=%s); protoc-go failed with: %v", stderr, gotErr)
+			var oracleCompErr *testoracle.CompileError
+			if !errors.As(oracleErr, &oracleCompErr) {
+				t.Fatalf("oracle err = %v (stderr=%s), want *testoracle.CompileError; protoc-go failed with: %v", oracleErr, stderr, gotErr)
 			}
 		})
 	}
@@ -861,7 +885,7 @@ func TestOracleDifferentialRapidSchemas(t *testing.T) {
 			rt.Fatalf("compile.Compile failed on generated DAG (targets=%v):\nerr: %v", targets, err)
 		}
 
-		oracleFDS, stderr, err := oracle.CompileDescriptorSet(t.Context(), testoracle.CompileRequest{
+		oracleFDS, stderr, err := oracle.CompileDescriptorSet(rt.Context(), testoracle.CompileRequest{
 			Files:             files,
 			Targets:           targets,
 			StandardImports:   testoracle.StandardImportsBefore,

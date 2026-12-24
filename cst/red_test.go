@@ -10,8 +10,8 @@ import (
 	"pgregory.net/rapid"
 )
 
-func buildSampleRedTree(t *testing.T, src []byte) cst.Node {
-	t.Helper()
+func buildSampleRedTree(tb interface{ Helper() }, src []byte) cst.Node {
+	tb.Helper()
 	toks, _ := token.Lex(src, token.DefaultOptions())
 	b := cst.NewBuilder(src)
 	b.StartNode(cst.KindFile)
@@ -285,7 +285,7 @@ func TestTokenAtOffsetEdgeCasesAndSyntheticTrees(t *testing.T) {
 func TestRapidTokenAtOffsetCoversEveryByte(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		src := rapid.SliceOfN(rapid.Byte(), 0, 200).Draw(rt, "src")
-		root := buildSampleRedTree(t, src)
+		root := buildSampleRedTree(rt, src)
 
 		var allToks []cst.Token
 		cursor := 0

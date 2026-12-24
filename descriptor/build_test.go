@@ -485,8 +485,8 @@ func TestBuildImportVisibilityPlaceholderAndScoping(t *testing.T) {
 				},
 			},
 		},
-	}, nil, DefaultBuildOptions(), nil); err == nil {
-		t.Fatalf("shadowed aggregate Bar.Baz should fail without backtracking")
+	}, nil, DefaultBuildOptions(), nil); !errors.Is(err, ErrUnresolvedSymbol) {
+		t.Fatalf("shadowed aggregate Bar.Baz err = %v, want ErrUnresolvedSymbol", err)
 	}
 
 	// Unrestricted lookup on `extendee` hits same-named extension `Target` in `Outer`
@@ -506,19 +506,21 @@ func TestBuildImportVisibilityPlaceholderAndScoping(t *testing.T) {
 				},
 			},
 		},
-	}, nil, DefaultBuildOptions(), nil); err == nil {
-		t.Fatalf("unrestricted extendee lookup should hit Outer.Target and fail")
+	}, nil, DefaultBuildOptions(), nil); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("unrestricted extendee lookup err = %v, want ErrInvalidDescriptor", err)
 	}
 }
 
 func TestExplicitDefaultValidation(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name string
-		fdp  *descriptorpb.FileDescriptorProto
+		name    string
+		fdp     *descriptorpb.FileDescriptorProto
+		wantErr error
 	}{
 		{
-			name: "repeated_default",
+			name:    "repeated_default",
+			wantErr: ErrInvalidDefault,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name: proto.String("rep.proto"),
 				MessageType: []*descriptorpb.DescriptorProto{{
@@ -530,7 +532,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "message_default",
+			name:    "message_default",
+			wantErr: ErrInvalidDefault,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name: proto.String("msg_def.proto"),
 				MessageType: []*descriptorpb.DescriptorProto{
@@ -545,7 +548,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "proto3_explicit_default",
+			name:    "proto3_explicit_default",
+			wantErr: ErrInvalidDefault,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:   proto.String("p3_def.proto"),
 				Syntax: proto.String("proto3"),
@@ -559,7 +563,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "editions_implicit_presence_default",
+			name:    "editions_implicit_presence_default",
+			wantErr: ErrInvalidDefault,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:    proto.String("ed_imp_def.proto"),
 				Syntax:  proto.String("editions"),
@@ -582,14 +587,16 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "empty_enum",
+			name:    "empty_enum",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:     proto.String("empty_enum.proto"),
 				EnumType: []*descriptorpb.EnumDescriptorProto{{Name: proto.String("Empty")}},
 			},
 		},
 		{
-			name: "invalid_field_label",
+			name:    "invalid_field_label",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name: proto.String("bad_lbl.proto"),
 				MessageType: []*descriptorpb.DescriptorProto{{
@@ -601,7 +608,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid_field_type",
+			name:    "invalid_field_type",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name: proto.String("bad_typ.proto"),
 				MessageType: []*descriptorpb.DescriptorProto{{
@@ -613,7 +621,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "primitive_with_type_name",
+			name:    "primitive_with_type_name",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name: proto.String("prim_tn.proto"),
 				MessageType: []*descriptorpb.DescriptorProto{{
@@ -625,7 +634,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "malformed_map_entry_missing_value",
+			name:    "malformed_map_entry_missing_value",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:   proto.String("bad_map.proto"),
 				Syntax: proto.String("proto3"),
@@ -645,7 +655,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "malformed_map_entry_bytes_key",
+			name:    "malformed_map_entry_bytes_key",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:   proto.String("bad_map_key.proto"),
 				Syntax: proto.String("proto3"),
@@ -666,7 +677,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "malformed_map_entry_group_value",
+			name:    "malformed_map_entry_group_value",
+			wantErr: ErrInvalidDescriptor,
 			fdp: &descriptorpb.FileDescriptorProto{
 				Name:   proto.String("bad_map_group_val.proto"),
 				Syntax: proto.String("proto2"),
@@ -688,8 +700,10 @@ func TestExplicitDefaultValidation(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		if _, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil); err == nil {
-			t.Errorf("%s: BuildFile succeeded, want error", tc.name)
+		_, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil)
+		var de *Error
+		if !errors.Is(err, tc.wantErr) || !errors.As(err, &de) {
+			t.Errorf("%s: BuildFile err = %v, want %v (*Error)", tc.name, err, tc.wantErr)
 		}
 	}
 
@@ -715,8 +729,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 
 	// Verify FallbackFunc adapter (including nil FallbackFunc) and uninterpreted options rejection on enums / enum values.
 	var nilFB FallbackFunc
-	if _, err := nilFB.FindFileByPath("unlinked.proto"); err == nil {
-		t.Fatalf("nil FallbackFunc.FindFileByPath succeeded")
+	if _, err := nilFB.FindFileByPath("unlinked.proto"); !errors.Is(err, protoregistry.NotFound) {
+		t.Fatalf("nil FallbackFunc.FindFileByPath err = %v, want protoregistry.NotFound", err)
 	}
 	fbCalled := false
 	fbOpts := BuildOptions{
@@ -767,9 +781,8 @@ func TestExplicitDefaultValidation(t *testing.T) {
 			}},
 		},
 	} {
-		if _, err := BuildFile(enumFDP, nil, DefaultBuildOptions(), nil); err == nil {
-			t.Fatalf("expected BuildFile(%s) to reject uninterpreted enum options", enumFDP.GetName())
-		}
+		_, err := BuildFile(enumFDP, nil, DefaultBuildOptions(), nil)
+		assertDescErr(t, err, ErrUnresolvedImport, enumFDP.GetName(), "", "missing_opt.proto")
 	}
 }
 
@@ -781,8 +794,8 @@ func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
 	fB := &File{path: "cyc_b.proto"}
 	fA.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: fB}}}
 	fB.imports = fileImports{items: []protoreflect.FileImport{{FileDescriptor: fA}}}
-	if _, err := NewSet(fA); err == nil {
-		t.Fatal("NewSet on cyclic FileDescriptor graph succeeded, want cycle error")
+	if _, err := NewSet(fA); !errors.Is(err, ErrImportCycle) {
+		t.Fatalf("NewSet on cyclic FileDescriptor graph err = %v, want ErrImportCycle", err)
 	}
 	fbOpts := BuildOptions{
 		Fallback: FallbackFunc(func(path string) (protoreflect.FileDescriptor, error) {
@@ -797,8 +810,8 @@ func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
 			Name:       proto.String("importer.proto"),
 			Dependency: []string{"cyc_a.proto"},
 		}},
-	}, fbOpts); err == nil {
-		t.Fatal("BuildFileDescriptorSet with cyclic Fallback succeeded, want cycle error")
+	}, fbOpts); !errors.Is(err, ErrImportCycle) {
+		t.Fatalf("BuildFileDescriptorSet with cyclic Fallback err = %v, want ErrImportCycle", err)
 	}
 
 	// 2. Nil slice elements in untrusted FileDescriptorProto inputs must return errors instead of panicking.
@@ -818,8 +831,10 @@ func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
 		{name: "nil_method", fdp: &descriptorpb.FileDescriptorProto{Name: proto.String("a.proto"), Service: []*descriptorpb.ServiceDescriptorProto{{Name: proto.String("S"), Method: []*descriptorpb.MethodDescriptorProto{nil}}}}},
 	}
 	for _, tc := range nilCases {
-		if _, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil); err == nil {
-			t.Errorf("%s: BuildFile succeeded on nil element, want error", tc.name)
+		_, err := BuildFile(tc.fdp, nil, DefaultBuildOptions(), nil)
+		var de *Error
+		if !errors.Is(err, ErrInvalidDescriptor) || !errors.As(err, &de) {
+			t.Errorf("%s: BuildFile on nil element err = %v, want ErrInvalidDescriptor (*Error)", tc.name, err)
 		}
 	}
 
@@ -835,8 +850,8 @@ func TestCyclicFileDescriptorNilElementsAndDepthLimit(t *testing.T) {
 		Name:        proto.String("deep.proto"),
 		MessageType: []*descriptorpb.DescriptorProto{rootMsg},
 	}
-	if _, err := BuildFile(deepFDP, nil, DefaultBuildOptions(), nil); err == nil {
-		t.Fatal("BuildFile succeeded on excessively nested message graph, want depth error")
+	if _, err := BuildFile(deepFDP, nil, DefaultBuildOptions(), nil); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("BuildFile on excessively nested message graph err = %v, want ErrInvalidDescriptor", err)
 	}
 	HydrateOptions(deepFDP, nil)
 
@@ -2083,13 +2098,12 @@ func TestSetBuilderMultigraphAndConflictOracleRapid(t *testing.T) {
 		})
 		permGen := rapid.SliceOfN(rapid.IntRange(0, 63), 7, 7)
 		maskGen := rapid.SliceOfN(rapid.Bool(), 7, 7)
-		rootsGen := rapid.SliceOfN(rapid.IntRange(0, 31), 0, 7)
 
 		rapid.Check(t, func(rt *rapid.T) {
 			g := acyclicGen.Draw(rt, "graph")
 			perm := permGen.Draw(rt, "perm")
 			rawMask := maskGen.Draw(rt, "raw_mask")
-			rootRanks := rootsGen.Draw(rt, "roots")
+			rootFracs := rapid.SliceOfN(protogen.FracGen(), 0, 7).Draw(rt, "roots")
 			oracle := protogen.ComputeMultigraphOracle(g)
 
 			n := len(g.Nodes)
@@ -2212,12 +2226,13 @@ func TestSetBuilderMultigraphAndConflictOracleRapid(t *testing.T) {
 			}
 
 			// NewSet and NewPartialSet on arbitrary root subsets with duplicates.
-			roots := make([]*File, 0, len(rootRanks))
+			roots := make([]*File, 0, len(rootFracs))
 			var rootPaths []string
-			wantDirectOrder := make([]string, 0, len(rootRanks))
-			seenRoot := make(map[string]bool, len(rootRanks))
-			for _, r := range rootRanks {
-				p := g.Nodes[r%n].Path
+			wantDirectOrder := make([]string, 0, len(rootFracs))
+			seenRoot := make(map[string]bool, len(rootFracs))
+			for _, frac := range rootFracs {
+				nd := g.Nodes[protogen.ScaleFrac(frac, len(g.Nodes))]
+				p := nd.Path
 				f, _ := refSet.FileByPath(p)
 				roots = append(roots, f)
 				rootPaths = append(rootPaths, p)
@@ -2328,7 +2343,7 @@ func TestSetBuilderMultigraphAndConflictOracleRapid(t *testing.T) {
 
 			// Graph has at least one cycle or unresolved required import: BuildFileDescriptorSet MUST reject with *Error!
 			var de *Error
-			if err == nil || !errors.As(err, &de) {
+			if !errors.As(err, &de) {
 				rt.Fatalf("expected structured *Error (hasCycle=%v hasReqUnres=%v), got %v", oracle.HasCycle, hasRequiredUnresolved, err)
 			}
 			switch {
@@ -3461,6 +3476,7 @@ func TestSetBuilderUncomparableCyclesDiamondsAndDistinctConflicts(t *testing.T) 
 	// 2. 28-stage, 58-file acyclic diamond ladder of sliceImportsFD.
 	const stages = 28
 	makeStageFD := func(name string, imps []protoreflect.FileImport) sliceImportsFD {
+		t.Helper()
 		base, buildErr := BuildFile(&descriptorpb.FileDescriptorProto{
 			Name: proto.String(name),
 		}, nil, DefaultBuildOptions(), nil)

@@ -1,12 +1,14 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/internal/protogen"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/wkt"
@@ -487,8 +489,11 @@ export message Consumer {
 		Descriptors:            prebuiltSet,
 		IncludeStandardImports: true,
 	})
-	if brokenErr == nil {
-		t.Fatal("expected incompatible Resolver override of prebuilt dependency to fail")
+	var brokenCompErr *Error
+	if !errors.As(brokenErr, &brokenCompErr) || !slices.ContainsFunc(brokenCompErr.Diagnostics(), func(d diag.Diagnostic) bool {
+		return d.Code == CodeSymbolUndefined
+	}) {
+		t.Fatalf("expected incompatible Resolver override of prebuilt dependency to fail with CodeSymbolUndefined, got %v", brokenErr)
 	}
 }
 
@@ -750,6 +755,7 @@ func TestPartialModeAlwaysMaterializesDescriptorAndPreservesSourceMetaRapid(t *t
 			rawSrc := files[ep]
 			df := cf.Descriptor()
 			checkSpan := func(d protoreflect.Descriptor, meta descriptor.SourceMeta) {
+				rt.Helper()
 				if meta.NameSpan.IsEmpty() {
 					return
 				}
@@ -920,12 +926,11 @@ message UseBadMapOpt {
   };
 }
 `)
-	if _, strictErr := Compile([]string{"bad_map_opt.proto"}, Options{
+	_, strictErr := Compile([]string{"bad_map_opt.proto"}, Options{
 		Resolver:               source.MustNewMap(map[string][]byte{"bad_map_opt.proto": badMapOptSrc}),
 		IncludeStandardImports: true,
-	}); strictErr == nil {
-		t.Fatal("expected strict Compile error on invalid map key kinds")
-	}
+	})
+	requireCompileErrorDiag(t, strictErr, CodeMapKeyInvalid, "bad_map_opt.proto")
 
 	res, err := Compile([]string{"a_wkt_clash.proto", "a_wkt_sym_clash.proto", "b_wkt_good.proto", "google/protobuf/timestamp.proto", "google/protobuf/duration.proto", "unsup.proto", "deep.proto", "bad_map_opt.proto", "syn_pkg.proto", "syn_a.proto", "syn_b.proto", "pkg_a.proto", "pkg_b.proto", "xkind_use.proto", "main.proto"}, Options{
 		Resolver: source.MustNewMap(map[string][]byte{
@@ -1110,7 +1115,7 @@ const (
 
 type partialDAGNodePlan struct {
 	isProto2       bool
-	edges          []int
+	edgeFracs      []uint16
 	hasTaglessEnum bool
 	members        []partialMemberVariant
 }
@@ -1146,7 +1151,7 @@ func partialDAGNodePlanGen() *rapid.Generator[partialDAGNodePlan] {
 	return rapid.Custom(func(rt *rapid.T) partialDAGNodePlan {
 		return partialDAGNodePlan{
 			isProto2:       rapid.Bool().Draw(rt, "is_proto2"),
-			edges:          rapid.SliceOfN(rapid.IntRange(0, 7), 0, 2).Draw(rt, "edges"),
+			edgeFracs:      rapid.SliceOfN(protogen.FracGen(), 0, 2).Draw(rt, "edge_fracs"),
 			hasTaglessEnum: rapid.Bool().Draw(rt, "tagless_enum"),
 			members:        rapid.SliceOfN(rapid.SampledFrom(allVariants), 2, 10).Draw(rt, "members"),
 		}
@@ -1187,9 +1192,9 @@ func TestPartialModeTruncationAndSyntheticInvariantsRapid(t *testing.T) {
 			b.WriteString(hdr + "\npackage " + pkg + ";\n")
 			var depRefs []string
 			if idx > 0 {
-				seenDep := make(map[int]bool, len(nd.edges))
-				for _, e := range nd.edges {
-					dIdx := e % idx
+				seenDep := make(map[int]bool, len(nd.edgeFracs))
+				for _, ef := range nd.edgeFracs {
+					dIdx := protogen.ScaleFrac(ef, idx)
 					if seenDep[dIdx] {
 						continue
 					}

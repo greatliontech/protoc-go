@@ -31,6 +31,7 @@ func FuzzWorkspaceEditorQueries(f *testing.F) {
 			off = int(rawOff) % (len(raw) + 1)
 		}
 		checkSpan := func(label string, sp span.Span) {
+			t.Helper()
 			if sp.Start < 0 || sp.End < sp.Start || sp.End > len(raw) {
 				t.Fatalf("%s out-of-bounds span %v for len=%d", label, sp, len(raw))
 			}

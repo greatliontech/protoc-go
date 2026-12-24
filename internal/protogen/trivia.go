@@ -235,6 +235,11 @@ type triviaSlotSpec struct {
 	afterLastNL     string
 }
 
+type triviaOverridePair struct {
+	slotFrac uint16
+	spec     triviaSlotSpec
+}
+
 func triviaLineBreakGen(opts TriviaOptions) *rapid.Generator[triviaLineBreak] {
 	optHoriz := rapid.SampledFrom([]string{"", " ", "  ", "\t", " \t "})
 	return rapid.Custom(func(rt *rapid.T) triviaLineBreak {
@@ -292,26 +297,27 @@ func PerturbTrivia(rt *rapid.T, src string, opts TriviaOptions) string {
 		prependBOM = rapid.Bool().Draw(rt, "prepend_bom")
 	}
 
+	slotGen := triviaSlotSpecGen(opts)
+	overridePairGen := rapid.Custom(func(rt *rapid.T) triviaOverridePair {
+		return triviaOverridePair{
+			slotFrac: FracGen().Draw(rt, "slot_frac"),
+			spec:     slotGen.Draw(rt, "slot_spec"),
+		}
+	})
+	cycle := rapid.SliceOfN(slotGen, 0, 16).Draw(rt, "trivia_cycle")
+	overridePairs := rapid.SliceOfN(overridePairGen, 0, 8).Draw(rt, "trivia_overrides")
+
 	wCount := 0
 	for _, seg := range segs {
 		if seg.Kind == SegmentWhitespace {
 			wCount++
 		}
 	}
-	if wCount == 0 {
-		var b strings.Builder
-		if prependBOM {
-			b.WriteString("\xEF\xBB\xBF")
-		}
-		for _, seg := range segs {
-			b.WriteString(seg.Text)
-		}
-		return b.String()
-	}
 
-	slotGen := triviaSlotSpecGen(opts)
-	cycle := rapid.SliceOfN(slotGen, 0, min(wCount, 16)).Draw(rt, "trivia_cycle")
-	overrides := rapid.MapOfN(rapid.IntRange(0, wCount-1), slotGen, 0, min(wCount, 8)).Draw(rt, "trivia_overrides")
+	overrides := make(map[int]triviaSlotSpec, len(overridePairs))
+	for _, p := range overridePairs {
+		overrides[ScaleFrac(p.slotFrac, wCount)] = p.spec
+	}
 
 	var b strings.Builder
 	b.Grow(len(src) + 16)
